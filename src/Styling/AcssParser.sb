@@ -1,0 +1,826 @@
+module Anbu.Styling
+
+import Sable.Syntax
+import Sable.Text
+
+/// Parses ACSS into a lossless tree: `AcssTokenizer`'s tokens become the
+/// nodes `Acss` describes, and `fullText` gives the source back byte for
+/// byte, trivia and all.
+///
+/// It follows css-syntax-3 § 5 — a stylesheet of rules, a rule of a prelude
+/// and a block, a block of declarations and nested rules (css-nesting-1) —
+/// and recovers as the spec says: a declaration that cannot be read is
+/// dropped as far as the `;` that ends it, a rule that cannot be read as far
+/// as the end of its block, and the rest of the sheet parses. What was
+/// dropped is still in the tree, as `SkippedTokens`, with a diagnostic
+/// saying why; nothing is thrown away and nothing is approximated.
+///
+/// `@media`, `@supports`, `@import`, `@layer`, `@scope`, `@container` and
+/// `@property` have nodes of their own, and every other at-rule is an
+/// `UnknownAtRule` with its prelude and its block kept whole. An at-rule
+/// whose prelude does not fit its shape becomes an `UnknownAtRule` too,
+/// rather than being guessed at.
+///
+/// A declaration's value stays a list of component values. Reading it is the
+/// per-property parser's work, which this hands the tokens to.
+///
+/// ```sable
+/// let tree = AcssParser.parse(".a { color: red } @layer base;")
+/// let sheet = StylesheetSyntax.cast(tree.root)!
+/// assert(sheet.rules.count == 2)
+/// assert(sheet.rules[1].asLayerStatementRule!.names.count == 1)
+/// assert(tree.root.fullText == ".a { color: red } @layer base;")
+/// ```
+public struct AcssParser {
+    let tokens: GreenNode[>..]
+    // Where each token starts in the text, its leading trivia counted, so
+    // that a reused node can be asked for by position.
+    let starts: Int[>..]
+    var at: Int = 0
+    var reuse: SyntaxReuse
+
+    init(_ text: String, _ reuse: SyntaxReuse) {
+        var tokenizer = AcssTokenizer(text)
+        var all: GreenNode[>..] = []
+        var offsets: Int[>..] = []
+        var position = 0
+        while true {
+            let token = tokenizer.next()
+            offsets.append(position)
+            all.append(token)
+            position += token.width
+            if token.kind == AcssKind.EndOfFileToken.raw {
+                break
+            }
+        }
+        self.tokens = all
+        self.starts = offsets
+        self.reuse = reuse
+    }
+
+    /// The tree of a stylesheet's text.
+    public static fn parse(_ text: String, path: String = "") -> SyntaxTree {
+        var parser = AcssParser(text, SyntaxReuse.nothing)
+        return SyntaxTree(text, parser.stylesheet(), path: path)
+    }
+
+    /// The tree of the text after the changes, built from the old tree's
+    /// rules wherever the edit did not reach them, and how many it kept.
+    ///
+    /// ```sable
+    /// let old = AcssParser.parse(".a { x: 1 }\n.b { y: 2 }")
+    /// let (tree, kept) = AcssParser.reparse(old, [TextChange(TextSpan(start: 8, length: 1), "9")])
+    /// assert(tree.root.fullText == ".a { x: 9 }\n.b { y: 2 }")
+    /// assert(kept == 1)
+    /// ```
+    public static fn reparse(_ old: SyntaxTree, _ changes: TextChange[:]) -> (SyntaxTree, Int) {
+        let text = TextChange.apply(changes, to: old.text)
+        var parser = AcssParser(text, SyntaxReuse(old, changes))
+        let root = parser.stylesheet()
+        return (SyntaxTree(text, root, path: old.path), parser.reuse.reusedCount)
+    }
+
+    // ---- The token stream -------------------------------------------------
+
+    // The kind of the token at an offset from here; past the end it is the
+    // end of the input, so that every loop has somewhere to stop.
+    fn kind(_ ahead: Int = 0) -> AcssKind {
+        let index = at + ahead
+        if index >= tokens.count {
+            return .EndOfFileToken
+        }
+        return AcssKind.of(tokens[index].kind) ?? .EndOfFileToken
+    }
+
+    fn token(_ ahead: Int = 0) -> GreenNode {
+        let index = at + ahead
+        return index < tokens.count ? tokens[index] : tokens[tokens.count - 1]
+    }
+
+    // Whether the token ahead is a delimiter of that text.
+    fn isDelim(_ ahead: Int, _ text: String) -> Bool {
+        return kind(ahead) == .DelimToken && token(ahead).text == text
+    }
+
+    // Whether the token ahead is an identifier of that word, whatever case.
+    fn isWord(_ ahead: Int, _ word: String) -> Bool {
+        return kind(ahead) == .IdentToken && AcssTokenizer.asciiEquals(token(ahead).text, word)
+    }
+
+    mutating fn take() -> GreenNode {
+        let token = self.token()
+        if at < tokens.count - 1 {
+            at += 1
+        } else {
+            at = tokens.count
+        }
+        return token
+    }
+
+    // The end-of-file token, which is the last of them and is never taken.
+    fn endOfFile() -> GreenNode {
+        return tokens[tokens.count - 1]
+    }
+
+    fn missing(_ kind: AcssKind, _ code: String, _ message: String) -> GreenNode {
+        return GreenNode.missing(kind.raw, diagnostics: [SyntaxDiagnostic(code, message, TextSpan(start: 0, length: 0))])
+    }
+
+    // ---- Component values (css-syntax-3 § 5.4.7) --------------------------
+
+    /// One component value of a token list from the cursor on: a preserved
+    /// token, a function and everything in it, or a `{…}`, `[…]` or `(…)`
+    /// and everything in it. None at the end of the list.
+    ///
+    /// The selector parser reads its functional pseudo-classes' arguments
+    /// with this, which is why it is here rather than a method.
+    ///
+    /// ```sable
+    /// var tokenizer = AcssTokenizer("calc(1px + 2em)")
+    /// let all = tokenizer.all()
+    /// var at = 0
+    /// let value = AcssParser.componentValue(all, &at)!
+    /// assert(FunctionValueSyntax.cast(SyntaxNode(value)) != none)
+    /// assert(value.fullText == "calc(1px + 2em)")
+    /// ```
+    public static fn componentValue(_ tokens: GreenNode[:], _ at: inout Int) -> GreenNode? {
+        if at >= tokens.count {
+            return none
+        }
+        let token = tokens[at]
+        let kind = AcssKind.of(token.kind) ?? .EndOfFileToken
+        if kind == .EndOfFileToken {
+            return none
+        }
+        at += 1
+        if kind == .FunctionToken {
+            let (values, close) = AcssParser.enclosed(tokens, &at, .CloseParenToken, "a function that the input ends before its ')' does")
+            return FunctionValueSyntax.make(name: token, values: values, closeParen: close)
+        }
+        if kind == .OpenParenToken || kind == .OpenSquareToken || kind == .OpenBraceToken {
+            let closer: AcssKind = match kind {
+                case .OpenParenToken  => .CloseParenToken
+                case .OpenSquareToken => .CloseSquareToken
+                default               => .CloseBraceToken
+            }
+            let (values, close) = AcssParser.enclosed(tokens, &at, closer, "a block that the input ends before its bracket does")
+            return SimpleBlockSyntax.make(`open`: token, values: values, close: close)
+        }
+        return PreservedTokenSyntax.make(token: token)
+    }
+
+    // The component values up to the closing bracket, and that bracket — or
+    // a missing one, which is what the end of the input gives.
+    static fn enclosed(_ tokens: GreenNode[:], _ at: inout Int, _ closer: AcssKind, _ message: String) -> (GreenNode, GreenNode) {
+        var values: GreenNode[>..] = []
+        while at < tokens.count {
+            let kind = AcssKind.of(tokens[at].kind) ?? .EndOfFileToken
+            if kind == closer {
+                let close = tokens[at]
+                at += 1
+                return (GreenNode.list(values), close)
+            }
+            if kind == .EndOfFileToken {
+                break
+            }
+            guard let value = AcssParser.componentValue(tokens, &at) else {
+                break
+            }
+            values.append(value)
+        }
+        let missing = GreenNode.missing(closer.raw, diagnostics: [SyntaxDiagnostic("A201", message, TextSpan(start: 0, length: 0))])
+        return (GreenNode.list(values), missing)
+    }
+
+    // The component values from here to where 'stop' says, at the top
+    // bracket level.
+    mutating fn values(_ stop: (AcssKind) -> Bool) -> GreenNode {
+        var all: GreenNode[>..] = []
+        while at < tokens.count && !stop(kind()) && kind() != .EndOfFileToken {
+            guard let value = AcssParser.componentValue(tokens, &at) else {
+                break
+            }
+            all.append(value)
+        }
+        return GreenNode.list(all)
+    }
+
+    // The raw tokens from here to where 'stop' says, at the top bracket
+    // level: what a selector is parsed from.
+    mutating fn raw(_ stop: (AcssKind) -> Bool) -> GreenNode[>..] {
+        var all: GreenNode[>..] = []
+        var depth = 0
+        while at < tokens.count {
+            let kind = self.kind()
+            if kind == .EndOfFileToken {
+                break
+            }
+            if depth == 0 && stop(kind) {
+                break
+            }
+            if kind == .OpenParenToken || kind == .OpenSquareToken || kind == .OpenBraceToken || kind == .FunctionToken {
+                depth += 1
+            } else if kind == .CloseParenToken || kind == .CloseSquareToken || kind == .CloseBraceToken {
+                depth = depth > 0 ? depth - 1 : 0
+            }
+            all.append(take())
+        }
+        return all
+    }
+
+    /// Whether a token of that kind ends an at-rule's or a style rule's
+    /// prelude: the `{` of its block, or the `;` of a statement at-rule.
+    ///
+    /// ```sable
+    /// assert(AcssParser.endsPrelude(AcssKind.OpenBraceToken))
+    /// assert(!AcssParser.endsPrelude(AcssKind.IdentToken))
+    /// ```
+    public static fn endsPrelude(_ kind: AcssKind) -> Bool {
+        return kind == .OpenBraceToken || kind == .SemicolonToken
+    }
+
+    /// Whether a token of that kind ends a declaration's value: its `;`, or
+    /// the `}` of the block it is in.
+    ///
+    /// ```sable
+    /// assert(AcssParser.endsDeclaration(AcssKind.SemicolonToken))
+    /// assert(!AcssParser.endsDeclaration(AcssKind.CommaToken))
+    /// ```
+    public static fn endsDeclaration(_ kind: AcssKind) -> Bool {
+        return kind == .SemicolonToken || kind == .CloseBraceToken
+    }
+
+    // ---- The stylesheet ---------------------------------------------------
+
+    mutating fn stylesheet() -> GreenNode {
+        var rules: GreenNode[>..] = []
+        while kind() != .EndOfFileToken {
+            // A rule the edit did not reach, taken whole from the old tree.
+            if let kept = reuse.take(at: starts[at], where: { AcssParser.isReusable($0) }) {
+                rules.append(kept)
+                skipBytes(kept.width)
+                continue
+            }
+            if kind() == .CdoToken || kind() == .CdcToken {
+                rules.append(skipped([take()], "A202", "'<!--' and '-->' do nothing in a stylesheet"))
+                continue
+            }
+            rules.append(rule(nested: false))
+        }
+        return StylesheetSyntax.make(rules: GreenNode.list(rules), endOfFileToken: endOfFile())
+    }
+
+    // Past the bytes a reused node covers.
+    mutating fn skipBytes(_ width: Int) {
+        let target = starts[at] + width
+        while at < tokens.count - 1 && starts[at] < target {
+            at += 1
+        }
+    }
+
+    /// Whether an incremental reparse may take the old node whole: one of a
+    /// stylesheet's rules, and one that ends where no later edit can move
+    /// its end — at the `}` of its block or the `;` of a statement.
+    ///
+    /// ⚠ **A rule the input ended rather than closed is not reusable,
+    /// however far from the edit it is.** An at-rule's prelude runs to its
+    /// `{` or its `;`, so `@media screen ` is a whole rule in that text and
+    /// the start of a longer one in `@media screen .a { }`: an edit *after*
+    /// the rule extends it. `SyntaxReuse`'s margin is a byte either side of
+    /// a change and this dependence has no bound, so the end of the input is
+    /// where the reuse has to stop. A property test over 500 edits of texts
+    /// made of ACSS pieces is what found that
+    /// (`AcssParserTests.aReparseGivesTheSameTreeAFreshParseWouldWhereverTheEditLands`).
+    ///
+    /// ```sable
+    /// let closed = StylesheetSyntax.cast(AcssParser.parse(".a { x: 1 }").root)!
+    /// let ended = StylesheetSyntax.cast(AcssParser.parse("@media screen ").root)!
+    /// assert(AcssParser.isReusable(closed.rules[0].node.green))
+    /// assert(!AcssParser.isReusable(ended.rules[0].node.green))
+    /// ```
+    public static fn isReusable(_ node: GreenNode) -> Bool {
+        if !AcssParser.isRule(node.kind) {
+            return false
+        }
+        guard let last = node.lastToken else {
+            return false
+        }
+        let kind = AcssKind.of(last.kind)
+        return kind == .CloseBraceToken || kind == .SemicolonToken
+    }
+
+    /// Whether a kind is one of a stylesheet's rules, which is what an
+    /// incremental reparse may take whole from the old tree.
+    ///
+    /// ```sable
+    /// assert(AcssParser.isRule(AcssKind.StyleRule.raw))
+    /// assert(!AcssParser.isRule(AcssKind.Declaration.raw))
+    /// ```
+    public static fn isRule(_ kind: U16) -> Bool {
+        guard let kind = AcssKind.of(kind) else {
+            return false
+        }
+        return match kind {
+            case .StyleRule, .SkippedTokens, .MediaRule, .SupportsRule, .ImportRule,
+                .LayerStatementRule, .LayerBlockRule, .ScopeRule, .ContainerRule,
+                .PropertyRule, .UnknownAtRule => true
+            default => false
+        }
+    }
+
+    fn skipped(_ all: GreenNode[>..], _ code: String, _ message: String) -> GreenNode {
+        var marked = all
+        if !marked.isEmpty {
+            let first = marked[0]
+            let span = TextSpan(start: first.leadingWidth, length: first.text.utf8Count)
+            marked[0] = first.adding(diagnostics: [SyntaxDiagnostic(code, message, span)])
+        }
+        return SkippedTokensSyntax.make(tokens: GreenNode.list(marked))
+    }
+
+    // A rule: an at-rule, or a style rule with a selector list.
+    mutating fn rule(nested: Bool) -> GreenNode {
+        if kind() == .AtKeywordToken {
+            return atRule()
+        }
+        let prelude = raw({ AcssParser.endsPrelude($0) })
+        if kind() != .OpenBraceToken {
+            // No block: per the spec the whole rule is invalid.
+            var all = prelude
+            if kind() == .SemicolonToken {
+                all.append(take())
+            }
+            if all.isEmpty {
+                all.append(take())
+            }
+            return skipped(all, "A203", "a rule with no block")
+        }
+        let selectors = SelectorParser.list(prelude, relative: nested)
+        return StyleRuleSyntax.make(selectors: selectors, block: block())
+    }
+
+    // ---- Blocks -----------------------------------------------------------
+
+    mutating fn block() -> GreenNode {
+        let opener = take()
+        var items: GreenNode[>..] = []
+        while true {
+            let kind = self.kind()
+            if kind == .CloseBraceToken {
+                return BlockSyntax.make(openBrace: opener, items: GreenNode.list(items), closeBrace: take())
+            }
+            if kind == .EndOfFileToken {
+                let close = missing(.CloseBraceToken, "A204", "a block that the input ends before its '}' does")
+                return BlockSyntax.make(openBrace: opener, items: GreenNode.list(items), closeBrace: close)
+            }
+            items.append(blockItem())
+        }
+    }
+
+    mutating fn blockItem() -> GreenNode {
+        let kind = self.kind()
+        if kind == .SemicolonToken {
+            return skipped([take()], "A205", "a ';' with no declaration before it")
+        }
+        if kind == .AtKeywordToken {
+            return atRule()
+        }
+        if startsDeclaration() {
+            return declaration()
+        }
+        return rule(nested: true)
+    }
+
+    // Whether what is here is a declaration rather than a nested rule. An
+    // identifier and a ':' start both — 'color: red' and 'a:hover { … }' —
+    // so what settles it is whether a '{' comes before the ';' or '}' that
+    // would end the declaration. A custom property is exempt: its value may
+    // be a '{…}' block and still be a value.
+    fn startsDeclaration() -> Bool {
+        if kind() != .IdentToken || kind(1) != .ColonToken {
+            return false
+        }
+        if token().text.hasPrefix("--") {
+            return true
+        }
+        var i = at + 2
+        var depth = 0
+        while i < tokens.count {
+            let kind = AcssKind.of(tokens[i].kind) ?? .EndOfFileToken
+            if kind == .EndOfFileToken {
+                return true
+            }
+            if depth == 0 {
+                if kind == .OpenBraceToken {
+                    return false
+                }
+                if kind == .SemicolonToken || kind == .CloseBraceToken {
+                    return true
+                }
+            }
+            if kind == .OpenParenToken || kind == .OpenSquareToken || kind == .FunctionToken {
+                depth += 1
+            } else if kind == .CloseParenToken || kind == .CloseSquareToken {
+                depth = depth > 0 ? depth - 1 : 0
+            }
+            i += 1
+        }
+        return true
+    }
+
+    mutating fn declaration() -> GreenNode {
+        let name = take()
+        let colon = take()
+        var all: GreenNode[>..] = []
+        while at < tokens.count && !AcssParser.endsDeclaration(kind()) && kind() != .EndOfFileToken {
+            guard let value = AcssParser.componentValue(tokens, &at) else {
+                break
+            }
+            all.append(value)
+        }
+        // '!important' at the end of the value is the declaration's, not the
+        // value's: two preserved tokens taken back off the list.
+        var important: GreenNode? = none
+        if all.count >= 2 {
+            if let keyword = AcssParser.preserved(all[all.count - 1]), let bang = AcssParser.preserved(all[all.count - 2]) {
+                if AcssKind.of(keyword.kind) == .IdentToken && AcssTokenizer.asciiEquals(keyword.text, "important")
+                    && AcssKind.of(bang.kind) == .DelimToken && bang.text == "!" {
+                    important = ImportantSyntax.make(bang: bang, keyword: keyword)
+                    _ = all.removeLast()
+                    _ = all.removeLast()
+                }
+            }
+        }
+        var semicolon: GreenNode? = none
+        if kind() == .SemicolonToken {
+            semicolon = take()
+        }
+        return DeclarationSyntax.make(name: name, colon: colon, value: GreenNode.list(all), important: important, semicolon: semicolon)
+    }
+
+    // The token a 'PreservedToken' holds, or none for anything else.
+    static fn preserved(_ value: GreenNode) -> GreenNode? {
+        if value.kind != AcssKind.PreservedToken.raw {
+            return none
+        }
+        return value.slot(0)
+    }
+
+    // ---- At-rules ---------------------------------------------------------
+
+    mutating fn atRule() -> GreenNode {
+        let start = at
+        let keyword = take()
+        let name = AcssParser.atName(keyword.text)
+        if name == "media" {
+            if let rule = media(keyword) {
+                return rule
+            }
+        } else if name == "supports" {
+            if let rule = supports(keyword) {
+                return rule
+            }
+        } else if name == "import" {
+            return importRule(keyword)
+        } else if name == "layer" {
+            if let rule = layer(keyword) {
+                return rule
+            }
+        } else if name == "scope" {
+            if let rule = scope(keyword) {
+                return rule
+            }
+        } else if name == "container" {
+            if let rule = container(keyword) {
+                return rule
+            }
+        } else if name == "property" {
+            if let rule = property(keyword) {
+                return rule
+            }
+        }
+        // Its prelude did not fit its shape, or nobody has heard of it:
+        // either way it is kept whole rather than guessed at.
+        at = start
+        let unknown = take()
+        return unknownAtRule(unknown)
+    }
+
+    /// Whether Anbu has a node of its own for the at-rule of that name —
+    /// the seven of #6's table — rather than keeping it whole as an
+    /// `UnknownAtRule`.
+    ///
+    /// ```sable
+    /// assert(AcssParser.hasOwnShape("layer") && AcssParser.hasOwnShape("container"))
+    /// assert(!AcssParser.hasOwnShape("keyframes"))
+    /// ```
+    public static fn hasOwnShape(_ name: String) -> Bool {
+        for word in ["media", "supports", "import", "layer", "scope", "container", "property"] as String[>..] {
+            if AcssTokenizer.asciiEquals(name, word) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// An at-rule's name, which is what decides its shape: the text after
+    /// the `@`, lowercased for ASCII as CSS compares it.
+    ///
+    /// ```sable
+    /// assert(AcssParser.atName("@MEDIA") == "media")
+    /// assert(AcssParser.atName("@-vx-x") == "-vx-x")
+    /// ```
+    public static fn atName(_ text: String) -> String {
+        var name = ""
+        var first = true
+        for c in text {
+            if first {
+                first = false
+                if c == '@' {
+                    continue
+                }
+            }
+            name += c.lowercased()
+        }
+        return name
+    }
+
+    mutating fn unknownAtRule(_ keyword: GreenNode) -> GreenNode {
+        let prelude = values({ AcssParser.endsPrelude($0) })
+        if kind() == .OpenBraceToken {
+            return UnknownAtRuleSyntax.make(atKeyword: keyword, prelude: prelude, block: block(), semicolon: none)
+        }
+        var semicolon: GreenNode? = none
+        if kind() == .SemicolonToken {
+            semicolon = take()
+        }
+        return UnknownAtRuleSyntax.make(atKeyword: keyword, prelude: prelude, block: none, semicolon: semicolon)
+    }
+
+    mutating fn media(_ keyword: GreenNode) -> GreenNode? {
+        guard let queries = mediaQueryList() else {
+            return none
+        }
+        if kind() != .OpenBraceToken {
+            return none
+        }
+        return MediaRuleSyntax.make(atKeyword: keyword, queries: queries, block: block())
+    }
+
+    mutating fn supports(_ keyword: GreenNode) -> GreenNode? {
+        guard let condition = self.condition() else {
+            return none
+        }
+        if kind() != .OpenBraceToken {
+            return none
+        }
+        return SupportsRuleSyntax.make(atKeyword: keyword, condition: condition, block: block())
+    }
+
+    mutating fn importRule(_ keyword: GreenNode) -> GreenNode {
+        let prelude = values({ AcssParser.endsPrelude($0) })
+        var semicolon: GreenNode? = none
+        if kind() == .SemicolonToken {
+            semicolon = take()
+        }
+        return ImportRuleSyntax.make(atKeyword: keyword, prelude: prelude, semicolon: semicolon)
+    }
+
+    mutating fn layer(_ keyword: GreenNode) -> GreenNode? {
+        var names: GreenNode[>..] = []
+        if kind() == .IdentToken {
+            names.append(layerName())
+            while kind() == .CommaToken {
+                names.append(take())
+                if kind() != .IdentToken {
+                    return none
+                }
+                names.append(layerName())
+            }
+        }
+        if kind() == .OpenBraceToken {
+            // 'a, b { … }' names more than one layer, which no block may.
+            if names.count > 1 {
+                return none
+            }
+            let name: GreenNode? = names.isEmpty ? none : names[0]
+            return LayerBlockRuleSyntax.make(atKeyword: keyword, name: name, block: block())
+        }
+        if names.isEmpty {
+            return none
+        }
+        var semicolon: GreenNode? = none
+        if kind() == .SemicolonToken {
+            semicolon = take()
+        } else if kind() != .EndOfFileToken {
+            return none
+        }
+        return LayerStatementRuleSyntax.make(atKeyword: keyword, names: GreenNode.list(names), semicolon: semicolon)
+    }
+
+    // 'base', or 'framework.theme' — identifiers a '.' apart, with nothing
+    // between them.
+    mutating fn layerName() -> GreenNode {
+        var all: GreenNode[>..] = [take()]
+        while isDelim(0, ".") && kind(1) == .IdentToken && !AcssParser.spacedBefore(token(0)) && !AcssParser.spacedBefore(token(1)) {
+            all.append(take())
+            all.append(take())
+        }
+        return LayerNameSyntax.make(tokens: GreenNode.list(all))
+    }
+
+    mutating fn scope(_ keyword: GreenNode) -> GreenNode? {
+        var start: GreenNode? = none
+        if kind() == .OpenParenToken {
+            start = scopeBoundary()
+        }
+        var toKeyword: GreenNode? = none
+        var end: GreenNode? = none
+        if isWord(0, "to") {
+            toKeyword = take()
+            if kind() != .OpenParenToken {
+                return none
+            }
+            end = scopeBoundary()
+        }
+        if kind() != .OpenBraceToken {
+            return none
+        }
+        return ScopeRuleSyntax.make(atKeyword: keyword, start: start, toKeyword: toKeyword, end: end, block: block())
+    }
+
+    mutating fn scopeBoundary() -> GreenNode {
+        let opener = take()
+        let inner = raw({ $0 == .CloseParenToken })
+        let selectors = SelectorParser.list(inner, relative: true)
+        var close = missing(.CloseParenToken, "A206", "an '@scope' boundary that the input ends before its ')' does")
+        if kind() == .CloseParenToken {
+            close = take()
+        }
+        return ScopeBoundarySyntax.make(openParen: opener, selectors: selectors, closeParen: close)
+    }
+
+    mutating fn container(_ keyword: GreenNode) -> GreenNode? {
+        var name: GreenNode? = none
+        if kind() == .IdentToken && !AcssParser.isConditionWord(token().text) {
+            name = take()
+        }
+        guard let condition = self.condition() else {
+            return none
+        }
+        if kind() != .OpenBraceToken {
+            return none
+        }
+        return ContainerRuleSyntax.make(atKeyword: keyword, name: name, condition: condition, block: block())
+    }
+
+    /// Whether the word is one a container's name may not be, because the
+    /// condition after the name starts with it (css-contain-3 § 5.1).
+    ///
+    /// ```sable
+    /// assert(AcssParser.isConditionWord("not"))
+    /// assert(!AcssParser.isConditionWord("card"))
+    /// ```
+    public static fn isConditionWord(_ text: String) -> Bool {
+        for word in ["and", "or", "not", "none"] as String[>..] {
+            if AcssTokenizer.asciiEquals(text, word) {
+                return true
+            }
+        }
+        return false
+    }
+
+    mutating fn property(_ keyword: GreenNode) -> GreenNode? {
+        if kind() != .IdentToken || !token().text.hasPrefix("--") {
+            return none
+        }
+        let name = take()
+        if kind() != .OpenBraceToken {
+            return none
+        }
+        return PropertyRuleSyntax.make(atKeyword: keyword, name: name, block: block())
+    }
+
+    // ---- Media queries ----------------------------------------------------
+
+    mutating fn mediaQueryList() -> GreenNode? {
+        var all: GreenNode[>..] = []
+        while true {
+            guard let query = mediaQuery() else {
+                return none
+            }
+            all.append(query)
+            if kind() != .CommaToken {
+                break
+            }
+            all.append(take())
+        }
+        return MediaQueryListSyntax.make(queries: GreenNode.list(all))
+    }
+
+    mutating fn mediaQuery() -> GreenNode? {
+        // 'not (color)' is a condition; 'not print' is a modifier and a type.
+        if (isWord(0, "not") || isWord(0, "only")) && kind(1) == .IdentToken {
+            let modifier = take()
+            let type = take()
+            return mediaQueryTail(modifier, type)
+        }
+        if kind() == .IdentToken && !isWord(0, "not") {
+            let type = take()
+            return mediaQueryTail(none, type)
+        }
+        guard let condition = self.condition() else {
+            return none
+        }
+        return MediaQuerySyntax.make(modifier: none, type: none, andKeyword: none, condition: condition)
+    }
+
+    mutating fn mediaQueryTail(_ modifier: GreenNode?, _ type: GreenNode) -> GreenNode? {
+        if !isWord(0, "and") {
+            return MediaQuerySyntax.make(modifier: modifier, type: type, andKeyword: none, condition: none)
+        }
+        let andKeyword = take()
+        guard let condition = self.condition() else {
+            return none
+        }
+        return MediaQuerySyntax.make(modifier: modifier, type: type, andKeyword: andKeyword, condition: condition)
+    }
+
+    // ---- Conditions: '@supports', '@media' and '@container' alike ---------
+
+    mutating fn condition() -> GreenNode? {
+        if isWord(0, "not") {
+            let keyword = take()
+            guard let operand = conditionInParens() else {
+                return none
+            }
+            return ConditionNegationSyntax.make(keyword: keyword, operand: operand)
+        }
+        guard let first = conditionInParens() else {
+            return none
+        }
+        var operands: GreenNode[>..] = []
+        while isWord(0, "and") || isWord(0, "or") {
+            let keyword = take()
+            guard let operand = conditionInParens() else {
+                return none
+            }
+            operands.append(ConditionOperandSyntax.make(keyword: keyword, operand: operand))
+        }
+        if operands.isEmpty {
+            return first
+        }
+        return ConditionJunctionSyntax.make(first: first, operands: GreenNode.list(operands))
+    }
+
+    mutating fn conditionInParens() -> GreenNode? {
+        // 'style(--a: b)', 'selector(a > b)', and anything else enclosed in a
+        // function: the spec's '<general-enclosed>'.
+        if kind() == .FunctionToken {
+            guard let value = AcssParser.componentValue(tokens, &at) else {
+                return none
+            }
+            return ConditionFunctionSyntax.make(value: value)
+        }
+        if kind() != .OpenParenToken {
+            return none
+        }
+        let start = at
+        let opener = take()
+        // '(' and then '(' or 'not' is another condition; anything else is a
+        // feature or a declaration, which stays component values.
+        if kind() == .OpenParenToken || isWord(0, "not") {
+            if let inner = condition() {
+                if kind() == .CloseParenToken {
+                    return ConditionGroupSyntax.make(openParen: opener, inner: inner, closeParen: take())
+                }
+            }
+            at = start + 1
+        }
+        let values = self.values({ $0 == .CloseParenToken })
+        var close = missing(.CloseParenToken, "A207", "a condition that the input ends before its ')' does")
+        if kind() == .CloseParenToken {
+            close = take()
+        }
+        return ConditionLeafSyntax.make(openParen: opener, values: values, closeParen: close)
+    }
+
+    /// Whether whitespace was written before the token — which is the
+    /// descendant combinator, and what keeps `a.b` from being `a .b`. The
+    /// whitespace is trivia, so this is where it is read.
+    ///
+    /// ```sable
+    /// var tokenizer = AcssTokenizer("a .b")
+    /// let all = tokenizer.all()
+    /// assert(!AcssParser.spacedBefore(all[0]))
+    /// assert(AcssParser.spacedBefore(all[1]))
+    /// ```
+    public static fn spacedBefore(_ token: GreenNode) -> Bool {
+        for trivia in token.leadingTrivia {
+            if trivia.kind == AcssKind.WhitespaceTrivia.raw {
+                return true
+            }
+        }
+        return false
+    }
+}
