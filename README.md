@@ -1,0 +1,88 @@
+# Anbu
+
+A UI toolkit written in [Sable](https://github.com/Rikarin/Sable): text,
+layout, styling, markup, reactive state and controls, needing neither a game
+engine nor a GPU. It depends on nothing but the Sable toolchain.
+
+ANBU wear a mask apiece and are faceless themselves. The toolkit is the
+wearer; an application is the mask it puts on.
+
+It is being ported from the C# UI framework of
+[Vixen](https://github.com/Rikarin/Vixen) — about 244,000 lines across
+thirteen projects — whose `Ui.Desktop` pulled Vulkan and the whole renderer
+in through `Ui.Renderer`. Here the GPU back end lives in vixen-engine and the
+window host in vixen-platform, and neither appears in this repository.
+Tracked upstream as Sable
+[#359](https://github.com/Rikarin/Sable/issues/359), part of the port plan in
+[#328](https://github.com/Rikarin/Sable/issues/328).
+
+## Status
+
+Seeds only. Every module below exists, compiles, is tested and is formatted,
+but each holds the few types its port starts from rather than the port.
+Nothing is ported yet.
+
+[#1](https://github.com/SableLang/Anbu/issues/1) tracks the work module by
+module, in the order it has to happen, and lists what is waiting on Sable.
+
+## The modules
+
+The core is the toolkit; an extension is built on it and no core module
+imports one (the compiler reports S3239 if one does).
+
+| Module | Tier | What it is | Ported from |
+|---|---|---|---|
+| `Anbu` | core | the element tree, properties, the passes, focus, event routing | `Vixen.Ui` (53.8k lines) |
+| `Anbu.Reactive` | core | signals, computed values, effects | `Vixen.Ui.Reactive` (2.7k) |
+| `Anbu.Input` | core | the input event types, as data; no devices | out of `Vixen.Input` |
+| `Anbu.Layout` | core | the flexbox pass, as Yoga and Taffy compute it | `Vixen.Ui.Layout` (24.5k) |
+| `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
+| `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
+| `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
+| `Anbu.Markup` | core | AXML documents and the generator over them | `Vixen.Ui.Markup` (+ generators, 26.1k) |
+| `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
+| `Anbu.Controls` | core | buttons, text boxes, lists, menus, scroll views | `Vixen.Ui.Controls` (49.9k) |
+| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, rich text, chart | `Vixen.Ui.Controls.Advanced` (35.1k) |
+| `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
+| `Anbu.HotReload` | extension | watching and reapplying markup and stylesheets | `Vixen.Ui.HotReload` (1.2k) |
+
+Two things replace a dependency Vixen had rather than being ported:
+
+- **The ACSS parser** replaces ExCSS 4.3.2, by hand, to CSS Syntax Level 3
+  with a selector parser over `Sable.Syntax`'s trees. It is to be right where
+  Vixen worked around ExCSS: `@layer`, system colour keywords kept as
+  written, and relative selectors in `:has()`.
+- **Text shaping** uses `Sable.Drawing`'s OpenType shaper, written in Sable,
+  in place of HarfBuzzSharp.
+
+The file extensions are `.axml` for markup and `.acss` for stylesheets.
+
+## Building
+
+The toolchain version is pinned in `sable-toolchain`.
+
+```bash
+sable check
+```
+
+```bash
+sable test
+```
+
+```bash
+sable test --doc
+```
+
+```bash
+sable fmt --check
+```
+
+A library module is run in three modes, which CI does: the default,
+`SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
+stores a reference.
+
+## What is waiting on Sable
+
+Some of the port cannot be finished until the standard library catches up.
+Each is an issue here, noting the workaround and where it is used, so it can
+be taken out when the gap closes. See the `blocked: sable` label.

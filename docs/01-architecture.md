@@ -1,0 +1,65 @@
+# Architecture
+
+## The seams
+
+Anbu is the part of a UI framework that needs no device. Three seams keep it
+that way, and each is a module here with the other side elsewhere:
+
+| Seam | Here | The other side |
+|---|---|---|
+| drawing | `Anbu.Draw`: the draw list, and a software back end over `Sable.Drawing` | the GPU back end, in vixen-engine |
+| input | `Anbu.Input`: the event types, as data | the devices that raise them, in vixen-platform |
+| windowing | nothing: an element tree is mounted at a size | the window host, in vixen-platform |
+
+A dependency may point from vixen-engine or vixen-platform at Anbu. None
+points the other way, and no file here names Vixen outside a comment saying
+what it was ported from.
+
+## The passes
+
+An element tree is taken through four passes, in order. A test runs them one
+at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
+
+1. **Style** — `Anbu.Styling` matches selectors against the tree and settles
+   the cascade, so every element has its properties. `Anbu.Styling.Utilities`
+   supplies the generated families a stylesheet may use undeclared.
+2. **Layout** — `Anbu.Layout` measures and arranges, as Yoga and Taffy do.
+   Text asks `Anbu.Text` for the size of a paragraph at a width, which is
+   where shaping and line breaking happen.
+3. **Draw** — the tree records into `Anbu.Draw`'s list: paths, glyph runs,
+   images, clips, layers and transforms, and nothing device-specific.
+4. **Input** — `Anbu.Input`'s events are hit-tested against what was
+   arranged and routed to elements, which may change state and so start the
+   next pass.
+
+`Anbu.Reactive` sits under all four: an element reads state through it, and a
+change marks what read it as needing the passes again.
+
+## The dependency graph
+
+```
+Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
+      |             |            |
+      |        Anbu.Styling --> Anbu.Styling.Utilities
+      |             |            |
+      |        Anbu.Text    Anbu.Draw            (both on Sable.Drawing)
+      |             |            |
+      +------- Anbu (the element tree) <-- Anbu.Markup (on Sable.Syntax)
+                    |
+              Anbu.Controls
+                    |
+              Anbu.Controls.Advanced   Anbu.Testing   Anbu.HotReload
+```
+
+The bottom three are extensions: nothing in the core imports them.
+`Anbu.Controls.Advanced` is an extension because its property grid needs
+reflection and its docking layout needs YAML.
+
+## The formats
+
+- `.axml` — markup. Parsed into `Sable.Syntax`'s lossless trees, so a
+  reparse is incremental and the editor can see the trivia.
+- `.acss` — stylesheets. Tokenized and parsed to CSS Syntax Level 3 by hand,
+  with a selector parser on top. Values are parsed per property.
+
+Both are data, which is why hot reload of them needs no hot reload of code.
