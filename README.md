@@ -18,9 +18,10 @@ Tracked upstream as Sable
 
 ## Status
 
-Seeds only. Every module below exists, compiles, is tested and is formatted,
-but each holds the few types its port starts from rather than the port.
-Nothing is ported yet.
+`Anbu.Layout` is ported: the flexbox pass, passing Yoga's and Taffy's own
+fixtures ([#4](https://github.com/SableLang/Anbu/issues/4)). Every other
+module below exists, compiles, is tested and is formatted, but holds the few
+types its port starts from rather than the port.
 
 [#1](https://github.com/SableLang/Anbu/issues/1) tracks the work module by
 module, in the order it has to happen, and lists what is waiting on Sable.
@@ -35,7 +36,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu` | core | the element tree, properties, the passes, focus, event routing | `Vixen.Ui` (53.8k lines) |
 | `Anbu.Reactive` | core | signals, computed values, effects | `Vixen.Ui.Reactive` (2.7k) |
 | `Anbu.Input` | core | the input event types, as data; no devices | out of `Vixen.Input` |
-| `Anbu.Layout` | core | the flexbox pass, as Yoga and Taffy compute it | `Vixen.Ui.Layout` (24.5k) |
+| `Anbu.Layout` | core | the flexbox pass, as Yoga and Taffy compute it — **ported** | `Vixen.Ui.Layout` (24.5k) |
 | `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
 | `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
 | `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
