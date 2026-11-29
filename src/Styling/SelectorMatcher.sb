@@ -1,0 +1,484 @@
+module Anbu.Styling
+
+/// Decides whether a compiled selector matches an element.
+///
+/// Right to left, which is the opposite of how a selector reads and the only
+/// way to do it at speed. `.sidebar .row .cell` read left to right means
+/// finding every `.sidebar`, then every `.row` under it, then every `.cell`
+/// under that — work proportional to the document. Read right to left it
+/// means: is this element a `.cell`? Almost always no, and the answer costs
+/// one test. Every browser does this.
+///
+/// The ancestor bloom is consulted before any descendant combinator is
+/// walked, so a rule whose ancestor part cannot possibly be present costs two
+/// loads instead of a climb to the root. Backtracking is real and is not
+/// avoided: `a b c` may find a `b` with no `a` above it and have to keep
+/// climbing. A child or next-sibling combinator does not backtrack, because
+/// it has exactly one candidate.
+///
+/// ```sable
+/// let tree = StyleTree()
+/// let matcher = SelectorMatcher(table: SelectorTable())
+/// let compiler = SelectorCompiler(names: tree.names, table: matcher.table)
+/// let panel = tree.createElement("panel", classes: ["sidebar"])
+/// let row = tree.createElement("row", parent: panel, classes: ["row"])
+/// let selector = compiler.compile(".sidebar .row")[0]
+/// assert(matcher.matches(tree, row, selector))
+/// assert(!matcher.matches(tree, panel, selector))
+/// ```
+public struct SelectorMatcher {
+    /// The table the selectors being matched point into.
+    public let table: SelectorTable
+
+    /// A matcher over one table of compiled selectors.
+    public init(table: SelectorTable) {
+        self.table = table
+    }
+
+    /// Whether `selector` matches `element`.
+    ///
+    /// `useBloom` off is the brute-force path the oracle test compares
+    /// against: it must always give the same answer, only more slowly.
+    public fn matches<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ selector: CompiledSelector,
+        scope: StyleNodeId = StyleNodeId.invalid,
+        useBloom: Bool = true
+    ) -> Bool {
+        if selector.count == 0 {
+            return false
+        }
+        return matchFrom(nodes, element, selector, selector.count - 1, scope, useBloom)
+    }
+
+    fn matchFrom<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ selector: CompiledSelector,
+        _ compoundIndex: Int,
+        _ scope: StyleNodeId,
+        _ useBloom: Bool
+    ) -> Bool {
+        let compound = table.compound(selector.start + compoundIndex)
+        if !matchesCompound(nodes, element, compound, scope, useBloom) {
+            return false
+        }
+        if compoundIndex == 0 {
+            return true
+        }
+
+        // The combinator recorded on *this* compound says how it reaches the
+        // one before it.
+        let previous = table.compound(selector.start + compoundIndex - 1)
+        guard let joint = compound.combinator else {
+            return false
+        }
+        if joint == Combinator.Child {
+            let parent = nodes.parent(of: element)
+            return parent.isValid && matchFrom(nodes, parent, selector, compoundIndex - 1, scope, useBloom)
+        }
+        if joint == Combinator.NextSibling {
+            let sibling = nodes.previousSibling(of: element)
+            return sibling.isValid && matchFrom(nodes, sibling, selector, compoundIndex - 1, scope, useBloom)
+        }
+        if joint == Combinator.Descendant {
+            if useBloom && !couldHaveAncestor(nodes, element, previous) {
+                return false
+            }
+            var ancestor = nodes.parent(of: element)
+            while ancestor.isValid {
+                if matchFrom(nodes, ancestor, selector, compoundIndex - 1, scope, useBloom) {
+                    return true
+                }
+                ancestor = nodes.parent(of: ancestor)
+            }
+            return false
+        }
+        var sibling = nodes.previousSibling(of: element)
+        while sibling.isValid {
+            if matchFrom(nodes, sibling, selector, compoundIndex - 1, scope, useBloom) {
+                return true
+            }
+            sibling = nodes.previousSibling(of: sibling)
+        }
+        return false
+    }
+
+    /// Whether the bloom rules out every element that could satisfy
+    /// `compound` being an ancestor.
+    ///
+    /// Only the parts of a compound that name something can be asked about —
+    /// a bloom holds names. A compound of nothing but `:hover` is
+    /// unfilterable and answers yes, which is correct and is why the filter
+    /// is an optimisation rather than a decision.
+    fn couldHaveAncestor<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ compound: CompoundSelector
+    ) -> Bool {
+        let bloom = nodes.ancestorNames(of: element)
+        var at = 0
+        while at < compound.count {
+            let simple = table.simple(compound.start + at)
+            if simple.namesSomething && !bloom.mightContain(simple.nameId) {
+                return false
+            }
+            at += 1
+        }
+        return true
+    }
+
+    fn matchesCompound<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ compound: CompoundSelector,
+        _ scope: StyleNodeId,
+        _ useBloom: Bool
+    ) -> Bool {
+        var at = 0
+        while at < compound.count {
+            if !matchesSimple(nodes, element, table.simple(compound.start + at), scope, useBloom) {
+                return false
+            }
+            at += 1
+        }
+        return true
+    }
+
+    fn matchesSimple<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector,
+        _ scope: StyleNodeId,
+        _ useBloom: Bool
+    ) -> Bool {
+        return match simple.kind {
+            case .Universal => true
+            case .Type      => nodes.tag(of: element) == simple.nameId
+            case .Id        => simple.nameId != NameTable.missing && nodes.id(of: element) == simple.nameId
+            case .Class     => nodes.hasClass(element, simple.nameId)
+            case .Attribute => matchesAttribute(nodes, element, simple)
+            // Every bit, not any: ':user-invalid' is two of them, and a
+            // conjunction is what makes that one comparison.
+            case .State    => nodes.state(of: element).contains(simple.state)
+            case .Position => matchesPosition(nodes, element, simple, useBloom)
+            case .Root     => !nodes.parent(of: element).isValid
+            case .Scope    => scope.isValid && element == scope
+            // ⚠ Text counts, and getting this wrong inverts the selector. CSS
+            // asks for no child *nodes*, and a toolkit that hangs text off
+            // the element rather than in a node of its own would call every
+            // label in the document empty if the child count were the whole
+            // test.
+            case .Empty => nodes.childCount(of: element) == 0 && !nodes.hasText(of: element)
+            case .Lang  => matchesLanguage(nodes, element, simple)
+            case .Not   => !matchesAny(nodes, element, simple, scope, useBloom)
+            case .Is    => matchesAny(nodes, element, simple, scope, useBloom)
+            case .Has   => matchesHas(nodes, element, simple, useBloom)
+            default     => false
+        }
+    }
+
+    fn matchesAny<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector,
+        _ scope: StyleNodeId,
+        _ useBloom: Bool
+    ) -> Bool {
+        var at = 0
+        while at < simple.nestedCount {
+            let nested = table.nested(simple.nestedStart + at)
+            if nested.count > 0 && matchFrom(nodes, element, nested, nested.count - 1, scope, useBloom) {
+                return true
+            }
+            at += 1
+        }
+        return false
+    }
+
+    /// Whether one of a `:has()`'s relative selectors is satisfied.
+    ///
+    /// Each argument was compiled with a `:scope` compound at its left end,
+    /// so this walks the elements the argument could *end* at and matches it
+    /// right to left from there, with this element as the anchor. Which
+    /// elements those are is read off the argument's own leading combinator:
+    /// the subtree for `:has(.x)` and `:has(> .x)`, the later siblings for
+    /// `:has(+ .x)` and `:has(~ .x)`.
+    ///
+    /// ⚠ There is no bloom to shorten the subtree walk. The ancestor bloom
+    /// answers "could an element with this name be *above* me", which is the
+    /// question every other combinator asks; this one asks about below, and a
+    /// descendant bloom would have to be rebuilt on every insertion rather
+    /// than inherited once at creation. So the cost is real, and it is the
+    /// other half of what the invalidator pays for `:has()`.
+    fn matchesHas<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector,
+        _ useBloom: Bool
+    ) -> Bool {
+        var at = 0
+        while at < simple.nestedCount {
+            let nested = table.nested(simple.nestedStart + at)
+            if nested.count >= 2 {
+                let reach = table.compound(nested.start + 1).combinator
+                let sideways = reach == Combinator.NextSibling || reach == Combinator.LaterSibling
+                if sideways {
+                    var sibling = nextSibling(nodes, element)
+                    while sibling.isValid {
+                        if matchFrom(nodes, sibling, nested, nested.count - 1, element, useBloom) {
+                            return true
+                        }
+                        sibling = nextSibling(nodes, sibling)
+                    }
+                } else if matchesInSubtree(nodes, element, nested, element, useBloom) {
+                    return true
+                }
+            }
+            at += 1
+        }
+        return false
+    }
+
+    // Depth-first and short-circuiting, so a ':has()' satisfied by the first
+    // child costs one test rather than a subtree. The one that is *not*
+    // satisfied costs the whole subtree, and that is what a document pays on
+    // every restyle.
+    fn matchesInSubtree<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ root: StyleNodeId,
+        _ nested: CompiledSelector,
+        _ scope: StyleNodeId,
+        _ useBloom: Bool
+    ) -> Bool {
+        let children = nodes.childCount(of: root)
+        var at = 0
+        while at < children {
+            let child = nodes.child(of: root, at: at)
+            if matchFrom(nodes, child, nested, nested.count - 1, scope, useBloom) {
+                return true
+            }
+            if matchesInSubtree(nodes, child, nested, scope, useBloom) {
+                return true
+            }
+            at += 1
+        }
+        return false
+    }
+
+    fn nextSibling<Nodes: StyleNodes>(_ nodes: Nodes, _ element: StyleNodeId) -> StyleNodeId {
+        let parent = nodes.parent(of: element)
+        if !parent.isValid {
+            return StyleNodeId.invalid
+        }
+        let position = nodes.indexInParent(of: element) + 1
+        return position < nodes.childCount(of: parent) ? nodes.child(of: parent, at: position) : StyleNodeId.invalid
+    }
+
+    fn matchesAttribute<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector
+    ) -> Bool {
+        guard let valueId = nodes.attribute(of: element, simple.nameId) else {
+            return false
+        }
+        if simple.op == AttributeOperator.Present {
+            return true
+        }
+        // An operator with nothing to compare against never matches, which is
+        // also what a browser does with '[a^=""]'.
+        if simple.valueId == NameTable.missing {
+            return false
+        }
+        var actual = nodes.names.nameOf(valueId)
+        var expected = nodes.names.nameOf(simple.valueId)
+        if expected.isEmpty {
+            return false
+        }
+        if simple.caseInsensitive {
+            actual = AcssText.fold(actual)
+            expected = AcssText.fold(expected)
+        }
+        return match simple.op {
+            case .Equals    => actual == expected
+            case .Prefix    => actual.hasPrefix(expected)
+            case .Suffix    => actual.hasSuffix(expected)
+            case .Substring => actual.contains(expected)
+            case .DashMatch => actual == expected || actual.hasPrefix(expected + "-")
+            case .Includes  => SelectorMatcher.includes(actual, expected)
+            default         => false
+        }
+    }
+
+    static fn includes(_ actual: String, _ expected: String) -> Bool {
+        if expected.contains(' ') {
+            return false
+        }
+        for word in actual.split(separator: ' ') {
+            if word == expected {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether the language in force at an element is in the selector's
+    /// range.
+    ///
+    /// ⚠ The climb is the whole difference between this and `[lang|="de"]`. A
+    /// `lang` attribute states the language of an element *and everything
+    /// under it*, so the subject of the comparison is the nearest declaration
+    /// at or above this element, and the store's own default under all of
+    /// them. An attribute selector compares what this element itself
+    /// declares, which for a span inside a German paragraph is nothing.
+    ///
+    /// ⚠ `lang=""` is not a declaration and does not stop the climb, which is
+    /// what HTML means by it.
+    fn matchesLanguage<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector
+    ) -> Bool {
+        let range = nodes.names.nameOf(simple.valueId)
+        var node = element
+        while node.isValid {
+            if let valueId = nodes.attribute(of: node, simple.nameId) {
+                let declared = nodes.names.nameOf(valueId)
+                if !declared.isEmpty {
+                    return SelectorMatcher.filters(declared, range)
+                }
+            }
+            node = nodes.parent(of: node)
+        }
+        return SelectorMatcher.filters(nodes.language, range)
+    }
+
+    /// RFC 4647 § 3.3.2 extended filtering, which is what Selectors 4 § 9.1
+    /// asks for.
+    ///
+    /// ⚠ Not "starts with the range", which is the implementation everybody
+    /// writes and is wrong in both directions. Too wide, because `den` starts
+    /// with `de` and is Dendi, not German — the comparison is over *subtags*,
+    /// so a range only matches at a hyphen. Too narrow, because a range's
+    /// subtags need not be *consecutive* in the tag: `de-AT` matches
+    /// `de-Latn-AT`, since a script subtag somebody added does not stop the
+    /// document being Austrian German. What makes the skipping safe is the
+    /// singleton rule: a one-character subtag opens an extension (`-u-`,
+    /// `-x-`) and a range subtag may not be matched past one.
+    ///
+    /// ```sable
+    /// assert(SelectorMatcher.filters("de-Latn-AT", "de-AT"))
+    /// assert(!SelectorMatcher.filters("den", "de"))
+    /// assert(!SelectorMatcher.filters("", "de"))
+    /// ```
+    public static fn filters(_ tag: String, _ range: String) -> Bool {
+        if tag.isEmpty || range.isEmpty {
+            return false
+        }
+        let tagParts = AcssText.fold(tag).split(separator: '-')
+        let rangeParts = AcssText.fold(range).split(separator: '-')
+        if tagParts[0] != rangeParts[0] {
+            return false
+        }
+        var inTag = 1
+        var inRange = 1
+        while inRange < rangeParts.count {
+            if inTag >= tagParts.count {
+                return false
+            }
+            if tagParts[inTag] == rangeParts[inRange] {
+                inTag += 1
+                inRange += 1
+                continue
+            }
+            // A singleton opens an extension, and a range subtag may not be
+            // matched inside one.
+            if tagParts[inTag].count == 1 {
+                return false
+            }
+            inTag += 1
+        }
+        return true
+    }
+
+    fn matchesPosition<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector,
+        _ useBloom: Bool
+    ) -> Bool {
+        if simple.nestedCount > 0 {
+            // ':nth-child(an+b of S)' counts a different sequence: the
+            // siblings matching S, this element among them.
+            if !matchesAny(nodes, element, SimpleSelector(kind: .Is, nestedStart: simple.nestedStart, nestedCount: simple.nestedCount), StyleNodeId.invalid, useBloom) {
+                return false
+            }
+            let (index, total) = filteredPosition(nodes, element, simple, useBloom)
+            return match simple.position {
+                case .NthLast => SelectorMatcher.matchesNth(total - index + 1, simple.step, simple.offset)
+                default       => SelectorMatcher.matchesNth(index, simple.step, simple.offset)
+            }
+        }
+
+        let index = nodes.indexInParent(of: element)
+        let siblings = nodes.siblingCount(of: element)
+        return match simple.position {
+            case .First   => index == 0
+            case .Last    => index == siblings - 1
+            case .Only    => siblings == 1
+            case .Nth     => SelectorMatcher.matchesNth(index + 1, simple.step, simple.offset)
+            case .NthLast => SelectorMatcher.matchesNth(siblings - index, simple.step, simple.offset)
+            // The of-type tests count the same way the four above do, over a
+            // different sequence: the siblings sharing this element's tag.
+            case .FirstOfType => nodes.typeIndex(of: element) == 1
+            case .LastOfType  => nodes.typeIndex(of: element) == nodes.typeCount(of: element)
+            case .OnlyOfType  => nodes.typeCount(of: element) == 1
+            case .NthOfType   => SelectorMatcher.matchesNth(nodes.typeIndex(of: element), simple.step, simple.offset)
+            case .NthLastOfType => SelectorMatcher.matchesNth(
+                nodes.typeCount(of: element) - nodes.typeIndex(of: element) + 1,
+                simple.step,
+                simple.offset
+            )
+        }
+    }
+
+    fn filteredPosition<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ simple: SimpleSelector,
+        _ useBloom: Bool
+    ) -> (Int, Int) {
+        let parent = nodes.parent(of: element)
+        if !parent.isValid {
+            return (1, 1)
+        }
+        let filter = SimpleSelector(kind: .Is, nestedStart: simple.nestedStart, nestedCount: simple.nestedCount)
+        let count = nodes.childCount(of: parent)
+        var seen = 0
+        var index = 0
+        var at = 0
+        while at < count {
+            let sibling = nodes.child(of: parent, at: at)
+            if matchesAny(nodes, sibling, filter, StyleNodeId.invalid, useBloom) {
+                seen += 1
+                if sibling == element {
+                    index = seen
+                }
+            }
+            at += 1
+        }
+        return (index, seen)
+    }
+
+    // CSS counts from one, and 'an+b' matches position p when p = a·n + b for
+    // some n ≥ 0.
+    static fn matchesNth(_ position: Int, _ step: Int, _ offset: Int) -> Bool {
+        if step == 0 {
+            return position == offset
+        }
+        let difference = position - offset
+        return difference % step == 0 && difference / step >= 0
+    }
+}
