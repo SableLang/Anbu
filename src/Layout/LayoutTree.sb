@@ -1,0 +1,442 @@
+module Anbu.Layout
+
+/// A tree of boxes with styles, and the pass that sizes and places them.
+///
+/// A node is a `LayoutNodeId` — an index, not an object. Everything about
+/// it lives in this tree's own arrays, side by side with its siblings', so
+/// that a pass over a deep tree walks memory in order rather than chasing
+/// a pointer per box. A node knows nothing about what it draws: a leaf
+/// that sizes itself does so through a measure callback, which is how text
+/// will later ask `Anbu.Text` for a paragraph's size.
+///
+/// ```sable
+/// let tree = LayoutTree()
+/// let root = tree.createNode()
+/// var rootStyle = LayoutStyle()
+/// rootStyle.flexDirection = .Row
+/// rootStyle.setSize(.Width, .points(100))
+/// rootStyle.setSize(.Height, .points(40))
+/// tree.setStyle(root, rootStyle)
+///
+/// let child = tree.createNode()
+/// var childStyle = LayoutStyle()
+/// childStyle.flexGrow = 1
+/// tree.setStyle(child, childStyle)
+/// tree.addChild(root, child)
+///
+/// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+/// assert(tree.layout(of: child).width == 100)
+/// assert(tree.layout(of: child).height == 40)
+/// ```
+public final class LayoutTree {
+    private static let initialCapacity = 64
+
+    var styles: LayoutStyle[>..] = []
+    var results: LayoutResult[>..] = []
+    var links: LayoutLinks[>..] = []
+    var flags: LayoutNodeState[>..] = []
+
+    // Allocated only once something needs one: a tree of ten thousand
+    // rectangles with no text in it pays nothing for the fact that text
+    // exists.
+    var measureFunctions: ((MeasureRequest) -> LayoutSize)?[>..] = []
+    var baselineFunctions: ((LayoutNodeId, F32, F32) -> F32)?[>..] = []
+
+    let children = ChildArena()
+
+    // Which run of the pass this is. A node carries the run it was last
+    // visited in, which is what lets one pass ask the same node twice and
+    // the next pass know the answers are stale.
+    var generation: U32 = 0
+
+    private var capacity = 0
+    private var liveCount = 0
+    private var freeSlots: Int[>..] = []
+
+    public init() {
+        grow(LayoutTree.initialCapacity)
+    }
+
+    /// How many live nodes the tree holds.
+    public var nodeCount: Int => liveCount
+
+    /// How many device pixels there are to a point. The pass rounds every
+    /// box to this grid at the end, so that sibling edges meet; zero turns
+    /// the rounding off.
+    public var pointScaleFactor: F32 = 1
+
+    // ── The tree ────────────────────────────────────────────────────────
+
+    /// A new node, with every style property at its initial value and no
+    /// parent.
+    public fn createNode() -> LayoutNodeId {
+        var index = 0
+        if freeSlots.count > 0 {
+            index = freeSlots.removeLast()
+        } else {
+            if liveCount == capacity {
+                grow(capacity * 2)
+            }
+            index = liveCount
+        }
+        liveCount += 1
+        styles[index] = LayoutStyle()
+        results[index] = LayoutResult()
+        links[index] = LayoutLinks()
+        flags[index] = [.Live, .Dirty, .HasNewLayout]
+        measureFunctions[index] = none
+        baselineFunctions[index] = none
+        return LayoutNodeId(index)
+    }
+
+    /// Destroys a node and everything under it. The slots are reused by
+    /// later nodes, so a handle to a destroyed node names another node and
+    /// not nothing: a caller that keeps handles drops them here.
+    public fn destroyRecursive(_ node: LayoutNodeId) {
+        let index = validated(node)
+        var i = links[index].childCount - 1
+        while i >= 0 {
+            destroyRecursive(LayoutNodeId(childAt(index, i)))
+            i -= 1
+        }
+        let parent = links[index].parent
+        if parent >= 0 {
+            _ = removeChild(LayoutNodeId(parent), node)
+        }
+        children.free(links[index].childOffset, links[index].childCapacity)
+        links[index] = LayoutLinks()
+        flags[index] = .None
+        measureFunctions[index] = none
+        baselineFunctions[index] = none
+        freeSlots.append(index)
+        liveCount -= 1
+    }
+
+    /// Puts a child in a parent's list at a place.
+    ///
+    /// A node has one parent: inserting one that already has another is
+    /// refused, because a node with two parents has two positions and
+    /// which one won would depend on the order of the walk.
+    public fn insertChild(_ parent: LayoutNodeId, _ child: LayoutNodeId, at index: Int) {
+        let parentIndex = validated(parent)
+        let childIndex = validated(child)
+        precondition(
+            links[childIndex].parent < 0,
+            "node \(childIndex) already belongs to node \(links[childIndex].parent): remove it from there first"
+        )
+        precondition(
+            !flags[parentIndex].contains(.HasMeasureFunction),
+            "node \(parentIndex) measures itself and cannot also have children: its size would be decided twice, "
+            + "by two rules that need not agree — and the measure callback wins, so nothing put inside it "
+            + "would be laid out at all"
+        )
+        precondition(index >= 0 && index <= links[parentIndex].childCount,
+            "node \(parentIndex) has \(links[parentIndex].childCount) children, so \(index) is past the end")
+        if links[parentIndex].childCount == links[parentIndex].childCapacity {
+            let grown = children.grow(
+                links[parentIndex].childOffset,
+                links[parentIndex].childCount,
+                links[parentIndex].childCapacity
+            )
+            links[parentIndex].childOffset = grown.offset
+            links[parentIndex].childCapacity = grown.capacity
+        }
+        let offset = links[parentIndex].childOffset
+        var i = links[parentIndex].childCount
+        while i > index {
+            children.set(offset, i, children.at(offset, i - 1))
+            i -= 1
+        }
+        children.set(offset, index, childIndex)
+        links[parentIndex].childCount += 1
+        links[childIndex].parent = parentIndex
+        markDirtyAndPropagate(parentIndex)
+    }
+
+    /// Puts a child at the end of a parent's list.
+    public fn addChild(_ parent: LayoutNodeId, _ child: LayoutNodeId) {
+        insertChild(parent, child, at: links[validated(parent)].childCount)
+    }
+
+    /// Takes a child out of a parent's list, and says whether it was
+    /// there.
+    public fn removeChild(_ parent: LayoutNodeId, _ child: LayoutNodeId) -> Bool {
+        let parentIndex = validated(parent)
+        let childIndex = validated(child)
+        let offset = links[parentIndex].childOffset
+        var position = -1
+        var i = 0
+        while i < links[parentIndex].childCount {
+            if children.at(offset, i) == childIndex {
+                position = i
+                break
+            }
+            i += 1
+        }
+        if position < 0 {
+            return false
+        }
+        var j = position
+        while j < links[parentIndex].childCount - 1 {
+            children.set(offset, j, children.at(offset, j + 1))
+            j += 1
+        }
+        links[parentIndex].childCount -= 1
+        links[childIndex].parent = -1
+        markDirtyAndPropagate(parentIndex)
+        return true
+    }
+
+    /// How many children a node has.
+    public fn childCount(of node: LayoutNodeId) -> Int => links[validated(node)].childCount
+
+    /// A node's child at a place in its list.
+    public fn child(of node: LayoutNodeId, at index: Int) -> LayoutNodeId {
+        let parentIndex = validated(node)
+        precondition(
+            index >= 0 && index < links[parentIndex].childCount,
+            "node \(parentIndex) has \(links[parentIndex].childCount) children, so there is none at \(index)"
+        )
+        return LayoutNodeId(childAt(parentIndex, index))
+    }
+
+    /// A node's parent, or no node at a root.
+    public fn parent(of node: LayoutNodeId) -> LayoutNodeId => LayoutNodeId(links[validated(node)].parent)
+
+    // ── Styles and callbacks ────────────────────────────────────────────
+
+    /// The style a node was given.
+    public fn style(of node: LayoutNodeId) -> LayoutStyle => styles[validated(node)]
+
+    /// Gives a node a style, and marks the tree so that the next pass
+    /// takes it into account.
+    public fn setStyle(_ node: LayoutNodeId, _ style: LayoutStyle) {
+        let index = validated(node)
+        styles[index] = style
+        markSubtreeDirty(index)
+        // From the PARENT: the subtree walk has already marked this node,
+        // and the walk upwards stops at the first node that is dirty
+        // already — so starting it here would stop on this one and the
+        // ancestors would never hear about the change.
+        markDirtyAndPropagate(links[index].parent)
+    }
+
+    /// Gives a leaf a callback that answers how big it wants to be.
+    ///
+    /// A node with children cannot have one: its size would be decided
+    /// twice, by two rules that need not agree.
+    public fn setMeasureFunction(_ node: LayoutNodeId, _ measure: ((MeasureRequest) -> LayoutSize)?) {
+        let index = validated(node)
+        if measure != none {
+            precondition(
+                links[index].childCount == 0,
+                "node \(index) has children and cannot also measure itself: its size would be decided twice, "
+                + "by two rules that need not agree"
+            )
+        }
+        measureFunctions[index] = measure
+        flags[index] = measure == none
+            ? flags[index] & ~LayoutNodeState.HasMeasureFunction
+            : flags[index] | LayoutNodeState.HasMeasureFunction
+        markDirtyAndPropagate(index)
+    }
+
+    /// Gives a node a callback that answers where its baseline is, as a
+    /// distance from its top edge. Without one, a node's baseline is its
+    /// first item's, and a leaf's is its bottom edge.
+    public fn setBaselineFunction(_ node: LayoutNodeId, _ baseline: ((LayoutNodeId, F32, F32) -> F32)?) {
+        let index = validated(node)
+        baselineFunctions[index] = baseline
+        flags[index] = baseline == none
+            ? flags[index] & ~LayoutNodeState.HasBaselineFunction
+            : flags[index] | LayoutNodeState.HasBaselineFunction
+        markDirtyAndPropagate(index)
+    }
+
+    /// Makes this node the one its container aligns its baseline on,
+    /// whatever its siblings ask for.
+    public fn setReferenceBaseline(_ node: LayoutNodeId, _ isReference: Bool) {
+        let index = validated(node)
+        flags[index] = isReference
+            ? flags[index] | LayoutNodeState.IsReferenceBaseline
+            : flags[index] & ~LayoutNodeState.IsReferenceBaseline
+        markDirtyAndPropagate(index)
+    }
+
+    // ── Dirtiness ───────────────────────────────────────────────────────
+
+    /// Whether anything under this node has changed since the last pass.
+    public fn isDirty(_ node: LayoutNodeId) -> Bool => flags[validated(node)].contains(.Dirty)
+
+    /// Says that a self-measuring leaf would answer differently now — that
+    /// its text changed, say. Only such a leaf can: for every other node a
+    /// style or a child changing already marks it.
+    public fn markDirty(_ node: LayoutNodeId) {
+        let index = validated(node)
+        precondition(
+            flags[index].contains(.HasMeasureFunction),
+            "node \(index) has no measure callback, so nothing about it can have changed without a style or a "
+            + "child changing — and both of those mark it already"
+        )
+        markDirtyAndPropagate(index)
+    }
+
+    /// Throws away everything known about a node and its subtree, so that
+    /// the next pass works it all out again.
+    public fn invalidate(_ node: LayoutNodeId) {
+        let index = validated(node)
+        markSubtreeDirty(index)
+        markDirtyAndPropagate(links[index].parent)
+    }
+
+    /// Whether the last pass gave this node a result the caller has not
+    /// taken yet.
+    public fn hasNewLayout(_ node: LayoutNodeId) -> Bool => flags[validated(node)].contains(.HasNewLayout)
+
+    /// Says the caller has taken this node's result.
+    public fn clearNewLayout(_ node: LayoutNodeId) {
+        let index = validated(node)
+        flags[index] = flags[index] & ~LayoutNodeState.HasNewLayout
+    }
+
+    // ── The pass, and what it leaves behind ─────────────────────────────
+
+    /// Sizes and places a subtree inside a containing block of the given
+    /// size, either of which may be NaN for "as large as the content
+    /// wants".
+    public fn calculateLayout(
+        _ node: LayoutNodeId,
+        ownerWidth: F32,
+        ownerHeight: F32,
+        direction: WritingDirection = .Ltr
+    ) {
+        FlexPass(self).run(validated(node), ownerWidth, ownerHeight, direction)
+    }
+
+    /// Where a node ended up and how big it is, on whole pixels.
+    public fn layout(of node: LayoutNodeId) -> LayoutBox {
+        let index = validated(node)
+        return LayoutBox(
+            left: results[index].roundedPosition[Edge.Left.slot],
+            top: results[index].roundedPosition[Edge.Top.slot],
+            width: results[index].roundedDimensions[Dimension.Width.slot],
+            height: results[index].roundedDimensions[Dimension.Height.slot]
+        )
+    }
+
+    /// The same box before it was put on the pixel grid.
+    public fn unroundedLayout(of node: LayoutNodeId) -> LayoutBox {
+        let index = validated(node)
+        return LayoutBox(
+            left: results[index].position[Edge.Left.slot],
+            top: results[index].position[Edge.Top.slot],
+            width: results[index].dimensions[Dimension.Width.slot],
+            height: results[index].dimensions[Dimension.Height.slot]
+        )
+    }
+
+    /// The margin the pass resolved for an edge of a node.
+    public fn resolvedMargin(of node: LayoutNodeId, _ edge: Edge) -> F32 {
+        precondition(edge.isPhysical, "only the four physical edges have a resolved margin, not \(edge)")
+        return results[validated(node)].margin[edge.slot]
+    }
+
+    /// The border width the pass resolved for an edge of a node.
+    public fn resolvedBorder(of node: LayoutNodeId, _ edge: Edge) -> F32 {
+        precondition(edge.isPhysical, "only the four physical edges have a resolved border, not \(edge)")
+        return results[validated(node)].border[edge.slot]
+    }
+
+    /// The padding the pass resolved for an edge of a node.
+    public fn resolvedPadding(of node: LayoutNodeId, _ edge: Edge) -> F32 {
+        precondition(edge.isPhysical, "only the four physical edges have a resolved padding, not \(edge)")
+        return results[validated(node)].padding[edge.slot]
+    }
+
+    /// Which way round this node's own axes came out.
+    public fn resolvedDirection(of node: LayoutNodeId) -> WritingDirection => results[validated(node)].direction
+
+    /// Whether this node's items overflowed its main axis.
+    public fn hadOverflow(of node: LayoutNodeId) -> Bool => results[validated(node)].hadOverflow
+
+    // ── What the module's own passes read ───────────────────────────────
+
+    // A node's child at a place in its list, without the checks: the
+    // passes hold indices that came from the tree itself.
+    fn childAt(_ index: Int, _ at: Int) -> Int => children.at(links[index].childOffset, at)
+
+    // What a node answers when it is asked how big it wants to be.
+    fn measure(_ index: Int, _ request: MeasureRequest) -> LayoutSize {
+        if let measureFunction = measureFunctions[index] {
+            return measureFunction(request)
+        }
+        return LayoutSize.zero
+    }
+
+    // Where a node says its baseline is, or nothing where it does not say.
+    fn baseline(_ index: Int, _ width: F32, _ height: F32) -> F32 {
+        if let baselineFunction = baselineFunctions[index] {
+            let value = baselineFunction(LayoutNodeId(index), width, height)
+            precondition(
+                !value.isNaN,
+                "the baseline callback for node \(index) answered NaN: a baseline is a distance from the top edge, "
+                + "and there is nothing sensible to do with one that is not a number"
+            )
+            return value
+        }
+        return F32.nan
+    }
+
+    fn markClean(_ index: Int) {
+        flags[index] = flags[index] & ~LayoutNodeState.Dirty
+    }
+
+    // ── Inside ──────────────────────────────────────────────────────────
+
+    private fn markSubtreeDirty(_ index: Int) {
+        flags[index] = flags[index] | .Dirty
+        results[index].computedFlexBasis = F32.nan
+        results[index].clearMinContentSizes()
+        var i = 0
+        while i < links[index].childCount {
+            markSubtreeDirty(childAt(index, i))
+            i += 1
+        }
+    }
+
+    // Stopping at the first ancestor that is already dirty is what makes
+    // marking a leaf cost nothing in a frame that has already touched
+    // something above it, rather than walking to the root every time.
+    private fn markDirtyAndPropagate(_ from: Int) {
+        var index = from
+        while index >= 0 && !flags[index].contains(.Dirty) {
+            flags[index] = flags[index] | .Dirty
+            results[index].computedFlexBasis = F32.nan
+            results[index].clearMinContentSizes()
+            index = links[index].parent
+        }
+    }
+
+    private fn validated(_ node: LayoutNodeId) -> Int {
+        precondition(
+            node.index >= 0 && node.index < capacity && flags[node.index].contains(.Live),
+            "\(node) is not a live node of this tree"
+        )
+        return node.index
+    }
+
+    private fn grow(_ wanted: Int) {
+        let next = LayoutTree.initialCapacity.max(other: wanted)
+        if next <= capacity {
+            return
+        }
+        let added = next - capacity
+        styles.append(repeating: LayoutStyle(), count: added)
+        results.append(repeating: LayoutResult(), count: added)
+        links.append(repeating: LayoutLinks(), count: added)
+        flags.append(repeating: .None, count: added)
+        measureFunctions.append(repeating: none, count: added)
+        baselineFunctions.append(repeating: none, count: added)
+        capacity = next
+    }
+}

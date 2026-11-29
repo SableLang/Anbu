@@ -18,9 +18,11 @@ Tracked upstream as Sable
 
 ## Status
 
-`Anbu.Reactive` is ported. Every other module below exists, compiles, is
-tested and is formatted, but holds the few types its port starts from rather
-than the port.
+`Anbu.Reactive`, `Anbu.Input`, `Anbu.Styling` and `Anbu.Layout` are ported
+— the last of them passing Yoga's and Taffy's own fixtures
+([#4](https://github.com/SableLang/Anbu/issues/4)). Every other module below
+exists, compiles, is tested and is formatted, but holds the few types its
+port starts from rather than the port.
 
 [#1](https://github.com/SableLang/Anbu/issues/1) tracks the work module by
 module, in the order it has to happen, and lists what is waiting on Sable.
