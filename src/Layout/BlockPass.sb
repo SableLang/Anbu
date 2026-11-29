@@ -1,0 +1,796 @@
+module Anbu.Layout
+
+// Block layout: CSS 2.1 § 9.4.1's block formatting context and § 10.3.3's
+// inline-axis constraint, over the same store the flexbox pass runs on.
+// Ported from Vixen's `LayoutTree.Block.cs` and `CollapsibleMargin.cs`.
+//
+// This is the store's SECOND algorithm, and what a second algorithm costs
+// is in three places and nowhere else: the two `CollapsibleMargin` fields
+// and the flag `LayoutResult` now carries out of a layout, the matching
+// fields on `CachedMeasurement` so that a cache hit replays them, and one
+// dispatch in `FlexPass.layoutImpl`. Nothing about the child arena, the
+// dirty flags, the measure cache or the rounding walk had to change. Grid
+// (#30) inherits that.
+//
+// BLOCK IS NOT A STRETCHED FLEX COLUMN, and the difference is margin
+// collapsing. CSS 2.1 § 8.3.1 makes two adjoining vertical margins into
+// one; CSS Flexbox 1 § 9.5 says outright that a flex item's margins do
+// not collapse. The approximation looks right on a mock-up and is wrong
+// on the first two stacked cards that both carry a margin, which is why
+// this implements collapsing rather than shipping the approximation under
+// the name `block`. Adjacent siblings, a parent and its first or last
+// child, and the box the margins collapse THROUGH are all here, and about
+// 1,100 of Taffy's fixtures are about which of them applies.
+//
+// The shape mirrors `FlexPass.layoutImpl`'s: the inline size is settled
+// first, because every child stretches to it and percentages resolve
+// against it; then the children are walked once down the block axis with
+// a running collapsible margin; then the block size falls out of where
+// the walk finished.
+//
+// What is NOT here. A block container whose children are inline-level
+// flows them onto line boxes instead (#32, which waits on the text stack)
+// and a run of inline-level children among block-level ones is § 9.2.1.1's
+// anonymous block box, which is #32's too. Floats are #33 and tables #34;
+// both of them are formatting-context roots, so the clause they each add
+// is to `establishesBlockFormattingContext` below. `justify-self` and
+// `justify-items` apply to a block-level box (CSS Box Alignment 3 § 6.2)
+// and are not here either: their keyword set is the writing-relative one
+// the whole module still lacks (#53).
+struct BlockPass {
+    let pass: FlexPass
+    let tree: LayoutTree
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        self.tree = pass.tree
+    }
+
+    // ── Who collapses with whom ─────────────────────────────────────────
+
+    // Whether a node establishes a block formatting context of its own,
+    // per CSS 2.1 § 9.4.1.
+    //
+    // `overflow: hidden` counts, and that is the rule people are
+    // surprised by: any value of `overflow` other than `visible` makes a
+    // new formatting context, which is why the "add `overflow: hidden`"
+    // folk remedy stops a child's margin escaping its parent. Eight
+    // fixtures in Taffy's block corpus are that exact story
+    // (`margin_y_*_collapse_blocked_by_overflow_{x,y}_{hidden,scroll}`),
+    // and reading only `Overflow.Scroll` here — which is what § 4.5's
+    // opt-out one file over reads — fails every one of them.
+    //
+    // And `flow-root` is the keyword that asks for this and nothing else,
+    // which is why it cannot be derived from the clause above it. Every
+    // other route to a new formatting context is a side effect of
+    // something: clipping, floating, going inline. A `flow-root` with
+    // `overflow: visible` reads as `false` on that clause and must still
+    // answer `true`.
+    // And an `align-content` that is not `normal` is one, which reads
+    // like a side effect and is in the specification outright: CSS Box
+    // Alignment 3 makes a box with a non-`normal` `align-content` an
+    // independent formatting context, so that moving the content inside
+    // it cannot be undone by a margin collapsing out through its edge.
+    // `block_align_content_nested_independent` is the fixture — a centred
+    // block whose child's 10-point top margin Chrome keeps inside — and
+    // Firefox's bug 1684236 added this very clause beside its
+    // `overflow: hidden` one.
+    //
+    // `Stretch` is on the exempt side of the test because it is where
+    // `normal` lands: this module has one keyword for the two (the module
+    // has no writing-relative `start` either, #53), and `normal` is what
+    // nearly every box says. The two differ nowhere else in block layout
+    // — a single alignment subject stretches nowhere — so the conflation
+    // costs the distinction and no behaviour.
+    fn establishesBlockFormattingContext(_ index: Int) -> Bool {
+        let style = tree.styles[index]
+        return style.overflowX != .Visible
+            || style.overflowY != .Visible
+            || style.display == .FlowRoot
+            || (style.alignContent != .FlexStart && style.alignContent != .Stretch)
+    }
+
+    // Whether this node's vertical margins are allowed to collapse with
+    // its parent's.
+    //
+    // Derived rather than threaded, which is why `layoutInternal` did not
+    // need a new parameter. The reference implementations pass this down
+    // as a layout input, and that would have made it part of the
+    // measurement cache key. It does not need to be: it is a function of
+    // the node's own style and its parent's, both of which are fixed for
+    // the whole pass, so the same node is asked the same question every
+    // time it is laid out — and a tree mutation that could change the
+    // answer dirties the node anyway.
+    //
+    // Both `Display.Block` tests below stay exactly that and do NOT grow
+    // an `|| .FlowRoot`, which is the one place the new keyword reads as
+    // an omission and is not one. A flow root's margins collapse with its
+    // children's in neither direction: as the NODE it is barred by the
+    // clause below as well, and as the PARENT there is no other clause,
+    // so the literal test is what stops a child's margin escaping through
+    // it.
+    fn marginsCollapsibleWithParent(_ index: Int) -> Bool {
+        let parent = tree.layoutParent(index)
+        return parent >= 0
+            && tree.styles[parent].display == .Block
+            && tree.styles[index].display == .Block
+            && tree.styles[index].positionType != .Absolute
+            && !establishesBlockFormattingContext(index)
+    }
+
+    // ── The algorithm ───────────────────────────────────────────────────
+
+    // Lays a block container out, and records what its margins collapsed
+    // to for its own parent to read.
+    fn layout(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let style = tree.styles[index]
+        let insetLeft = tree.results[index].padding[Edge.Left.slot]
+            + tree.results[index].border[Edge.Left.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Left, direction)
+        let insetRight = tree.results[index].padding[Edge.Right.slot]
+            + tree.results[index].border[Edge.Right.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Right, direction)
+        let insetTop = tree.results[index].padding[Edge.Top.slot]
+            + tree.results[index].border[Edge.Top.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Top, direction)
+        let insetBottom = tree.results[index].padding[Edge.Bottom.slot]
+            + tree.results[index].border[Edge.Bottom.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Bottom, direction)
+        let insetRow = insetLeft + insetRight
+        let insetColumn = insetTop + insetBottom
+
+        // The floors below are padding and border WITHOUT the scrollbar
+        // gutter, and the difference is a fixture rather than a nicety:
+        // `*_overflow_scrollbars_overridden_by_max_size` puts a 15-point
+        // bar under a `max-height: 4px` and Chrome answers 4. A box may
+        // be laid out smaller than its own scrollbar — the bar simply
+        // covers everything — but never smaller than its own edges, and
+        // flooring at `insetRow`/`insetColumn` would let the gutter win
+        // an argument the author's `max-*` is supposed to.
+        let paddingBorderRow = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, ownerWidth)
+        let paddingBorderColumn = StyleResolution.paddingAndBorderForAxis(style, .Column, direction, ownerWidth)
+
+        let collapsibleWithParent = marginsCollapsibleWithParent(index)
+        let isFormattingContextRoot = !collapsibleWithParent
+
+        // What a child's percentage height resolves against: this
+        // container's own definite inner height, or nothing. An
+        // indefinite one makes a percentage height behave as `auto` (CSS
+        // Sizing 3 § 5.2.1), which is the rule the flexbox pass applies
+        // one file over.
+        //
+        // It is settled HERE, above the inline axis, because CSS Sizing 4
+        // § 4.1's transferred size runs from the block axis to the inline
+        // one and the intrinsic inline walk needs it. It depends on
+        // nothing this box measures — a stretch-fit offer, or the node's
+        // own stated height against its owner — so reading it before the
+        // width rather than after is a move and not a computation.
+        let definiteHeight = heightSizingMode == .StretchFit
+            ? availableHeight - marginAxisColumn
+            : pass.resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
+        let innerHeightForPercentages = definiteHeight.isNaN
+            ? F32.nan
+            : LayoutMath.larger(0, definiteHeight - insetColumn)
+
+        // ── The inline axis: CSS 2.1 § 10.3.3 ───────────────────────────
+        // `width: auto` on a block box in normal flow is NOT
+        // shrink-to-fit; it is whatever makes the equation balance, which
+        // is the containing block's width. So a stretch-fit offer is
+        // taken whole, and only a container whose own width is being
+        // asked for — a flex item, an absolute box, the root under a
+        // max-content viewport — falls through to the content walk, where
+        // § 10.3.9's shrink-to-fit is what the offer already means.
+        //
+        // The raw figure is kept beside the bounded one because CSS
+        // Flexbox 1 § 9.2's flex base size is this measurement BEFORE the
+        // box's own minimum and maximum. A block container is a flex item
+        // as often as any other box, so its two answers are recorded like
+        // everybody else's.
+        var rawWidth = F32.nan
+        if widthSizingMode == .StretchFit {
+            rawWidth = availableWidth - marginAxisRow
+        } else {
+            let probeWidth = availableWidth.isNaN ? F32.nan : availableWidth - marginAxisRow - insetRow
+            rawWidth = contentWidth(
+                index,
+                direction,
+                widthSizingMode,
+                probeWidth,
+                innerHeightForPercentages,
+                ownerWidth,
+                ownerHeight,
+                currentDepth
+            )
+                + insetRow
+        }
+        let outerWidth = pass.boundAxis(index, .Row, direction, rawWidth, ownerWidth, ownerWidth)
+        let innerWidth = LayoutMath.larger(0, outerWidth - insetRow)
+
+        // ── Whether this box's own margins take part ─────────────────────
+        // § 8.3.1: a margin collapses with its parent's only where
+        // nothing separates them — no border, no padding, and no new
+        // formatting context. The bottom pair additionally needs the
+        // parent's height to be `auto`, because a stated height IS the
+        // separation.
+        let styleHeight = pass.resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
+        let collapseWithFirstChild = collapsibleWithParent && insetTop == 0
+        let collapseWithLastChild = collapsibleWithParent && insetBottom == 0 && styleHeight.isNaN
+
+        // ── The block axis ──────────────────────────────────────────────
+        let walk = walkChildren(
+            index,
+            direction,
+            outerWidth,
+            innerWidth,
+            innerHeightForPercentages,
+            insetLeft,
+            insetRight,
+            insetTop,
+            insetBottom,
+            collapseWithFirstChild,
+            collapseWithLastChild,
+            performLayout,
+            currentDepth
+        )
+        let intrinsicHeight = walk.contentHeight
+        let rawHeight = heightSizingMode == .StretchFit ? availableHeight - marginAxisColumn : intrinsicHeight
+        var outerHeight = pass.boundAxis(index, .Column, direction, rawHeight, ownerHeight, ownerWidth)
+        var unboundedHeight = LayoutMath.larger(rawHeight, paddingBorderColumn)
+
+        // A scroll container's fit-content height is the room it was
+        // offered rather than the room its content wants — the same
+        // one-axis reading the flexbox pass applies at its step 9.
+        if heightSizingMode == .FitContent
+            && pass.overflowOn(index, .Height) == .Scroll
+            && !availableHeight.isNaN {
+            outerHeight = LayoutMath.larger(
+                LayoutMath.smaller(
+                    availableHeight - marginAxisColumn,
+                    pass.boundAxisWithinMinAndMax(
+                        index,
+                        direction,
+                        .Column,
+                        intrinsicHeight,
+                        ownerHeight,
+                        ownerWidth
+                    )
+                ),
+                paddingBorderColumn
+            )
+            unboundedHeight = outerHeight
+        }
+        pass.writeMeasuredDimension(index, .Width, outerWidth, LayoutMath.larger(rawWidth, paddingBorderRow))
+        pass.writeMeasuredDimension(index, .Height, outerHeight, unboundedHeight)
+
+        // ── align-content, as ONE subject ───────────────────────────────
+        // CSS Box Alignment 3 § 5.3 applies to a block container too, and
+        // a block container's whole in-flow stack is a SINGLE alignment
+        // subject rather than a series of them — so the distribution
+        // keywords all fall back and the group moves by one offset.
+        // Treating the children as separate subjects would space them
+        // out, which no browser does.
+        if performLayout && walk.inFlowCount > 0 && style.alignContent != .FlexStart {
+            let freeSpace = outerHeight - intrinsicHeight
+            let keyword = style.alignContentOverflow.keepsAlignment(whenFreeSpaceIs: freeSpace)
+                ? style.alignContent
+                : Align.FlexStart
+            let offset = BlockPass.singleSubjectOffset(keyword, freeSpace)
+            if offset != 0 {
+                let childCount = tree.layoutChildCount(index)
+                var i = 0
+                while i < childCount {
+                    let child = tree.layoutChildAt(index, i)
+                    i += 1
+                    if tree.styles[child].display != .None && tree.styles[child].positionType != .Absolute {
+                        tree.results[child].position[Edge.Top.slot] += offset
+                    }
+                }
+            }
+        }
+
+        // ── What this box reports upward ────────────────────────────────
+        //
+        // § 8.3.1's "collapse through": a box with nothing to separate
+        // its own top margin from its own bottom one is not a barrier at
+        // all, and the margins on either side of it meet.
+        //
+        // The height this reads is the USED one, which is why the test is
+        // down here rather than up with the two collapse flags. Vixen
+        // asks whether the STATED height is positive, and
+        // `block_margin_y_collapse_through_height_clamped_by_max_height`
+        // is the fixture that tells the two apart: `height: 10px` under a
+        // `max-height: 0` is a box zero points tall, and Chrome collapses
+        // the margins straight through it. The same reading takes
+        // `min-height` with it, since a floor that lifts the box off zero
+        // is in `outerHeight` too.
+        let preventedFromCollapsingThrough = isFormattingContextRoot
+            || style.positionType == .Absolute
+            || insetTop > 0
+            || insetBottom > 0
+            || outerHeight > 0
+            || !style.aspectRatio.isNaN
+
+        // And § 8.3.1's last clause, which `min-height` is what tests:
+        // the collapse with the last child needs nothing BETWEEN the two
+        // margins, and a box that its own floor made taller than its
+        // content has exactly that — room under the last child for the
+        // margin to sit in. So the collapse is settled here, where the
+        // used height is known, rather than from the declaration. The two
+        // readings are a fixture apart in each direction:
+        // `*_last_child_collapse_blocked_by_min_height` is a 40-point
+        // floor under 30 points of content, where the child's margin
+        // stays in; `*_not_blocked_by_smaller_min_height` is a 10-point
+        // floor under 20, where it escapes although a `min-height` was
+        // stated. Vixen asks neither question and misses the first.
+        let grewPastItsContent = outerHeight > intrinsicHeight && !LayoutMath.inexact(outerHeight, intrinsicHeight)
+        let ownTopMargin = CollapsibleMargin.of(tree.results[index].margin[Edge.Top.slot])
+        let ownBottomMargin = CollapsibleMargin.of(tree.results[index].margin[Edge.Bottom.slot])
+        tree.results[index].topCollapsibleMargin = collapseWithFirstChild ? walk.firstChildTopMargin : ownTopMargin
+        tree.results[index].bottomCollapsibleMargin = collapseWithLastChild && !grewPastItsContent
+            ? walk.lastChildBottomMargin
+            : ownBottomMargin
+        tree.results[index].marginsCollapseThrough =
+            !preventedFromCollapsingThrough && walk.allChildrenCollapseThrough
+
+        if !performLayout {
+            return
+        }
+
+        // The absolute descendants last, from the containing block down —
+        // the same call and the same condition the flexbox pass ends on.
+        if tree.styles[index].positionType != .Static || currentDepth == 1 {
+            _ = AbsolutePass(pass).layoutDescendants(
+                index,
+                index,
+                widthSizingMode,
+                direction,
+                currentDepth,
+                0,
+                0
+            )
+        }
+    }
+
+    // ── The walk down the block axis ────────────────────────────────────
+
+    // Stacks the in-flow children down the block axis, collapsing margins
+    // as it goes.
+    //
+    // The running `active` set is the whole of § 8.3.1's machinery: it
+    // holds the margins that have been seen but not yet SPENT — the
+    // previous child's bottom margin, plus the top and the bottom of
+    // every zero-height box that has collapsed through since. The next
+    // child's top margin joins that set, and only then does the set
+    // resolve into a single offset. That is why a 10-point bottom next to
+    // a 10-point top advances 10 and not 20, and why an empty box between
+    // two 10s still advances only 10.
+    //
+    // A collapsed-through child does not move `committed`. Its own box is
+    // placed where the margins so far put it — which is why two
+    // zero-height siblings come out at the SAME y — but the cursor the
+    // next child measures from stays where the last real box ended.
+    // Advancing it is the mistake that makes
+    // `margin_y_collapse_through_positive` come out 10 points too tall.
+    private fn walkChildren(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ insetTop: F32,
+        _ insetBottom: F32,
+        _ collapseWithFirstChild: Bool,
+        _ collapseWithLastChild: Bool,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> BlockWalk {
+        var committed = insetTop
+        var staticPositionY = insetTop
+        var firstChildTopMargin = CollapsibleMargin.zero
+        var active = CollapsibleMargin.zero
+        var stillCollapsingWithFirst = true
+        var allCollapseThrough = true
+        var inFlowCount = 0
+        let childCount = tree.layoutChildCount(index)
+        var position = 0
+        while position < childCount {
+            let child = tree.layoutChildAt(index, position)
+            position += 1
+            if tree.styles[child].display == .None {
+                if performLayout {
+                    pass.zeroOutLayoutRecursively(child)
+                }
+                continue
+            }
+            if tree.styles[child].positionType == .Absolute {
+                // The static position is where the box WOULD have gone.
+                // Recorded now, because the absolute pass runs after the
+                // walk and cannot reconstruct it.
+                tree.results[child].blockStaticTop = staticPositionY
+                tree.results[child].blockStaticLeft = direction == .Ltr ? insetLeft : outerWidth - insetRight
+                continue
+            }
+            inFlowCount += 1
+            let childStyle = tree.styles[child]
+            // Inline-relative, so one branch covers both directions; the
+            // physical mapping happens once, where the position is
+            // written.
+            let marginStartIsAuto = StyleResolution.inlineStartMarginIsAuto(childStyle, .Row, direction)
+            let marginEndIsAuto = StyleResolution.inlineEndMarginIsAuto(childStyle, .Row, direction)
+            // A percentage margin resolves against the containing block's
+            // INLINE size — all four of them, CSS 2.1 § 8.3. A percentage
+            // `margin-top` is a fraction of the container's width and not
+            // of its height, which is the rule that surprises and the one
+            // `margin_y_sibling_collapse_positive_percentage` catches.
+            let marginStart = StyleResolution.inlineStartMargin(childStyle, .Row, direction, innerWidth)
+            let marginEnd = StyleResolution.inlineEndMargin(childStyle, .Row, direction, innerWidth)
+            let marginTop = StyleResolution.inlineStartMargin(childStyle, .Column, direction, innerWidth)
+            let marginBottom = StyleResolution.inlineEndMargin(childStyle, .Column, direction, innerWidth)
+            let box = resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
+
+            // § 10.3.3 again, one level down: an in-flow block-level box
+            // with `width: auto` fills the line, and its margins come out
+            // of that fill rather than being added to it. A ratio is the
+            // one thing that overrides the fill — an `aspect-ratio` box
+            // with a definite height is as wide as the ratio says, not as
+            // wide as the line.
+            let stretchWidth = LayoutMath.larger(0, innerWidth - marginStart - marginEnd)
+            let childWidth = LayoutMath.larger(
+                LayoutMath.clamped(
+                    box.width.isNaN ? stretchWidth : box.width,
+                    minimum: box.minWidth,
+                    maximum: box.maxWidth
+                ),
+                StyleResolution.paddingAndBorderForAxis(childStyle, .Row, direction, innerWidth)
+            )
+            var childHeight = F32.nan
+            var childHeightMode = SizingMode.MaxContent
+            if !box.height.isNaN {
+                childHeight = LayoutMath.clamped(box.height, minimum: box.minHeight, maximum: box.maxHeight)
+                    + marginTop
+                    + marginBottom
+                childHeightMode = .StretchFit
+            } else if !childStyle.aspectRatio.isNaN && childStyle.aspectRatio > 0 {
+                // The transfer runs the other way too, and this direction
+                // is the one a STRETCHED box needs. `resolveChildBox` can
+                // only transfer from lengths the style states; a
+                // `width: auto` box has none, and its width arrives from
+                // § 10.3.3's fill instead — which is still a definite
+                // size, so CSS Sizing 4 § 4.1 still makes the block axis
+                // definite. Without this an `aspect-ratio` card that
+                // fills its column is zero high.
+                var ratioHeight = LayoutMath.clamped(
+                    pass.heightAcrossRatio(child, direction, childWidth, innerWidth),
+                    minimum: box.minHeight,
+                    maximum: box.maxHeight
+                )
+                // …and a ratio never SHRINKS a box below its own
+                // contents. CSS Sizing 4 § 5.1 gives a box with a
+                // preferred aspect ratio a content-based automatic
+                // minimum size in the block axis, and § 5.1's other half
+                // makes a minimum beat a maximum. Only `min-height: auto`
+                // behaves this way; a stated minimum has been applied
+                // above already and this floor is skipped.
+                if !childStyle.minimumSize(.Height).isDefined {
+                    _ = pass.layoutInternal(
+                        child,
+                        childWidth + marginStart + marginEnd,
+                        F32.nan,
+                        direction,
+                        .StretchFit,
+                        .MaxContent,
+                        innerWidth,
+                        innerHeightForPercentages,
+                        false,
+                        currentDepth
+                    )
+                    ratioHeight = LayoutMath.larger(
+                        ratioHeight,
+                        tree.results[child].measuredDimensions[Dimension.Height.slot]
+                    )
+                }
+                childHeight = ratioHeight + marginTop + marginBottom
+                childHeightMode = .StretchFit
+            }
+            _ = pass.layoutInternal(
+                child,
+                childWidth + marginStart + marginEnd,
+                childHeight,
+                direction,
+                .StretchFit,
+                childHeightMode,
+                innerWidth,
+                innerHeightForPercentages,
+                performLayout,
+                currentDepth
+            )
+            let childOuterHeight = tree.results[child].measuredDimensions[Dimension.Height.slot]
+            let childOuterWidth = tree.results[child].measuredDimensions[Dimension.Width.slot]
+            // The child's own reported sets already fold in whatever
+            // escaped from ITS children.
+            let topSet = tree.results[child].topCollapsibleMargin.with(marginTop)
+            let bottomSet = tree.results[child].bottomCollapsibleMargin.with(marginBottom)
+            let collapsesThrough = tree.results[child].marginsCollapseThrough
+            allCollapseThrough = allCollapseThrough && collapsesThrough
+            // A margin adjoining the container's own top edge is not
+            // spent here — it escapes, and the container reports it
+            // upward for its own parent to spend.
+            let escapesTopEdge = stillCollapsingWithFirst && collapseWithFirstChild
+            let advance = escapesTopEdge ? 0 : active.with(topSet).collapsed
+            if performLayout {
+                // An `auto` margin on the inline axis is what centres a
+                // block box: § 10.3.3 solves the over-constrained
+                // equation by giving the slack to whichever margins said
+                // `auto`. This is NOT the flexbox rule — there the slack
+                // comes out of the free space on the main axis after the
+                // items have flexed.
+                let freeInline = LayoutMath.larger(0, stretchWidth - childOuterWidth)
+                let autoCount = (marginStartIsAuto ? 1 : 0) + (marginEndIsAuto ? 1 : 0)
+                let autoInline = autoCount > 0 ? freeInline / (autoCount as F32) : 0
+                let usedStart = marginStartIsAuto ? autoInline : marginStart
+                let usedEnd = marginEndIsAuto ? autoInline : marginEnd
+                // `relativePosition` answers in inline-start terms and
+                // this position is physical. In RTL the two run opposite
+                // ways: `left: 2px` on an RTL box still moves it two
+                // points to the RIGHT, because § 9.4.3's offsets are
+                // physical even though which of `left` and `right` wins
+                // when both are set is not. Hence the negation.
+                let relative = pass.relativePosition(child, .Row, direction, innerWidth)
+                let relativeX = direction == .Ltr ? relative : -relative
+                let relativeY = pass.relativePosition(
+                    child,
+                    .Column,
+                    direction,
+                    LayoutMath.orZero(innerHeightForPercentages)
+                )
+                // The box sits against the inline-start edge — the left
+                // in LTR, the right in RTL — and it is the inline-START
+                // margin that separates it from that edge either way.
+                let offsetFromLeft = direction == .Ltr
+                    ? usedStart
+                    : innerWidth - childOuterWidth - usedStart
+                tree.results[child].position[Edge.Left.slot] = insetLeft + offsetFromLeft + relativeX
+                tree.results[child].position[Edge.Top.slot] = committed + advance + relativeY
+                tree.results[child].margin[(direction == .Ltr ? Edge.Left : Edge.Right).slot] = usedStart
+                tree.results[child].margin[(direction == .Ltr ? Edge.Right : Edge.Left).slot] = usedEnd
+            }
+            if stillCollapsingWithFirst {
+                if escapesTopEdge {
+                    firstChildTopMargin = collapsesThrough
+                        ? firstChildTopMargin.with(topSet).with(bottomSet)
+                        : firstChildTopMargin.with(topSet)
+                }
+                stillCollapsingWithFirst = collapsesThrough && escapesTopEdge
+            }
+            if collapsesThrough {
+                // Nothing separates this box's two margins, so they join
+                // the running set and the cursor does not move.
+                //
+                // Unless the set went out through the container's top
+                // edge, in which case it is SPENT: a self-collapsing
+                // box's two margins are adjoining each other, so once the
+                // top one is adjoining the container's top margin all of
+                // them are in that one set and none of them is left
+                // below. Keeping them here as well is how the same ten
+                // points come to be counted twice —
+                // `block_margin_y_first_child_collapse_through_with_border_bottom`
+                // is a box that then comes out 10 points taller than
+                // Chrome's, and Vixen's port has the same arithmetic.
+                if !escapesTopEdge {
+                    active = active.with(topSet).with(bottomSet)
+                }
+                staticPositionY = committed + advance + childOuterHeight
+            } else {
+                committed += advance + childOuterHeight
+                active = bottomSet
+                staticPositionY = committed + active.collapsed
+            }
+        }
+        let lastChildBottomMargin = active
+        let trailing = collapseWithLastChild ? 0 : lastChildBottomMargin.collapsed
+        return BlockWalk(
+            contentHeight: LayoutMath.larger(0, committed + trailing + insetBottom),
+            firstChildTopMargin: firstChildTopMargin,
+            lastChildBottomMargin: lastChildBottomMargin,
+            allChildrenCollapseThrough: allCollapseThrough,
+            inFlowCount: inFlowCount
+        )
+    }
+
+    // ── A child's six lengths ───────────────────────────────────────────
+
+    // Resolves a block child's sizes, transferring each one through its
+    // aspect ratio.
+    //
+    // The transfer happens BEFORE box sizing is applied, because
+    // `aspect-ratio` describes the box named by `box-sizing` — so a
+    // `content-box` child's ratio is a ratio of content boxes and the
+    // padding goes on both sides afterwards rather than being folded into
+    // one of them first.
+    private fn resolveChildBox(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeight: F32
+    ) -> BlockChildBox {
+        let style = tree.styles[child]
+        let ratio = style.aspectRatio
+        var width = StyleResolution.processedDimension(style, .Width).resolve(against: innerWidth)
+        var height = StyleResolution.processedDimension(style, .Height).resolve(against: innerHeight)
+        var minWidth = style.minimumSize(.Width).resolve(against: innerWidth)
+        var minHeight = style.minimumSize(.Height).resolve(against: innerHeight)
+        var maxWidth = style.maximumSize(.Width).resolve(against: innerWidth)
+        var maxHeight = style.maximumSize(.Height).resolve(against: innerHeight)
+        if !ratio.isNaN && ratio > 0 {
+            let sizes = BlockPass.transferred(width, height, ratio)
+            width = sizes.across
+            height = sizes.down
+            let minimums = BlockPass.transferred(minWidth, minHeight, ratio)
+            minWidth = minimums.across
+            minHeight = minimums.down
+            let maximums = BlockPass.transferred(maxWidth, maxHeight, ratio)
+            maxWidth = maximums.across
+            maxHeight = maximums.down
+        }
+        return BlockChildBox(
+            width: sized(child, width, .Width, innerWidth, direction),
+            height: sized(child, height, .Height, innerWidth, direction),
+            minWidth: sized(child, minWidth, .Width, innerWidth, direction),
+            minHeight: sized(child, minHeight, .Height, innerWidth, direction),
+            maxWidth: sized(child, maxWidth, .Width, innerWidth, direction),
+            maxHeight: sized(child, maxHeight, .Height, innerWidth, direction)
+        )
+    }
+
+    // One stated length as a border box, and nothing at all for a
+    // negative one: a negative size is not a size.
+    private fn sized(
+        _ child: Int,
+        _ value: F32,
+        _ dimension: Dimension,
+        _ innerWidth: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        return value < 0
+            ? F32.nan
+            : StyleResolution.withBoxSizing(tree.styles[child], value, dimension, innerWidth, direction)
+    }
+
+    // A definite size on one axis makes the other definite across the
+    // ratio, and leaves a pair that is already settled or already empty
+    // alone.
+    private static fn transferred(_ across: F32, _ down: F32, _ ratio: F32) -> (across: F32, down: F32) {
+        if across.isNaN && !down.isNaN {
+            return (across: down * ratio, down: down)
+        }
+        if down.isNaN && !across.isNaN {
+            return (across: across, down: across / ratio)
+        }
+        return (across: across, down: down)
+    }
+
+    // ── The intrinsic inline size ───────────────────────────────────────
+
+    // The widest thing this container has to hold, for the case where its
+    // own width is being asked for rather than imposed.
+    //
+    // An absolutely positioned child is skipped: it is out of flow, so it
+    // contributes nothing to its container's intrinsic size (CSS Sizing 3
+    // § 5.2.2). A child's own padding and border floor its contribution
+    // even where its measured width came out smaller.
+    private fn contentWidth(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ availableInnerWidth: F32,
+        _ innerHeight: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        var widest: F32 = 0
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            let reference = LayoutMath.orZero(availableInnerWidth)
+            let marginRow = StyleResolution.marginForAxis(childStyle, .Row, reference)
+            let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(childStyle, .Row, direction, reference)
+            var childWidth = F32.nan
+            if pass.hasDefiniteLength(child, .Width, availableInnerWidth) {
+                childWidth = pass.boundAxis(
+                    child,
+                    .Row,
+                    direction,
+                    pass.resolvedDimension(child, .Width, availableInnerWidth, availableInnerWidth, direction),
+                    availableInnerWidth,
+                    availableInnerWidth
+                )
+            } else if !childStyle.aspectRatio.isNaN
+                && childStyle.aspectRatio > 0
+                && pass.hasDefiniteLength(child, .Height, innerHeight) {
+                // CSS Sizing 4 § 4.1's TRANSFERRED SIZE, and this walk is
+                // where it is easy to leave out. A box with a preferred
+                // aspect ratio and a definite block size has a definite
+                // inline size, so its contribution to its container's
+                // max-content width is the ratio's answer — not the width
+                // it would report if asked how wide its contents want to
+                // be, which for a childless box is its padding and
+                // border.
+                let childHeight = pass.boundAxis(
+                    child,
+                    .Column,
+                    direction,
+                    pass.resolvedDimension(child, .Height, innerHeight, reference, direction),
+                    innerHeight,
+                    reference
+                )
+                childWidth = pass.boundAxis(
+                    child,
+                    .Row,
+                    direction,
+                    pass.widthAcrossRatio(child, direction, childHeight, reference),
+                    availableInnerWidth,
+                    availableInnerWidth
+                )
+            } else {
+                let offered = availableInnerWidth.isNaN
+                    ? F32.nan
+                    : LayoutMath.larger(0, availableInnerWidth - marginRow)
+                let mode = widthSizingMode == .MaxContent || offered.isNaN
+                    ? SizingMode.MaxContent
+                    : SizingMode.FitContent
+                _ = pass.layoutInternal(
+                    child,
+                    offered.isNaN ? F32.nan : offered + marginRow,
+                    F32.nan,
+                    direction,
+                    mode,
+                    .MaxContent,
+                    ownerWidth,
+                    ownerHeight,
+                    false,
+                    currentDepth
+                )
+                childWidth = tree.results[child].measuredDimensions[Dimension.Width.slot]
+            }
+            widest = LayoutMath.larger(widest, LayoutMath.larger(childWidth, paddingAndBorder) + marginRow)
+        }
+        return widest
+    }
+
+    // ── Alignment ───────────────────────────────────────────────────────
+
+    // Where one alignment subject sits in a given amount of free space.
+    // CSS Box Alignment 3 § 4.2's fallback rules say the distribution
+    // keywords degenerate where there is a single subject or no free
+    // space: `space-between` and `stretch` behave as `start`,
+    // `space-around` and `space-evenly` as `center`.
+    private static fn singleSubjectOffset(_ alignContent: Align, _ freeSpace: F32) -> F32 {
+        return match alignContent {
+            case .Center, .SpaceAround, .SpaceEvenly => freeSpace / 2
+            case .FlexEnd                            => freeSpace
+            default                                  => 0
+        }
+    }
+}

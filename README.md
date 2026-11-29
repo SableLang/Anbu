@@ -37,7 +37,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu` | core | the element tree, properties, the passes, focus, event routing | `Vixen.Ui` (53.8k lines) |
 | `Anbu.Reactive` | core | signals, computed values, effects | `Vixen.Ui.Reactive` (2.7k) |
 | `Anbu.Input` | core | the input event types, as data; no devices | out of `Vixen.Input` |
-| `Anbu.Layout` | core | the flexbox pass, as Yoga and Taffy compute it | `Vixen.Ui.Layout` (24.5k) |
+| `Anbu.Layout` | core | the flexbox and block passes, as Yoga and Taffy compute them | `Vixen.Ui.Layout` (24.5k) |
 | `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
 | `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
 | `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
