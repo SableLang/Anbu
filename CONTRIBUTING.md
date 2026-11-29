@@ -12,7 +12,7 @@
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
-| `benches/` | `@bench` programs and their C# ports, as `sable bench` finds them |
+| `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
 
@@ -65,6 +65,10 @@ sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sa
 ## The conformance suites
 
 ```bash
+python3 -I tools/conformance/layout/fetch.py
+```
+
+```bash
 tools/conformance/css/fetch.sh
 ```
 
@@ -72,9 +76,10 @@ tools/conformance/css/fetch.sh
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 
-Neither runs in the unit-test job, and a test that reads a suite skips with
-the reason until its script has been run. The CSS one runs nightly in CI;
-the styling one reads a Vixen checkout on the machine, so it is local only.
+None of them runs in the unit-test job, and a test that reads a suite skips
+with the reason until its script has been run. The layout and CSS ones run
+nightly in CI; the styling one reads a Vixen checkout on the machine, so it
+is local only.
 [tools/conformance/README.md](tools/conformance/README.md) says what each
 one fetches and where the two differ from a browser on purpose.
 

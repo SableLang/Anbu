@@ -2,9 +2,11 @@
 
 Each benchmark is a directory holding the `@bench` program and its ports:
 `.cs` for the C# it came from, so the comparison is against Vixen itself,
-and `.rs` where Taffy or another Rust library has an equal. `sable bench`
-finds the programs here, builds them optimised against the library, and runs
-them; a port is run by hand (`dotnet run -c Release <name>.cs`).
+and `.rs` where Taffy or another Rust library has an equal.
+
+The directory is `benches/` because that is where `sable bench` looks for a
+package's own benchmarks — a program under it is built against the library,
+which is the point of having it here rather than standing alone.
 
 ```bash
 sable bench
@@ -14,14 +16,21 @@ sable bench
 sable bench --counters
 ```
 
+A port in another language is not built by this repository, which depends on
+nothing but the Sable toolchain: each one says at the top how to run it, and
+prints the same check string as the `@bench` program so that the two are
+known to have done the same work.
+
 The target is Vixen's C# at least, in time **and** memory. Judge by
 instruction and allocation counts on a loaded machine, not by wall-clock
 alone. No change may make a benchmark slower, bigger or allocate more.
 
-What is worth measuring, once there is something to measure: a layout pass
-over a deep tree, the cascade over a large stylesheet, shaping and breaking a
-paragraph, and recording plus playing back a draw list.
+## What there is
 
 | Benchmark | What it measures |
 |---|---|
-| `draw-record` | a screenful of controls recorded into a draw list (#10), played back in software, and the damage between two frames |
+| `layout-deep-tree` | one flexbox pass over 2,047 boxes, eleven deep |
+| `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
+
+What is worth measuring, once there is something to measure: the cascade
+over a large stylesheet, and shaping and breaking a paragraph.

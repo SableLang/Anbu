@@ -10,8 +10,10 @@
 //
 //     dotnet run -c Release draw-record.cs
 //
-// It prints the time for one frame and the bytes a frame allocates, to
-// compare with 'sable bench --counters' of draw-record.sb.
+// It is not built by this repository — Anbu depends on nothing but the
+// Sable toolchain. What it prints is the time for one frame, the bytes a
+// frame allocates (GC.GetAllocatedBytesForCurrentThread), and the check
+// string, which must be the one the Sable benchmark prints.
 
 using System.Diagnostics;
 using System.Globalization;
@@ -51,7 +53,7 @@ for (var i = 0; i < rounds; i++) {
 watch.Stop();
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-Console.WriteLine($"{commands} commands a frame");
+Console.WriteLine($"check {commands}");
 Console.WriteLine($"{watch.Elapsed.TotalMicroseconds / rounds:F2} us a frame");
 Console.WriteLine($"{perFrame} bytes allocated a frame");
 
