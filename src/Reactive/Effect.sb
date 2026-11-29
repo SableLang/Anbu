@@ -1,0 +1,226 @@
+module Anbu.Reactive
+
+/// Work that re-runs when anything it read changes.
+///
+/// The only place in the graph where something actually happens. A signal
+/// holds a value and a computed derives one; an effect is what assigns to an
+/// element's property, and there is one per dynamic expression in the
+/// markup: setting a signal invalidates exactly the effects that read it, and
+/// each assigns exactly the property it was written for. No tree walk, no
+/// diff.
+///
+/// An effect never runs on the write. It queues, and `EffectScheduler.flush`
+/// runs it at the point in the frame the toolkit chose. That includes the
+/// first run: a new effect is queued, not executed, so constructing a
+/// subtree does not run half of it before the rest exists.
+///
+/// An effect that throws is suspended and the flush goes on. A UI where one
+/// bad binding takes the whole window down is one nobody can develop
+/// against, so the failure is kept on the effect and reported to the
+/// scheduler's `suspended` hook instead.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let scheduler = EffectScheduler(in: graph)
+/// let count = Signal(1, in: graph)
+/// let doubled = Signal(0, in: graph)
+/// let watch = Effect(on: scheduler) { doubled.value = count.value * 2 }
+/// _ = scheduler.flush()
+/// assert(doubled.peek() == 2)
+/// count.value = 5
+/// _ = scheduler.flush()
+/// assert(doubled.peek() == 10)
+/// watch.dispose()
+/// ```
+public final class Effect: ReactiveNode {
+    let action: () throws -> Void
+    let scheduler: EffectScheduler
+
+    /// Where this effect was declared: the file and line of the call that
+    /// made it, which is what a report of a suspended one names.
+    public let origin: String
+
+    var lastFlushId = 0
+    var runsInFlush = 0
+    var isQueued = false
+    var hasRun = false
+
+    /// Whether this effect has been suspended after misbehaving.
+    ///
+    /// Set by the runaway detector or by a failure the action threw. A
+    /// suspended effect keeps its dependencies and its place in the graph and
+    /// simply does not run, so resuming it is one call rather than a
+    /// rebuild.
+    public private(set) var isSuspended = false
+
+    /// Whether `dispose()` has been called.
+    public private(set) var isDisposed = false
+
+    /// What the action last threw, or none. None on an effect the runaway
+    /// detector suspended, which is the whole of the difference between "a
+    /// binding threw" and "a binding writes something it reads".
+    public private(set) var failure: (any Error)? = none
+
+    /// An effect queued on `scheduler`, whose first run happens at the next
+    /// flush. Whatever `action` reads becomes its dependency set.
+    ///
+    /// An effect made while an `Owner` is running belongs to that owner and
+    /// is disposed with it.
+    public init(
+        on scheduler: EffectScheduler = EffectScheduler.shared,
+        file: String = #file,
+        line: Int = #line,
+        _ action: @escaping () throws -> Void
+    ) {
+        self.action = action
+        self.scheduler = scheduler
+        origin = "\(file):\(line)"
+        super.init(in: scheduler.graph)
+
+        if let owner = scheduler.graph.activeOwner {
+            owner.adopt(self)
+        }
+
+        schedule()
+    }
+
+    override var tracksDependencies: Bool => true
+
+    /// An effect is live whether or not anything watches it — it *is* what
+    /// the graph exists to reach, so its dependencies push to it rather than
+    /// waiting to be polled.
+    override var isAlwaysLive: Bool => true
+
+    /// Unhooks the effect from everything it reads. It will not run again.
+    ///
+    /// This is what a branch leaving the tree calls, and it has to be
+    /// complete: an effect that keeps one edge alive keeps its whole closure,
+    /// and therefore its part of the element tree, alive with it.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let count = Signal(0, in: graph)
+    /// let watch = Effect(on: scheduler) { _ = count.value }
+    /// _ = scheduler.flush()
+    /// watch.dispose()
+    /// assert(watch.isDisposed)
+    /// assert(count.liveConsumerCount == 0)
+    /// ```
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        detachFromGraph()
+    }
+
+    /// Runs the effect again at the next flush, whether or not anything
+    /// changed.
+    ///
+    /// The forced run is expressed by forgetting that the effect ever ran,
+    /// because that is precisely what has to be defeated: the poll on the way
+    /// in would otherwise find every dependency unmoved and skip the body.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let runs = Signal(0, in: graph)
+    /// let watch = Effect(on: scheduler) { runs.value = runs.peek() + 1 }
+    /// _ = scheduler.flush()
+    /// watch.invalidate()
+    /// _ = scheduler.flush()
+    /// assert(runs.peek() == 2)
+    /// watch.dispose()
+    /// ```
+    public fn invalidate() {
+        isDirty = true
+        hasRun = false
+        schedule()
+    }
+
+    /// Lets a suspended effect run again.
+    ///
+    /// Deliberately manual. Automatic resumption would mean the runaway
+    /// detector fires every frame, reports every frame, and the application
+    /// is still hung — just noisily.
+    public fn resume() {
+        if !isSuspended {
+            return
+        }
+
+        isSuspended = false
+        failure = none
+        runsInFlush = 0
+        schedule()
+    }
+
+    override fn onDependencyMayHaveChanged() {
+        schedule()
+    }
+
+    /// Runs the effect if it still should be; gives back whether the action
+    /// actually ran. Called only by the scheduler.
+    fn runFromScheduler(_ owner: EffectScheduler, flushId: Int) -> Bool {
+        isQueued = false
+
+        if isDisposed || isSuspended {
+            return false
+        }
+
+        isDirty = false
+
+        // Being woken means a dependency *may* have changed. Polling is what
+        // decides whether one did, and it is how the equality short-circuit
+        // reaches all the way out here: a computed that re-ran and produced
+        // the same answer wakes this effect and does not run it.
+        if hasRun && !pollProducersForChange() {
+            return false
+        }
+
+        if lastFlushId != flushId {
+            lastFlushId = flushId
+            runsInFlush = 0
+        }
+
+        if runsInFlush >= owner.maximumRunsPerEffect {
+            // Reported with no failure, because there is none: this effect
+            // did not fail, it re-dirtied itself. The two are told apart by
+            // that and by nothing else.
+            isSuspended = true
+            owner.report(self)
+            return false
+        }
+
+        runsInFlush += 1
+        hasRun = true
+
+        var threw = false
+        let consumer = beforeComputation()
+        do {
+            try action()
+        } catch {
+            isSuspended = true
+            failure = error
+            threw = true
+        }
+
+        afterComputation(consumer)
+
+        if threw {
+            owner.report(self)
+        }
+
+        return true
+    }
+
+    fn schedule() {
+        if isQueued || isDisposed || isSuspended {
+            return
+        }
+
+        isQueued = true
+        scheduler.enqueue(self)
+    }
+}

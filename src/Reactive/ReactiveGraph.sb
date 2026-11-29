@@ -1,0 +1,169 @@
+module Anbu.Reactive
+
+/// The ambient state a set of signals is threaded through: who is reading
+/// right now, how far the writes have got, and whether a batch is open.
+///
+/// Nothing here holds the signals. The graph is the nodes and the edges
+/// between them; this type holds only what the nodes have to share, which is
+/// the consumer currently evaluating — so that reading a signal can record
+/// the edge without anyone passing a context around — and a write counter
+/// used as a cheap "nothing has changed since" check.
+///
+/// Writing pushes invalidation without evaluating anything, and reading
+/// pulls evaluation only as far as it has to go: a write marks dependents
+/// dirty and evaluates nothing, and a read of a `Computed` re-runs it only
+/// if a dependency's revision actually moved.
+///
+/// A graph is single-threaded: one is read and written from one thread, and
+/// two independent graphs on two threads share nothing at all. That is why
+/// the ambient state is a field of an object rather than a thread-local —
+/// nothing here is synchronised, and nothing needs to be.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let count = Signal(1, in: graph)
+/// let doubled = Computed(in: graph) { count.value * 2 }
+/// assert(doubled.value == 2)
+/// assert(graph.untracked { count.value } == 1)
+/// assert(!graph.isInBatch)
+/// ```
+public final class ReactiveGraph {
+    /// The graph a node belongs to when it is not given one.
+    public static let shared = ReactiveGraph()
+
+    /// The consumer evaluating right now, whose reads become its
+    /// dependencies, or none when nothing is. Held weakly: whoever is
+    /// evaluating holds the node, and this is cleared before the evaluation
+    /// returns, so the graph is never what keeps a node alive.
+    weak var activeConsumer: ReactiveNode? = none
+
+    /// The owner an effect made right now belongs to, or none. Held weakly:
+    /// `Owner.run` is what keeps it alive for as long as it is the active
+    /// one.
+    weak var activeOwner: Owner? = none
+
+    /// How many batches are open.
+    var batchDepth = 0
+
+    /// A scheduler that asked for a flush while a batch was open, held
+    /// weakly: the graph is the one thing a scheduler holds strongly, and a
+    /// batch must not be what keeps it alive.
+    final class PendingFlush {
+        weak var scheduler: EffectScheduler?
+
+        init(_ scheduler: EffectScheduler) {
+            self.scheduler = scheduler
+        }
+    }
+
+    /// The schedulers that asked for a flush while a batch was open.
+    var deferredFlushes: PendingFlush[>..] = []
+
+    /// Bumped by every write that changed a value. A consumer verified clean
+    /// at some epoch that finds the epoch unchanged is clean without
+    /// checking anything.
+    var epoch: Revision = Revision.initial
+
+    public init() {
+        // A node is born verified at `Revision.initial`, so the graph starts
+        // one revision ahead of them: a node that has never run is never
+        // mistaken for one that was verified clean at the current epoch.
+        epoch.bump()
+    }
+
+    /// Whether a batch is open on this graph.
+    public var isInBatch: Bool => batchDepth > 0
+
+    /// Reads without subscribing: what `read` reads records no dependency.
+    ///
+    /// For the read that must not re-run whatever is doing it — a line of
+    /// logging inside an effect, a comparison against the previous value.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let count = Signal(7, in: graph)
+    /// assert(graph.untracked { count.value } == 7)
+    /// ```
+    public fn untracked<T>(_ read: () -> T) -> T {
+        let previous = activeConsumer
+        activeConsumer = none
+        defer {
+            activeConsumer = previous
+        }
+        return read()
+    }
+
+    /// Runs `work` as one unit of change: a flush asked for inside it
+    /// happens once, after it returns.
+    ///
+    /// What this does *not* have to do is coalesce the writes themselves.
+    /// Effects are queued and drained at a defined point in the frame rather
+    /// than run on write, and a computed is lazy, so ten writes between two
+    /// frames already cost one effect run and one recomputation without
+    /// anyone asking for it. What is left for a batch to do is order an
+    /// explicit flush after the group instead of in the middle of it, which
+    /// is what code driving the graph outside a frame loop needs.
+    ///
+    /// Nested batches flush once, as the outermost closes.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let count = Signal(0, in: graph)
+    /// let runs = Signal(0, in: graph)
+    /// let watch = Effect(on: scheduler) { runs.value = runs.peek() + count.value }
+    /// _ = scheduler.flush()
+    /// graph.batch {
+    ///     count.value = 1
+    ///     count.value = 2
+    ///     assert(scheduler.flush() == 0)
+    /// }
+    /// assert(runs.peek() == 2)
+    /// watch.dispose()
+    /// ```
+    public fn batch(_ work: () -> Void) {
+        batchDepth += 1
+        work()
+        batchDepth -= 1
+
+        if batchDepth > 0 || deferredFlushes.isEmpty {
+            return
+        }
+
+        // Taken and emptied before anything runs: a flush may open a batch of
+        // its own, and it must not inherit this one's backlog.
+        let pending = deferredFlushes
+        deferredFlushes = []
+        for waiting in pending {
+            if let scheduler = waiting.scheduler {
+                _ = scheduler.flush()
+            }
+        }
+    }
+
+    /// Advances the epoch by one. Called by every write that changed a value.
+    fn bumpEpoch() {
+        epoch.bump()
+    }
+
+    /// Records that a flush was asked for inside a batch, to happen when it
+    /// closes; false when no batch is open and the flush may run now.
+    fn tryDeferFlush(_ scheduler: EffectScheduler) -> Bool {
+        if batchDepth == 0 {
+            return false
+        }
+
+        var index = 0
+        while index < deferredFlushes.count {
+            if let waiting = deferredFlushes[index].scheduler {
+                if waiting === scheduler {
+                    return true
+                }
+            }
+            index += 1
+        }
+
+        deferredFlushes.append(PendingFlush(scheduler))
+        return true
+    }
+}

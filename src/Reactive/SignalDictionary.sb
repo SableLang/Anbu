@@ -1,0 +1,195 @@
+module Anbu.Reactive
+
+/// A map that is written into rather than replaced, and notifies either way.
+///
+/// `CollectionSignal`'s sibling for the keyed shape. Without it a live map is
+/// a signal holding an immutable dictionary — correct, because replacing the
+/// map *is* the notification, and paid for with a rebalanced spine of tree
+/// nodes on every single write. A panel of counters is the case that asks
+/// for this: a build reports its frame rate every frame, and saying that one
+/// number moved should allocate nothing.
+///
+/// **One node for the whole map, not one per key.** Every read subscribes to
+/// the map as a whole, so a binding that reads `map["fps"]` is woken when
+/// `map["draws"]` is written. That over-approximates the dependency and
+/// never under-approximates it: the cost of the coarse edge is a re-run,
+/// never a stale answer, and a binding that re-runs and computes the same
+/// string writes nothing further because equality stops the propagation one
+/// level up. The per-key alternative is worse than it sounds — a binding
+/// that reads a key which is not there yet must still be woken when it
+/// appears, so a per-key node would have to be made on read as well as on
+/// write, and kept after removal, which turns a map of twelve counters into
+/// an unbounded set of nodes keyed by whatever strings the callers happened
+/// to ask about.
+///
+/// There is no change log here, which is the one half of `CollectionSignal`
+/// deliberately not carried across: a list's log earns its per-write cost
+/// because a reconciler reads it, and nothing reads a map's — a map has no
+/// order, so a pane of live numbers binds to a sorted projection of it and
+/// the reconciler's keys come from there.
+///
+/// Writing a value the comparer already agrees with does nothing at all — no
+/// revision bump, no notification, no effect run.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let counters = SignalDictionary<String, Int>(in: graph)
+/// counters["fps"] = 60
+/// let shown = Computed(in: graph) { counters["fps"] ?? 0 }
+/// assert(shown.value == 60)
+/// counters["fps"] = 59
+/// assert(shown.value == 59)
+/// ```
+public final class SignalDictionary<Key: Hashable, Value> {
+    let node: MapNode
+    let equals: (Value, Value) -> Bool
+    var entries: [Key: Value] = [:]
+
+    /// A map whose writes are compared by `equals`, so that a write of a
+    /// value already held tells nobody.
+    public init(
+        in graph: ReactiveGraph = ReactiveGraph.shared,
+        equals: @escaping (Value, Value) -> Bool
+    ) {
+        node = MapNode(in: graph)
+        self.equals = equals
+    }
+
+    /// The node this map is in the graph, for the liveness a test or a
+    /// diagnostic asks about.
+    public var signal: ReactiveNode => node
+
+    /// How many entries there are. Reading it subscribes to the map.
+    public var count: Int {
+        get {
+            ReactiveNode.producerAccessed(node)
+            return entries.count
+        }
+    }
+
+    /// The value under `key`, or none. Writing adds as well as replaces, so
+    /// there is no separate `add`: a map that threw on a duplicate key would
+    /// be the wrong shape for the thing this is for, which is a value
+    /// arriving again and again. Writing `none` removes the key.
+    ///
+    /// Reading records a dependency, and it has to even for a key that is
+    /// not there: a binding asking whether a counter has arrived yet is
+    /// asking a question whose answer changes, and the write that changes it
+    /// is the one that adds the key.
+    public subscript(key: Key) -> Value? {
+        get {
+            ReactiveNode.producerAccessed(node)
+            return entries[key]
+        }
+        set {
+            if let wanted = newValue {
+                if let held = entries[key] {
+                    if equals(held, wanted) {
+                        return
+                    }
+                }
+
+                entries[key] = wanted
+                changed()
+                return
+            }
+
+            _ = remove(key)
+        }
+    }
+
+    /// The value under `key` without recording a dependency.
+    ///
+    /// What an effect calls when it wants the current reading of a counter
+    /// but does not want to be woken by it.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let counters = SignalDictionary<String, Int>(in: graph)
+    /// counters["draws"] = 12
+    /// let watcher = Computed(in: graph) { counters.peek("draws") ?? 0 }
+    /// assert(watcher.value == 12)
+    /// counters["draws"] = 13
+    /// assert(watcher.value == 12)   // peeking did not subscribe
+    /// ```
+    public fn peek(_ key: Key) -> Value? => entries[key]
+
+    /// Whether there is an entry under `key`. Records a dependency, for the
+    /// reason the subscript does.
+    public fn contains(_ key: Key) -> Bool {
+        ReactiveNode.producerAccessed(node)
+        return entries[key] != none
+    }
+
+    /// The keys, in the map's own order. Records a dependency.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let counters = SignalDictionary<String, Int>(in: graph)
+    /// counters["a"] = 1
+    /// counters["b"] = 2
+    /// assert(counters.keys().count == 2)
+    /// ```
+    public fn keys() -> Key[>..] {
+        ReactiveNode.producerAccessed(node)
+
+        var found: Key[>..] = []
+        for (key, _) in entries {
+            found.append(key)
+        }
+
+        return found
+    }
+
+    /// Removes an entry; whether it was there. Removing a key that is not
+    /// there notifies nobody — nothing changed.
+    public fn remove(_ key: Key) -> Bool {
+        if entries[key] == none {
+            return false
+        }
+
+        entries.remove(key)
+        changed()
+        return true
+    }
+
+    /// Removes everything. Clearing an empty map notifies nobody.
+    public fn removeAll() {
+        if entries.count == 0 {
+            return
+        }
+
+        entries = [:]
+        changed()
+    }
+
+    fn changed() {
+        node.changed()
+    }
+
+    /// The map's one node in the graph. A map is not itself a node because
+    /// it is not a `ReadOnlySignal` of anything — it has no one value — and
+    /// the two halves are kept apart rather than one inheriting a `value` it
+    /// cannot answer.
+    final class MapNode: ReactiveNode {
+        fn changed() {
+            revision.bump()
+            graph.bumpEpoch()
+            notifyConsumers()
+        }
+    }
+}
+
+extension SignalDictionary where Value: Equatable {
+    /// A map whose writes are compared by the value's own `==`.
+    ///
+    /// ```sable
+    /// let counters = SignalDictionary<String, Int>()
+    /// counters["fps"] = 60
+    /// counters["fps"] = 60
+    /// assert(counters.count == 1)
+    /// ```
+    public convenience init(in graph: ReactiveGraph = ReactiveGraph.shared) {
+        self.init(in: graph, equals: (a: Value, b: Value) => a == b)
+    }
+}

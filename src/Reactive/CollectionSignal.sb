@@ -1,0 +1,237 @@
+module Anbu.Reactive
+
+import Sable.Collections
+
+/// A list whose changes are reported one at a time rather than as
+/// "something changed".
+///
+/// This is what a repeater binds to. A `Signal` of a list can say that the
+/// list changed and nothing more, so the only correct response is to
+/// reconcile the whole thing — which for the hierarchy panel of a scene with
+/// ten thousand entities is the difference between appending one row and
+/// rebuilding ten thousand.
+///
+/// So mutations are recorded in a bounded log, and a reconciler reads the
+/// entries it has not seen. The log being bounded is the interesting
+/// decision: a consumer that falls further behind than the log goes is told
+/// to resynchronise from scratch rather than the collection keeping an
+/// unbounded history on its behalf. Falling that far behind does not happen
+/// to a UI drained every frame, and for one that has been off-screen for a
+/// minute a full rebuild is the cheaper answer anyway.
+///
+/// Reading `count` or any item makes the reader depend on the collection as
+/// a whole. That is the coarse path, and it is the right one for a binding
+/// that shows "17 items"; the change log is the fine one.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let rows = CollectionSignal<Int>(in: graph)
+/// rows.append(1)
+/// rows.append(2)
+/// rows.move(from: 0, to: 1)
+/// assert(rows.count == 2 && rows[0] == 2)
+/// let changes = rows.changes(since: 0)!
+/// assert(changes.count == 3)
+/// assert(changes[2] == CollectionChange(.Moved, at: 0, to: 1))
+/// ```
+public final class CollectionSignal<T>: ReactiveNode {
+    var items = List<T>()
+    var log: CollectionChange[>..] = []
+
+    /// How many changes this collection has ever recorded.
+    ///
+    /// A consumer keeps the count it last reconciled to and passes it back
+    /// to `changes(since:)`. It is a count and not a timestamp, so it never
+    /// has to be compared against anything but itself.
+    public private(set) var changeCount = 0
+
+    /// An empty collection, remembering `changeLogCapacity` changes for
+    /// consumers that have not caught up.
+    public init(in graph: ReactiveGraph = ReactiveGraph.shared, changeLogCapacity: Int = 64) {
+        precondition(changeLogCapacity >= 1, "a change log remembers at least one change")
+
+        var slot = 0
+        while slot < changeLogCapacity {
+            log.append(CollectionChange(.Replaced, at: 0))
+            slot += 1
+        }
+
+        super.init(in: graph)
+    }
+
+    /// How many changes the log remembers.
+    public var changeLogCapacity: Int => log.count
+
+    /// How many items there are. Reading it subscribes to the collection.
+    public var count: Int {
+        get {
+            ReactiveNode.producerAccessed(self)
+            return items.count
+        }
+    }
+
+    /// The item at `index`. Reading subscribes to the collection; writing
+    /// records a replacement.
+    public subscript(index: Int) -> T {
+        get {
+            ReactiveNode.producerAccessed(self)
+            return items[index]
+        }
+        set {
+            items[index] = newValue
+            record(CollectionChange(.Replaced, at: index))
+        }
+    }
+
+    /// The items as they are, without recording a dependency.
+    ///
+    /// A view of the collection's own storage, not a copy, so it costs
+    /// nothing — and is read where it is taken rather than kept: what it
+    /// says some frames later is whatever the collection holds then.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let rows = CollectionSignal<Int>(in: graph)
+    /// rows.append(7)
+    /// let watcher = Computed(in: graph) { rows.peek().count }
+    /// assert(watcher.value == 1)
+    /// rows.append(8)
+    /// assert(watcher.value == 1)   // peeking did not subscribe
+    /// ```
+    public fn peek() -> T[:] => items.asSlice()
+
+    /// Appends an item.
+    public fn append(_ item: T) {
+        items.append(item)
+        record(CollectionChange(.Inserted, at: items.count - 1))
+    }
+
+    /// Inserts an item at `index`.
+    public fn insert(_ item: T, at index: Int) {
+        items.insert(item, at: index)
+        record(CollectionChange(.Inserted, at: index))
+    }
+
+    /// Removes the item at `index`, and gives it back.
+    public fn remove(at index: Int) -> T {
+        let gone = items.remove(at: index)
+        record(CollectionChange(.Removed, at: index))
+        return gone
+    }
+
+    /// Moves one item without removing and re-adding it.
+    ///
+    /// A distinct operation rather than a remove followed by an insert,
+    /// because for the reconciler they are not the same thing: a move keeps
+    /// the element, its focus and its scroll position, and a
+    /// remove-then-insert destroys and rebuilds it.
+    public fn move(from: Int, to: Int) {
+        precondition(from >= 0 && from < items.count, "there is no item to move at \(from)")
+        precondition(to >= 0 && to < items.count, "there is nowhere to move an item to at \(to)")
+
+        if from == to {
+            return
+        }
+
+        let item = items.remove(at: from)
+        items.insert(item, at: to)
+        record(CollectionChange(.Moved, at: from, to: to))
+    }
+
+    /// Removes everything.
+    ///
+    /// Recorded as one removal per item, from the end, so that a consumer
+    /// following the log needs no separate reset path for the common case of
+    /// a small list being emptied.
+    public fn removeAll() {
+        if items.count == 0 {
+            return
+        }
+
+        var index = items.count - 1
+        items.removeAll()
+        while index >= 0 {
+            append(change: CollectionChange(.Removed, at: index))
+            index -= 1
+        }
+
+        changed()
+    }
+
+    /// The changes since `count` changes had been recorded, oldest first, or
+    /// none when the caller has fallen further behind than the log goes and
+    /// has to rebuild from the current contents instead.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let rows = CollectionSignal<Int>(in: graph, changeLogCapacity: 2)
+    /// rows.append(1)
+    /// rows.append(2)
+    /// rows.append(3)
+    /// assert(rows.changes(since: 0) == none)   // three changes, a log of two
+    /// assert(rows.changes(since: 2)!.count == 1)
+    /// ```
+    public fn changes(since count: Int) -> CollectionChange[>..]? {
+        ReactiveNode.producerAccessed(self)
+
+        let pending = changeCount - count
+        if count < 0 || pending < 0 || pending > log.count {
+            return none
+        }
+
+        var seen: CollectionChange[>..] = []
+        if pending == 0 {
+            return seen
+        }
+
+        // The log is a ring: the run is read out of it oldest first.
+        var step = 0
+        while step < pending {
+            seen.append(log[(changeCount - pending + step) % log.count])
+            step += 1
+        }
+
+        return seen
+    }
+
+    fn record(_ change: CollectionChange) {
+        append(change: change)
+        changed()
+    }
+
+    fn append(change: CollectionChange) {
+        log[changeCount % log.count] = change
+        changeCount += 1
+    }
+
+    fn changed() {
+        revision.bump()
+        graph.bumpEpoch()
+        notifyConsumers()
+    }
+}
+
+extension CollectionSignal where T: Equatable {
+    /// Removes the first item equal to `item`; whether it was there.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let rows = CollectionSignal<Int>(in: graph)
+    /// rows.append(4)
+    /// assert(rows.remove(4))
+    /// assert(!rows.remove(4))
+    /// assert(rows.count == 0)
+    /// ```
+    public fn remove(_ item: T) -> Bool {
+        var index = 0
+        while index < items.count {
+            if items[index] == item {
+                _ = remove(at: index)
+                return true
+            }
+            index += 1
+        }
+
+        return false
+    }
+}
