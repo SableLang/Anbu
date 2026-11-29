@@ -1,0 +1,833 @@
+module Anbu.Markup
+
+import Sable.Syntax
+import Sable.Text
+
+/// Parses AXML into a lossless tree: `AxmlLexer`'s tokens become the nodes
+/// `Axml` describes, and `fullText` gives the source back byte for byte,
+/// trivia and all.
+///
+/// **Every parse produces a tree, and every tree reproduces its file.** A
+/// token the grammar needed and the file does not have is a missing token of
+/// no width with a diagnostic on it; what the recovery could not use travels
+/// as a `SkippedTokens` node; an element the file never closed simply has no
+/// end tag. That is not politeness towards bad input — it is the
+/// requirement, because the editor reparses on every keystroke and half the
+/// keystrokes land on a file that is not finished yet.
+///
+/// Recovery is deliberately shallow: a construct that cannot be parsed
+/// reports once and stops, and does not guess. The one place the parser
+/// looks around is a mismatched end tag, where it asks whether any *open
+/// ancestor* answers to that name — and the answer decides between "this
+/// element was never closed" and "this close tag is misspelled", which are
+/// the same bytes and completely different mistakes.
+///
+/// ```sable
+/// let tree = AxmlParser.parse("<a>x</a><b/>")
+/// let document = DocumentSyntax.cast(tree.root)!
+/// assert(document.content.count == 2)
+/// assert(document.content[0].asElement!.content[0].asText!.token.text == "x")
+/// assert(document.content[1].asElement!.endTag == none)
+/// assert(tree.root.fullText == "<a>x</a><b/>")
+/// ```
+public struct AxmlParser {
+    let tokens: GreenNode[>..]
+    // Where each token starts in the text, its leading trivia counted, so
+    // that a reused node can be asked for by position.
+    let starts: Int[>..]
+    var at: Int = 0
+    var reuse: SyntaxReuse
+    /// The names of the elements being parsed, outermost first.
+    ///
+    /// ⚠ **The only enclosing state a content node's parse reads, and every
+    /// branch that reads it reports a diagnostic.** That is what makes the
+    /// incremental reuse below sound: a subtree that parsed without
+    /// complaint never consulted this list, so it parses the same wherever
+    /// it sits.
+    var openElements: String[>..] = []
+    // How many nodes this parse took whole from the old tree. Counted here
+    // rather than read off SyntaxReuse because a candidate may still be
+    // turned down after it is offered (see 'aligned').
+    var kept: Int = 0
+
+    init(_ text: String, _ reuse: SyntaxReuse) {
+        var lexer = AxmlLexer(text)
+        var all: GreenNode[>..] = []
+        var offsets: Int[>..] = []
+        var position = 0
+        while true {
+            let token = lexer.next()
+            offsets.append(position)
+            all.append(token)
+            position += token.width
+            if token.kind == AxmlKind.EndOfFileToken.raw {
+                break
+            }
+        }
+        self.tokens = all
+        self.starts = offsets
+        self.reuse = reuse
+    }
+
+    /// The tree of a document's text.
+    ///
+    /// ```sable
+    /// let tree = AxmlParser.parse("@component Card\n<card/>\n", path: "Card.axml")
+    /// assert(tree.path == "Card.axml")
+    /// assert(tree.diagnostics.isEmpty)
+    /// ```
+    public static fn parse(_ text: String, path: String = "") -> SyntaxTree {
+        var parser = AxmlParser(text, SyntaxReuse.nothing)
+        return SyntaxTree(text, parser.document(), path: path)
+    }
+
+    /// The tree of the text after the changes, built from the old tree's
+    /// content nodes wherever the edit did not reach them, and how many it
+    /// kept.
+    ///
+    /// ```sable
+    /// let old = AxmlParser.parse("<a x=\"1\"/>\n<b y=\"2\"/>\n")
+    /// let (tree, kept) = AxmlParser.reparse(old, [TextChange(TextSpan(start: 6, length: 1), "9")])
+    /// assert(tree.root.fullText == "<a x=\"9\"/>\n<b y=\"2\"/>\n")
+    /// assert(kept == 1)
+    /// ```
+    public static fn reparse(_ old: SyntaxTree, _ changes: TextChange[:]) -> (SyntaxTree, Int) {
+        let text = TextChange.apply(changes, to: old.text)
+        var parser = AxmlParser(text, SyntaxReuse(old, changes))
+        let root = parser.document()
+        return (SyntaxTree(text, root, path: old.path), parser.kept)
+    }
+
+    // ---- The token stream -------------------------------------------------
+
+    // The kind of the token at an offset from here; past the end it is the
+    // end of the input, so that every loop has somewhere to stop.
+    fn kind(_ ahead: Int = 0) -> AxmlKind {
+        let index = at + ahead
+        if index >= tokens.count {
+            return .EndOfFileToken
+        }
+        return AxmlKind.of(tokens[index].kind) ?? .EndOfFileToken
+    }
+
+    fn token(_ ahead: Int = 0) -> GreenNode {
+        let index = at + ahead
+        return index < tokens.count ? tokens[index] : tokens[tokens.count - 1]
+    }
+
+    mutating fn take() -> GreenNode {
+        let token = self.token()
+        if at < tokens.count - 1 {
+            at += 1
+        } else {
+            at = tokens.count
+        }
+        return token
+    }
+
+    // The end-of-file token, which is the last of them and is never taken.
+    fn endOfFile() -> GreenNode {
+        return tokens[tokens.count - 1]
+    }
+
+    // The token if it is of that kind, else a missing one with the reason on
+    // it.
+    mutating fn expect(_ wanted: AxmlKind, _ code: String, _ what: String) -> GreenNode {
+        if kind() == wanted {
+            return take()
+        }
+        return missing(wanted, code, "expected \(what), found \(AxmlParser.describe(token()))")
+    }
+
+    // The token if it is of that kind, and a missing one in silence if it is
+    // not. For the closers the lexer balances itself — the ')' of a
+    // directive header, the '}' of an '@code' body — a missing one has
+    // already been reported by the pass that knows where the run started,
+    // and saying it again in the parser's words would make one unclosed
+    // brace two errors pointing at different bytes.
+    mutating fn fabricate(_ wanted: AxmlKind) -> GreenNode {
+        return kind() == wanted ? take() : GreenNode.missing(wanted.raw)
+    }
+
+    fn missing(_ kind: AxmlKind, _ code: String, _ message: String) -> GreenNode {
+        return GreenNode.missing(kind.raw, diagnostics: [SyntaxDiagnostic(code, message, TextSpan(start: 0, length: 0))])
+    }
+
+    /// What a token is called in a diagnostic: what it is rather than what
+    /// it spells, where spelling it would be noise.
+    ///
+    /// ```sable
+    /// assert(AxmlParser.describe(GreenNode.token(AxmlKind.TextToken.raw, "hi")) == "text")
+    /// assert(AxmlParser.describe(GreenNode.token(AxmlKind.GreaterThanToken.raw, ">")) == "'>'")
+    /// ```
+    public static fn describe(_ token: GreenNode) -> String {
+        guard let kind = AxmlKind.of(token.kind) else {
+            return "'\(token.text)'"
+        }
+        return match kind {
+            case .EndOfFileToken  => "the end of the file"
+            case .TextToken       => "text"
+            case .CodeToken       => "Sable"
+            case .StyleToken      => "ACSS"
+            case .ExpressionToken => "an expression"
+            default               => "'\(token.text)'"
+        }
+    }
+
+    // ---- The document -----------------------------------------------------
+
+    /// The headers go into one list in source order, not a slot each: see
+    /// `Axml`'s `Document`. A *second* `@namespace`, `@tag` or `@inherits`
+    /// stops the header loop rather than replacing the first, so it falls
+    /// through to the content parser and is reported there like any other
+    /// stray directive — and, like them, survives in the tree.
+    mutating fn document() -> GreenNode {
+        var directives: GreenNode[>..] = []
+        if kind() == .ComponentKeyword {
+            directives.append(componentDirective())
+        }
+        var seenNamespace = false
+        var seenTag = false
+        var seenInherits = false
+        while true {
+            let current = kind()
+            if current == .InjectKeyword {
+                // Repeatable, and so no 'seen' flag: a panel that wants a
+                // theme and a selection writes two.
+                directives.append(injectDirective())
+                continue
+            }
+            if current == .UsingKeyword {
+                directives.append(usingDirective())
+                continue
+            }
+            if current == .NamespaceKeyword {
+                if seenNamespace {
+                    break
+                }
+                seenNamespace = true
+                directives.append(oneName(.NamespaceDirective, "a namespace"))
+                continue
+            }
+            if current == .TagKeyword {
+                if seenTag {
+                    break
+                }
+                seenTag = true
+                directives.append(oneName(.TagDirective, "an element name"))
+                continue
+            }
+            if current == .InheritsKeyword {
+                if seenInherits {
+                    break
+                }
+                seenInherits = true
+                directives.append(oneName(.InheritsDirective, "a type name"))
+                continue
+            }
+            break
+        }
+        var content: GreenNode[>..] = []
+        while kind() != .EndOfFileToken {
+            let before = at
+            contentInto(&content)
+            // Content stops at whatever it cannot be: a stray '}', a close
+            // tag with nothing open, a 'case' outside a switch. Nothing else
+            // will take those, so this does.
+            if at == before {
+                content.append(stray())
+            }
+        }
+        return DocumentSyntax.make(directives: GreenNode.list(directives), content: GreenNode.list(content), endOfFileToken: endOfFile())
+    }
+
+    mutating fn componentDirective() -> GreenNode {
+        let keyword = take()
+        return ComponentDirectiveSyntax.make(keyword: keyword, name: expect(.NameToken, "M211", "a component name"))
+    }
+
+    // The three directives that are a keyword and one name.
+    mutating fn oneName(_ kind: AxmlKind, _ what: String) -> GreenNode {
+        let keyword = take()
+        let name = expect(.NameToken, "M212", what)
+        return match kind {
+            case .NamespaceDirective => NamespaceDirectiveSyntax.make(keyword: keyword, name: name)
+            case .TagDirective       => TagDirectiveSyntax.make(keyword: keyword, name: name)
+            default                  => InheritsDirectiveSyntax.make(keyword: keyword, name: name)
+        }
+    }
+
+    /// The first name is the alias only once an `=` has been seen, so it is
+    /// parsed as one name and moved. Deciding earlier would need a token of
+    /// lookahead the parser does not otherwise take.
+    mutating fn usingDirective() -> GreenNode {
+        let keyword = take()
+        var staticKeyword: GreenNode? = none
+        if kind() == .StaticKeyword {
+            staticKeyword = take()
+        }
+        let first = expect(.NameToken, "M213", "a namespace or a type")
+        if kind() != .EqualsToken {
+            return UsingDirectiveSyntax.make(keyword: keyword, staticKeyword: staticKeyword, aliasName: none, equals: none, name: first)
+        }
+        let equals = take()
+        let name = expect(.NameToken, "M213", "the type the alias stands for")
+        return UsingDirectiveSyntax.make(keyword: keyword, staticKeyword: staticKeyword, aliasName: first, equals: equals, name: name)
+    }
+
+    /// Both halves are one lexer name; which is a dotted type and which a
+    /// plain member is the slot's question, not the token's.
+    mutating fn injectDirective() -> GreenNode {
+        let keyword = take()
+        let type = expect(.NameToken, "M214", "the type of an ambient value")
+        let name = expect(.NameToken, "M214", "the member it is read into")
+        return InjectDirectiveSyntax.make(keyword: keyword, type: type, name: name)
+    }
+
+    // ---- Content ----------------------------------------------------------
+
+    /// Whether a token of that kind ends a run of content. Every list of
+    /// content in the grammar ends at one of these, which is why there is
+    /// one predicate rather than a parameter.
+    ///
+    /// ```sable
+    /// assert(AxmlParser.endsContent(AxmlKind.LessThanSlashToken))
+    /// assert(!AxmlParser.endsContent(AxmlKind.LessThanToken))
+    /// ```
+    public static fn endsContent(_ kind: AxmlKind) -> Bool {
+        return match kind {
+            case .EndOfFileToken, .CloseBraceToken, .LessThanSlashToken,
+                .CaseKeyword, .DefaultKeyword => true
+            default => false
+        }
+    }
+
+    mutating fn content() -> GreenNode {
+        var items: GreenNode[>..] = []
+        contentInto(&items)
+        return GreenNode.list(items)
+    }
+
+    mutating fn contentInto(_ items: inout GreenNode[>..]) {
+        while !AxmlParser.endsContent(kind()) {
+            let before = at
+            if let node = reused() {
+                items.append(node)
+                continue
+            }
+            guard let node = contentNode() else {
+                return
+            }
+            if at == before {
+                return
+            }
+            items.append(node)
+        }
+    }
+
+    mutating fn contentNode() -> GreenNode? {
+        return match kind() {
+            case .LessThanToken  => atStyleTag() ? styleBlock() : element()
+            case .TextToken      => TextSyntax.make(token: take())
+            case .AtToken        => interpolation()
+            case .IfKeyword      => ifDirective()
+            case .ForKeyword     => forDirective()
+            case .RowsKeyword    => rowsDirective()
+            case .SwitchKeyword  => switchDirective()
+            case .CodeKeyword    => codeBlock()
+            case .OpenBraceToken => skipped([take()], "M206", "a '{' with no directive before it")
+            case .BadToken       => skipped([take()], "M207", "a byte that cannot appear in a tag")
+            default              => none
+        }
+    }
+
+    // What the recovery could not use, kept where it was written. The
+    // diagnostic is on the first of the tokens.
+    fn skipped(_ all: GreenNode[>..], _ code: String, _ message: String) -> GreenNode {
+        var marked = all
+        if !marked.isEmpty {
+            let first = marked[0]
+            let span = TextSpan(start: first.leadingWidth, length: first.text.utf8Count)
+            marked[0] = first.adding(diagnostics: [SyntaxDiagnostic(code, message, span)])
+        }
+        return SkippedTokensSyntax.make(tokens: GreenNode.list(marked))
+    }
+
+    /// One mistake is one node and one diagnostic, so a close tag with
+    /// nothing open, a switch label outside a switch and a directive after
+    /// the headers are each taken whole rather than a token at a time.
+    mutating fn stray() -> GreenNode {
+        let current = kind()
+        // A token the lexer already reported is not reported again: a
+        // 'BadToken' carries the reason it could not appear in a tag.
+        if token().containsDiagnostics {
+            return SkippedTokensSyntax.make(tokens: GreenNode.list([take()]))
+        }
+        if current == .LessThanSlashToken {
+            var all: GreenNode[>..] = [take()]
+            if kind() == .NameToken {
+                all.append(take())
+            }
+            if kind() == .GreaterThanToken {
+                all.append(take())
+            }
+            return skipped(all, "M202", "a close tag with nothing open")
+        }
+        if current == .CaseKeyword || current == .DefaultKeyword {
+            var all: GreenNode[>..] = [take()]
+            if kind() == .ExpressionToken {
+                all.append(take())
+            }
+            if kind() == .ColonToken {
+                all.append(take())
+            }
+            return skipped(all, "M204", "a '\(all[0].text)' with no '@switch' around it")
+        }
+        if current == .EmptyKeyword {
+            // The lexer takes '@empty' as a keyword only when a '{'
+            // follows, so the brace is part of the same mistake.
+            var all: GreenNode[>..] = [take()]
+            if kind() == .OpenBraceToken {
+                all.append(take())
+            }
+            return skipped(all, "M205", "an '@empty' with no '@for' before it")
+        }
+        if AxmlParser.isDirectiveKeyword(current) {
+            var all: GreenNode[>..] = [take()]
+            while kind() == .NameToken || kind() == .StaticKeyword || kind() == .EqualsToken {
+                all.append(take())
+            }
+            return skipped(all, "M203", "a '\(all[0].text)' after the document's headers")
+        }
+        if current == .CloseBraceToken {
+            return skipped([take()], "M208", "a '}' with nothing open")
+        }
+        return skipped([take()], "M201", "\(AxmlParser.describe(token())) has no place here")
+    }
+
+    /// Whether a kind is one of the document's header keywords, which after
+    /// the headers is a mistake rather than content.
+    ///
+    /// ```sable
+    /// assert(AxmlParser.isDirectiveKeyword(AxmlKind.NamespaceKeyword))
+    /// assert(!AxmlParser.isDirectiveKeyword(AxmlKind.IfKeyword))
+    /// ```
+    public static fn isDirectiveKeyword(_ kind: AxmlKind) -> Bool {
+        return match kind {
+            case .ComponentKeyword, .UsingKeyword, .NamespaceKeyword,
+                .TagKeyword, .InheritsKeyword, .InjectKeyword => true
+            default => false
+        }
+    }
+
+    mutating fn interpolation() -> GreenNode {
+        let atToken = take()
+        // The lexer already reported an '@' it could not follow, so this
+        // fabricates in silence rather than saying the same thing again in
+        // different words.
+        return InterpolationSyntax.make(at: atToken, expression: fabricate(.ExpressionToken))
+    }
+
+    // ---- The incremental reparse -----------------------------------------
+
+    // A content node the edit did not reach, taken whole from the old tree.
+    mutating fn reused() -> GreenNode? {
+        guard let candidate = reuse.take(at: starts[at], where: { AxmlParser.isReusable($0) }) else {
+            return none
+        }
+        guard let count = aligned(candidate) else {
+            return none
+        }
+        at += count
+        kept += 1
+        return candidate
+    }
+
+    /// Whether an incremental reparse may take an old node whole: one of a
+    /// run of content, that the input closed, and that nothing written
+    /// *after* it can make longer.
+    ///
+    /// ⚠ **The second half of that is the whole of the rule, and the easy
+    /// half to forget.** `SyntaxReuse`'s margin is a byte either side of a
+    /// change, which covers a node an edit lengthens from its own end —
+    /// `<a/>` becoming `<a/x>`. It does not cover a node something written
+    /// *later* reaches back into, and markup has two: `@if (x) { }` is a
+    /// whole `If` in that text and the start of a longer one in
+    /// `@if (x) { } else { }`, and an `@for` the same with `@empty`. The
+    /// gap between a `}` and the `else` is whitespace of any length, so no
+    /// margin can see it, and the only sound answer is that an `If` and a
+    /// `For` are never kept. An `Element` the input closed cannot grow that
+    /// way, nor can a `Switch`, a `CodeBlock` or a `StyleBlock`, and those
+    /// are where the work is.
+    ///
+    /// A property test over random edits of texts made of AXML pieces is
+    /// what holds this down
+    /// (`AxmlParserTests.aReparseGivesTheSameTreeAFreshParseWouldWhereverTheEditLands`);
+    /// allowing `If` here makes it fail.
+    ///
+    /// ```sable
+    /// let closed = DocumentSyntax.cast(AxmlParser.parse("<a>x</a>").root)!
+    /// let ended = DocumentSyntax.cast(AxmlParser.parse("<a>x").root)!
+    /// let branch = DocumentSyntax.cast(AxmlParser.parse("@if (x) { <a/> }").root)!
+    /// assert(AxmlParser.isReusable(closed.content[0].node.green))
+    /// assert(!AxmlParser.isReusable(ended.content[0].node.green))
+    /// assert(!AxmlParser.isReusable(branch.content[0].node.green))
+    /// ```
+    public static fn isReusable(_ node: GreenNode) -> Bool {
+        if !AxmlParser.closesItself(node.kind) {
+            return false
+        }
+        guard let last = node.lastToken else {
+            return false
+        }
+        if last.isMissing {
+            return false
+        }
+        let kind = AxmlKind.of(last.kind)
+        return kind == .GreaterThanToken || kind == .SlashGreaterThanToken || kind == .CloseBraceToken
+    }
+
+    /// Whether a kind is a content node that nothing written after it can
+    /// make longer — the kinds an incremental reparse may keep, once
+    /// `isReusable` has seen that the input closed this one.
+    ///
+    /// ```sable
+    /// assert(AxmlParser.closesItself(AxmlKind.Element.raw))
+    /// assert(!AxmlParser.closesItself(AxmlKind.If.raw))
+    /// assert(!AxmlParser.closesItself(AxmlKind.Document.raw))
+    /// ```
+    public static fn closesItself(_ kind: U16) -> Bool {
+        guard let kind = AxmlKind.of(kind) else {
+            return false
+        }
+        return match kind {
+            case .Element, .StyleBlock, .Switch, .CodeBlock => true
+            default                                         => false
+        }
+    }
+
+    /// How many of the new text's tokens an old node covers, or none when it
+    /// does not line up with them.
+    ///
+    /// ⚠ **The bytes being untouched does not make the tokens the same.**
+    /// This lexer has a mode stack, so an edit far above a node changes what
+    /// the same bytes lex as: an unclosed quote inserted two lines up turns
+    /// `<panel class="root">` from a start tag into the text of an attribute
+    /// value nobody closed. Splicing the old element in over that token
+    /// stream is a tree no full reparse would ever produce. Comparing the
+    /// node's tokens with the stream's — kind and width, in order — is
+    /// linear in a node nobody has to build, and it is what makes reuse an
+    /// optimisation rather than a second grammar.
+    fn aligned(_ node: GreenNode) -> Int? {
+        var mine: GreenNode[>..] = []
+        AxmlParser.flatten(node, &mine)
+        if mine.isEmpty || at + mine.count > tokens.count {
+            return none
+        }
+        for i in 0..<mine.count {
+            let theirs = tokens[at + i]
+            if mine[i].kind != theirs.kind || mine[i].width != theirs.width {
+                return none
+            }
+        }
+        return mine.count
+    }
+
+    // The tokens of a green node, in order.
+    static fn flatten(_ node: GreenNode, _ into: inout GreenNode[>..]) {
+        if node.isToken {
+            into.append(node)
+            return
+        }
+        for i in 0..<node.slotCount {
+            if let child = node.slot(i) {
+                AxmlParser.flatten(child, &into)
+            }
+        }
+    }
+
+    // ---- Elements ---------------------------------------------------------
+
+    fn atStyleTag() -> Bool {
+        return kind(1) == .NameToken && token(1).text == "style"
+    }
+
+    mutating fn element() -> GreenNode {
+        let startTag = self.startTag()
+        let name = AxmlParser.nameOf(startTag)
+        if AxmlKind.of(startTag.slot(3)!.kind) == .SlashGreaterThanToken {
+            return ElementSyntax.make(startTag: startTag, content: GreenNode.list([]), endTag: none)
+        }
+        openElements.append(name)
+        let content = self.content()
+        _ = openElements.removeLast()
+        // ⚠ The diagnostic for an element the file never closed goes on the
+        // *name of its start tag*, which is the one place a reader can see
+        // which element is meant. It is put there by rebuilding that slot,
+        // because a green node is made before anybody knows whether the
+        // close tag is coming.
+        if !atEndTag(name) {
+            // A start tag the file never finished has already been reported
+            // at its missing bracket, and saying that its element was never
+            // closed either is two diagnostics about one mistake.
+            if startTag.slot(3)!.isMissing {
+                return ElementSyntax.make(startTag: startTag, content: content, endTag: none)
+            }
+            return ElementSyntax.make(startTag: AxmlParser.marking(startTag, "M221", "'<\(name)>' is never closed"), content: content, endTag: none)
+        }
+        let closing = token(1).text
+        if closing == name {
+            return ElementSyntax.make(startTag: startTag, content: content, endTag: endTag())
+        }
+        // Nobody is waiting for it, so it is this element's close tag,
+        // misspelled. Taking it here costs one diagnostic instead of two and
+        // leaves the tree the shape the author drew.
+        var tag = endTag()
+        let span = TextSpan(start: tag.offset(ofSlot: 1) + tag.slot(1)!.leadingWidth, length: tag.slot(1)!.text.utf8Count)
+        tag = tag.adding(diagnostics: [SyntaxDiagnostic("M222", "'</\(closing)>' closes '<\(name)>'", span)])
+        return ElementSyntax.make(startTag: startTag, content: content, endTag: tag)
+    }
+
+    // Whether the close tag here is this element's rather than an
+    // ancestor's. An ancestor answers to the name, so the tag is theirs and
+    // *this* element is the one that was never closed: leaving it for them
+    // keeps the rest of the file parsing as its author wrote it, instead of
+    // reparenting everything below.
+    fn atEndTag(_ name: String) -> Bool {
+        if kind() != .LessThanSlashToken {
+            return false
+        }
+        let closing = kind(1) == .NameToken ? token(1).text : ""
+        if closing == name {
+            return true
+        }
+        return !openElements.contains(closing)
+    }
+
+    // The name of a start tag, which is its second slot.
+    static fn nameOf(_ startTag: GreenNode) -> String {
+        guard let name = startTag.slot(1) else {
+            return ""
+        }
+        return name.text
+    }
+
+    // A start tag with a diagnostic on its name.
+    static fn marking(_ startTag: GreenNode, _ code: String, _ message: String) -> GreenNode {
+        guard let name = startTag.slot(1) else {
+            return startTag
+        }
+        let span = TextSpan(start: name.leadingWidth, length: name.text.utf8Count)
+        return startTag.replacing(slot: 1, with: name.adding(diagnostics: [SyntaxDiagnostic(code, message, span)]))
+    }
+
+    mutating fn startTag() -> GreenNode {
+        let lessThan = take()
+        let name = expect(.NameToken, "M223", "a tag name")
+        var items: GreenNode[>..] = []
+        while !AxmlParser.endsTag(kind()) {
+            let before = at
+            if kind() == .NameToken {
+                items.append(attribute())
+            } else {
+                items.append(stray())
+            }
+            if at == before {
+                break
+            }
+        }
+        return StartTagSyntax.make(lessThan: lessThan, name: name, items: GreenNode.list(items), closing: tagClose())
+    }
+
+    /// Whether a token of that kind ends a tag: its `>`, its `/>`, or the
+    /// end of a file that has neither.
+    ///
+    /// ```sable
+    /// assert(AxmlParser.endsTag(AxmlKind.SlashGreaterThanToken))
+    /// assert(!AxmlParser.endsTag(AxmlKind.EqualsToken))
+    /// ```
+    public static fn endsTag(_ kind: AxmlKind) -> Bool {
+        return kind == .GreaterThanToken || kind == .SlashGreaterThanToken || kind == .EndOfFileToken
+    }
+
+    mutating fn tagClose() -> GreenNode {
+        if kind() == .GreaterThanToken || kind() == .SlashGreaterThanToken {
+            return take()
+        }
+        return missing(.GreaterThanToken, "M224", "expected '>' or '/>', found \(AxmlParser.describe(token()))")
+    }
+
+    mutating fn endTag() -> GreenNode {
+        let lessThanSlash = take()
+        let name = expect(.NameToken, "M223", "a tag name")
+        return EndTagSyntax.make(lessThanSlash: lessThanSlash, name: name, greaterThan: expect(.GreaterThanToken, "M224", "'>'"))
+    }
+
+    mutating fn attribute() -> GreenNode {
+        let name = take()
+        if kind() != .EqualsToken {
+            return AttributeSyntax.make(name: name, equals: none, value: none)
+        }
+        let equals = take()
+        return AttributeSyntax.make(name: name, equals: equals, value: attributeValue())
+    }
+
+    mutating fn attributeValue() -> GreenNode? {
+        if kind() == .AtToken {
+            return ExpressionAttributeValueSyntax.make(interpolation: interpolation())
+        }
+        if kind() != .QuoteToken {
+            // A missing value is the attribute's own diagnostic rather than
+            // a fabricated node: there is nothing to make a node out of.
+            return none
+        }
+        let openQuote = take()
+        var content: GreenNode[>..] = []
+        while kind() == .TextToken || kind() == .AtToken {
+            content.append(kind() == .TextToken ? TextSyntax.make(token: take()) : interpolation())
+        }
+        return QuotedAttributeValueSyntax.make(openQuote: openQuote, content: GreenNode.list(content), closeQuote: expect(.QuoteToken, "M225", "the quote that closes the value"))
+    }
+
+    mutating fn styleBlock() -> GreenNode {
+        let startTag = self.startTag()
+        var body: GreenNode? = none
+        if kind() == .StyleToken {
+            body = take()
+        }
+        if AxmlKind.of(startTag.slot(3)!.kind) == .SlashGreaterThanToken {
+            return StyleBlockSyntax.make(startTag: startTag, body: body, endTag: none)
+        }
+        // The lexer already reported a '<style>' that ran to the end of the
+        // file, so a missing end tag says nothing more here.
+        var tag: GreenNode? = none
+        if kind() == .LessThanSlashToken {
+            tag = endTag()
+        }
+        return StyleBlockSyntax.make(startTag: startTag, body: body, endTag: tag)
+    }
+
+    // ---- Control flow -----------------------------------------------------
+
+    mutating fn ifDirective() -> GreenNode {
+        let keyword = take()
+        let openParen = expect(.OpenParenToken, "M231", "'(' and a condition")
+        let condition = expect(.ExpressionToken, "M231", "a condition")
+        let closeParen = fabricate(.CloseParenToken)
+        let body = markupBlock()
+        var elseClause: GreenNode? = none
+        if kind() == .ElseKeyword {
+            elseClause = self.elseClause()
+        }
+        return IfSyntax.make(keyword: keyword, openParen: openParen, condition: condition, closeParen: closeParen, body: body, elseClause: elseClause)
+    }
+
+    mutating fn elseClause() -> GreenNode {
+        let keyword = take()
+        return ElseClauseSyntax.make(keyword: keyword, body: kind() == .IfKeyword ? ifDirective() : markupBlock())
+    }
+
+    mutating fn forDirective() -> GreenNode {
+        let keyword = take()
+        let openParen = expect(.OpenParenToken, "M232", "'(var item in items)'")
+        let varKeyword = expect(.VarKeyword, "M232", "'var'")
+        let identifier = expect(.NameToken, "M232", "the name of the item")
+        // None when the loop declares no index, and a *missing* token when
+        // the author wrote the comma and then nothing — so the tree still
+        // reproduces the file, and the binder can tell "no index" from "an
+        // index somebody started".
+        var comma: GreenNode? = none
+        var index: GreenNode? = none
+        if kind() == .CommaToken {
+            comma = take()
+            index = kind() == .NameToken ? take() : missing(.NameToken, "M232", "the name of the index")
+        }
+        let inKeyword = expect(.InKeyword, "M232", "'in'")
+        let sequence = expect(.ExpressionToken, "M232", "what to draw for each of")
+        let closeParen = fabricate(.CloseParenToken)
+        let body = markupBlock()
+        // ⚠ Read after the body and not looked for by the lexer's block
+        // stack: 'lexBlockClose' hands an '@empty' to whatever '}' preceded
+        // it, so one written after an '@if' reaches the content loop instead
+        // and is refused there. Here it can only belong to this loop.
+        var emptyKeyword: GreenNode? = none
+        var emptyBody: GreenNode? = none
+        if kind() == .EmptyKeyword {
+            emptyKeyword = take()
+            emptyBody = markupBlock()
+        }
+        return ForSyntax.make(
+            keyword: keyword,
+            openParen: openParen,
+            varKeyword: varKeyword,
+            identifier: identifier,
+            comma: comma,
+            index: index,
+            inKeyword: inKeyword,
+            sequence: sequence,
+            closeParen: closeParen,
+            body: body,
+            emptyKeyword: emptyKeyword,
+            emptyBody: emptyBody
+        )
+    }
+
+    mutating fn rowsDirective() -> GreenNode {
+        let keyword = take()
+        let openParen = expect(.OpenParenToken, "M233", "'(var index in count)'")
+        let varKeyword = expect(.VarKeyword, "M233", "'var'")
+        let identifier = expect(.NameToken, "M233", "the name of the index")
+        let inKeyword = expect(.InKeyword, "M233", "'in'")
+        let count = expect(.ExpressionToken, "M233", "how many rows there are")
+        let closeParen = fabricate(.CloseParenToken)
+        return RowsSyntax.make(keyword: keyword, openParen: openParen, varKeyword: varKeyword, identifier: identifier, inKeyword: inKeyword, count: count, closeParen: closeParen, body: markupBlock())
+    }
+
+    mutating fn switchDirective() -> GreenNode {
+        let keyword = take()
+        let openParen = expect(.OpenParenToken, "M234", "'(' and what to match on")
+        let subject = expect(.ExpressionToken, "M234", "what to match on")
+        let closeParen = fabricate(.CloseParenToken)
+        let openBrace = expect(.OpenBraceToken, "M234", "'{'")
+        var sections: GreenNode[>..] = []
+        while kind() == .CaseKeyword || kind() == .DefaultKeyword {
+            sections.append(switchSection())
+        }
+        return SwitchSyntax.make(keyword: keyword, openParen: openParen, subject: subject, closeParen: closeParen, openBrace: openBrace, sections: GreenNode.list(sections), closeBrace: expect(.CloseBraceToken, "M234", "the '}' that closes the '@switch'"))
+    }
+
+    mutating fn switchSection() -> GreenNode {
+        let isCase = kind() == .CaseKeyword
+        let keyword = take()
+        var pattern: GreenNode? = none
+        if isCase {
+            pattern = kind() == .ExpressionToken ? take() : missing(.ExpressionToken, "M235", "a pattern to match")
+        }
+        let colon = expect(.ColonToken, "M235", "':'")
+        return SwitchSectionSyntax.make(keyword: keyword, pattern: pattern, colon: colon, content: content())
+    }
+
+    mutating fn markupBlock() -> GreenNode {
+        let openBrace = expect(.OpenBraceToken, "M236", "'{' and what to draw")
+        // Without an opening brace there is no body to look for, and hunting
+        // one down would turn a missing byte into a cascade of errors about
+        // the markup that follows it.
+        if openBrace.isMissing {
+            return MarkupBlockSyntax.make(openBrace: openBrace, content: GreenNode.list([]), closeBrace: GreenNode.missing(AxmlKind.CloseBraceToken.raw))
+        }
+        return MarkupBlockSyntax.make(openBrace: openBrace, content: content(), closeBrace: expect(.CloseBraceToken, "M236", "the '}' that closes the block"))
+    }
+
+    mutating fn codeBlock() -> GreenNode {
+        let keyword = take()
+        let openBrace = expect(.OpenBraceToken, "M237", "'{' and the Sable of the component")
+        if openBrace.isMissing {
+            return CodeBlockSyntax.make(keyword: keyword, openBrace: openBrace, body: none, closeBrace: GreenNode.missing(AxmlKind.CloseBraceToken.raw))
+        }
+        var body: GreenNode? = none
+        if kind() == .CodeToken {
+            body = take()
+        }
+        return CodeBlockSyntax.make(keyword: keyword, openBrace: openBrace, body: body, closeBrace: fabricate(.CloseBraceToken))
+    }
+}

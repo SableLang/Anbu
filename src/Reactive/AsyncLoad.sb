@@ -1,0 +1,135 @@
+module Anbu.Reactive
+
+import Sable.Concurrency
+
+/// The handle one run of an `AsyncComputed`'s work answers through: a
+/// completion source that knows where to deliver.
+///
+/// **Safe to call from any thread**, all of it. It is the only thing in this
+/// module that is, and it is what makes that possible: it holds a slot, a
+/// cancellation source and the scheduler's `PostBox`, and nothing of the
+/// graph at all. So a load that is still running — or one that never
+/// finishes — cannot retain a node, an edge list or the graph, and nothing
+/// the graph owns is ever reached from another thread.
+///
+/// The work is handed in rather than awaited, which is also how it is
+/// tested: a test keeps the handle and calls `succeed` itself, so no test
+/// of this module waits on a clock, a task or a thread. Real work spawns a
+/// task and answers from it:
+///
+/// ```sable
+/// // What a load does, with the task left out so the example is synchronous.
+/// let scheduler = EffectScheduler(in: ReactiveGraph())
+/// var handed: AsyncLoad<Int>? = none
+/// let rows = AsyncComputed(on: scheduler, request: { 1 }) { (page: Int, load: AsyncLoad<Int>) in
+///     handed = load                       // a task would capture it instead
+/// }
+/// _ = scheduler.flush()
+/// assert(rows.peek().isLoading)
+///
+/// if let load = handed {
+///     assert(!load.isCancelled)
+///     assert(load.succeed(42))            // from any thread
+///     assert(!load.succeed(7))            // answered once
+/// }
+///
+/// _ = scheduler.flush()
+/// assert(rows.peek().value == 42)
+/// rows.dispose()
+/// ```
+///
+/// With the task in, which is what a load actually looks like. Nothing
+/// waits for it: the answer lands at whichever flush follows it, and until
+/// then the derivation is loading.
+///
+/// ```sable
+/// let scheduler = EffectScheduler(in: ReactiveGraph())
+/// let pages = AsyncComputed(on: scheduler, request: { 1 }) { (page: Int, load: AsyncLoad<Int>) in
+///     _ = Task.detached {
+///         // Only the load crosses: it is Sendable, and it holds nothing of
+///         // the graph, so there is nothing here to race or to keep alive.
+///         if !load.isCancelled {
+///             _ = load.succeed(page * 10)
+///         }
+///     }
+/// }
+///
+/// _ = scheduler.flush()
+/// assert(pages.peek().isLoading)
+/// pages.dispose()
+/// ```
+///
+/// An answer is a value or a failure, once. A second one is refused, and so
+/// is any answer from a run that has been superseded — a new request
+/// cancels the one in flight, and a cancelled load is past answering. The
+/// two races that resolve either way both end in the result being dropped:
+/// if `succeed` wins against `cancel`, the value lands in a slot the
+/// derivation no longer reads; if `cancel` wins, `succeed` answers false.
+@immutable
+public final class AsyncLoad<T: Sendable> {
+    let answer: Mutex<Outcome<T, any Error>?>
+    let answered: Atomic<Bool>
+    let source: CancellationTokenSource
+    let box: PostBox
+
+    /// A handle that delivers through `box`. Made by `AsyncComputed`, one
+    /// per run.
+    init(into box: PostBox) {
+        answer = Mutex<Outcome<T, any Error>?>(none)
+        answered = Atomic(false)
+        source = CancellationTokenSource()
+        self.box = box
+    }
+
+    /// Cancelled when a new request supersedes this run. Pass it to
+    /// whatever does the work, so that work stops as well as being
+    /// ignored.
+    public var token: CancellationToken => source.token
+
+    /// Whether this run has been superseded or the derivation disposed.
+    /// Worth checking between the steps of a long load.
+    public var isCancelled: Bool => source.isCancellationRequested
+
+    /// Whether this run has already answered.
+    public var hasAnswered: Bool => answered.load()
+
+    /// Answers with a result: whether this was the answer, false if it had
+    /// answered already or has been cancelled.
+    public fn succeed(_ value: T) -> Bool => hand(.Ok(value))
+
+    /// Answers with a failure, which becomes the derivation's `Failure`
+    /// state: whether this was the answer.
+    public fn fail(_ error: any Error) -> Bool => hand(.Err(error))
+
+    /// Supersedes this run: the work is told to stop, and an answer that
+    /// arrives anyway is refused. The owning thread's.
+    fn cancel() {
+        source.cancel()
+    }
+
+    /// Takes the answer, if one has arrived. The owning thread's, called
+    /// while a flush collects.
+    fn take() -> Outcome<T, any Error>? {
+        return answer.withLock { (held: inout Outcome<T, any Error>?) -> Outcome<T, any Error>? in
+            let taken = held
+            held = none
+            return taken
+        }
+    }
+
+    fn hand(_ outcome: Outcome<T, any Error>) -> Bool {
+        // Checked before the exchange rather than after, so that a
+        // cancelled load leaves nothing in the slot to be collected and
+        // nothing holding the value.
+        if isCancelled || answered.exchange(true) {
+            return false
+        }
+
+        answer.withLock { (held: inout Outcome<T, any Error>?) in
+            held = outcome
+        }
+
+        box.post()
+        return true
+    }
+}

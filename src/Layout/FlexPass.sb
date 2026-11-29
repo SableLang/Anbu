@@ -1,0 +1,3460 @@
+module Anbu.Layout
+
+// The flexbox pass: CSS Flexbox 1 § 9 over a tree of nodes with styles,
+// as Yoga and Taffy compute it, ported from Vixen.Ui.Layout.
+//
+// The eleven steps are § 9's own, in its order, and the method names say
+// which step they are. What the specification leaves to the browsers —
+// where an intrinsic size comes from, when a measurement may be reused,
+// what an indefinite main size means on each axis — follows Chrome, which
+// is what both conformance suites were generated from.
+//
+// This is a struct holding nothing but the tree, so entering the pass
+// allocates nothing; everything it works out it writes into the tree's own
+// result array.
+struct FlexPass {
+    let tree: LayoutTree
+
+    init(_ tree: LayoutTree) {
+        self.tree = tree
+    }
+
+    // ── The entry ───────────────────────────────────────────────────────
+
+    // Sizes and places a subtree, then puts every box on the pixel grid.
+    fn run(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32, _ ownerDirection: WritingDirection) {
+        tree.generation += 1
+        // `display: none` generates no box, and that is as true of the box
+        // the caller handed us as of any other: a hidden tree measures
+        // zero rather than the size its style asks for.
+        if tree.styles[index].display == .None {
+            zeroOutLayoutRecursively(index)
+            return
+        }
+        if tree.hasDisplayContents {
+            settleDisplayContents(index)
+        }
+        layoutResolvedTree(index, ownerWidth, ownerHeight, ownerDirection)
+    }
+
+    private fn layoutResolvedTree(
+        _ index: Int,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ ownerDirection: WritingDirection
+    ) {
+        let style = tree.styles[index]
+        let direction = style.writingDirection.resolved(against: ownerDirection)
+        var width = F32.nan
+        var widthMode = SizingMode.MaxContent
+        if hasDefiniteLength(index, .Width, ownerWidth) {
+            width = resolvedDimension(index, .Width, ownerWidth, ownerWidth, direction)
+                + StyleResolution.marginForAxis(style, .Row, ownerWidth)
+            widthMode = .StretchFit
+        } else if !StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction).isNaN {
+            width = StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction)
+            widthMode = .FitContent
+        } else {
+            width = ownerWidth
+            widthMode = width.isNaN ? .MaxContent : .StretchFit
+        }
+        var height = F32.nan
+        var heightMode = SizingMode.MaxContent
+        if hasDefiniteLength(index, .Height, ownerHeight) {
+            height = resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
+                + StyleResolution.marginForAxis(style, .Column, ownerWidth)
+            heightMode = .StretchFit
+        } else if !StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction).isNaN {
+            height = StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
+            heightMode = .FitContent
+        } else {
+            height = ownerHeight
+            heightMode = height.isNaN ? .MaxContent : .StretchFit
+        }
+        if layoutInternal(
+            index,
+            width,
+            height,
+            ownerDirection,
+            widthMode,
+            heightMode,
+            ownerWidth,
+            ownerHeight,
+            true,
+            0
+        ) {
+            setPosition(index, tree.results[index].direction, ownerWidth, ownerHeight)
+            PixelGrid(tree).round(index, 0, 0)
+        }
+    }
+
+    // ── The measurement cache ───────────────────────────────────────────
+
+    // Asks a node for its size, from the cache where an earlier answer
+    // will do, and says whether the algorithm was actually run.
+    fn layoutInternal(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ ownerDirection: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ depth: Int
+    ) -> Bool {
+        let currentDepth = depth + 1
+        precondition(
+            currentDepth <= LayoutLimits.maximumLayoutDepth,
+            "layout re-entered node \(index) more than \(LayoutLimits.maximumLayoutDepth) times: either the tree "
+            + "is deeper than that, or a measure callback is answering the same question differently each "
+            + "time, which makes the algorithm oscillate instead of settle"
+        )
+        let dirty = tree.flags[index].contains(.Dirty)
+        let needToVisit = (dirty && tree.results[index].generationCount != tree.generation)
+            || tree.results[index].lastOwnerDirection != ownerDirection
+        if needToVisit {
+            tree.results[index].nextCachedMeasurementsIndex = 0
+            tree.results[index].cachedLayout = CachedMeasurement.unanswered()
+        }
+        var cached = -1
+        var cachedIsLayout = false
+        // The one input to this node's answer that its offer does not
+        // carry: a percentage minimum against an indefinite containing
+        // block resolves to nothing, so the same question under a definite
+        // one has a different answer.
+        let withheld = ownerWidth.isNaN && tree.styles[index].minimumSize(.Width).unit == .Percent
+        if tree.flags[index].contains(.HasMeasureFunction) {
+            let marginRow = StyleResolution.marginForAxis(tree.styles[index], .Row, ownerWidth)
+            let marginColumn = StyleResolution.marginForAxis(tree.styles[index], .Column, ownerWidth)
+            if tree.results[index].cachedLayout.withheldPercentageMinimum == withheld
+                && MeasureCache.canUse(
+                    tree.results[index].cachedLayout,
+                    widthMode: widthSizingMode,
+                    availableWidth: availableWidth,
+                    heightMode: heightSizingMode,
+                    availableHeight: availableHeight,
+                    marginRow: marginRow,
+                    marginColumn: marginColumn,
+                    pointScaleFactor: tree.pointScaleFactor
+                ) {
+                cachedIsLayout = true
+                cached = 0
+            } else {
+                var i = 0
+                while i < tree.results[index].nextCachedMeasurementsIndex {
+                    if tree.results[index].cachedMeasurements[i].withheldPercentageMinimum == withheld
+                        && MeasureCache.canUse(
+                            tree.results[index].cachedMeasurements[i],
+                            widthMode: widthSizingMode,
+                            availableWidth: availableWidth,
+                            heightMode: heightSizingMode,
+                            availableHeight: availableHeight,
+                            marginRow: marginRow,
+                            marginColumn: marginColumn,
+                            pointScaleFactor: tree.pointScaleFactor
+                        ) {
+                        cached = i
+                        break
+                    }
+                    i += 1
+                }
+            }
+        } else if performLayout {
+            let entry = tree.results[index].cachedLayout
+            if LayoutMath.inexact(entry.availableWidth, availableWidth)
+                && LayoutMath.inexact(entry.availableHeight, availableHeight)
+                && entry.widthMeasureMode == widthSizingMode.measureMode
+                && entry.heightMeasureMode == heightSizingMode.measureMode
+                && entry.withheldPercentageMinimum == withheld
+                && entry.isPopulated {
+                cachedIsLayout = true
+                cached = 0
+            }
+        } else {
+            var i = 0
+            while i < tree.results[index].nextCachedMeasurementsIndex {
+                let entry = tree.results[index].cachedMeasurements[i]
+                if LayoutMath.inexact(entry.availableWidth, availableWidth)
+                    && LayoutMath.inexact(entry.availableHeight, availableHeight)
+                    && entry.widthMeasureMode == widthSizingMode.measureMode
+                    && entry.heightMeasureMode == heightSizingMode.measureMode
+                    && entry.withheldPercentageMinimum == withheld {
+                    cached = i
+                    break
+                }
+                i += 1
+            }
+        }
+        if !needToVisit && cached >= 0 {
+            let entry = cachedIsLayout
+                ? tree.results[index].cachedLayout
+                : tree.results[index].cachedMeasurements[cached]
+            tree.results[index].measuredDimensions[Dimension.Width.slot] = entry.computedWidth
+            tree.results[index].measuredDimensions[Dimension.Height.slot] = entry.computedHeight
+            tree.results[index].unclampedMeasuredDimensions[Dimension.Width.slot] = entry.unclampedComputedWidth
+            tree.results[index].unclampedMeasuredDimensions[Dimension.Height.slot] = entry.unclampedComputedHeight
+            // A layout has more outputs than a size: see
+            // `CachedMeasurement.topCollapsibleMargin` for why replaying
+            // these three is not optional.
+            tree.results[index].topCollapsibleMargin = entry.topCollapsibleMargin
+            tree.results[index].bottomCollapsibleMargin = entry.bottomCollapsibleMargin
+            tree.results[index].marginsCollapseThrough = entry.marginsCollapseThrough
+        } else {
+            layoutImpl(
+                index,
+                availableWidth,
+                availableHeight,
+                ownerDirection,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth
+            )
+            tree.results[index].lastOwnerDirection = ownerDirection
+            if cached < 0 {
+                if tree.results[index].nextCachedMeasurementsIndex == LayoutLimits.maximumCachedMeasurements {
+                    tree.results[index].nextCachedMeasurementsIndex = 0
+                }
+                var entry = CachedMeasurement()
+                entry.availableWidth = availableWidth
+                entry.availableHeight = availableHeight
+                entry.widthMeasureMode = widthSizingMode.measureMode
+                entry.heightMeasureMode = heightSizingMode.measureMode
+                entry.computedWidth = tree.results[index].measuredDimensions[Dimension.Width.slot]
+                entry.computedHeight = tree.results[index].measuredDimensions[Dimension.Height.slot]
+                entry.unclampedComputedWidth =
+                    tree.results[index].unclampedMeasuredDimensions[Dimension.Width.slot]
+                entry.unclampedComputedHeight =
+                    tree.results[index].unclampedMeasuredDimensions[Dimension.Height.slot]
+                entry.isPopulated = true
+                entry.withheldPercentageMinimum = withheld
+                entry.topCollapsibleMargin = tree.results[index].topCollapsibleMargin
+                entry.bottomCollapsibleMargin = tree.results[index].bottomCollapsibleMargin
+                entry.marginsCollapseThrough = tree.results[index].marginsCollapseThrough
+                if performLayout {
+                    tree.results[index].cachedLayout = entry
+                } else {
+                    let at = tree.results[index].nextCachedMeasurementsIndex
+                    tree.results[index].cachedMeasurements[at] = entry
+                    tree.results[index].nextCachedMeasurementsIndex = at + 1
+                }
+            }
+        }
+        if performLayout {
+            tree.results[index].dimensions[Dimension.Width.slot] =
+                tree.results[index].measuredDimensions[Dimension.Width.slot]
+            tree.results[index].dimensions[Dimension.Height.slot] =
+                tree.results[index].measuredDimensions[Dimension.Height.slot]
+            tree.flags[index] = tree.flags[index] | .HasNewLayout
+            tree.markClean(index)
+        }
+        tree.results[index].generationCount = tree.generation
+        return needToVisit || cached < 0
+    }
+
+    // ── The algorithm ───────────────────────────────────────────────────
+
+    // CSS Flexbox 1 § 9, step by step, for one node.
+    fn layoutImpl(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ ownerDirection: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        tree.results[index].implGeneration = tree.generation
+        let direction = tree.styles[index].writingDirection.resolved(against: ownerDirection)
+        tree.results[index].direction = direction
+        let flexRow = FlexAxis.resolve(.Row, direction)
+        let flexColumn = FlexAxis.resolve(.Column, direction)
+        let startEdge = direction == .Ltr ? Edge.Left : Edge.Right
+        let endEdge = direction == .Ltr ? Edge.Right : Edge.Left
+        let style = tree.styles[index]
+        let marginRowLeading = StyleResolution.inlineStartMargin(style, flexRow, direction, ownerWidth)
+        let marginRowTrailing = StyleResolution.inlineEndMargin(style, flexRow, direction, ownerWidth)
+        let marginColumnLeading = StyleResolution.inlineStartMargin(style, flexColumn, direction, ownerWidth)
+        let marginColumnTrailing = StyleResolution.inlineEndMargin(style, flexColumn, direction, ownerWidth)
+        tree.results[index].margin[startEdge.slot] = marginRowLeading
+        tree.results[index].margin[endEdge.slot] = marginRowTrailing
+        tree.results[index].margin[Edge.Top.slot] = marginColumnLeading
+        tree.results[index].margin[Edge.Bottom.slot] = marginColumnTrailing
+        let marginAxisRow = marginRowLeading + marginRowTrailing
+        let marginAxisColumn = marginColumnLeading + marginColumnTrailing
+        tree.results[index].border[startEdge.slot] = StyleResolution.inlineStartBorder(style, flexRow, direction)
+        tree.results[index].border[endEdge.slot] = StyleResolution.inlineEndBorder(style, flexRow, direction)
+        tree.results[index].border[Edge.Top.slot] = StyleResolution.inlineStartBorder(style, flexColumn, direction)
+        tree.results[index].border[Edge.Bottom.slot] = StyleResolution.inlineEndBorder(style, flexColumn, direction)
+        tree.results[index].padding[startEdge.slot] =
+            StyleResolution.inlineStartPadding(style, flexRow, direction, ownerWidth)
+        tree.results[index].padding[endEdge.slot] =
+            StyleResolution.inlineEndPadding(style, flexRow, direction, ownerWidth)
+        tree.results[index].padding[Edge.Top.slot] =
+            StyleResolution.inlineStartPadding(style, flexColumn, direction, ownerWidth)
+        tree.results[index].padding[Edge.Bottom.slot] =
+            StyleResolution.inlineEndPadding(style, flexColumn, direction, ownerWidth)
+
+        // Every algorithm has to answer block layout's three extra
+        // questions, including the ones that have never heard of it. A
+        // flex container, a measured leaf and an empty box are all
+        // BARRIERS to margin collapsing — CSS 2.1 § 8.3.1 collapses
+        // margins only through boxes in the same block formatting context
+        // — so the honest default is "my own margin, and no". Leaving
+        // them standing from an earlier question is what makes a margin
+        // appear to leak out of a flex container, so they are written
+        // here, before anything below can return.
+        tree.results[index].topCollapsibleMargin = CollapsibleMargin.of(marginColumnLeading)
+        tree.results[index].bottomCollapsibleMargin = CollapsibleMargin.of(marginColumnTrailing)
+        tree.results[index].marginsCollapseThrough = false
+
+        if tree.flags[index].contains(.HasMeasureFunction) {
+            measureNodeWithMeasureFunction(
+                index,
+                direction,
+                availableWidth - marginAxisRow,
+                availableHeight - marginAxisColumn,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight
+            )
+            return
+        }
+        // ── The dispatch ────────────────────────────────────────────────
+        //
+        // The INNER display type decides the algorithm and the outer one
+        // decides nothing here (CSS Display 3 § 2.1): `block` and
+        // `flow-root` both have flow inside them, so they run the same
+        // algorithm, and everything the keyword `flow-root` means is one
+        // answer from `BlockPass.establishesBlockFormattingContext`.
+        //
+        // Block layout is entered BEFORE the childless shortcut below,
+        // and that is deliberate. An empty `display: block` box with no
+        // border, padding or height is exactly § 8.3.1's
+        // collapse-through case — the margins above and below it meet
+        // through it — and the shortcut would return a size without ever
+        // reporting that. About twenty of Taffy's block fixtures turn on
+        // it. Grid (#30) joins block ahead of the shortcut for a reason
+        // of its own: `grid-template-rows: 40px 40px` with nothing in it
+        // is 80 points tall, and the shortcut would answer with the
+        // padding box.
+        let childCount = tree.layoutChildCount(index)
+        if tree.styles[index].display.isFlow {
+            BlockPass(self).layout(
+                index,
+                availableWidth,
+                availableHeight,
+                direction,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth,
+                marginAxisRow,
+                marginAxisColumn
+            )
+            return
+        }
+        if childCount == 0 {
+            measureNodeWithoutChildren(
+                index,
+                direction,
+                availableWidth - marginAxisRow,
+                availableHeight - marginAxisColumn,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight
+            )
+            return
+        }
+        if !performLayout
+            && measureNodeWithFixedSize(
+                index,
+                direction,
+                availableWidth - marginAxisRow,
+                availableHeight - marginAxisColumn,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight
+            ) {
+            return
+        }
+        tree.results[index].hadOverflow = false
+
+        // STEP 1: the values the rest of the algorithm is in terms of
+        let mainAxis = FlexAxis.resolve(style.flexDirection, direction)
+        let crossAxis = FlexAxis.resolveCross(mainAxis, direction)
+        let isMainAxisRow = mainAxis.isHorizontal
+        let isNodeFlexWrap = style.flexWrap != .NoWrap
+        let mainAxisOwnerSize = isMainAxisRow ? ownerWidth : ownerHeight
+        let crossAxisOwnerSize = isMainAxisRow ? ownerHeight : ownerWidth
+        let contentInsetAxisMain = StyleResolution.contentInsetForAxis(style, mainAxis, direction, ownerWidth)
+        let contentInsetAxisCross = StyleResolution.contentInsetForAxis(style, crossAxis, direction, ownerWidth)
+        let leadingContentInsetCross = StyleResolution.flexStartContentInset(style, crossAxis, direction, ownerWidth)
+        var sizingModeMainDim = isMainAxisRow ? widthSizingMode : heightSizingMode
+        let sizingModeCrossDim = isMainAxisRow ? heightSizingMode : widthSizingMode
+        let contentInsetAxisRow = isMainAxisRow ? contentInsetAxisMain : contentInsetAxisCross
+        let contentInsetAxisColumn = isMainAxisRow ? contentInsetAxisCross : contentInsetAxisMain
+
+        // STEP 2: how much room there is on each axis
+        let availableInnerWidth = availableInnerDimension(
+            index,
+            direction,
+            .Width,
+            availableWidth - marginAxisRow,
+            contentInsetAxisRow,
+            ownerWidth,
+            ownerWidth
+        )
+        // A flex container measured for its inline size is offered no
+        // block size, and its own stated one is still definite: CSS Sizing
+        // 3 § 4.1 transfers a definite block size across an aspect ratio,
+        // and "behaves as auto" is about a containing block whose size is
+        // not yet known — which a `height: 40px` container's is.
+        let offeredHeight = availableHeight - marginAxisColumn
+        let availableInnerHeight = availableInnerDimension(
+            index,
+            direction,
+            .Height,
+            offeredHeight.isNaN
+            ? resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
+            : offeredHeight,
+            contentInsetAxisColumn,
+            ownerHeight,
+            ownerWidth
+        )
+        var availableInnerMainDim = isMainAxisRow ? availableInnerWidth : availableInnerHeight
+        let availableInnerCrossDim = isMainAxisRow ? availableInnerHeight : availableInnerWidth
+        // What a row item's main-axis percentage minimum resolves against:
+        // this row's content box, and nothing while that box is still
+        // being sized from it (CSS Sizing 3 § 5.2.1's cycle). A column's
+        // block-axis percentage against an indefinite height is not
+        // resolved later at all, so a content-sized column withholds and
+        // never re-enters.
+        let cyclicRowMinimum = isMainAxisRow && hasCyclicPercentageMinWidthItem(index, widthSizingMode)
+        var itemMainOwnerSize = F32.nan
+        if isMainAxisRow {
+            itemMainOwnerSize = cyclicRowMinimum ? F32.nan : availableInnerWidth
+        } else if heightSizingMode == .StretchFit || offeredHeight.isNaN {
+            itemMainOwnerSize = availableInnerHeight
+        } else {
+            itemMainOwnerSize = availableInnerDimension(
+                index,
+                direction,
+                .Height,
+                resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction),
+                contentInsetAxisColumn,
+                ownerHeight,
+                ownerWidth
+            )
+        }
+
+        // STEP 3: the flex base size of every item
+        computeFlexBasisForChildren(
+            index,
+            availableInnerWidth,
+            availableInnerHeight,
+            itemMainOwnerSize,
+            widthSizingMode,
+            heightSizingMode,
+            direction,
+            mainAxis,
+            performLayout,
+            currentDepth
+        )
+
+        // § 9.2 step 9: an item's hypothetical main size is its base
+        // clamped by its used minimum and maximum — for `min-width: auto`
+        // that is § 4.5's automatic one, which § 9.3 then collects lines
+        // by. So the floor exists before the first line is measured, and
+        // the overflow test below is the same sum § 9.3 takes.
+        var totalMainDim: F32 = 0
+        var child = 0
+        var i = 0
+        while i < childCount {
+            child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            tree.results[child].computedAutoMinMainSize = computeAutoMinMainSize(
+                child,
+                mainAxis,
+                direction,
+                itemMainOwnerSize,
+                availableInnerWidth,
+                availableInnerHeight,
+                currentDepth
+            )
+            totalMainDim += hypotheticalMainSize(
+                child,
+                direction,
+                mainAxis,
+                tree.results[child].computedFlexBasis,
+                itemMainOwnerSize,
+                ownerWidth
+            )
+                + StyleResolution.marginForAxis(tree.styles[child], mainAxis, availableInnerWidth)
+        }
+        if childCount > 1 {
+            totalMainDim += StyleResolution.gapForAxis(style, mainAxis, availableInnerMainDim)
+                * ((childCount - 1) as F32)
+        }
+        let mainAxisOverflows = sizingModeMainDim != .MaxContent && totalMainDim > availableInnerMainDim
+        // Whether a COLUMN has a main size of its own, asked before the
+        // promotion below: a stated height, a stretched one, or a
+        // maximum. A block size is never shrink-to-fit — an automatic
+        // height is its content's, however much room it was offered — so
+        // a wrapping column with no height of its own does not break
+        // lines at all, which is what
+        // `wrap_column_auto_height_does_not_wrap_against_available_space`
+        // says. The inline axis is not like that: a fit-content width IS
+        // a width, and a row wraps against it (Yoga's
+        // `wrapped_row_within_align_items_center`), which is what the
+        // promotion just below exists for.
+        let mainIsDefinite = isMainAxisRow
+            || sizingModeMainDim == .StretchFit
+            || hasDefiniteLength(index, FlexAxis.dimensionOf(mainAxis), mainAxisOwnerSize)
+            || !StyleResolution.resolvedMaxDimension(
+                style,
+                FlexAxis.dimensionOf(mainAxis),
+                mainAxisOwnerSize,
+                ownerWidth,
+                direction
+            )
+            .isNaN
+        // A wrapping container whose items overflow an "at most" offer is
+        // sized at the offer, so that the lines break against it — the
+        // inline axis only, for `mainIsDefinite`'s reason: a column with
+        // no height of its own is its content's height, and promoting the
+        // offer would make its items shrink into a size it does not have.
+        if isMainAxisRow && isNodeFlexWrap && mainAxisOverflows && sizingModeMainDim == .FitContent {
+            sizingModeMainDim = .StretchFit
+        }
+
+        // STEP 4: the items collected into lines
+        var startOfLine = 0
+        var lineCount = 0
+        var totalLineCrossDim: F32 = 0
+        let crossAxisGap = StyleResolution.gapForAxis(style, crossAxis, availableInnerCrossDim)
+        var maxLineMainDim: F32 = 0
+        // A percentage main-axis gutter on a content-sized box is cyclic,
+        // and the box's size is decided without it. See the note below.
+        var contentMainDimBeforeCyclicGap = F32.nan
+        while startOfLine < childCount {
+            // What the line's gutter is about to be resolved against.
+            // Under a content-based main size it is NaN, which is what
+            // makes a percentage gutter zero.
+            let gapBasis = availableInnerMainDim
+            // § 9.3 step 1 collects items until the next one would not
+            // fit "the flex container's inner main size"; `mainIsDefinite`
+            // is whether there is such a size to break against.
+            var line = calculateFlexLine(
+                index,
+                ownerDirection,
+                ownerWidth,
+                itemMainOwnerSize,
+                availableInnerWidth,
+                availableInnerMainDim,
+                mainIsDefinite ? availableInnerMainDim : F32.nan,
+                startOfLine,
+                lineCount
+            )
+            startOfLine = line.endChild
+            // The inline axis only: CSS never sizes a block size by
+            // shrink-to-fit, so a column's automatic height stays its
+            // content's whatever it was offered.
+            let fitContentCapsLine = isMainAxisRow
+                && sizingModeMainDim == .FitContent
+                && !availableInnerMainDim.isNaN
+                && line.sizeConsumed > availableInnerMainDim + 0.001
+            // Not when the offer caps the line: skipping the flex step
+            // measures the line from the items' bases, which is the
+            // content width the cap exists to refuse.
+            let canSkipFlex = !performLayout && sizingModeCrossDim == .StretchFit && !fitContentCapsLine
+
+            // STEP 5: the flexible lengths resolved on the main axis
+            var sizeBasedOnContent = false
+            var cappedByOffer = false
+            if sizingModeMainDim != .StretchFit {
+                let minInnerWidth =
+                    StyleResolution.resolvedMinDimension(style, .Width, ownerWidth, ownerWidth, direction)
+                    - contentInsetAxisRow
+                let maxInnerWidth =
+                    StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction)
+                    - contentInsetAxisRow
+                let minInnerHeight =
+                    StyleResolution.resolvedMinDimension(style, .Height, ownerHeight, ownerWidth, direction)
+                    - contentInsetAxisColumn
+                let maxInnerHeight =
+                    StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
+                    - contentInsetAxisColumn
+                let minInnerMainDim = isMainAxisRow ? minInnerWidth : minInnerHeight
+                let maxInnerMainDim = isMainAxisRow ? maxInnerWidth : maxInnerHeight
+                if !minInnerMainDim.isNaN && line.sizeConsumed < minInnerMainDim {
+                    availableInnerMainDim = minInnerMainDim
+                } else if !maxInnerMainDim.isNaN && line.sizeConsumed > maxInnerMainDim {
+                    availableInnerMainDim = maxInnerMainDim
+                } else {
+                    // An offer of "at most W" on the inline axis is a
+                    // bound, exactly as a `max-width` is: CSS Sizing 3
+                    // § 5.2 makes a fit-content box
+                    // `min(max-content, max(min-content, available))`, and
+                    // § 9.7 lays the items out at that size — so a line
+                    // that overflows the offer keeps the offer and its
+                    // shrinkable items give the difference back.
+                    var fitContentMainDim = F32.nan
+                    if fitContentCapsLine {
+                        fitContentMainDim = LayoutMath.larger(
+                            availableInnerMainDim,
+                            fitContentLineFloor(
+                                index,
+                                ownerDirection,
+                                ownerWidth,
+                                ownerHeight,
+                                contentInsetAxisMain,
+                                currentDepth
+                            )
+                        )
+                    }
+                    if fitContentCapsLine && fitContentMainDim < line.sizeConsumed - 0.001 {
+                        availableInnerMainDim = fitContentMainDim
+                        cappedByOffer = true
+                    } else {
+                        if line.totalFlexGrowFactors == 0
+                            || StyleResolution.resolveFlexGrow(style, isRoot: tree.links[index].parent < 0) == 0 {
+                            // Nothing here can flex, so the room used is
+                            // all the room needed.
+                            availableInnerMainDim = line.sizeConsumed
+                        }
+                        sizeBasedOnContent = true
+                    }
+                }
+            }
+            // The container has just been sized from its items'
+            // contributions, which makes its main size definite — so the
+            // declared bases § 9.2 withheld become owed.
+            let sizedFromContributions = gapBasis.isNaN || (isMainAxisRow && sizingModeMainDim == .FitContent)
+            if (sizeBasedOnContent || cappedByOffer)
+                && sizedFromContributions
+                && !availableInnerMainDim.isNaN
+                && adoptDeclaredFlexBases(index, &line, direction, mainAxis, ownerWidth, itemMainOwnerSize) {
+                sizeBasedOnContent = false
+            }
+            // A percentage main-axis gap on a box whose main size comes
+            // from its content depends on the size it helps decide, and
+            // CSS Sizing 3 § 5.2.1 breaks the cycle by resolving it as
+            // zero for the purpose of deciding that size. The line above
+            // was measured without it, which is the box's size; what the
+            // gutter may not do is grow the BOX to hold itself. So it is
+            // charged to the LINE, which is what § 9.7 distributes over,
+            // and the overflow that leaves is what a browser draws.
+            let cyclicGap = StyleResolution.gapForAxis(style, mainAxis, availableInnerMainDim)
+                - StyleResolution.gapForAxis(style, mainAxis, gapBasis)
+            let cyclicGutter = cyclicGap * ((line.itemCount - 1).max(other: 0) as F32)
+            if cyclicGutter > 0 {
+                let gapless = availableInnerMainDim + contentInsetAxisMain
+                contentMainDimBeforeCyclicGap = contentMainDimBeforeCyclicGap.isNaN
+                    ? gapless
+                    : LayoutMath.larger(contentMainDimBeforeCyclicGap, gapless)
+                line.marginAndGapConsumed += cyclicGutter
+                line.hypotheticalSizeConsumed += cyclicGutter
+                sizeBasedOnContent = false
+            }
+            // § 9.7 step 1 picks the direction from the sum of the
+            // hypothetical main sizes; step 3 builds the pool out of the
+            // flex base sizes instead. Both are needed, and they are
+            // different numbers.
+            line.useGrow = line.hypotheticalSizeConsumed < availableInnerMainDim
+            if !sizeBasedOnContent && !availableInnerMainDim.isNaN {
+                line.remainingFreeSpace = initialFreeSpace(
+                    index,
+                    &line,
+                    direction,
+                    mainAxis,
+                    ownerWidth,
+                    itemMainOwnerSize,
+                    availableInnerMainDim
+                )
+            } else if line.sizeConsumed < 0 {
+                line.remainingFreeSpace = -line.sizeConsumed
+            }
+            if !canSkipFlex {
+                resolveFlexibleLength(
+                    index,
+                    &line,
+                    mainAxis,
+                    crossAxis,
+                    direction,
+                    ownerWidth,
+                    itemMainOwnerSize,
+                    availableInnerMainDim,
+                    availableInnerCrossDim,
+                    availableInnerWidth,
+                    availableInnerHeight,
+                    sizingModeCrossDim,
+                    widthSizingMode,
+                    performLayout,
+                    currentDepth
+                )
+            }
+            tree.results[index].hadOverflow = tree.results[index].hadOverflow || line.remainingFreeSpace < 0
+
+            // STEP 6: the main axis justified, and the cross size decided
+            justifyMainAxis(
+                index,
+                &line,
+                mainAxis,
+                crossAxis,
+                direction,
+                sizingModeMainDim,
+                mainAxisOwnerSize,
+                ownerWidth,
+                availableInnerMainDim,
+                availableInnerCrossDim,
+                availableInnerWidth,
+                performLayout,
+                canSkipFlex
+            )
+            var containerCrossAxis = availableInnerCrossDim
+            if sizingModeCrossDim == .MaxContent || sizingModeCrossDim == .FitContent {
+                containerCrossAxis = boundAxis(
+                    index,
+                    crossAxis,
+                    direction,
+                    line.crossDim + contentInsetAxisCross,
+                    crossAxisOwnerSize,
+                    ownerWidth
+                )
+                    - contentInsetAxisCross
+                // A content-sized column whose minimum width outvotes its
+                // content lays its items out again at that width, because
+                // they were measured at the narrower one: an item's main
+                // size here is its height, which for wrapping text is a
+                // function of the width it had. CSS decides a block-level
+                // box's width before laying out its contents, which is
+                // what re-entering with the width pinned reproduces. Only
+                // a column — a row's raised minimum changes no item's
+                // width, and the stretch in STEP 7 answers it.
+                if !isNodeFlexWrap
+                    && !isMainAxisRow
+                    && (containerCrossAxis > line.crossDim + 0.001
+                        || (hasCyclicPercentageMinWidthItem(index, widthSizingMode)
+                            && !isCyclicPercentageMinWidthItem(index, ownerWidth))) {
+                    layoutImpl(
+                        index,
+                        containerCrossAxis + contentInsetAxisCross + marginAxisRow,
+                        availableHeight,
+                        ownerDirection,
+                        .StretchFit,
+                        heightSizingMode,
+                        ownerWidth,
+                        ownerHeight,
+                        performLayout,
+                        currentDepth
+                    )
+                    return
+                }
+            }
+            if !isNodeFlexWrap && sizingModeCrossDim == .StretchFit {
+                line.crossDim = availableInnerCrossDim
+            }
+            if !isNodeFlexWrap {
+                line.crossDim = boundAxis(
+                    index,
+                    crossAxis,
+                    direction,
+                    line.crossDim + contentInsetAxisCross,
+                    crossAxisOwnerSize,
+                    ownerWidth
+                )
+                    - contentInsetAxisCross
+            }
+
+            // STEP 7: the cross axis aligned
+            if performLayout {
+                alignItemsOfLine(
+                    index,
+                    line,
+                    mainAxis,
+                    crossAxis,
+                    direction,
+                    isNodeFlexWrap,
+                    containerCrossAxis,
+                    totalLineCrossDim,
+                    leadingContentInsetCross,
+                    availableInnerMainDim,
+                    availableInnerCrossDim,
+                    availableInnerWidth,
+                    availableInnerHeight,
+                    itemMainOwnerSize,
+                    currentDepth
+                )
+            }
+            totalLineCrossDim += line.crossDim + (lineCount != 0 ? crossAxisGap : 0)
+            maxLineMainDim = LayoutMath.larger(maxLineMainDim, line.mainDim)
+            lineCount += 1
+        }
+
+        // STEP 8: the lines aligned across the cross axis
+        if performLayout && (isNodeFlexWrap || isBaselineLayout(index)) {
+            alignLines(
+                index,
+                direction,
+                crossAxis,
+                mainAxis,
+                isMainAxisRow,
+                lineCount,
+                totalLineCrossDim,
+                crossAxisGap,
+                sizingModeCrossDim,
+                availableInnerCrossDim,
+                availableInnerWidth,
+                availableInnerHeight,
+                crossAxisOwnerSize,
+                ownerWidth,
+                contentInsetAxisCross,
+                leadingContentInsetCross,
+                currentDepth
+            )
+        }
+
+        // STEP 9: the final sizes
+        setMeasuredDimension(
+            index,
+            .Row,
+            direction,
+            availableWidth - marginAxisRow,
+            ownerWidth,
+            ownerWidth,
+            widthSizingMode == .StretchFit
+        )
+        setMeasuredDimension(
+            index,
+            .Column,
+            direction,
+            availableHeight - marginAxisColumn,
+            ownerHeight,
+            ownerWidth,
+            heightSizingMode == .StretchFit
+        )
+        // One reading per axis: a scroll container's fit-content size is
+        // the room it was offered rather than the room its content wants,
+        // which is what stops a list of two hundred rows from making its
+        // own panel two hundred rows tall.
+        let mainOverflow = overflowOn(index, FlexAxis.dimensionOf(mainAxis))
+        let crossOverflow = overflowOn(index, FlexAxis.dimensionOf(crossAxis))
+        if sizingModeMainDim == .MaxContent
+            || (mainOverflow != .Scroll && sizingModeMainDim == .FitContent) {
+            let measuredMainDim = contentMainDimBeforeCyclicGap.isNaN
+                ? maxLineMainDim
+                : contentMainDimBeforeCyclicGap
+            setMeasuredDimension(index, mainAxis, direction, measuredMainDim, mainAxisOwnerSize, ownerWidth)
+        } else if sizingModeMainDim == .FitContent && mainOverflow == .Scroll {
+            let scrolledMain = LayoutMath.larger(
+                LayoutMath.smaller(
+                    availableInnerMainDim + contentInsetAxisMain,
+                    boundAxisWithinMinAndMax(index, direction, mainAxis, maxLineMainDim, mainAxisOwnerSize, ownerWidth)
+                ),
+                StyleResolution.paddingAndBorderForAxis(style, mainAxis, direction, ownerWidth)
+            )
+            writeMeasuredDimension(index, FlexAxis.dimensionOf(mainAxis), scrolledMain, scrolledMain)
+        }
+        // The main-axis twin of the column's re-entry in STEP 6: the width
+        // just measured was decided with the items' percentage minimums
+        // withheld, so the row lays its items out again with that width
+        // pinned, where `min-width: 100%` is 100% of it.
+        if cyclicRowMinimum && !isCyclicPercentageMinWidthItem(index, ownerWidth) {
+            layoutImpl(
+                index,
+                tree.results[index].measuredDimensions[Dimension.Width.slot] + marginAxisRow,
+                availableHeight,
+                ownerDirection,
+                .StretchFit,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth
+            )
+            return
+        }
+        if sizingModeCrossDim == .MaxContent
+            || (crossOverflow != .Scroll && sizingModeCrossDim == .FitContent) {
+            setMeasuredDimension(
+                index,
+                crossAxis,
+                direction,
+                totalLineCrossDim + contentInsetAxisCross,
+                crossAxisOwnerSize,
+                ownerWidth
+            )
+        } else if sizingModeCrossDim == .FitContent && crossOverflow == .Scroll {
+            let scrolledCross = LayoutMath.larger(
+                LayoutMath.smaller(
+                    availableInnerCrossDim + contentInsetAxisCross,
+                    boundAxisWithinMinAndMax(
+                        index,
+                        direction,
+                        crossAxis,
+                        totalLineCrossDim + contentInsetAxisCross,
+                        crossAxisOwnerSize,
+                        ownerWidth
+                    )
+                ),
+                StyleResolution.paddingAndBorderForAxis(style, crossAxis, direction, ownerWidth)
+            )
+            writeMeasuredDimension(index, FlexAxis.dimensionOf(crossAxis), scrolledCross, scrolledCross)
+        }
+        // Only forward wrapping has been done so far; `wrap-reverse` is
+        // that mirrored.
+        if performLayout && style.flexWrap == .WrapReverse {
+            let crossEdge = FlexAxis.flexStartEdge(crossAxis).slot
+            let crossDimension = FlexAxis.dimensionOf(crossAxis).slot
+            var at = 0
+            while at < childCount {
+                let item = tree.layoutChildAt(index, at)
+                at += 1
+                if tree.styles[item].positionType == .Absolute {
+                    continue
+                }
+                tree.results[item].position[crossEdge] = tree.results[index].measuredDimensions[crossDimension]
+                    - tree.results[item].position[crossEdge]
+                    - tree.results[item].measuredDimensions[crossDimension]
+            }
+        }
+        if !performLayout {
+            return
+        }
+
+        // STEP 10: the trailing edges of the children
+        let needsMainTrailing = FlexAxis.needsTrailingPosition(mainAxis)
+        let needsCrossTrailing = FlexAxis.needsTrailingPosition(crossAxis)
+        if needsMainTrailing || needsCrossTrailing {
+            var at = 0
+            while at < childCount {
+                let item = tree.layoutChildAt(index, at)
+                at += 1
+                if tree.styles[item].display == .None || tree.styles[item].positionType == .Absolute {
+                    continue
+                }
+                if needsMainTrailing {
+                    setChildTrailingPosition(index, item, mainAxis)
+                }
+                if needsCrossTrailing {
+                    setChildTrailingPosition(index, item, crossAxis)
+                }
+            }
+        }
+
+        // STEP 11: the absolutely positioned descendants
+        if tree.styles[index].positionType != .Static || currentDepth == 1 {
+            _ = AbsolutePass(self).layoutDescendants(
+                index,
+                index,
+                isMainAxisRow ? sizingModeMainDim : sizingModeCrossDim,
+                direction,
+                currentDepth,
+                0,
+                0
+            )
+        }
+    }
+
+    // ── Leaves and boxes with nothing in them ───────────────────────────
+
+    // A leaf that sizes itself: the callback is asked, with the room left
+    // after the box's own padding, border and scrollbar gutter.
+    private fn measureNodeWithMeasureFunction(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ availableWidthOffered: F32,
+        _ availableHeightOffered: F32,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) {
+        var availableWidth = availableWidthOffered
+        var availableHeight = availableHeightOffered
+        if widthSizingMode == .MaxContent {
+            availableWidth = F32.nan
+        }
+        if heightSizingMode == .MaxContent {
+            availableHeight = F32.nan
+        }
+        let style = tree.styles[index]
+        // The gutter belongs on both sides of the callback: it is room the
+        // content does not get to measure into, and room the border box
+        // has to carry afterwards.
+        let insetRow = tree.results[index].padding[Edge.Left.slot]
+            + tree.results[index].padding[Edge.Right.slot]
+            + tree.results[index].border[Edge.Left.slot]
+            + tree.results[index].border[Edge.Right.slot]
+            + StyleResolution.scrollbarGutterForAxis(style, .Row)
+        let insetColumn = tree.results[index].padding[Edge.Top.slot]
+            + tree.results[index].padding[Edge.Bottom.slot]
+            + tree.results[index].border[Edge.Top.slot]
+            + tree.results[index].border[Edge.Bottom.slot]
+            + StyleResolution.scrollbarGutterForAxis(style, .Column)
+        let innerWidth = availableWidth.isNaN ? availableWidth : LayoutMath.larger(availableWidth - insetRow, 0)
+        let innerHeight = availableHeight.isNaN
+            ? availableHeight
+            : LayoutMath.larger(availableHeight - insetColumn, 0)
+        if widthSizingMode == .StretchFit && heightSizingMode == .StretchFit {
+            // Both sizes are decided already, so there is nothing the
+            // content could tell us.
+            setMeasuredDimension(index, .Row, direction, availableWidth, ownerWidth, ownerWidth, true)
+            setMeasuredDimension(index, .Column, direction, availableHeight, ownerHeight, ownerWidth, true)
+            return
+        }
+        let measured = tree.measure(
+            index,
+            MeasureRequest(
+                node: LayoutNodeId(index),
+                availableWidth: innerWidth,
+                widthMode: widthSizingMode.measureMode,
+                availableHeight: innerHeight,
+                heightMode: heightSizingMode.measureMode
+            )
+        )
+        setMeasuredDimension(
+            index,
+            .Row,
+            direction,
+            widthSizingMode == .StretchFit ? availableWidth : measured.width + insetRow,
+            ownerWidth,
+            ownerWidth,
+            widthSizingMode == .StretchFit
+        )
+        setMeasuredDimension(
+            index,
+            .Column,
+            direction,
+            heightSizingMode == .StretchFit ? availableHeight : measured.height + insetColumn,
+            ownerHeight,
+            ownerWidth,
+            heightSizingMode == .StretchFit
+        )
+        // The content answered for an axis the ratio owns, so the ratio
+        // answers again over the top: a measured leaf reports both axes
+        // from its content, and the two have no reason to agree with a
+        // ratio that relates them. The inline axis anchors the pair, which
+        // is the order CSS Sizing 3 § 4.1 resolves them in.
+        if heightSizingMode == .StretchFit || !isFlexItem(index) {
+            return
+        }
+        let ratio = style.aspectRatio
+        if ratio.isNaN || ratio <= 0 {
+            return
+        }
+        setMeasuredDimension(
+            index,
+            .Column,
+            direction,
+            heightAcrossRatio(index, direction, tree.results[index].measuredDimensions[Dimension.Width.slot],
+                ownerWidth),
+            ownerHeight,
+            ownerWidth
+        )
+    }
+
+    // A box with no children: as big as its own padding, border and
+    // gutter, which is what "as if it had no contents" means.
+    private fn measureNodeWithoutChildren(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) {
+        let style = tree.styles[index]
+        var width = availableWidth
+        if widthSizingMode == .MaxContent || widthSizingMode == .FitContent {
+            width = tree.results[index].padding[Edge.Left.slot]
+                + tree.results[index].padding[Edge.Right.slot]
+                + tree.results[index].border[Edge.Left.slot]
+                + tree.results[index].border[Edge.Right.slot]
+                + StyleResolution.scrollbarGutterForAxis(style, .Row)
+        }
+        setMeasuredDimension(index, .Row, direction, width, ownerWidth, ownerWidth, widthSizingMode == .StretchFit)
+        var height = availableHeight
+        if heightSizingMode == .MaxContent || heightSizingMode == .FitContent {
+            height = tree.results[index].padding[Edge.Top.slot]
+                + tree.results[index].padding[Edge.Bottom.slot]
+                + tree.results[index].border[Edge.Top.slot]
+                + tree.results[index].border[Edge.Bottom.slot]
+                + StyleResolution.scrollbarGutterForAxis(style, .Column)
+        }
+        setMeasuredDimension(
+            index,
+            .Column,
+            direction,
+            height,
+            ownerHeight,
+            ownerWidth,
+            heightSizingMode == .StretchFit
+        )
+    }
+
+    // Both sizes are settled by the offer, so the children have nothing to
+    // tell us about this box's own size. Only while measuring: laying out
+    // still has to place them.
+    private fn measureNodeWithFixedSize(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> Bool {
+        if !FlexPass.isFixedSize(availableWidth, widthSizingMode)
+            || !FlexPass.isFixedSize(availableHeight, heightSizingMode) {
+            return false
+        }
+        setMeasuredDimension(
+            index,
+            .Row,
+            direction,
+            availableWidth.isNaN || (widthSizingMode == .FitContent && availableWidth < 0) ? 0 : availableWidth,
+            ownerWidth,
+            ownerWidth,
+            widthSizingMode == .StretchFit
+        )
+        setMeasuredDimension(
+            index,
+            .Column,
+            direction,
+            availableHeight.isNaN || (heightSizingMode == .FitContent && availableHeight < 0) ? 0 : availableHeight,
+            ownerHeight,
+            ownerWidth,
+            heightSizingMode == .StretchFit
+        )
+        return true
+    }
+
+    private static fn isFixedSize(_ size: F32, _ mode: SizingMode) -> Bool {
+        return mode == .StretchFit || (!size.isNaN && mode == .FitContent && size <= 0)
+    }
+
+    // The room inside a box on one axis: what was offered, less the box's
+    // own inset, clamped by the box's own minimum and maximum.
+    private fn availableInnerDimension(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ dimension: Dimension,
+        _ availableDim: F32,
+        _ paddingAndBorder: F32,
+        _ ownerDim: F32,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let available = availableDim - paddingAndBorder
+        if available.isNaN {
+            return available
+        }
+        let style = tree.styles[index]
+        let minimum = StyleResolution.resolvedMinDimension(style, dimension, ownerDim, ownerWidth, direction)
+        let minInner = minimum.isNaN ? 0 : minimum - paddingAndBorder
+        let maximum = StyleResolution.resolvedMaxDimension(style, dimension, ownerDim, ownerWidth, direction)
+        let maxInner = maximum.isNaN ? F32.greatestFiniteMagnitude : maximum - paddingAndBorder
+        return LayoutMath.larger(LayoutMath.smaller(available, maxInner), minInner)
+    }
+
+    // ── STEP 3: the flex base sizes ─────────────────────────────────────
+
+    private fn computeFlexBasisForChildren(
+        _ index: Int,
+        _ availableInnerWidth: F32,
+        _ availableInnerHeight: F32,
+        _ itemMainOwnerSize: F32,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        var singleFlexChild = -1
+        let sizingModeMainDim = mainAxis.isHorizontal ? widthSizingMode : heightSizingMode
+        let childCount = tree.layoutChildCount(index)
+        // One item that can both grow and shrink absorbs the whole line,
+        // so its base need not be measured at all: it is going to be told
+        // what size to be.
+        if sizingModeMainDim == .StretchFit {
+            var i = 0
+            while i < childCount {
+                let child = tree.layoutChildAt(index, i)
+                i += 1
+                if !isNodeFlexible(child) {
+                    continue
+                }
+                let isRoot = tree.links[child].parent < 0
+                if singleFlexChild >= 0
+                    || StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot) == 0
+                    || StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) == 0 {
+                    singleFlexChild = -1
+                    break
+                }
+                singleFlexChild = child
+            }
+        }
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if tree.styles[child].display == .None {
+                if performLayout {
+                    zeroOutLayoutRecursively(child)
+                }
+                continue
+            }
+            if performLayout {
+                let childDirection = tree.styles[child].writingDirection.resolved(against: direction)
+                setPosition(child, childDirection, availableInnerWidth, availableInnerHeight)
+            }
+            if tree.styles[child].positionType == .Absolute {
+                continue
+            }
+            if child == singleFlexChild {
+                tree.results[child].computedFlexBasisGeneration = tree.generation
+                tree.results[child].computedFlexBasis = 0
+            } else {
+                computeFlexBasisForChild(
+                    index,
+                    child,
+                    availableInnerWidth,
+                    widthSizingMode,
+                    availableInnerHeight,
+                    hasCyclicPercentageMinWidth(index, child, widthSizingMode) ? F32.nan : availableInnerWidth,
+                    itemOwnerHeight(child, mainAxis, itemMainOwnerSize, availableInnerHeight),
+                    heightSizingMode,
+                    direction,
+                    currentDepth
+                )
+            }
+        }
+    }
+
+    private fn computeFlexBasisForChild(
+        _ index: Int,
+        _ child: Int,
+        _ width: F32,
+        _ widthMode: SizingMode,
+        _ height: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ heightMode: SizingMode,
+        _ direction: WritingDirection,
+        _ currentDepth: Int
+    ) {
+        let mainAxis = FlexAxis.resolve(tree.styles[index].flexDirection, direction)
+        let isMainAxisRow = mainAxis.isHorizontal
+        let mainAxisSize = isMainAxisRow ? width : height
+        let mainAxisOwnerSize = isMainAxisRow ? ownerWidth : ownerHeight
+        let childStyle = tree.styles[child]
+        var childWidth = F32.nan
+        var childHeight = F32.nan
+        var childWidthSizingMode = SizingMode.MaxContent
+        var childHeightSizingMode = SizingMode.MaxContent
+        let processedFlexBasis = StyleResolution.processedFlexBasis(childStyle)
+        let resolvedFlexBasis = StyleResolution.withBoxSizing(
+            childStyle,
+            processedFlexBasis.resolve(against: mainAxisOwnerSize),
+            FlexAxis.dimensionOf(mainAxis),
+            ownerWidth,
+            direction
+        )
+        let isRowStyleDimDefined = hasDefiniteLength(child, .Width, ownerWidth)
+        let isColumnStyleDimDefined = hasDefiniteLength(child, .Height, ownerHeight)
+        // Whether the base about to be written was read off a declaration
+        // or measured, which is what caps § 4.5's automatic minimum.
+        tree.results[child].flexBasisFromContent = false
+        // An indefinite main size means two different things on the two
+        // axes. A row is being sized under a max-content constraint, so
+        // § 9.9.3's contribution rules decide it: a declared basis is a
+        // CEILING on a non-growable item's contribution, not a size, and
+        // falling through to the content branch is how an empty
+        // `flex-basis: 50px` item in an unconstrained row comes out zero
+        // wide, as Chrome draws it. A column has no such rule to apply:
+        // § 9.9 is about the inline axis, so a column with an indefinite
+        // height simply runs § 9.3–§ 9.7 with indefinite free space, and
+        // the declaration IS the size.
+        //
+        // A fit-content offer is the max-content question asked with a
+        // ceiling, and for a GROWABLE item it has the same answer: § 9.9.1
+        // makes such an item's contribution its content and lets the base
+        // clamp it only when the item cannot grow. The declaration comes
+        // back as the base the moment the row's size is decided — that is
+        // `adoptDeclaredFlexBases`.
+        let contributesContent = isMainAxisRow
+            && widthMode == .FitContent
+            && processedFlexBasis.unit != .Percent
+            && StyleResolution.resolveFlexGrow(childStyle, isRoot: tree.links[child].parent < 0) > 0
+        if !resolvedFlexBasis.isNaN
+            && !contributesContent
+            && (!mainAxisSize.isNaN || (!isMainAxisRow && processedFlexBasis.unit != .Percent)) {
+            let paddingAndBorder =
+                StyleResolution.paddingAndBorderForAxis(childStyle, mainAxis, direction, ownerWidth)
+            tree.results[child].computedFlexBasis = LayoutMath.larger(resolvedFlexBasis, paddingAndBorder)
+        } else if isMainAxisRow && isRowStyleDimDefined {
+            let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(childStyle, .Row, direction, ownerWidth)
+            tree.results[child].computedFlexBasis = LayoutMath.larger(
+                resolvedDimension(child, .Width, ownerWidth, ownerWidth, direction),
+                paddingAndBorder
+            )
+        } else if !isMainAxisRow && isColumnStyleDimDefined {
+            let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(childStyle, .Column, direction, ownerWidth)
+            tree.results[child].computedFlexBasis = LayoutMath.larger(
+                resolvedDimension(child, .Height, ownerHeight, ownerWidth, direction),
+                paddingAndBorder
+            )
+        } else {
+            tree.results[child].flexBasisFromContent = true
+            let marginRow = StyleResolution.marginForAxis(childStyle, .Row, ownerWidth)
+            let marginColumn = StyleResolution.marginForAxis(childStyle, .Column, ownerWidth)
+            if isRowStyleDimDefined {
+                childWidth = resolvedDimension(child, .Width, ownerWidth, ownerWidth, direction) + marginRow
+                childWidthSizingMode = .StretchFit
+            }
+            if isColumnStyleDimDefined {
+                childHeight = resolvedDimension(child, .Height, ownerHeight, ownerWidth, direction) + marginColumn
+                childHeightSizingMode = .StretchFit
+            }
+            // The specification says nothing about `overflow` here; every
+            // major browser does this. The MAIN axis's overflow: a column
+            // that scrolls still hands its width down, a row that scrolls
+            // does not.
+            let mainOverflow = overflowOn(index, FlexAxis.dimensionOf(mainAxis))
+            if (!isMainAxisRow || mainOverflow != .Scroll) && childWidth.isNaN && !width.isNaN {
+                childWidth = width
+                childWidthSizingMode = .FitContent
+            }
+            if childHeight.isNaN && !height.isNaN {
+                childHeight = height
+                childHeightSizingMode = .FitContent
+            }
+            let aspectRatio = childStyle.aspectRatio
+            if !aspectRatio.isNaN {
+                if !isMainAxisRow && childWidthSizingMode == .StretchFit {
+                    childHeight = marginColumn + (childWidth - marginRow) / aspectRatio
+                    childHeightSizingMode = .StretchFit
+                } else if isMainAxisRow && childHeightSizingMode == .StretchFit {
+                    childWidth = marginRow + (childHeight - marginColumn) * aspectRatio
+                    childWidthSizingMode = .StretchFit
+                }
+            }
+            // An item with no cross size of its own that is set to stretch
+            // is measured against the width it is about to be given, so
+            // that text inside it wraps to the right width.
+            let hasExactWidth = !width.isNaN && widthMode == .StretchFit
+            let childWidthStretch = resolveChildAlignment(index, child) == .Stretch
+                && childWidthSizingMode != .StretchFit
+            if !isMainAxisRow && !isRowStyleDimDefined && hasExactWidth && childWidthStretch {
+                childWidth = width
+                childWidthSizingMode = .StretchFit
+                if !aspectRatio.isNaN {
+                    childHeight = (childWidth - marginRow) / aspectRatio
+                    childHeightSizingMode = .StretchFit
+                }
+            }
+            let hasExactHeight = !height.isNaN && heightMode == .StretchFit
+            let childHeightStretch = resolveChildAlignment(index, child) == .Stretch
+                && childHeightSizingMode != .StretchFit
+            if isMainAxisRow && !isColumnStyleDimDefined && hasExactHeight && childHeightStretch {
+                childHeight = height
+                childHeightSizingMode = .StretchFit
+                if !aspectRatio.isNaN {
+                    childWidth = (childHeight - marginColumn) * aspectRatio
+                    childWidthSizingMode = .StretchFit
+                }
+            }
+            constrainMaxSizeForMode(child, direction, .Row, ownerWidth, ownerWidth, &childWidthSizingMode,
+                &childWidth)
+            constrainMaxSizeForMode(child, direction, .Column, ownerHeight, ownerWidth, &childHeightSizingMode,
+                &childHeight)
+            // …and the minimum, which CSS Sizing 3 § 5.1 clamps by just as
+            // hard. Both of the item's own clamps go on the OFFER, before
+            // the measurement, because the other axis is measured off this
+            // one — and the minimum after the maximum, so that a minimum
+            // above a maximum wins.
+            constrainMinSizeForMode(child, direction, .Row, ownerWidth, ownerWidth, childWidthSizingMode, &childWidth)
+            constrainMinSizeForMode(child, direction, .Column, ownerHeight, ownerWidth, childHeightSizingMode,
+                &childHeight)
+            // § 9.2 step 3E's flex base is the item's MAX-CONTENT size,
+            // and the offer above is not a max-content constraint — it is
+            // the container's available room. The two agree for everything
+            // that fits and part company for everything that does not,
+            // which is exactly the population § 9.7 then has to shrink: an
+            // item measured at the offer reports a base equal to the room
+            // it was given, so the pool it is shrunk out of was computed
+            // from the room rather than from the content.
+            //
+            // The offer is kept for the measurement itself, which is what
+            // makes text wrap to the width it is about to be given — so
+            // the max-content pass runs FIRST and only its main-axis
+            // answer is kept.
+            let mainSizingMode = isMainAxisRow ? childWidthSizingMode : childHeightSizingMode
+            var contentBase = F32.nan
+            if mainSizingMode == .FitContent
+                && ((isMainAxisRow && !tree.flags[child].contains(.HasMeasureFunction))
+                    || StyleResolution.resolveFlexShrink(childStyle, isRoot: tree.links[child].parent < 0) != 0) {
+                _ = layoutInternal(
+                    child,
+                    isMainAxisRow ? F32.nan : childWidth,
+                    isMainAxisRow ? childHeight : F32.nan,
+                    direction,
+                    isMainAxisRow ? SizingMode.MaxContent : childWidthSizingMode,
+                    isMainAxisRow ? childHeightSizingMode : SizingMode.MaxContent,
+                    ownerWidth,
+                    ownerHeight,
+                    false,
+                    currentDepth
+                )
+                contentBase = tree.results[child].unclampedMeasuredDimensions[FlexAxis.dimensionOf(mainAxis).slot]
+            }
+            _ = layoutInternal(
+                child,
+                childWidth,
+                childHeight,
+                direction,
+                childWidthSizingMode,
+                childHeightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                false,
+                currentDepth
+            )
+            // The UNCLAMPED measurement, because § 9.2's flex base size
+            // and hypothetical main size are two numbers and this is the
+            // first of them. Reading the clamped one would make the base
+            // equal to the hypothetical size by construction, so § 9.7
+            // step 2's freeze test could never fire.
+            tree.results[child].computedFlexBasis = LayoutMath.larger(
+                contentBase.isNaN
+                ? tree.results[child].unclampedMeasuredDimensions[FlexAxis.dimensionOf(mainAxis).slot]
+                : contentBase,
+                StyleResolution.paddingAndBorderForAxis(childStyle, mainAxis, direction, ownerWidth)
+            )
+        }
+        tree.results[child].computedFlexBasisGeneration = tree.generation
+    }
+
+    // ── STEP 4: the lines ───────────────────────────────────────────────
+
+    // One line's worth of items, collected by their outer hypothetical
+    // main sizes (§ 9.3), with the sums § 9.7 then distributes over.
+    private fn calculateFlexLine(
+        _ index: Int,
+        _ ownerDirection: WritingDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ availableInnerWidth: F32,
+        _ availableInnerMainDim: F32,
+        _ wrapThreshold: F32,
+        _ startChild: Int,
+        _ lineIndex: Int
+    ) -> FlexLine {
+        var line = FlexLine(startChild: startChild)
+        let style = tree.styles[index]
+        let direction = style.writingDirection.resolved(against: ownerDirection)
+        let mainAxis = FlexAxis.resolve(style.flexDirection, direction)
+        let isNodeFlexWrap = style.flexWrap != .NoWrap
+        let gap = StyleResolution.gapForAxis(style, mainAxis, availableInnerMainDim)
+        let childCount = tree.layoutChildCount(index)
+        var firstElementSeen = false
+        var sizeConsumedIncludingMinConstraint: F32 = 0
+        var i = startChild
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            line.endChild = i + 1
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            if StyleResolution.flexStartMarginIsAuto(childStyle, mainAxis, ownerDirection) {
+                line.autoMarginCount += 1
+            }
+            if StyleResolution.flexEndMarginIsAuto(childStyle, mainAxis, ownerDirection) {
+                line.autoMarginCount += 1
+            }
+            tree.results[child].lineIndex = lineIndex
+            let childMarginMainAxis = StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
+            let childLeadingGap = firstElementSeen ? gap : 0
+            // § 9.3 collects items by their outer HYPOTHETICAL main size,
+            // which is the base clamped by the used minimum — § 4.5's
+            // automatic one included. The stated clamp is accumulated
+            // separately, for the container's own content size.
+            let flexBasisWithConstraints = hypotheticalMainSize(
+                child,
+                direction,
+                mainAxis,
+                tree.results[child].computedFlexBasis,
+                mainAxisOwnerSize,
+                ownerWidth
+            )
+            let statedFlexBasis = boundAxisWithinMinAndMax(
+                child,
+                direction,
+                mainAxis,
+                tree.results[child].computedFlexBasis,
+                mainAxisOwnerSize,
+                ownerWidth
+            )
+            let wouldConsume = sizeConsumedIncludingMinConstraint
+                + flexBasisWithConstraints
+                + childMarginMainAxis
+                + childLeadingGap
+            // NaN compares false, which is how an indefinite main size
+            // collects every item onto one line.
+            if wouldConsume > wrapThreshold && isNodeFlexWrap && line.itemCount > 0 {
+                // This item does not fit, so the line ends before it.
+                line.endChild = i - 1
+                break
+            }
+            firstElementSeen = true
+            sizeConsumedIncludingMinConstraint += flexBasisWithConstraints + childMarginMainAxis + childLeadingGap
+            line.hypotheticalSizeConsumed += flexBasisWithConstraints + childMarginMainAxis + childLeadingGap
+            line.sizeConsumed += statedFlexBasis + childMarginMainAxis + childLeadingGap
+            line.marginAndGapConsumed += childMarginMainAxis + childLeadingGap
+            if isNodeFlexible(child) {
+                let isRoot = tree.links[child].parent < 0
+                line.totalFlexGrowFactors += StyleResolution.resolveFlexGrow(childStyle, isRoot: isRoot)
+                // The shrink factor is scaled by the item's own size,
+                // unlike the grow factor.
+                line.totalFlexShrinkScaledFactors +=
+                    -StyleResolution.resolveFlexShrink(childStyle, isRoot: isRoot)
+                    * tree.results[child].computedFlexBasis
+            }
+            line.itemCount += 1
+            line.lastItemChild = i - 1
+        }
+        line.totalFlexGrowFactors = FlexPass.flooredFactor(line.totalFlexGrowFactors)
+        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
+        return line
+    }
+
+    // A total between zero and one would hand out more room than there is,
+    // so § 9.7 step 3 treats it as one.
+    private static fn flooredFactor(_ total: F32) -> F32 {
+        return total > 0 && total < 1 ? 1 : total
+    }
+
+    // The container has been sized from its items' contributions, so its
+    // main size is definite and the declared bases § 9.2 withheld are owed
+    // after all. Says whether any item's base moved.
+    private fn adoptDeclaredFlexBases(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32
+    ) -> Bool {
+        var adopted = false
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            let processedFlexBasis = StyleResolution.processedFlexBasis(childStyle)
+            if processedFlexBasis.unit == .Percent {
+                continue
+            }
+            let resolvedFlexBasis = StyleResolution.withBoxSizing(
+                childStyle,
+                processedFlexBasis.resolve(against: mainAxisOwnerSize),
+                FlexAxis.dimensionOf(mainAxis),
+                ownerWidth,
+                direction
+            )
+            if resolvedFlexBasis.isNaN {
+                continue
+            }
+            let declared = LayoutMath.larger(
+                resolvedFlexBasis,
+                StyleResolution.paddingAndBorderForAxis(childStyle, mainAxis, direction, ownerWidth)
+            )
+            if declared == tree.results[child].computedFlexBasis {
+                continue
+            }
+            let before = hypotheticalMainSize(
+                child,
+                direction,
+                mainAxis,
+                tree.results[child].computedFlexBasis,
+                mainAxisOwnerSize,
+                ownerWidth
+            )
+            tree.results[child].computedFlexBasis = declared
+            let after = hypotheticalMainSize(child, direction, mainAxis, declared, mainAxisOwnerSize, ownerWidth)
+            // A delta rather than a re-sum: the line's gutters were
+            // resolved against the indefinite main size the cyclic-gutter
+            // rule depends on, and must not be re-resolved here.
+            line.hypotheticalSizeConsumed += after - before
+            adopted = true
+        }
+        if !adopted {
+            return false
+        }
+        // § 9.7 scales the shrink factor BY the base, so this total is a
+        // function of the numbers that just moved. Re-summed rather than
+        // adjusted, because the floor below one has already been applied
+        // to it once and a delta cannot see through that.
+        line.totalFlexShrinkScaledFactors = 0
+        var j = line.startChild
+        while j < line.endChild {
+            let child = tree.layoutChildAt(index, j)
+            j += 1
+            if !isInFlow(child) || !isNodeFlexible(child) {
+                continue
+            }
+            line.totalFlexShrinkScaledFactors +=
+                -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: tree.links[child].parent < 0)
+                * tree.results[child].computedFlexBasis
+        }
+        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
+        return true
+    }
+
+    // ── STEP 5: the flexible lengths ────────────────────────────────────
+
+    // § 9.7 step 3's pool, with the items step 2 froze taken out of both
+    // the pool and the divisor. Leaving a frozen item in the divisor is
+    // the half of step 2 that is easy to miss: its share would be handed
+    // out twice and the line would overflow by exactly that much.
+    private fn initialFreeSpace(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ availableInnerMainDim: F32
+    ) -> F32 {
+        let useGrow = line.useGrow
+        var consumed = line.marginAndGapConsumed
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let isRoot = tree.links[child].parent < 0
+            consumed += distributionStartSize(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, useGrow)
+            if !isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, useGrow) {
+                continue
+            }
+            if !isNodeFlexible(child) {
+                continue
+            }
+            if useGrow {
+                line.totalFlexGrowFactors -= StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
+            } else {
+                line.totalFlexShrinkScaledFactors -=
+                    -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
+                    * tree.results[child].computedFlexBasis
+            }
+        }
+        line.totalFlexGrowFactors = FlexPass.flooredFactor(line.totalFlexGrowFactors)
+        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
+        return availableInnerMainDim - consumed
+    }
+
+    // What the pool counts an item as taking before anything is
+    // distributed: a frozen item's hypothetical main size, and any other
+    // item's flex base size. If this and the distribution disagree, the
+    // pool and the sizes drawn from it are measured from different
+    // baselines and the line silently over- or under-fills.
+    private fn distributionStartSize(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ useGrow: Bool
+    ) -> F32 {
+        if isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, useGrow) {
+            return hypotheticalMainSize(
+                child,
+                direction,
+                mainAxis,
+                tree.results[child].computedFlexBasis,
+                mainAxisOwnerSize,
+                ownerWidth
+            )
+        }
+        return tree.results[child].computedFlexBasis
+    }
+
+    // § 9.7 step 2: an item with no factor in the direction the line is
+    // going, or whose base is already on the far side of its hypothetical
+    // size, cannot flex away from it.
+    private fn isFrozenByInflexibility(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ useGrow: Bool
+    ) -> Bool {
+        let isRoot = tree.links[child].parent < 0
+        let factor = useGrow
+            ? StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
+            : StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
+        if factor.isNaN || factor == 0 {
+            return true
+        }
+        let flexBase = tree.results[child].computedFlexBasis
+        let hypothetical = hypotheticalMainSize(child, direction, mainAxis, flexBase, mainAxisOwnerSize, ownerWidth)
+        return useGrow ? flexBase > hypothetical : flexBase < hypothetical
+    }
+
+    private fn resolveFlexibleLength(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ availableInnerMainDim: F32,
+        _ availableInnerCrossDim: F32,
+        _ availableInnerWidth: F32,
+        _ availableInnerHeight: F32,
+        _ sizingModeCrossDim: SizingMode,
+        _ widthSizingMode: SizingMode,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        let originalFreeSpace = line.remainingFreeSpace
+        distributeFreeSpaceFirstPass(
+            index,
+            &line,
+            direction,
+            mainAxis,
+            ownerWidth,
+            mainAxisOwnerSize,
+            availableInnerMainDim,
+            availableInnerWidth
+        )
+        let distributed = distributeFreeSpaceSecondPass(
+            index,
+            &line,
+            mainAxis,
+            crossAxis,
+            direction,
+            ownerWidth,
+            mainAxisOwnerSize,
+            availableInnerMainDim,
+            availableInnerCrossDim,
+            availableInnerWidth,
+            availableInnerHeight,
+            sizingModeCrossDim,
+            widthSizingMode,
+            performLayout,
+            currentDepth
+        )
+        line.remainingFreeSpace = originalFreeSpace - distributed
+    }
+
+    // § 9.7 step 4: the items whose share would violate their own minimum
+    // or maximum are frozen there, and what their clamp costs is taken off
+    // the pool rather than charged to the item.
+    private fn distributeFreeSpaceFirstPass(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ availableInnerMainDim: F32,
+        _ availableInnerWidth: F32
+    ) {
+        var deltaFreeSpace: F32 = 0
+        // The divisor this iteration distributes by. What the freezes owe
+        // it is collected and applied once the loop is over, so that no
+        // item is sized against a sum a sibling shrank.
+        let growDivisor = line.totalFlexGrowFactors
+        let shrinkDivisor = line.totalFlexShrinkScaledFactors
+        var frozenGrowFactors: F32 = 0
+        var frozenShrinkScaledFactors: F32 = 0
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let isRoot = tree.links[child].parent < 0
+            // Already frozen by step 2, and `initialFreeSpace` has taken
+            // both its size and its factor out. Handing it a share here
+            // would spend room that is not in the pool.
+            if isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, line.useGrow) {
+                continue
+            }
+            let childFlexBasis = distributionStartSize(
+                child,
+                direction,
+                mainAxis,
+                ownerWidth,
+                mainAxisOwnerSize,
+                line.useGrow
+            )
+            if line.remainingFreeSpace < 0 {
+                let shrinkScaled =
+                    -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) * childFlexBasis
+                if shrinkScaled.isNaN || shrinkScaled == 0 {
+                    continue
+                }
+                let baseMainSize = childFlexBasis + line.remainingFreeSpace / shrinkDivisor * shrinkScaled
+                let boundMainSize = boundAxisWithAutoMin(
+                    child,
+                    mainAxis,
+                    direction,
+                    baseMainSize,
+                    availableInnerMainDim,
+                    availableInnerWidth
+                )
+                if !baseMainSize.isNaN && !boundMainSize.isNaN && baseMainSize != boundMainSize {
+                    // Taking this item out of the pool makes its clamp
+                    // trigger again in the second pass, so the two passes
+                    // agree on its size.
+                    deltaFreeSpace += boundMainSize - childFlexBasis
+                    frozenShrinkScaledFactors +=
+                        -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
+                        * tree.results[child].computedFlexBasis
+                }
+            } else if line.remainingFreeSpace > 0 {
+                let growFactor = StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
+                if growFactor.isNaN || growFactor == 0 {
+                    continue
+                }
+                let baseMainSize = childFlexBasis + line.remainingFreeSpace / growDivisor * growFactor
+                // § 9.7 step 4b clamps by the USED minimum, and for a flex
+                // item `min-width: auto` is § 4.5's automatic one — when
+                // GROWING as well as when shrinking. A growing item whose
+                // content floors it above its share is a min violation,
+                // and freezing it there is what gives the whole rest of
+                // the pool to its sibling.
+                let boundMainSize = boundAxisWithAutoMin(
+                    child,
+                    mainAxis,
+                    direction,
+                    baseMainSize,
+                    availableInnerMainDim,
+                    availableInnerWidth
+                )
+                if !baseMainSize.isNaN && !boundMainSize.isNaN && baseMainSize != boundMainSize {
+                    deltaFreeSpace += boundMainSize - childFlexBasis
+                    frozenGrowFactors += growFactor
+                }
+            }
+        }
+        line.totalFlexGrowFactors -= frozenGrowFactors
+        line.totalFlexShrinkScaledFactors -= frozenShrinkScaledFactors
+        line.remainingFreeSpace -= deltaFreeSpace
+    }
+
+    // § 9.7 step 4 again, this time writing the sizes — and laying each
+    // item out at the size it came to, with its cross size settled by
+    // § 9.4's stretch rules.
+    private fn distributeFreeSpaceSecondPass(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ mainAxisOwnerSize: F32,
+        _ availableInnerMainDim: F32,
+        _ availableInnerCrossDim: F32,
+        _ availableInnerWidth: F32,
+        _ availableInnerHeight: F32,
+        _ sizingModeCrossDim: SizingMode,
+        _ widthSizingMode: SizingMode,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> F32 {
+        var deltaFreeSpace: F32 = 0
+        let isMainAxisRow = mainAxis.isHorizontal
+        let isNodeFlexWrap = tree.styles[index].flexWrap != .NoWrap
+        let crossDimension = FlexAxis.dimensionOf(crossAxis)
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            let isRoot = tree.links[child].parent < 0
+            let childFlexBasis = distributionStartSize(
+                child,
+                direction,
+                mainAxis,
+                ownerWidth,
+                mainAxisOwnerSize,
+                line.useGrow
+            )
+            // A frozen item's size IS its hypothetical main size, which is
+            // where § 4.5's automatic minimum reaches an item that never
+            // flexes at all.
+            let frozen = isFrozenByInflexibility(
+                child,
+                direction,
+                mainAxis,
+                ownerWidth,
+                mainAxisOwnerSize,
+                line.useGrow
+            )
+            var updatedMainSize = childFlexBasis
+            if frozen {
+                // Step 2 decided its size; there is nothing to hand it.
+                updatedMainSize = childFlexBasis
+            } else if !line.remainingFreeSpace.isNaN && line.remainingFreeSpace < 0 {
+                let shrinkScaled =
+                    -StyleResolution.resolveFlexShrink(childStyle, isRoot: isRoot) * childFlexBasis
+                if shrinkScaled != 0 {
+                    let childSize = line.totalFlexShrinkScaledFactors == 0
+                        ? childFlexBasis + shrinkScaled
+                        : childFlexBasis
+                        + line.remainingFreeSpace / line.totalFlexShrinkScaledFactors * shrinkScaled
+                    updatedMainSize = boundAxisWithAutoMin(
+                        child,
+                        mainAxis,
+                        direction,
+                        childSize,
+                        availableInnerMainDim,
+                        availableInnerWidth
+                    )
+                }
+            } else if !line.remainingFreeSpace.isNaN && line.remainingFreeSpace > 0 {
+                let growFactor = StyleResolution.resolveFlexGrow(childStyle, isRoot: isRoot)
+                if !growFactor.isNaN && growFactor != 0 {
+                    updatedMainSize = boundAxisWithAutoMin(
+                        child,
+                        mainAxis,
+                        direction,
+                        childFlexBasis + line.remainingFreeSpace / line.totalFlexGrowFactors * growFactor,
+                        availableInnerMainDim,
+                        availableInnerWidth
+                    )
+                }
+            }
+            deltaFreeSpace += updatedMainSize - childFlexBasis
+            let marginMain = StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
+            let marginCross = StyleResolution.marginForAxis(childStyle, crossAxis, availableInnerWidth)
+            var childCrossSize = F32.nan
+            var childMainSize = updatedMainSize + marginMain
+            var childCrossSizingMode = SizingMode.MaxContent
+            var childMainSizingMode = SizingMode.StretchFit
+            let aspectRatio = childStyle.aspectRatio
+            if !aspectRatio.isNaN {
+                childCrossSize = isMainAxisRow
+                    ? (childMainSize - marginMain) / aspectRatio
+                    : (childMainSize - marginMain) * aspectRatio
+                childCrossSizingMode = .StretchFit
+                childCrossSize += marginCross
+            } else if !availableInnerCrossDim.isNaN
+                && !hasDefiniteLength(child, crossDimension, availableInnerCrossDim)
+                && sizingModeCrossDim == .StretchFit
+                // An item in a MULTI-LINE container is stretched to its
+                // LINE, and its line has not been measured yet: § 9.4
+                // step 7 hands a stretched item the container's inner
+                // cross size only "if the flex container is single-line",
+                // and step 8 sizes a multi-line container's lines from the
+                // largest HYPOTHETICAL cross size on each. Stretching here
+                // would answer the question the line is about to ask with
+                // the number the line was supposed to produce.
+                && !isNodeFlexWrap
+                && resolveChildAlignment(index, child) == .Stretch
+                && !StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                && !StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction) {
+                childCrossSize = availableInnerCrossDim
+                childCrossSizingMode = .StretchFit
+            } else if !hasDefiniteLength(child, crossDimension, availableInnerCrossDim) {
+                childCrossSize = availableInnerCrossDim
+                childCrossSizingMode = childCrossSize.isNaN ? .MaxContent : .FitContent
+            } else {
+                childCrossSize = resolvedDimension(
+                    child,
+                    crossDimension,
+                    availableInnerCrossDim,
+                    availableInnerWidth,
+                    direction
+                )
+                    + marginCross
+                let isLoosePercentageMeasurement =
+                    StyleResolution.processedDimension(childStyle, crossDimension).unit == .Percent
+                    && sizingModeCrossDim != .StretchFit
+                childCrossSizingMode = childCrossSize.isNaN || isLoosePercentageMeasurement
+                    ? .MaxContent
+                    : .StretchFit
+            }
+            constrainMaxSizeForMode(
+                child,
+                direction,
+                mainAxis,
+                availableInnerMainDim,
+                availableInnerWidth,
+                &childMainSizingMode,
+                &childMainSize
+            )
+            constrainMaxSizeForMode(
+                child,
+                direction,
+                crossAxis,
+                availableInnerCrossDim,
+                availableInnerWidth,
+                &childCrossSizingMode,
+                &childCrossSize
+            )
+            let requiresStretchLayout = !hasDefiniteLength(child, crossDimension, availableInnerCrossDim)
+                && resolveChildAlignment(index, child) == .Stretch
+                && !StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                && !StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction)
+            let childWidth = isMainAxisRow ? childMainSize : childCrossSize
+            let childHeight = isMainAxisRow ? childCrossSize : childMainSize
+            let childWidthSizingMode = isMainAxisRow ? childMainSizingMode : childCrossSizingMode
+            let childHeightSizingMode = isMainAxisRow ? childCrossSizingMode : childMainSizingMode
+            let isLayoutPass = performLayout && !requiresStretchLayout
+            _ = layoutInternal(
+                child,
+                childWidth,
+                childHeight,
+                tree.results[index].direction,
+                childWidthSizingMode,
+                childHeightSizingMode,
+                hasCyclicPercentageMinWidth(index, child, widthSizingMode) ? F32.nan : availableInnerWidth,
+                itemOwnerHeight(child, mainAxis, mainAxisOwnerSize, availableInnerHeight),
+                isLayoutPass,
+                currentDepth
+            )
+            tree.results[index].hadOverflow = tree.results[index].hadOverflow || tree.results[child].hadOverflow
+        }
+        return deltaFreeSpace
+    }
+
+    // ── STEP 6: the main axis justified ─────────────────────────────────
+
+    // § 9.5: the room left over shared out along the main axis, and the
+    // line's own two sizes measured while the items are placed.
+    private fn justifyMainAxis(
+        _ index: Int,
+        _ line: inout FlexLine,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ direction: WritingDirection,
+        _ sizingModeMainDim: SizingMode,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32,
+        _ availableInnerMainDim: F32,
+        _ availableInnerCrossDim: F32,
+        _ availableInnerWidth: F32,
+        _ performLayout: Bool,
+        _ flexSkipped: Bool
+    ) {
+        let style = tree.styles[index]
+        let leadingContentInsetMain = StyleResolution.flexStartContentInset(style, mainAxis, direction, ownerWidth)
+        let trailingContentInsetMain = StyleResolution.flexEndContentInset(style, mainAxis, direction, ownerWidth)
+        let gap = StyleResolution.gapForAxis(style, mainAxis, availableInnerMainDim)
+        let mainDimension = FlexAxis.dimensionOf(mainAxis)
+        // Under "at most" rules there is no room to hand out unless a
+        // minimum forces some.
+        if sizingModeMainDim == .FitContent && line.remainingFreeSpace > 0 {
+            let minimum = StyleResolution.resolvedMinDimension(
+                style,
+                mainDimension,
+                mainAxisOwnerSize,
+                ownerWidth,
+                direction
+            )
+            if style.minimumSize(mainDimension).isDefined && !minimum.isNaN {
+                let minAvailableMainDim = minimum - leadingContentInsetMain - trailingContentInsetMain
+                let occupied = availableInnerMainDim - line.remainingFreeSpace
+                line.remainingFreeSpace = LayoutMath.larger(0, minAvailableMainDim - occupied)
+            } else {
+                line.remainingFreeSpace = 0
+            }
+        }
+        var leadingMainDim: F32 = 0
+        var betweenMainDim = gap
+        var justifyContent = style.justifyContent
+        if line.remainingFreeSpace < 0 {
+            justifyContent = style.justifyContent.whenThereIsNoRoom
+            if !style.justifyContentOverflow.keepsAlignment(whenFreeSpaceIs: line.remainingFreeSpace) {
+                justifyContent = .FlexStart
+            }
+        }
+        // An `auto` margin eats the free space before any of the
+        // distribution keywords sees it.
+        if line.autoMarginCount == 0 {
+            if justifyContent == .Center {
+                leadingMainDim = line.remainingFreeSpace / 2
+            } else if justifyContent == .FlexEnd {
+                leadingMainDim = line.remainingFreeSpace
+            } else if justifyContent == .SpaceBetween {
+                if line.itemCount > 1 {
+                    betweenMainDim += line.remainingFreeSpace / ((line.itemCount - 1) as F32)
+                }
+            } else if justifyContent == .SpaceEvenly {
+                leadingMainDim = line.remainingFreeSpace / ((line.itemCount + 1) as F32)
+                betweenMainDim += leadingMainDim
+            } else if justifyContent == .SpaceAround {
+                leadingMainDim = 0.5 * line.remainingFreeSpace / (line.itemCount as F32)
+                betweenMainDim += leadingMainDim * 2
+            }
+        }
+        line.mainDim = leadingContentInsetMain + leadingMainDim
+        line.crossDim = 0
+        var maxAscent: F32 = 0
+        var maxDescent: F32 = 0
+        let isBaseline = isBaselineLayout(index)
+        let mainStartEdge = FlexAxis.flexStartEdge(mainAxis).slot
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            let at = i
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            if line.remainingFreeSpace > 0
+                && StyleResolution.flexStartMarginIsAuto(childStyle, mainAxis, direction) {
+                line.mainDim += line.remainingFreeSpace / (line.autoMarginCount as F32)
+            }
+            if performLayout {
+                tree.results[child].position[mainStartEdge] += line.mainDim
+            }
+            if at != line.lastItemChild {
+                line.mainDim += betweenMainDim
+            }
+            if line.remainingFreeSpace > 0
+                && StyleResolution.flexEndMarginIsAuto(childStyle, mainAxis, direction) {
+                line.mainDim += line.remainingFreeSpace / (line.autoMarginCount as F32)
+            }
+            if flexSkipped {
+                // The flex step was skipped, so no size was ever written
+                // and the base is all there is to go on.
+                line.mainDim += StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
+                    + boundAxisWithinMinAndMax(
+                        child,
+                        direction,
+                        mainAxis,
+                        tree.results[child].computedFlexBasis,
+                        mainAxisOwnerSize,
+                        ownerWidth
+                    )
+                line.crossDim = availableInnerCrossDim
+                continue
+            }
+            line.mainDim += dimensionWithMargin(child, mainAxis, availableInnerWidth)
+            // An item with an `auto` cross margin is placed by that
+            // margin and not by the baseline, so it is not in the group
+            // the line's baseline is measured from either (§ 9.6 step 1
+            // runs before § 8.3's alignment).
+            let outsideTheGroup = StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                || StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction)
+            if isBaseline && !outsideTheGroup {
+                let ascent = calculateBaseline(child)
+                    + StyleResolution.flexStartMargin(childStyle, .Column, direction, availableInnerWidth)
+                let descent = tree.results[child].measuredDimensions[Dimension.Height.slot]
+                    + StyleResolution.marginForAxis(childStyle, .Column, availableInnerWidth)
+                    - ascent
+                maxAscent = LayoutMath.larger(maxAscent, ascent)
+                maxDescent = LayoutMath.larger(maxDescent, descent)
+            } else {
+                line.crossDim = LayoutMath.larger(
+                    line.crossDim,
+                    dimensionWithMargin(child, crossAxis, availableInnerWidth)
+                )
+            }
+            if isBaseline && outsideTheGroup {
+                // It still takes room on the cross axis, even though it
+                // takes no part in the baseline.
+                line.crossDim = LayoutMath.larger(
+                    line.crossDim,
+                    dimensionWithMargin(child, crossAxis, availableInnerWidth)
+                )
+            }
+        }
+        line.mainDim += trailingContentInsetMain
+        if isBaseline {
+            line.crossDim = maxAscent + maxDescent
+        }
+    }
+
+    // ── STEP 7: the cross axis aligned, within one line ─────────────────
+
+    private fn alignItemsOfLine(
+        _ index: Int,
+        _ line: FlexLine,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ direction: WritingDirection,
+        _ isNodeFlexWrap: Bool,
+        _ containerCrossAxis: F32,
+        _ totalLineCrossDim: F32,
+        _ leadingContentInsetCross: F32,
+        _ availableInnerMainDim: F32,
+        _ availableInnerCrossDim: F32,
+        _ availableInnerWidth: F32,
+        _ availableInnerHeight: F32,
+        _ itemMainOwnerSize: F32,
+        _ currentDepth: Int
+    ) {
+        let isMainAxisRow = mainAxis.isHorizontal
+        let crossDimension = FlexAxis.dimensionOf(crossAxis)
+        // The group a degraded `baseline` forms, which is as wide as its
+        // widest item and not as wide as the line.
+        let baselineGroupExtent = baselineGroupExtent(
+            index,
+            line.startChild,
+            line.endChild,
+            crossAxis,
+            availableInnerWidth
+        )
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let childStyle = tree.styles[child]
+            var leadingCrossDim = leadingContentInsetCross
+            var alignItem = resolveChildAlignment(index, child)
+            if alignItem == .Stretch
+                && !StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                && !StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction) {
+                if !hasDefiniteLength(child, crossDimension, availableInnerCrossDim) {
+                    var childMainSize = tree.results[child].measuredDimensions[FlexAxis.dimensionOf(mainAxis).slot]
+                    // A STRETCHED cross axis is not the ratio's to decide:
+                    // § 9.4 stretches an item whose cross size is `auto`,
+                    // and an aspect ratio does not make it not-`auto`. The
+                    // ratio is not lost — the item's own layout transfers
+                    // the stretched cross size back into a main size that
+                    // is `auto` — but a bound transferred across the ratio
+                    // must not land on this axis.
+                    var childCrossSize = line.crossDim
+                    childMainSize += StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
+                    var childMainSizingMode = SizingMode.StretchFit
+                    var childCrossSizingMode = SizingMode.StretchFit
+                    constrainMaxSizeForMode(
+                        child,
+                        direction,
+                        mainAxis,
+                        availableInnerMainDim,
+                        availableInnerWidth,
+                        &childMainSizingMode,
+                        &childMainSize
+                    )
+                    constrainMaxSizeForMode(
+                        child,
+                        direction,
+                        crossAxis,
+                        availableInnerCrossDim,
+                        availableInnerWidth,
+                        &childCrossSizingMode,
+                        &childCrossSize
+                    )
+                    let childWidth = isMainAxisRow ? childMainSize : childCrossSize
+                    let childHeight = isMainAxisRow ? childCrossSize : childMainSize
+                    let crossAxisDoesNotGrow = tree.styles[index].alignContent != .Stretch && isNodeFlexWrap
+                    let childWidthSizingMode = childWidth.isNaN || (!isMainAxisRow && crossAxisDoesNotGrow)
+                        ? SizingMode.MaxContent
+                        : SizingMode.StretchFit
+                    let childHeightSizingMode = childHeight.isNaN || (isMainAxisRow && crossAxisDoesNotGrow)
+                        ? SizingMode.MaxContent
+                        : SizingMode.StretchFit
+                    _ = layoutInternal(
+                        child,
+                        childWidth,
+                        childHeight,
+                        direction,
+                        childWidthSizingMode,
+                        childHeightSizingMode,
+                        availableInnerWidth,
+                        itemOwnerHeight(child, mainAxis, itemMainOwnerSize, availableInnerHeight),
+                        true,
+                        currentDepth
+                    )
+                }
+            } else {
+                let remainingCrossDim = containerCrossAxis
+                    - dimensionWithMargin(child, crossAxis, availableInnerWidth)
+                let startIsAuto = StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                let endIsAuto = StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction)
+                // § 4.4: the free space is finally known here, so this is
+                // where a `safe` alignment gets to change its mind.
+                if !resolveChildAlignmentOverflow(index, child)
+                    .keepsAlignment(whenFreeSpaceIs: remainingCrossDim) {
+                    alignItem = .FlexStart
+                }
+                if startIsAuto && endIsAuto {
+                    leadingCrossDim += LayoutMath.larger(0, remainingCrossDim / 2)
+                } else if endIsAuto {
+                    // The room goes after the item.
+                    leadingCrossDim += 0
+                } else if startIsAuto {
+                    leadingCrossDim += LayoutMath.larger(0, remainingCrossDim)
+                } else if alignItem == .FlexStart {
+                    leadingCrossDim += 0
+                } else if alignItem == .Center {
+                    leadingCrossDim += remainingCrossDim / 2
+                } else {
+                    leadingCrossDim += remainingCrossDim
+                }
+                leadingCrossDim += degradedBaselineShift(
+                    index,
+                    child,
+                    crossAxis,
+                    baselineGroupExtent,
+                    availableInnerWidth
+                )
+            }
+            tree.results[child].position[FlexAxis.flexStartEdge(crossAxis).slot] +=
+                totalLineCrossDim + leadingCrossDim
+        }
+    }
+
+    // ── STEP 8: the lines aligned ───────────────────────────────────────
+
+    // § 9.6 over a wrapping container's lines, which is also the only
+    // place a baseline group gets to meet a line of its own.
+    private fn alignLines(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ crossAxis: FlexDirection,
+        _ mainAxis: FlexDirection,
+        _ isMainAxisRow: Bool,
+        _ lineCount: Int,
+        _ totalLineCrossDim: F32,
+        _ crossAxisGap: F32,
+        _ sizingModeCrossDim: SizingMode,
+        _ availableInnerCrossDim: F32,
+        _ availableInnerWidth: F32,
+        _ availableInnerHeight: F32,
+        _ crossAxisOwnerSize: F32,
+        _ ownerWidth: F32,
+        _ contentInsetAxisCross: F32,
+        _ leadingContentInsetCross: F32,
+        _ currentDepth: Int
+    ) {
+        let style = tree.styles[index]
+        let crossDimension = FlexAxis.dimensionOf(crossAxis)
+        var leadPerLine: F32 = 0
+        var currentLead = leadingContentInsetCross
+        var extraSpacePerLine: F32 = 0
+        var unclampedCrossDim = totalLineCrossDim + contentInsetAxisCross
+        if sizingModeCrossDim == .StretchFit {
+            unclampedCrossDim = availableInnerCrossDim + contentInsetAxisCross
+        } else if hasDefiniteLength(index, crossDimension, crossAxisOwnerSize) {
+            unclampedCrossDim = resolvedDimension(index, crossDimension, crossAxisOwnerSize, ownerWidth, direction)
+        }
+        let innerCrossDim = boundAxis(index, crossAxis, direction, unclampedCrossDim, crossAxisOwnerSize, ownerWidth)
+            - contentInsetAxisCross
+        let remaining = innerCrossDim - totalLineCrossDim
+        var alignContent = style.alignContent
+        if remaining < 0 {
+            alignContent = style.alignContent.whenThereIsNoRoom
+            if !style.alignContentOverflow.keepsAlignment(whenFreeSpaceIs: remaining) {
+                alignContent = .FlexStart
+            }
+        }
+        if alignContent == .FlexEnd {
+            currentLead += remaining
+        } else if alignContent == .Center {
+            currentLead += remaining / 2
+        } else if alignContent == .Stretch {
+            extraSpacePerLine = remaining / (lineCount as F32)
+        } else if alignContent == .SpaceAround {
+            currentLead += remaining / ((2 * lineCount) as F32)
+            leadPerLine = remaining / (lineCount as F32)
+        } else if alignContent == .SpaceEvenly {
+            currentLead += remaining / ((lineCount + 1) as F32)
+            leadPerLine = remaining / ((lineCount + 1) as F32)
+        } else if alignContent == .SpaceBetween {
+            if lineCount > 1 {
+                leadPerLine = remaining / ((lineCount - 1) as F32)
+            }
+        }
+        let childCount = tree.layoutChildCount(index)
+        let crossStartEdge = FlexAxis.flexStartEdge(crossAxis).slot
+        var start = 0
+        var lineIndex = 0
+        while lineIndex < lineCount {
+            var lineHeight: F32 = 0
+            var maxAscent: F32 = 0
+            var maxDescent: F32 = 0
+            var end = start
+            while end < childCount {
+                let child = tree.layoutChildAt(index, end)
+                if tree.styles[child].display == .None {
+                    end += 1
+                    continue
+                }
+                if tree.styles[child].positionType == .Absolute {
+                    end += 1
+                    continue
+                }
+                if tree.results[child].lineIndex != lineIndex {
+                    break
+                }
+                if isLayoutDimensionDefined(child, crossAxis) {
+                    lineHeight = LayoutMath.larger(
+                        lineHeight,
+                        tree.results[child].measuredDimensions[crossDimension.slot]
+                        + StyleResolution.marginForAxis(tree.styles[child], crossAxis, availableInnerWidth)
+                    )
+                }
+                let autoCrossMargin = StyleResolution.flexStartMarginIsAuto(tree.styles[child], crossAxis, direction)
+                    || StyleResolution.flexEndMarginIsAuto(tree.styles[child], crossAxis, direction)
+                if resolveChildAlignment(index, child) == .Baseline && !autoCrossMargin {
+                    let ascent = calculateBaseline(child)
+                        + StyleResolution.flexStartMargin(
+                            tree.styles[child],
+                            .Column,
+                            direction,
+                            availableInnerWidth
+                        )
+                    let descent = tree.results[child].measuredDimensions[Dimension.Height.slot]
+                        + StyleResolution.marginForAxis(tree.styles[child], .Column, availableInnerWidth)
+                        - ascent
+                    maxAscent = LayoutMath.larger(maxAscent, ascent)
+                    maxDescent = LayoutMath.larger(maxDescent, descent)
+                    lineHeight = LayoutMath.larger(lineHeight, maxAscent + maxDescent)
+                }
+                end += 1
+            }
+            currentLead += lineIndex != 0 ? crossAxisGap : 0
+            lineHeight += extraSpacePerLine
+            // A single-line container has one line, and § 9.4 step 7 says
+            // that line's cross size is the container's own inner one —
+            // which is what STEP 7 aligns against. This walk is here for
+            // a baseline row rather than for wrapping, so without this
+            // the two steps would measure the free space differently.
+            if tree.styles[index].flexWrap == .NoWrap {
+                lineHeight = LayoutMath.larger(lineHeight, innerCrossDim)
+            }
+            // The group a degraded `baseline` forms in a column container.
+            // It and the line coincide whenever `align-content` is not
+            // handing the line extra room.
+            let groupExtent = baselineGroupExtent(index, start, end, crossAxis, availableInnerWidth)
+            var i = start
+            while i < end {
+                let child = tree.layoutChildAt(index, i)
+                i += 1
+                if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
+                    continue
+                }
+                let childStyle = tree.styles[child]
+                // § 4.4's fallback, against the room this item has left
+                // inside its own LINE. STEP 7 measures the same thing
+                // against the container's cross size, because until the
+                // lines are laid out there is no line to measure against.
+                let itemFreeSpace = lineHeight - dimensionWithMargin(child, crossAxis, availableInnerWidth)
+                var align = resolveChildAlignment(index, child)
+                if !resolveChildAlignmentOverflow(index, child).keepsAlignment(whenFreeSpaceIs: itemFreeSpace) {
+                    align = .FlexStart
+                }
+                // § 9.6 step 1: an `auto` cross margin takes the line's
+                // free space before any alignment keyword sees it, so an
+                // item with one is not baseline-aligned, centred or packed
+                // — the margin decides.
+                let startIsAuto = StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                let endIsAuto = StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction)
+                if startIsAuto || endIsAuto {
+                    var leading = StyleResolution.flexStartMargin(
+                        childStyle,
+                        crossAxis,
+                        direction,
+                        availableInnerWidth
+                    )
+                    if startIsAuto && endIsAuto {
+                        leading += LayoutMath.larger(0, itemFreeSpace / 2)
+                    } else if startIsAuto {
+                        leading += LayoutMath.larger(0, itemFreeSpace)
+                    }
+                    tree.results[child].position[crossStartEdge] = currentLead + leading
+                    continue
+                }
+                if align == .FlexStart {
+                    // THE ITEM'S LEADING CROSS MARGIN, which this case
+                    // alone is apt to drop: the line's height is measured
+                    // with the margins in it, `Stretch` below adds it, and
+                    // `FlexEnd` subtracts the trailing one.
+                    tree.results[child].position[crossStartEdge] = currentLead
+                        + StyleResolution.flexStartMargin(childStyle, crossAxis, direction, availableInnerWidth)
+                        + StyleResolution.flexStartInset(childStyle, crossAxis, direction, availableInnerWidth)
+                        + degradedBaselineShift(index, child, crossAxis, groupExtent, availableInnerWidth)
+                } else if align == .FlexEnd {
+                    tree.results[child].position[crossStartEdge] = currentLead
+                        + lineHeight
+                        - StyleResolution.flexEndMargin(childStyle, crossAxis, direction, availableInnerWidth)
+                        - tree.results[child].measuredDimensions[crossDimension.slot]
+                } else if align == .Center {
+                    tree.results[child].position[crossStartEdge] = currentLead
+                        + (lineHeight - tree.results[child].measuredDimensions[crossDimension.slot]) / 2
+                } else if align == .Stretch {
+                    tree.results[child].position[crossStartEdge] = currentLead
+                        + StyleResolution.flexStartMargin(childStyle, crossAxis, direction, availableInnerWidth)
+                    // It was measured against the container's cross size,
+                    // not the line's.
+                    if !hasDefiniteLength(child, crossDimension, availableInnerCrossDim) {
+                        let childWidth = isMainAxisRow
+                            ? tree.results[child].measuredDimensions[Dimension.Width.slot]
+                            + StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
+                            : leadPerLine + lineHeight
+                        let childHeight = isMainAxisRow
+                            ? leadPerLine + lineHeight
+                            : tree.results[child].measuredDimensions[Dimension.Height.slot]
+                            + StyleResolution.marginForAxis(childStyle, crossAxis, availableInnerWidth)
+                        if !(LayoutMath.inexact(
+                            childWidth,
+                            tree.results[child].measuredDimensions[Dimension.Width.slot]
+                        )
+                            && LayoutMath.inexact(
+                                childHeight,
+                                tree.results[child].measuredDimensions[Dimension.Height.slot]
+                            )) {
+                            _ = layoutInternal(
+                                child,
+                                childWidth,
+                                childHeight,
+                                direction,
+                                .StretchFit,
+                                .StretchFit,
+                                availableInnerWidth,
+                                availableInnerHeight,
+                                true,
+                                currentDepth
+                            )
+                        }
+                    }
+                } else if align == .Baseline {
+                    // § 8.3 measures the offset from the item's baseline
+                    // to its CROSS-START margin edge, and `wrap-reverse`
+                    // moves that edge to the bottom — where the distance
+                    // is the DESCENT, and no amount of mirroring
+                    // afterwards produces that. Written in the unflipped
+                    // frame, because STEP 9's reflection has not run yet:
+                    // an offset of `maxDescent - descent` from the line's
+                    // top reflects into the same offset from its bottom.
+                    var offset = maxAscent - calculateBaseline(child)
+                    if style.flexWrap == .WrapReverse {
+                        let ascent = calculateBaseline(child)
+                            + StyleResolution.flexStartMargin(childStyle, .Column, direction, availableInnerWidth)
+                        let descent = tree.results[child].measuredDimensions[Dimension.Height.slot]
+                            + StyleResolution.marginForAxis(childStyle, .Column, availableInnerWidth)
+                            - ascent
+                        offset = maxDescent - descent
+                    }
+                    tree.results[child].position[Edge.Top.slot] = currentLead
+                        + offset
+                        + StyleResolution.flexStartInset(childStyle, .Column, direction, availableInnerCrossDim)
+                }
+            }
+            currentLead += leadPerLine + lineHeight
+            start = end
+            lineIndex += 1
+        }
+    }
+
+    // ── Baselines ───────────────────────────────────────────────────────
+
+    // Where a node's baseline is, as a distance from its top edge: what
+    // its callback says, else its first item's, else its bottom edge
+    // (CSS Box Alignment 3 § 9.3's synthesis rule).
+    fn calculateBaseline(_ index: Int) -> F32 {
+        if tree.flags[index].contains(.HasBaselineFunction) {
+            return tree.baseline(
+                index,
+                tree.results[index].measuredDimensions[Dimension.Width.slot],
+                tree.results[index].measuredDimensions[Dimension.Height.slot]
+            )
+        }
+        // A block container's baseline is its own bottom margin edge and
+        // NOT its first child's. CSS 2.1 § 10.8.1 puts a block-level
+        // box's baseline on its last LINE box, and a block container with
+        // no inline content in it has none — so CSS Box Alignment 3 § 9.3
+        // synthesises one from the border box, which is the bottom edge.
+        // The rule just below, "borrow the first item's", is a FLEX
+        // container's; applying it to a block box puts a 20-point card
+        // with a 10-point child ten points too low, which is
+        // `block_align_baseline_child` exactly. A block container that
+        // laid its own children out on line boxes answers with the last
+        // one's baseline instead, and #32 is where that is recorded.
+        if tree.styles[index].display.isFlow {
+            let inherited = flowContentBaseline(index)
+            return inherited.isNaN ? tree.results[index].measuredDimensions[Dimension.Height.slot] : inherited
+        }
+        // § 8.3: a flex container's baseline is its first item's, "taking
+        // the flex-direction's reversal into account" — so it is the item
+        // at the VISUAL start of the first line, which under a reversed
+        // main axis is the last item written and under `wrap-reverse` is
+        // on the last line.
+        let style = tree.styles[index]
+        // The DECLARATION's reversal, not the mirroring a right-to-left
+        // writing direction does to a plain `row`: under `direction: rtl`
+        // the first item is still the first item, which is what Yoga's
+        // `align_baseline_child_multiline#rtl` turns on.
+        let reversed = style.flexDirection.isReversed
+        let childCount = tree.layoutChildCount(index)
+        let line = style.flexWrap == .WrapReverse ? lastLineIndex(index) : 0
+        var baselineChild = -1
+        var step = 0
+        while step < childCount {
+            let at = reversed ? childCount - 1 - step : step
+            step += 1
+            let child = tree.layoutChildAt(index, at)
+            if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
+                continue
+            }
+            if tree.results[child].lineIndex != line {
+                continue
+            }
+            if resolveChildAlignment(index, child) == .Baseline
+                || tree.flags[child].contains(.IsReferenceBaseline) {
+                baselineChild = child
+                break
+            }
+            if baselineChild < 0 {
+                baselineChild = child
+            }
+        }
+        if baselineChild < 0 {
+            return tree.results[index].measuredDimensions[Dimension.Height.slot]
+        }
+        return calculateBaseline(baselineChild) + tree.results[baselineChild].position[Edge.Top.slot]
+    }
+
+    // The first baseline a block container's own content gives it, or NaN
+    // where nothing in it has one — in which case the caller synthesises
+    // from this box's border box instead.
+    private fn flowContentBaseline(_ index: Int) -> F32 {
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if !isInFlow(child) {
+                continue
+            }
+            let own = baselineToGive(child)
+            if !own.isNaN {
+                return own + tree.results[child].position[Edge.Top.slot]
+            }
+        }
+        return F32.nan
+    }
+
+    // What a node hands its block container for a baseline, or NaN where
+    // it has none to hand over.
+    //
+    // A box with nothing in it has no line box and nothing to borrow
+    // from, so it has no baseline — and that is NOT the same answer as
+    // "its bottom edge". § 9.3's synthesis is the CONTAINER's to do, and
+    // a 20-point card whose only child is a 10-point empty flex container
+    // has a baseline of 20 and not of 10, which is
+    // `block_align_baseline_child`.
+    private fn baselineToGive(_ index: Int) -> F32 {
+        if tree.flags[index].contains(.HasBaselineFunction) {
+            return calculateBaseline(index)
+        }
+        if tree.layoutChildCount(index) == 0 {
+            return F32.nan
+        }
+        if !tree.styles[index].display.isFlow {
+            return calculateBaseline(index)
+        }
+        let inherited = flowContentBaseline(index)
+        if inherited.isNaN {
+            return F32.nan
+        }
+        // A baseline does not travel out of a box that clips: CSS 2.1
+        // § 10.8.1 puts the baseline of a box whose `overflow` is not
+        // `visible` on its own bottom edge, and the clamp is what that
+        // comes to for a baseline the content put lower down.
+        // `blockflex_baseline_overflow_hidden_clamp` is a 40-point line
+        // inside a 30-point clipped box, and Chrome answers 30.
+        return overflowOn(index, .Width) == .Visible && overflowOn(index, .Height) == .Visible
+            ? inherited
+            : LayoutMath.smaller(inherited, tree.results[index].measuredDimensions[Dimension.Height.slot])
+    }
+
+    // Which line a wrapping container's items ended up on last, which
+    // under `wrap-reverse` is the line at the top.
+    private fn lastLineIndex(_ index: Int) -> Int {
+        var last = 0
+        var i = 0
+        let childCount = tree.layoutChildCount(index)
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if isInFlow(child) {
+                last = last.max(other: tree.results[child].lineIndex)
+            }
+        }
+        return last
+    }
+
+    // Whether this container aligns anything on a baseline, which is only
+    // ever a row's question.
+    fn isBaselineLayout(_ index: Int) -> Bool {
+        if !tree.styles[index].flexDirection.isHorizontal {
+            return false
+        }
+        if tree.styles[index].alignItems == .Baseline {
+            return true
+        }
+        var i = 0
+        let childCount = tree.layoutChildCount(index)
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if tree.styles[child].positionType != .Absolute && tree.styles[child].alignSelf == .Baseline {
+                return true
+            }
+        }
+        return false
+    }
+
+    // `baseline` on a COLUMN container has no baseline to align on, so it
+    // degrades to `flex-start` — and under `Rtl` the group it forms is
+    // still as wide as its widest item, which is what shifts the narrower
+    // ones across.
+    private fn isDegradedBaseline(_ index: Int, _ child: Int) -> Bool {
+        if tree.styles[index].flexDirection.isHorizontal {
+            return false
+        }
+        let align = tree.styles[child].alignSelf == .Auto
+            ? tree.styles[index].alignItems
+            : tree.styles[child].alignSelf
+        return align == .Baseline
+    }
+
+    private fn degradedBaselineShift(
+        _ index: Int,
+        _ child: Int,
+        _ crossAxis: FlexDirection,
+        _ groupExtent: F32,
+        _ availableInnerWidth: F32
+    ) -> F32 {
+        if tree.results[index].direction != .Rtl || !isDegradedBaseline(index, child) {
+            return 0
+        }
+        return LayoutMath.larger(0, groupExtent - dimensionWithMargin(child, crossAxis, availableInnerWidth))
+    }
+
+    private fn baselineGroupExtent(
+        _ index: Int,
+        _ startChild: Int,
+        _ endChild: Int,
+        _ crossAxis: FlexDirection,
+        _ availableInnerWidth: F32
+    ) -> F32 {
+        if tree.results[index].direction != .Rtl || tree.styles[index].flexDirection.isHorizontal {
+            return 0
+        }
+        var extent: F32 = 0
+        let childCount = tree.layoutChildCount(index)
+        var i = startChild
+        while i < endChild && i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if isInFlow(child) && isDegradedBaseline(index, child) {
+                extent = LayoutMath.larger(extent, dimensionWithMargin(child, crossAxis, availableInnerWidth))
+            }
+        }
+        return extent
+    }
+
+    // ── Reading a node ──────────────────────────────────────────────────
+
+    // Whether a node takes part in its container's own line.
+    fn isInFlow(_ index: Int) -> Bool {
+        return tree.styles[index].display != .None && tree.styles[index].positionType != .Absolute
+    }
+
+    // Whether a node is a flex item — the child of a flex container, in
+    // flow and generating a box — which is what makes the aspect-ratio and
+    // automatic-minimum rules apply to it.
+    fn isFlexItem(_ index: Int) -> Bool {
+        let parent = tree.layoutParent(index)
+        return parent >= 0
+            && tree.styles[parent].display == .Flex
+            && tree.styles[index].positionType != .Absolute
+            && tree.styles[index].display != .None
+    }
+
+    // Whether the node states a size on an axis that resolves to a number.
+    fn hasDefiniteLength(_ index: Int, _ dimension: Dimension, _ ownerSize: F32) -> Bool {
+        let value = StyleResolution.processedDimension(tree.styles[index], dimension).resolve(against: ownerSize)
+        return !value.isNaN && value >= 0
+    }
+
+    // The size the node states on an axis, as a border box.
+    fn resolvedDimension(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ referenceLength: F32,
+        _ ownerWidth: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        let style = tree.styles[index]
+        return StyleResolution.withBoxSizing(
+            style,
+            StyleResolution.processedDimension(style, dimension).resolve(against: referenceLength),
+            dimension,
+            ownerWidth,
+            direction
+        )
+    }
+
+    // Whether the node can flex at all.
+    fn isNodeFlexible(_ index: Int) -> Bool {
+        if tree.styles[index].positionType == .Absolute {
+            return false
+        }
+        let isRoot = tree.links[index].parent < 0
+        return StyleResolution.resolveFlexGrow(tree.styles[index], isRoot: isRoot) != 0
+            || StyleResolution.resolveFlexShrink(tree.styles[index], isRoot: isRoot) != 0
+    }
+
+    // The node's outer size on an axis: what it measured as, and its
+    // margins.
+    fn dimensionWithMargin(_ index: Int, _ axis: FlexDirection, _ widthSize: F32) -> F32 {
+        return tree.results[index].measuredDimensions[FlexAxis.dimensionOf(axis).slot]
+            + StyleResolution.marginForAxis(tree.styles[index], axis, widthSize)
+    }
+
+    private fn isLayoutDimensionDefined(_ index: Int, _ axis: FlexDirection) -> Bool {
+        let value = tree.results[index].measuredDimensions[FlexAxis.dimensionOf(axis).slot]
+        return !value.isNaN && value >= 0
+    }
+
+    // How a child is placed across the cross axis: its own `align-self`,
+    // or its container's `align-items` where it does not say. `baseline`
+    // on a column has no baseline to align on and degrades to the start.
+    fn resolveChildAlignment(_ index: Int, _ child: Int) -> Align {
+        let align = tree.styles[child].alignSelf == .Auto
+            ? tree.styles[index].alignItems
+            : tree.styles[child].alignSelf
+        return align == .Baseline && !tree.styles[index].flexDirection.isHorizontal ? .FlexStart : align
+    }
+
+    fn resolveChildAlignmentOverflow(_ index: Int, _ child: Int) -> OverflowAlignment {
+        return tree.styles[child].alignSelf == .Auto
+            ? tree.styles[index].alignItemsOverflow
+            : tree.styles[child].alignSelfOverflow
+    }
+
+    fn overflowOn(_ index: Int, _ dimension: Dimension) -> Overflow {
+        return dimension == .Width ? tree.styles[index].overflowX : tree.styles[index].overflowY
+    }
+
+    // ── The aspect ratio ────────────────────────────────────────────────
+
+    // The height a width becomes across the ratio. Under `content-box`
+    // the ratio relates the CONTENT boxes, so the insets come off and go
+    // back on.
+    fn heightAcrossRatio(_ index: Int, _ direction: WritingDirection, _ borderBoxWidth: F32, _ innerWidth: F32)
+        -> F32 {
+        let style = tree.styles[index]
+        let ratio = style.aspectRatio
+        if style.boxSizing == .BorderBox {
+            return borderBoxWidth / ratio
+        }
+        let acrossInset = StyleResolution.contentInsetForAxis(style, .Row, direction, innerWidth)
+        let downInset = StyleResolution.contentInsetForAxis(style, .Column, direction, innerWidth)
+        return LayoutMath.larger(0, borderBoxWidth - acrossInset) / ratio + downInset
+    }
+
+    // The width a height becomes across the ratio.
+    fn widthAcrossRatio(_ index: Int, _ direction: WritingDirection, _ borderBoxHeight: F32, _ innerWidth: F32)
+        -> F32 {
+        let style = tree.styles[index]
+        let ratio = style.aspectRatio
+        if style.boxSizing == .BorderBox {
+            return borderBoxHeight * ratio
+        }
+        let acrossInset = StyleResolution.contentInsetForAxis(style, .Row, direction, innerWidth)
+        let downInset = StyleResolution.contentInsetForAxis(style, .Column, direction, innerWidth)
+        return LayoutMath.larger(0, borderBoxHeight - downInset) * ratio + acrossInset
+    }
+
+    // The node's own clamps, with each axis's clamps transferred across
+    // the ratio onto the other axis as well (CSS Sizing 4 § 5.1): a
+    // `max-height` is a `max-width` too, once a ratio relates them.
+    fn resolveAspectBounds(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> (minWidth: F32, minHeight: F32, maxWidth: F32, maxHeight: F32) {
+        let style = tree.styles[index]
+        let minWidth = StyleResolution.resolvedMinDimension(style, .Width, ownerWidth, ownerWidth, direction)
+        let minHeight = StyleResolution.resolvedMinDimension(style, .Height, ownerHeight, ownerWidth, direction)
+        let maxWidth = StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction)
+        let maxHeight = StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
+        let ratio = style.aspectRatio
+        if ratio.isNaN || ratio <= 0 {
+            return (minWidth: minWidth, minHeight: minHeight, maxWidth: maxWidth, maxHeight: maxHeight)
+        }
+        let widthFromMinHeight = acrossRatio(index, direction, minHeight, ownerWidth, true)
+        let heightFromMinWidth = acrossRatio(index, direction, minWidth, ownerWidth, false)
+        let widthFromMaxHeight = acrossRatio(index, direction, maxHeight, ownerWidth, true)
+        let heightFromMaxWidth = acrossRatio(index, direction, maxWidth, ownerWidth, false)
+        return (
+            minWidth: FlexPass.mergeBound(minWidth, widthFromMinHeight, true),
+            minHeight: FlexPass.mergeBound(minHeight, heightFromMinWidth, true),
+            maxWidth: FlexPass.mergeBound(maxWidth, widthFromMaxHeight, false),
+            maxHeight: FlexPass.mergeBound(maxHeight, heightFromMaxWidth, false)
+        )
+    }
+
+    private fn acrossRatio(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ ownerWidth: F32,
+        _ toWidth: Bool
+    ) -> F32 {
+        if value.isNaN || value < 0 {
+            return F32.nan
+        }
+        return toWidth
+            ? widthAcrossRatio(index, direction, value, ownerWidth)
+            : heightAcrossRatio(index, direction, value, ownerWidth)
+    }
+
+    private static fn mergeBound(_ own: F32, _ transferred: F32, _ isMinimum: Bool) -> F32 {
+        if own.isNaN || own < 0 {
+            return transferred
+        }
+        if transferred.isNaN {
+            return own
+        }
+        return isMinimum ? LayoutMath.larger(own, transferred) : LayoutMath.smaller(own, transferred)
+    }
+
+    // ── Clamping ────────────────────────────────────────────────────────
+
+    // A length clamped by the node's own minimum and maximum on an axis,
+    // the ratio's transferred bounds included where it is a flex item.
+    fn boundAxisWithinMinAndMax(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        axisSizeIsImposed: Bool = false
+    ) -> F32 {
+        let style = tree.styles[index]
+        let dimension = FlexAxis.dimensionOf(axis)
+        let isRow = axis.isHorizontal
+        var minimum = F32.nan
+        var maximum = F32.nan
+        if !isFlexItem(index)
+            || (axisSizeIsImposed && isFlexItem(index))
+            || style.aspectRatio.isNaN
+            || style.aspectRatio <= 0 {
+            minimum = StyleResolution.resolvedMinDimension(style, dimension, axisSize, widthSize, direction)
+            maximum = StyleResolution.resolvedMaxDimension(style, dimension, axisSize, widthSize, direction)
+        } else {
+            let bounds = resolveAspectBounds(index, direction, widthSize, isRow ? F32.nan : axisSize)
+            minimum = isRow ? bounds.minWidth : bounds.minHeight
+            maximum = isRow ? bounds.maxWidth : bounds.maxHeight
+        }
+        return LayoutMath.clamped(value, minimum: minimum, maximum: maximum)
+    }
+
+    // The same, with the node's own padding and border as a floor: a box
+    // is never smaller than what it carries.
+    fn boundAxis(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        axisSizeIsImposed: Bool = false
+    ) -> F32 {
+        return LayoutMath.larger(
+            boundAxisWithinMinAndMax(
+                index,
+                direction,
+                axis,
+                value,
+                axisSize,
+                widthSize,
+                axisSizeIsImposed: axisSizeIsImposed
+            ),
+            StyleResolution.paddingAndBorderForAxis(tree.styles[index], axis, direction, widthSize)
+        )
+    }
+
+    // Writes what a node measured as on an axis, clamped and unclamped.
+    // The unclamped number is what § 9.2's flex base size is built from.
+    fn setMeasuredDimension(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        _ axisSizeIsImposed: Bool = false
+    ) {
+        let dimension = FlexAxis.dimensionOf(axis).slot
+        tree.results[index].measuredDimensions[dimension] = boundAxis(
+            index,
+            axis,
+            direction,
+            value,
+            axisSize,
+            widthSize,
+            axisSizeIsImposed: axisSizeIsImposed
+        )
+        tree.results[index].unclampedMeasuredDimensions[dimension] = LayoutMath.larger(
+            value,
+            StyleResolution.paddingAndBorderForAxis(tree.styles[index], axis, direction, widthSize)
+        )
+    }
+
+    // The two answers written straight, for a caller that has bounded
+    // the value itself: block layout clamps its own axes on the way out.
+    fn writeMeasuredDimension(_ index: Int, _ dimension: Dimension, _ bounded: F32, _ unbounded: F32) {
+        tree.results[index].measuredDimensions[dimension.slot] = bounded
+        tree.results[index].unclampedMeasuredDimensions[dimension.slot] = unbounded
+    }
+
+    // § 9.2 step 9: the flex base size clamped by the used minimum and
+    // maximum, where `min-width: auto` is § 4.5's automatic minimum.
+    fn hypotheticalMainSize(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ flexBasis: F32,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let bounded = boundAxisWithinMinAndMax(index, direction, mainAxis, flexBasis, mainAxisOwnerSize, ownerWidth)
+        let autoMin = tree.results[index].computedAutoMinMainSize
+        return !autoMin.isNaN && bounded < autoMin ? autoMin : bounded
+    }
+
+    private fn boundAxisWithAutoMin(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32
+    ) -> F32 {
+        let bounded = boundAxis(index, axis, direction, value, axisSize, widthSize)
+        let autoMin = tree.results[index].computedAutoMinMainSize
+        return !autoMin.isNaN && bounded < autoMin ? autoMin : bounded
+    }
+
+    // A maximum put on the OFFER rather than on the answer, which is what
+    // makes an item measure its content against the room it may really
+    // have. A max-content request becomes a fit-content one at the
+    // maximum, since there is now a bound to fit into.
+    fn constrainMaxSizeForMode(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ mode: inout SizingMode,
+        _ size: inout F32
+    ) {
+        let style = tree.styles[index]
+        var maximum = StyleResolution.resolvedMaxDimension(
+            style,
+            FlexAxis.dimensionOf(axis),
+            ownerAxisSize,
+            ownerWidth,
+            direction
+        )
+        if maximum.isNaN {
+            return
+        }
+        maximum += StyleResolution.marginForAxis(style, axis, ownerWidth)
+        if mode == .StretchFit || mode == .FitContent {
+            size = size < maximum ? size : maximum
+        } else if mode == .MaxContent {
+            mode = .FitContent
+            size = maximum
+        }
+    }
+
+    // And the minimum, on the offer for the same reason.
+    fn constrainMinSizeForMode(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ mode: SizingMode,
+        _ size: inout F32
+    ) {
+        if (mode != .StretchFit && mode != .FitContent) || size.isNaN {
+            return
+        }
+        let style = tree.styles[index]
+        var minimum = StyleResolution.resolvedMinDimension(
+            style,
+            FlexAxis.dimensionOf(axis),
+            ownerAxisSize,
+            ownerWidth,
+            direction
+        )
+        if minimum.isNaN {
+            return
+        }
+        minimum += StyleResolution.marginForAxis(style, axis, ownerWidth)
+        size = size > minimum ? size : minimum
+    }
+
+    // ── § 4.5: the automatic minimum size ───────────────────────────────
+
+    // How far a flex item whose `min-width` or `min-height` is `auto` may
+    // shrink: its content-based minimum, capped by its own specified size,
+    // its transferred size, and its maximum.
+    fn computeAutoMinMainSize(
+        _ index: Int,
+        _ mainAxis: FlexDirection,
+        _ direction: WritingDirection,
+        _ ownerMainAxisSize: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let style = tree.styles[index]
+        let mainDimension = FlexAxis.dimensionOf(mainAxis)
+        if style.display == .None {
+            return F32.nan
+        }
+        if style.minimumSize(mainDimension).isDefined {
+            return F32.nan
+        }
+        // A box that clips its content has no content-based minimum: CSS
+        // Flexbox 1 § 4.5's automatic minimum is zero once `overflow` is
+        // anything but `visible`.
+        if overflowOn(index, mainDimension) != .Visible {
+            return 0
+        }
+        let isMainAxisRow = mainAxis.isHorizontal
+        let crossDimension = isMainAxisRow ? Dimension.Height : Dimension.Width
+        let specified = resolvedDimension(index, mainDimension, ownerMainAxisSize, ownerWidth, direction)
+        var transferred = F32.nan
+        let aspectRatio = style.aspectRatio
+        if !aspectRatio.isNaN {
+            let crossOwner = isMainAxisRow ? ownerHeight : ownerWidth
+            let cross = resolvedDimension(index, crossDimension, crossOwner, ownerWidth, direction)
+            if !cross.isNaN {
+                transferred = isMainAxisRow ? cross * aspectRatio : cross / aspectRatio
+            }
+        }
+        var floor = IntrinsicSizes(self).minContentSize(
+            index,
+            mainAxis,
+            direction,
+            ownerWidth,
+            ownerHeight,
+            ownerWidth,
+            currentDepth
+        )
+        if !floor.isNaN && !aspectRatio.isNaN && aspectRatio > 0 {
+            let bounds = resolveAspectBounds(
+                index,
+                direction,
+                ownerWidth,
+                isMainAxisRow ? ownerHeight : ownerMainAxisSize
+            )
+            let ratioMax = isMainAxisRow ? bounds.maxWidth : bounds.maxHeight
+            let ratioMin = isMainAxisRow ? bounds.minWidth : bounds.minHeight
+            if !ratioMax.isNaN && ratioMax >= 0 && floor > ratioMax {
+                floor = ratioMax
+            }
+            if !ratioMin.isNaN && ratioMin >= 0 && floor < ratioMin {
+                floor = ratioMin
+            }
+        }
+        if !specified.isNaN {
+            if floor.isNaN || specified < floor {
+                floor = specified
+            }
+        } else if !transferred.isNaN && (floor.isNaN || transferred < floor) {
+            floor = transferred
+        }
+        let maximum = StyleResolution.resolvedMaxDimension(
+            style,
+            mainDimension,
+            ownerMainAxisSize,
+            ownerWidth,
+            direction
+        )
+        if !maximum.isNaN && floor > maximum {
+            floor = maximum
+        }
+        let ceiling = measuredContentCeiling(index, mainDimension)
+        if !ceiling.isNaN && floor > ceiling {
+            floor = ceiling
+        }
+        return floor.isNaN || floor < 0 ? 0 : floor
+    }
+
+    // An item whose base was MEASURED cannot be floored above what it
+    // measured: the content minimum and the content size are two readings
+    // of the same content, and the smaller of them is the honest floor
+    // until an intrinsic-minimum stage of its own exists.
+    private fn measuredContentCeiling(_ index: Int, _ mainDimension: Dimension) -> F32 {
+        if !tree.results[index].flexBasisFromContent {
+            return F32.nan
+        }
+        let ceiling = tree.results[index].computedFlexBasis
+        let offered = tree.results[index].unclampedMeasuredDimensions[mainDimension.slot]
+        return !offered.isNaN && (ceiling.isNaN || offered < ceiling) ? offered : ceiling
+    }
+
+    // The `max(min-content, available)` half of CSS Sizing 3 § 5.2's
+    // fit-content size: how narrow the offer may squeeze this container.
+    private fn fitContentLineFloor(
+        _ index: Int,
+        _ ownerDirection: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ contentInsetAxisMain: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let minContent = IntrinsicSizes(self).minContentSize(
+            index,
+            .Row,
+            ownerDirection,
+            ownerWidth,
+            ownerHeight,
+            ownerWidth,
+            currentDepth
+        )
+        return minContent.isNaN ? 0 : LayoutMath.larger(0, minContent - contentInsetAxisMain)
+    }
+
+    // ── Cyclic percentage minimums ──────────────────────────────────────
+
+    // A percentage minimum on an item of a container whose own main size
+    // comes from its items is cyclic: CSS Sizing 3 § 5.2.1 resolves it as
+    // nothing for the purpose of deciding that size, and the container
+    // then lays its items out again with the size it arrived at.
+    fn hasCyclicPercentageMinWidth(_ index: Int, _ child: Int, _ widthSizingMode: SizingMode) -> Bool {
+        return widthSizingMode != .StretchFit
+            && tree.styles[index].flexWrap == .NoWrap
+            && tree.styles[child].minimumSize(.Width).unit == .Percent
+    }
+
+    fn hasCyclicPercentageMinWidthItem(_ index: Int, _ widthSizingMode: SizingMode) -> Bool {
+        var i = 0
+        let childCount = tree.layoutChildCount(index)
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if isInFlow(child) && hasCyclicPercentageMinWidth(index, child, widthSizingMode) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Whether this node is itself such an item, being measured for its
+    // parent with its own minimum withheld. Resolving the percentage here
+    // first would be work thrown away, and nesting would compound it.
+    fn isCyclicPercentageMinWidthItem(_ index: Int, _ ownerWidth: F32) -> Bool {
+        let parent = tree.links[index].parent
+        if parent < 0 || !ownerWidth.isNaN {
+            return false
+        }
+        return tree.styles[parent].display == .Flex
+            && hasCyclicPercentageMinWidth(parent, index, .FitContent)
+    }
+
+    // What containing block height an item's own percentages resolve
+    // against: a column's items see the column's definite height where
+    // their own minimum or maximum is a percentage of it.
+    fn itemOwnerHeight(
+        _ child: Int,
+        _ mainAxis: FlexDirection,
+        _ itemMainOwnerSize: F32,
+        _ availableInnerHeight: F32
+    ) -> F32 {
+        if mainAxis.isHorizontal {
+            return availableInnerHeight
+        }
+        let style = tree.styles[child]
+        return style.minimumSize(.Height).unit == .Percent || style.maximumSize(.Height).unit == .Percent
+            ? itemMainOwnerSize
+            : availableInnerHeight
+    }
+
+    // ── Placing ─────────────────────────────────────────────────────────
+
+    // A node's starting position: its margins, and the offset its insets
+    // ask for. Every later step adds to this.
+    fn setPosition(_ index: Int, _ direction: WritingDirection, _ ownerWidth: F32, _ ownerHeight: F32) {
+        // A root has no container to be reversed against, so its own axes
+        // are read left to right.
+        let directionRespectingRoot = tree.links[index].parent >= 0 ? direction : WritingDirection.Ltr
+        let style = tree.styles[index]
+        let mainAxis = FlexAxis.resolve(style.flexDirection, directionRespectingRoot)
+        let crossAxis = FlexAxis.resolveCross(mainAxis, directionRespectingRoot)
+        let relativeMain = relativePosition(
+            index,
+            mainAxis,
+            directionRespectingRoot,
+            mainAxis.isHorizontal ? ownerWidth : ownerHeight
+        )
+        let relativeCross = relativePosition(
+            index,
+            crossAxis,
+            directionRespectingRoot,
+            mainAxis.isHorizontal ? ownerHeight : ownerWidth
+        )
+        let mainStart = FlexAxis.inlineStartEdge(mainAxis, direction).slot
+        let mainEnd = FlexAxis.inlineEndEdge(mainAxis, direction).slot
+        let crossStart = FlexAxis.inlineStartEdge(crossAxis, direction).slot
+        let crossEnd = FlexAxis.inlineEndEdge(crossAxis, direction).slot
+        tree.results[index].position[mainStart] =
+            StyleResolution.inlineStartMargin(style, mainAxis, direction, ownerWidth) + relativeMain
+        tree.results[index].position[mainEnd] =
+            StyleResolution.inlineEndMargin(style, mainAxis, direction, ownerWidth) + relativeMain
+        tree.results[index].position[crossStart] =
+            StyleResolution.inlineStartMargin(style, crossAxis, direction, ownerWidth) + relativeCross
+        tree.results[index].position[crossEnd] =
+            StyleResolution.inlineEndMargin(style, crossAxis, direction, ownerWidth) + relativeCross
+    }
+
+    // How far a relatively positioned box is moved from where the flow
+    // put it. `static` is not moved at all.
+    fn relativePosition(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ axisSize: F32
+    ) -> F32 {
+        let style = tree.styles[index]
+        if style.positionType == .Static {
+            return 0
+        }
+        if StyleResolution.isInlineStartInsetDefined(style, axis, direction)
+            && !StyleResolution.isInlineStartInsetAuto(style, axis, direction) {
+            return StyleResolution.inlineStartInset(style, axis, direction, axisSize)
+        }
+        return -StyleResolution.inlineEndInset(style, axis, direction, axisSize)
+    }
+
+    // A reversed axis is laid out forwards and then measured from the
+    // other end, so the trailing edge is written afterwards.
+    fn setChildTrailingPosition(_ containing: Int, _ child: Int, _ axis: FlexDirection) {
+        let dimension = FlexAxis.dimensionOf(axis).slot
+        let position = tree.results[child].position[FlexAxis.flexStartEdge(axis).slot]
+        tree.results[child].position[FlexAxis.flexEndEdge(axis).slot] =
+            tree.results[containing].measuredDimensions[dimension]
+            - tree.results[child].measuredDimensions[dimension]
+            - position
+    }
+
+    // The same distance measured from the other side of the containing
+    // box, which is how a reversed axis's start edge is found.
+    fn positionOfOppositeEdge(_ position: F32, _ axis: FlexDirection, _ containing: Int, _ child: Int) -> F32 {
+        let dimension = FlexAxis.dimensionOf(axis).slot
+        return tree.results[containing].measuredDimensions[dimension]
+            - tree.results[child].measuredDimensions[dimension]
+            - position
+    }
+
+    // A `display: none` subtree has no box: everything about it is
+    // forgotten, and it is left clean so that no later pass revisits it.
+    fn zeroOutLayoutRecursively(_ index: Int) {
+        let cached = tree.results[index].cachedLayout
+        tree.results[index] = LayoutResult()
+        tree.results[index].dimensions = [0, 0]
+        tree.results[index].roundedDimensions = [0, 0]
+        tree.results[index].measuredDimensions = [0, 0]
+        tree.results[index].unclampedMeasuredDimensions = [0, 0]
+        tree.results[index].cachedLayout = cached
+        tree.flags[index] = tree.flags[index] | .HasNewLayout
+        tree.markClean(index)
+        // The REAL children, not the ones a pass walks: a hidden subtree
+        // is forgotten whole, and a `display: contents` box inside it is
+        // part of it however little geometry it has of its own.
+        var i = 0
+        let childCount = tree.links[index].childCount
+        while i < childCount {
+            zeroOutLayoutRecursively(tree.childAt(index, i))
+            i += 1
+        }
+    }
+
+    // A `display: contents` box is not generated: its children take its
+    // place in its parent's layout, and the box itself has no geometry at
+    // all. No pass ever visits one — `LayoutTree.layoutChildAt` hands out
+    // its children in its place — so its own box is settled here, once,
+    // on the way in.
+    //
+    // It is left CLEAN as well as zero, and that is the load-bearing
+    // half. A node that stays dirty for ever stops the walk in
+    // `markDirtyAndPropagate` on its way up, so a style set on something
+    // below it would never reach the real parent and the parent would go
+    // on showing the previous frame's layout.
+    private fn settleDisplayContents(_ index: Int) {
+        var i = 0
+        let childCount = tree.links[index].childCount
+        while i < childCount {
+            let child = tree.childAt(index, i)
+            i += 1
+            if tree.styles[child].display == .None {
+                continue
+            }
+            if tree.styles[child].display == .Contents {
+                tree.results[child].position = [0, 0, 0, 0]
+                tree.results[child].dimensions = [0, 0]
+                tree.results[child].roundedPosition = [0, 0, 0, 0]
+                tree.results[child].roundedDimensions = [0, 0]
+                tree.results[child].measuredDimensions = [0, 0]
+                tree.results[child].unclampedMeasuredDimensions = [0, 0]
+                // And it counts as visited this run, which is what the
+                // rounding walk descends on: a box-less node never moves,
+                // so without this the walk would stop at it and whatever
+                // is under it would keep the last frame's whole pixels.
+                tree.results[child].implGeneration = tree.generation
+                tree.flags[child] = tree.flags[child] | .HasNewLayout
+                tree.markClean(child)
+            }
+            settleDisplayContents(child)
+        }
+    }
+}
