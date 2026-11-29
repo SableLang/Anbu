@@ -1,0 +1,688 @@
+module Anbu.Styling
+
+import Sable.Syntax
+
+/// Turns a parsed selector into something the matcher can run: compounds and
+/// simple selectors in a `SelectorTable`, names interned, and the nesting
+/// flattened.
+///
+/// Three things happen here that the parser deliberately left alone.
+///
+/// **`&` is resolved.** css-nesting-1 says a nested rule's `&` stands for the
+/// rule it is written in, and that `:is()` of the parent's whole selector
+/// list is what it means — so that is what it compiles to, including the
+/// parent's specificity, which the parser counted as zero because it could
+/// not know it. A nested selector that names no `&` at all gets one
+/// prepended with a descendant combinator, and one that opens with a
+/// combinator (`> .row`) gets one prepended as its subject.
+///
+/// **A relative selector is anchored.** The argument of `:has()` is relative
+/// to the element the pseudo-class is on, so it compiles with a `:scope`
+/// compound at its left end: `:has(> .error)` is `:scope > .error`, matched
+/// right to left from the candidates below the element. That is the third of
+/// the three things Vixen had to work around in ExCSS, and it is right here.
+///
+/// **A name this toolkit has no reading of matches nothing rather than
+/// refusing the rule.** The parser takes `:unknownpseudo` because a toolkit's
+/// pseudo-classes are its own; here it becomes `SimpleSelectorKind.Never`, so
+/// the rule stays and the selector matches no element. What *is* refused —
+/// `::marker`, a namespace, the column combinator — is refused with a
+/// `StyleDiagnostic` naming it, and a refusal takes the whole rule with it,
+/// which is what Selectors 4 § 3.3 says an invalid selector in a list does.
+///
+/// ```sable
+/// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
+/// let plain = compiler.compile(".card .row:hover")
+/// assert(plain.count == 1 && plain[0].count == 2)
+/// assert(plain[0].specificity == Specificity(ids: 0, classes: 3, types: 0))
+/// let nested = compiler.compile("&:disabled", parent: plain)
+/// assert(nested[0].specificity == Specificity(ids: 0, classes: 4, types: 0))
+/// assert(compiler.diagnostics.isEmpty)
+/// ```
+public final class SelectorCompiler {
+    /// The table tags, ids, classes and attribute names are interned in. It
+    /// is the one a matched store shares: a selector compiled against
+    /// another table can never match.
+    public let names: NameTable
+
+    /// Where the compiled form is written.
+    public let table: SelectorTable
+
+    /// What was refused, in the order it was refused.
+    public var diagnostics: StyleDiagnostic[>..] = []
+
+    /// A compiler writing into `table`, interning into `names`.
+    public init(names: NameTable, table: SelectorTable) {
+        self.names = names
+        self.table = table
+    }
+
+    /// Compiles selector text, as a rule's prelude or a test writes it.
+    ///
+    /// ```sable
+    /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
+    /// assert(compiler.compile("a, b").count == 2)
+    /// assert(compiler.compile("li::marker").isEmpty)
+    /// ```
+    public fn compile(_ text: String, parent: CompiledSelector[:] = []) -> CompiledSelector[>..] {
+        let tree = SelectorParser.parse(text)
+        guard let list = SelectorListSyntax.cast(tree.root) else {
+            refuse(text, "is not a selector list")
+            return []
+        }
+        return compile(list, parent: parent)
+    }
+
+    /// Compiles a parsed selector list, with the enclosing rule's selectors
+    /// for `&`.
+    ///
+    /// Empty when anything in the list was refused: Selectors 4 makes a list
+    /// holding an invalid selector invalid, so the rule goes with it. The
+    /// forgiving lists are `:is()`'s and `:where()`'s, which the parser has
+    /// already turned into `SelectorError` and which are dropped one by one.
+    public fn compile(_ list: SelectorListSyntax, parent: CompiledSelector[:] = []) -> CompiledSelector[>..] {
+        var compiled: CompiledSelector[>..] = []
+        for selector in list.selectors {
+            guard let one = complex(selector, parent: parent, relative: false) else {
+                return []
+            }
+            compiled.append(one)
+        }
+        return compiled
+    }
+
+    fn refuse(_ source: String, _ message: String) {
+        diagnostics.append(StyleDiagnostic(message: "'\(source)' \(message)", source: source))
+    }
+
+    // ---- A complex selector -----------------------------------------------
+
+    fn complex(
+        _ selector: ComplexSelectorSyntax,
+        parent: CompiledSelector[:],
+        relative: Bool
+    ) -> CompiledSelector? {
+        let source = selector.node.text
+        var leading: Combinator? = none
+        if !selector.leading.isEmpty {
+            guard let read = combinator(selector.leading) else {
+                refuse(source, "opens with a combinator this engine does not match on")
+                return none
+            }
+            leading = read
+        }
+
+        var pendings: PendingCompound[>..] = []
+        var firstCombinator: Combinator? = none
+        var implicitSubject = false
+
+        if relative {
+            // ':scope' at the left end, which is what anchors the argument of
+            // a ':has()' at the element the pseudo-class is on.
+            var anchor: SimpleSelector[>..] = []
+            anchor.append(SimpleSelector(kind: .Scope))
+            pendings.append(PendingCompound(combinator: none, simples: anchor))
+            firstCombinator = leading == none ? .Descendant : leading
+        } else if leading != none {
+            refuse(source, "opens with a combinator, and only the argument of ':has()' may")
+            return none
+        } else if !parent.isEmpty && !mentionsNesting(selector) {
+            // css-nesting-1 § 2: a nested selector naming no '&' is relative
+            // to the parent, which is '& ' in front of it.
+            pendings.append(PendingCompound(combinator: none, simples: nestingSimples(parent)))
+            firstCombinator = .Descendant
+            implicitSubject = true
+        }
+
+        var pseudo: PseudoElement = .None
+        guard let first = compound(selector.first, parent: parent, combinator: firstCombinator, pseudo: &pseudo) else {
+            return none
+        }
+        pendings.append(first)
+
+        for step in selector.steps {
+            if pseudo != PseudoElement.None {
+                refuse(source, "names a pseudo-element before its end, and a generated box has no descendants here")
+                return none
+            }
+            guard let joint = combinator(step.combinator) else {
+                refuse(source, "uses a combinator this engine does not match on")
+                return none
+            }
+            guard let next = compound(step.selector, parent: parent, combinator: joint, pseudo: &pseudo) else {
+                return none
+            }
+            pendings.append(next)
+        }
+
+        // An empty rightmost compound is what ' > ' and a trailing combinator
+        // leave behind; a selector that tests nothing is not one.
+        for pending in pendings {
+            if pending.simples.isEmpty {
+                refuse(source, "has a compound selector that tests nothing")
+                return none
+            }
+        }
+
+        var specificity = Specificity.of(selector)
+        let ampersands = countNesting(selector) + (implicitSubject ? 1 : 0)
+        if ampersands > 0 && !parent.isEmpty {
+            let share = highest(parent)
+            var at = 0
+            while at < ampersands {
+                specificity = specificity + share
+                at += 1
+            }
+        }
+
+        return emit(pendings, specificity: specificity, pseudoElement: pseudo)
+    }
+
+    // Writes the compounds out: every compound's simple selectors in one run,
+    // then the compounds themselves in one run, which is what lets a selector
+    // be a pair of indices. Anything nested — the arguments of ':is()' and
+    // friends — is already in the table by now, which is why the writes are
+    // kept to the end rather than done as each compound is read.
+    fn emit(_ pendings: PendingCompound[:], specificity: Specificity, pseudoElement: PseudoElement) -> CompiledSelector {
+        var starts: Int[>..] = []
+        for pending in pendings {
+            starts.append(table.simpleCount)
+            for simple in pending.simples {
+                _ = table.addSimple(simple)
+            }
+        }
+        let start = table.compoundCount
+        var at = 0
+        while at < pendings.count {
+            _ = table.addCompound(
+                CompoundSelector(combinator: pendings[at].combinator, start: starts[at], count: pendings[at].simples.count)
+            )
+            at += 1
+        }
+        return CompiledSelector(
+            start: start,
+            count: pendings.count,
+            specificity: specificity,
+            pseudoElement: pseudoElement
+        )
+    }
+
+    fn compound(
+        _ selector: CompoundSelectorSyntax,
+        parent: CompiledSelector[:],
+        combinator: Combinator?,
+        pseudo: inout PseudoElement
+    ) -> PendingCompound? {
+        var simples: SimpleSelector[>..] = []
+        for part in selector.parts {
+            if part.kind == AcssKind.PseudoElementSelector {
+                guard let element = pseudoElement(part) else {
+                    return none
+                }
+                pseudo = element
+                continue
+            }
+            if pseudo != PseudoElement.None {
+                refuse(part.node.text, "follows a pseudo-element, and a generated box has no state of its own to test")
+                return none
+            }
+            guard let simple = simple(part, parent: parent) else {
+                return none
+            }
+            simples.append(simple)
+        }
+        return PendingCompound(combinator: combinator, simples: simples)
+    }
+
+    fn combinator(_ tokens: SyntaxTokenList) -> Combinator? {
+        if tokens.isEmpty {
+            return .Descendant
+        }
+        if tokens.count != 1 {
+            // '||' is the column combinator, which selects a cell by its
+            // column and is not a relationship this toolkit's tree has.
+            return none
+        }
+        return match tokens[0].text {
+            case ">" => .Child
+            case "+" => .NextSibling
+            case "~" => .LaterSibling
+            default  => none
+        }
+    }
+
+    fn pseudoElement(_ part: SimpleSelectorSyntax) -> PseudoElement? {
+        guard let element = part.asPseudoElementSelector else {
+            return none
+        }
+        let name = AcssText.fold(AcssText.unescape(element.name.text))
+        guard let box = PseudoElement.of(name) else {
+            refuse(part.node.text, "generates a box of a kind nothing here builds")
+            return none
+        }
+        return box
+    }
+
+    // ---- One simple selector ----------------------------------------------
+
+    fn simple(_ part: SimpleSelectorSyntax, parent: CompiledSelector[:]) -> SimpleSelector? {
+        if let universal = part.asUniversalSelector {
+            return namespaced(part, universal.namespace) ? SimpleSelector(kind: .Universal) : none
+        }
+        if let type = part.asTypeSelector {
+            if !namespaced(part, type.namespace) {
+                return none
+            }
+            return SimpleSelector(kind: .Type, nameId: names.intern(AcssText.unescape(type.name.text)))
+        }
+        if part.asNestingSelector != none {
+            if parent.isEmpty {
+                // Outside any nesting '&' is ':scope', and a stylesheet's
+                // scope is the root (css-nesting-1 § 3).
+                return SimpleSelector(kind: .Root)
+            }
+            let simples = nestingSimples(parent)
+            return simples[0]
+        }
+        if let identified = part.asIdSelector {
+            let text = identified.hash.text
+            let name = AcssText.unescape(text.hasPrefix("#") ? text.slice(from: 1, to: text.count) : text)
+            return SimpleSelector(kind: .Id, nameId: names.intern(name))
+        }
+        if let classed = part.asClassSelector {
+            return SimpleSelector(kind: .Class, nameId: names.intern(AcssText.unescape(classed.name.text)))
+        }
+        if let attribute = part.asAttributeSelector {
+            return self.attribute(part, attribute)
+        }
+        if let pseudo = part.asPseudoClassSelector {
+            return pseudoClass(AcssText.fold(AcssText.unescape(pseudo.name.text)))
+        }
+        if let functional = part.asFunctionalPseudoSelector {
+            return self.functional(part, functional, parent: parent)
+        }
+        if part.asSelectorError != none {
+            refuse(part.node.text, "is not a selector")
+            return none
+        }
+        refuse(part.node.text, "is not a selector this engine compiles")
+        return none
+    }
+
+    // A namespace this engine cannot answer, which is any named one: a
+    // document here has no namespace declarations, so '*|x' and '|x' are
+    // both just 'x' and 'svg|x' is a question with no answer.
+    fn namespaced(_ part: SimpleSelectorSyntax, _ namespace: SyntaxTokenList) -> Bool {
+        if namespace.isEmpty {
+            return true
+        }
+        for token in namespace {
+            if token.text != "*" && token.text != "|" {
+                refuse(part.node.text, "names a namespace, and a document here declares none")
+                return false
+            }
+        }
+        return true
+    }
+
+    fn attribute(_ part: SimpleSelectorSyntax, _ attribute: AttributeSelectorSyntax) -> SimpleSelector? {
+        if !namespaced(part, attribute.namespace) {
+            return none
+        }
+        let nameId = names.intern(AcssText.unescape(attribute.name.text))
+        if attribute.op.isEmpty {
+            return SimpleSelector(kind: .Attribute, nameId: nameId, op: .Present)
+        }
+        var spelling = ""
+        for token in attribute.op {
+            spelling += token.text
+        }
+        guard let op = AttributeOperator.of(spelling) else {
+            refuse(part.node.text, "compares with an operator that is not one of Selectors 4's")
+            return none
+        }
+        guard let written = attribute.value else {
+            refuse(part.node.text, "has an operator and nothing to compare against")
+            return none
+        }
+        let value = AcssKind.of(written.kind) == AcssKind.StringToken
+            ? AcssText.unquote(written.text)
+            : AcssText.unescape(written.text)
+        var insensitive = false
+        if let modifier = attribute.modifier {
+            let flag = AcssText.fold(modifier.text)
+            if flag == "i" {
+                insensitive = true
+            } else if flag != "s" {
+                refuse(part.node.text, "carries a case flag that is neither 'i' nor 's'")
+                return none
+            }
+        }
+        return SimpleSelector(
+            kind: .Attribute,
+            nameId: nameId,
+            valueId: names.intern(value),
+            op: op,
+            caseInsensitive: insensitive
+        )
+    }
+
+    fn pseudoClass(_ name: String) -> SimpleSelector {
+        if let state = SelectorCompiler.state(of: name) {
+            return SimpleSelector(kind: .State, state: state)
+        }
+        if let absent = SelectorCompiler.negatedState(of: name) {
+            // ':enabled' is ':disabled''s absence, ':read-write' is
+            // ':read-only''s, ':optional' is ':required''s and ':in-range' is
+            // ':out-of-range''s. A bit of its own would be a second thing to
+            // keep in step with the first, and the two would disagree the
+            // first time a control wrote one and forgot the other.
+            let inner = table.addNested(stateSelector(absent))
+            return SimpleSelector(kind: .Not, nestedStart: inner, nestedCount: 1)
+        }
+        if let position = SelectorCompiler.position(of: name) {
+            return SimpleSelector(kind: .Position, position: position)
+        }
+        if name == "empty" {
+            return SimpleSelector(kind: .Empty)
+        }
+        if name == "root" {
+            return SimpleSelector(kind: .Root)
+        }
+        if name == "scope" {
+            return SimpleSelector(kind: .Scope)
+        }
+        // A well-formed name with no reading here matches nothing. See the
+        // type's own remarks: the parser's decision, carried through.
+        return SimpleSelector(kind: .Never)
+    }
+
+    fn functional(
+        _ part: SimpleSelectorSyntax,
+        _ functional: FunctionalPseudoSelectorSyntax,
+        parent: CompiledSelector[:]
+    ) -> SimpleSelector? {
+        let name = AcssText.fold(SelectorParser.functionName(functional.name.text))
+        let takesSelectors = name == "is" || name == "where" || name == "matches" || name == "-webkit-any"
+            || name == "-moz-any"
+        if takesSelectors || name == "not" || name == "has" {
+            guard let argument = functional.argument else {
+                return SimpleSelector(kind: .Never)
+            }
+            guard let selectors = argument.asSelectorArgument else {
+                refuse(part.node.text, "takes selectors, and its argument is not a selector list")
+                return none
+            }
+            let relative = name == "has"
+            guard let nested = arguments(selectors.selectors, parent: parent, relative: relative) else {
+                return none
+            }
+            if nested.1 == 0 {
+                // A forgiving list that lost everything matches nothing, and
+                // ':not()' of nothing matches everything.
+                return SimpleSelector(kind: name == "not" ? .Universal : .Never)
+            }
+            let kind: SimpleSelectorKind = name == "not" ? .Not : (name == "has" ? .Has : .Is)
+            return SimpleSelector(kind: kind, nestedStart: nested.0, nestedCount: nested.1)
+        }
+        if let position = SelectorCompiler.nthPosition(of: name) {
+            guard let argument = functional.argument else {
+                return SimpleSelector(kind: .Never)
+            }
+            guard let nth = argument.asNthArgument else {
+                refuse(part.node.text, "takes an 'an+b', and its argument is not one")
+                return none
+            }
+            guard let pattern = SelectorCompiler.readNth(nth.nth) else {
+                refuse(part.node.text, "does not spell an 'an+b'")
+                return none
+            }
+            var compiled = SimpleSelector(kind: .Position, position: position, step: pattern.0, offset: pattern.1)
+            if let of = nth.selectors {
+                guard let nested = arguments(of, parent: parent, relative: false) else {
+                    return none
+                }
+                if nested.1 == 0 {
+                    return SimpleSelector(kind: .Never)
+                }
+                compiled.nestedStart = nested.0
+                compiled.nestedCount = nested.1
+            }
+            return compiled
+        }
+        if name == "lang" {
+            guard let argument = functional.argument else {
+                return SimpleSelector(kind: .Never)
+            }
+            guard let values = argument.asValueArgument else {
+                refuse(part.node.text, "takes a language range, and its argument is not one")
+                return none
+            }
+            guard let range = SelectorCompiler.langRange(values.values) else {
+                refuse(part.node.text, "names no language range")
+                return none
+            }
+            if range.contains('*') {
+                // Selectors 4 allows a wildcard subtag; the filter below does
+                // not implement one, and a branch nothing can reach is worse
+                // than a refusal that says so.
+                refuse(part.node.text, "uses a wildcard subtag, which this engine does not filter on")
+                return none
+            }
+            return SimpleSelector(kind: .Lang, nameId: names.intern("lang"), valueId: names.intern(range))
+        }
+        return SimpleSelector(kind: .Never)
+    }
+
+    // The arguments of a selector-taking pseudo-class, written into the table
+    // in one run so that the pair of indices names them all. Each is compiled
+    // first, because compiling one may itself add nested selectors.
+    fn arguments(_ list: SelectorListSyntax, parent: CompiledSelector[:], relative: Bool) -> (Int, Int)? {
+        var compiled: CompiledSelector[>..] = []
+        for selector in list.selectors {
+            guard let one = complex(selector, parent: parent, relative: relative) else {
+                return none
+            }
+            compiled.append(one)
+        }
+        let start = table.nestedCount
+        for one in compiled {
+            _ = table.addNested(one)
+        }
+        return (start, compiled.count)
+    }
+
+    fn stateSelector(_ state: ElementState) -> CompiledSelector {
+        let simple = table.addSimple(SimpleSelector(kind: .State, state: state))
+        let compound = table.addCompound(CompoundSelector(combinator: none, start: simple, count: 1))
+        return CompiledSelector(start: compound, count: 1, specificity: Specificity.zero)
+    }
+
+    // '&' as a simple selector: ':is()' of the parent's whole selector list,
+    // which is what css-nesting-1 § 2 says it means — specificity and all.
+    fn nestingSimples(_ parent: CompiledSelector[:]) -> SimpleSelector[>..] {
+        let start = table.nestedCount
+        for one in parent {
+            _ = table.addNested(one)
+        }
+        var simples: SimpleSelector[>..] = []
+        simples.append(SimpleSelector(kind: .Is, nestedStart: start, nestedCount: parent.count))
+        return simples
+    }
+
+    fn highest(_ parent: CompiledSelector[:]) -> Specificity {
+        var best = Specificity.zero
+        for one in parent {
+            best = best.higher(than: one.specificity)
+        }
+        return best
+    }
+
+    fn mentionsNesting(_ selector: ComplexSelectorSyntax) -> Bool => countNesting(selector) > 0
+
+    fn countNesting(_ selector: ComplexSelectorSyntax) -> Int {
+        var found = countNesting(selector.first)
+        for step in selector.steps {
+            found += countNesting(step.selector)
+        }
+        return found
+    }
+
+    fn countNesting(_ selector: CompoundSelectorSyntax) -> Int {
+        var found = 0
+        for part in selector.parts {
+            if part.asNestingSelector != none {
+                found += 1
+            }
+        }
+        return found
+    }
+
+    // ---- The name tables --------------------------------------------------
+
+    static fn state(of name: String) -> ElementState? {
+        return match name {
+            case "hover"             => ElementState.Hover
+            case "active"            => ElementState.Active
+            case "focus"             => ElementState.Focus
+            case "focus-visible"     => ElementState.FocusVisible
+            case "focus-within"      => ElementState.FocusWithin
+            case "disabled"          => ElementState.Disabled
+            case "checked"           => ElementState.Checked
+            case "read-only"         => ElementState.ReadOnly
+            case "placeholder-shown" => ElementState.PlaceholderShown
+            case "indeterminate"     => ElementState.Indeterminate
+            case "required"          => ElementState.Required
+            case "valid"             => ElementState.Valid
+            case "invalid"           => ElementState.Invalid
+            case "out-of-range"      => ElementState.OutOfRange
+            case "open"              => ElementState.Open
+            // The two gated pseudo-classes: a verdict and the user having
+            // been in the field. A conjunction costs one comparison, because
+            // the state test is '(state & mask) == mask' already.
+            case "user-valid"   => [ElementState.Valid, ElementState.UserInteracted]
+            case "user-invalid" => [ElementState.Invalid, ElementState.UserInteracted]
+            default             => none
+        }
+    }
+
+    static fn negatedState(of name: String) -> ElementState? {
+        return match name {
+            case "enabled"    => ElementState.Disabled
+            case "read-write" => ElementState.ReadOnly
+            case "optional"   => ElementState.Required
+            case "in-range"   => ElementState.OutOfRange
+            default           => none
+        }
+    }
+
+    static fn position(of name: String) -> PositionTest? {
+        return match name {
+            case "first-child"   => PositionTest.First
+            case "last-child"    => PositionTest.Last
+            case "only-child"    => PositionTest.Only
+            case "first-of-type" => PositionTest.FirstOfType
+            case "last-of-type"  => PositionTest.LastOfType
+            case "only-of-type"  => PositionTest.OnlyOfType
+            default              => none
+        }
+    }
+
+    static fn nthPosition(of name: String) -> PositionTest? {
+        return match name {
+            case "nth-child"        => PositionTest.Nth
+            case "nth-last-child"   => PositionTest.NthLast
+            case "nth-of-type"      => PositionTest.NthOfType
+            case "nth-last-of-type" => PositionTest.NthLastOfType
+            default                 => none
+        }
+    }
+
+    /// The `a` and `b` of an `an+b`, as css-syntax-3 § 6 spells it: `odd`,
+    /// `even`, `2n + 1`, `-n+3`, `4`.
+    ///
+    /// The tokens are joined and read as one word, which is what makes the
+    /// spacing variants the same input: whitespace between them is trivia, so
+    /// `2n + 1` and `2n+1` join to the same text.
+    ///
+    /// ```sable
+    /// let tree = SelectorParser.parse(":nth-child(2n + 1)")
+    /// let list = SelectorListSyntax.cast(tree.root)!
+    /// let functional = list.selectors[0].first.parts[0].asFunctionalPseudoSelector!
+    /// let nth = functional.argument!.asNthArgument!
+    /// assert(SelectorCompiler.readNth(nth.nth)! == (2, 1))
+    /// ```
+    public static fn readNth(_ tokens: SyntaxTokenList) -> (Int, Int)? {
+        var text = ""
+        for token in tokens {
+            text += token.text
+        }
+        text = AcssText.fold(text)
+        if text == "odd" {
+            return (2, 1)
+        }
+        if text == "even" {
+            return (2, 0)
+        }
+        guard let n = text.indexOf(character: 'n') else {
+            guard let offset = SelectorCompiler.signedInt(text) else {
+                return none
+            }
+            return (0, offset)
+        }
+        let before = text.slice(from: 0, to: n)
+        let after = text.slice(from: n + 1, to: text.count)
+        var step = 1
+        if before == "-" {
+            step = -1
+        } else if before != "" && before != "+" {
+            guard let written = SelectorCompiler.signedInt(before) else {
+                return none
+            }
+            step = written
+        }
+        if after == "" {
+            return (step, 0)
+        }
+        guard let offset = SelectorCompiler.signedInt(after) else {
+            return none
+        }
+        return (step, offset)
+    }
+
+    static fn signedInt(_ text: String) -> Int? {
+        if text == "" {
+            return none
+        }
+        let digits = text.hasPrefix("+") ? text.slice(from: 1, to: text.count) : text
+        return digits.toInt()
+    }
+
+    // The whole argument as one range, which is what makes a wildcard subtag
+    // visible to the refusal above: ':lang(*-CH)' is a delimiter and an
+    // identifier, so reading the first identifier alone would answer '-CH'
+    // and quietly match Swiss anything.
+    static fn langRange(_ values: SyntaxList<ComponentValueSyntax>) -> String? {
+        if values.count == 1 {
+            if let preserved = values[0].asPreservedToken {
+                if AcssKind.of(preserved.token.kind) == AcssKind.StringToken {
+                    return AcssText.unquote(preserved.token.text)
+                }
+            }
+        }
+        var written = ""
+        for value in values {
+            written += value.node.text
+        }
+        return written.isEmpty ? none : AcssText.unescape(written)
+    }
+
+    // A compound selector being built: its combinator and the tests it holds,
+    // before either is given an index. It exists so that nothing is written
+    // to the table until every nested selector has been, which is what keeps
+    // a selector's compounds — and a compound's tests — in one run.
+    struct PendingCompound {
+        var combinator: Combinator?
+        var simples: SimpleSelector[>..]
+    }
+}

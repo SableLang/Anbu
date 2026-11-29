@@ -1,0 +1,366 @@
+module Anbu.Styling
+
+/// The cascade: what one element's properties are, given the rules, what it
+/// inherits, and what it carries of its own.
+///
+/// Four nested tie-breaks, in `CascadePrecedence`, and everything else here is
+/// about not doing work: the index hands over the candidates that could match,
+/// the conditional groups are an integer compare each, and the answer is
+/// interned so that a thousand cells that resolve alike share one
+/// `ComputedStyle`.
+///
+/// The order the pieces run in is CSS's and matters:
+///
+/// 1. the declarations the rules offer, each with its precedence, and the
+///    element's own inline block above all of them at the same importance;
+/// 2. the CSS-wide keywords — `inherit`, `initial`, `unset` — which are about
+///    *where a value comes from* rather than what it is;
+/// 3. inheritance, for the properties the cascade did not settle;
+/// 4. `var()` substitution, which is at computed-value time and therefore
+///    after inheritance — so a child's `var(--accent)` sees the `--accent` it
+///    inherited.
+///
+/// ```sable
+/// let tree = StyleTree()
+/// let rules = StyleRuleSet(names: tree.names, properties: NameTable(), values: ValueTable())
+/// _ = StyleSheetLoader(rules: rules).load("""
+///     :root { --accent: red }
+///     .card { color: blue }
+///     .card.wide { color: var(--accent) }
+///     """)
+/// let resolver = StyleResolver(rules: rules, inlineStyles: InlineStyleStore(), interning: ComputedStyleCache())
+/// let root = tree.createElement("root")
+/// let card = tree.createElement("panel", parent: root, classes: ["card", "wide"])
+/// let rootStyle = resolver.resolve(tree, root)
+/// let cardStyle = resolver.resolve(tree, card, parent: rootStyle)
+/// let colour = cardStyle.value(of: rules.properties.intern("color"))!
+/// assert(rules.values.text(of: colour) == "red")
+/// ```
+public final class StyleResolver {
+    /// The rules this resolver cascades.
+    public let rules: StyleRuleSet
+
+    /// The blocks elements carry of their own.
+    public let inlineStyles: InlineStyleStore
+
+    /// What decides whether a selector matches.
+    public let matcher: SelectorMatcher
+
+    /// Where the answers are interned.
+    public let interning: ComputedStyleCache
+
+    /// Which properties take their value from the parent when nothing set
+    /// them.
+    public let inherited: InheritedProperties
+
+    /// How many cascades have been run, which is what a test counts to say
+    /// that invalidation restyled what it must and nothing else.
+    public var cascades: Int = 0
+
+    var winners: [Int: Winner] = [:]
+    var candidates: Int[>..] = []
+    var wideKeywords: [Int: Int] = [:]
+    let inheritValue: Int
+    let initialValue: Int
+    let unsetValue: Int
+    let revertValue: Int
+
+    /// A resolver over one rule set.
+    public init(rules: StyleRuleSet, inlineStyles: InlineStyleStore, interning: ComputedStyleCache) {
+        self.rules = rules
+        self.inlineStyles = inlineStyles
+        self.interning = interning
+        matcher = SelectorMatcher(table: rules.selectors)
+        inherited = InheritedProperties(properties: rules.properties)
+        inheritValue = rules.values.intern(text: "inherit")
+        initialValue = rules.values.intern(text: "initial")
+        unsetValue = rules.values.intern(text: "unset")
+        revertValue = rules.values.intern(text: "revert")
+    }
+
+    /// What this element's properties are.
+    ///
+    /// `parent` is the parent's resolved style, which is where inheritance
+    /// comes from — a pass walks the tree in order and hands it down, which is
+    /// what keeps inheritance one step rather than a climb. `inline` is the
+    /// element's own block, if it has one.
+    public fn resolve<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        parent: ComputedStyle? = none,
+        inline: InlineStyleId? = none
+    ) -> ComputedStyle {
+        return cascade(nodes, element, parent, inline, PseudoElement.None)
+    }
+
+    /// What a generated box's properties are, or none where no rule styles
+    /// one.
+    ///
+    /// ⚠ A separate cascade, and it has to be: a `p::before` rule's compounds
+    /// describe the *paragraph*, so the matcher says yes to the paragraph —
+    /// and offering that rule to the paragraph's own cascade would turn the
+    /// paragraph red. An element's cascade takes only the rules naming no
+    /// pseudo-element, and a box's takes only its own.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let rules = StyleRuleSet(names: tree.names, properties: NameTable(), values: ValueTable())
+    /// _ = StyleSheetLoader(rules: rules).load("p { color: black } p::before { content: '—' }")
+    /// let resolver = StyleResolver(rules: rules, inlineStyles: InlineStyleStore(), interning: ComputedStyleCache())
+    /// let paragraph = tree.createElement("p")
+    /// let own = resolver.resolve(tree, paragraph)
+    /// // The paragraph took the colour and not the content.
+    /// assert(own.count == 1)
+    /// let box = resolver.resolvePseudo(tree, paragraph, .Before, originating: own)!
+    /// assert(box.holds(rules.properties.intern("content")))
+    /// assert(resolver.resolvePseudo(tree, paragraph, .After, originating: own) == none)
+    /// ```
+    public fn resolvePseudo<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ pseudo: PseudoElement,
+        originating: ComputedStyle
+    ) -> ComputedStyle? {
+        precondition(pseudo != PseudoElement.None, "an element's own style is resolve's, not this")
+        if !rules.hasPseudoElementRules {
+            return none
+        }
+        // The common answer, found before a cascade is counted or built: a
+        // sheet with one '::before' in it would otherwise run two whole
+        // cascades per element per pass to arrive at "no box" for all but a
+        // handful.
+        rules.index.collect(nodes, element, into: &candidates)
+        var named = false
+        for order in candidates {
+            if rules.rule(at: order).selector.pseudoElement == pseudo {
+                named = true
+                break
+            }
+        }
+        if !named {
+            return none
+        }
+        let style = cascade(nodes, element, originating, none, pseudo)
+        return style.count == 0 ? none : style
+    }
+
+    fn cascade<Nodes: StyleNodes>(
+        _ nodes: Nodes,
+        _ element: StyleNodeId,
+        _ parent: ComputedStyle?,
+        _ inline: InlineStyleId?,
+        _ pseudo: PseudoElement
+    ) -> ComputedStyle {
+        rules.index.collect(nodes, element, into: &candidates)
+        cascades += 1
+        winners = [:]
+
+        for order in candidates {
+            let rule = rules.rule(at: order)
+            // Before the matcher, because it is the cheaper test and the one
+            // that can reject a whole breakpoint's worth of rules on an
+            // integer compare against zero.
+            if !rules.conditions.holds(rule.conditions) {
+                continue
+            }
+            if rule.selector.pseudoElement != pseudo {
+                continue
+            }
+            if !matcher.matches(nodes, element, rule.selector) {
+                continue
+            }
+            var at = 0
+            while at < rule.declarationCount {
+                let declaration = rules.declaration(of: rule, at: at)
+                offer(
+                    declaration,
+                    CascadePrecedence(
+                        origin: CascadeRank.of(rule.origin, important: declaration.isImportant),
+                        layer: declaration.isImportant
+                        ? rules.layers.importantRank(rule.layer)
+                        : rules.layers.normalRank(rule.layer),
+                        specificity: rule.selector.specificity,
+                        order: rule.order
+                    )
+                )
+                at += 1
+            }
+        }
+
+        if let written = inline {
+            for declaration in inlineStyles.declarations(of: written) {
+                // An inline declaration has no selector, so specificity never
+                // enters into it: it is placed by origin alone, above every
+                // rule of the same importance.
+                offer(
+                    declaration,
+                    CascadePrecedence(
+                        origin: CascadeRank.ofInline(important: declaration.isImportant),
+                        layer: Int.max,
+                        specificity: Specificity.zero,
+                        order: Int.max
+                    )
+                )
+            }
+        }
+
+        return build(parent)
+    }
+
+    fn offer(_ declaration: Declaration, _ precedence: CascadePrecedence) {
+        // Strictly greater, so that a later offer at *equal* precedence wins.
+        // Two declarations tie only when they came from the same place — one
+        // rule body, or one inline block — and there the rule is the plainest
+        // one CSS has: the last one wins. Keeping the first would make
+        // 'style="color: red; color: blue"' red.
+        if let held = winners[declaration.property] {
+            if held.precedence.beats(precedence) {
+                return
+            }
+        }
+        winners[declaration.property] = Winner(value: declaration.value, precedence: precedence)
+    }
+
+    fn build(_ parent: ComputedStyle?) -> ComputedStyle {
+        var pairs: Declaration[>..] = []
+        for (property, winner) in winners {
+            // The CSS-wide keywords are about where a value comes from rather
+            // than what it is, so they are settled here, before inheritance
+            // fills what nothing settled.
+            let wide = wideKeyword(winner.value)
+            if wide == 0 {
+                pairs.append(Declaration(property: property, value: winner.value))
+                continue
+            }
+            var takesParents = wide == 1
+            if wide == 3 {
+                takesParents = inherited.inherits(property)
+            }
+            // 'revert' would need the value this property had in the previous
+            // origin, which means cascading each origin apart; it is treated
+            // as 'unset' and said so in the type's own remarks.
+            if wide == 4 {
+                takesParents = inherited.inherits(property)
+            }
+            if takesParents {
+                if let owner = parent {
+                    if let value = owner.value(of: property) {
+                        pairs.append(Declaration(property: property, value: value))
+                    }
+                }
+            }
+            // 'initial' — and 'unset' on a property that does not inherit —
+            // leaves the property out: an absent property *is* its initial
+            // value, so writing one in would be a second way to say the same
+            // thing that every reader would have to know about.
+        }
+
+        if let owner = parent {
+            // Inheritance runs over the parent's own table rather than over
+            // the rule set, which is what makes it one pass rather than a
+            // climb: the parent has already inherited from its parent.
+            var at = 0
+            while at < owner.count {
+                let inheritable = owner.property(at: at)
+                if winners[inheritable] == none && inherited.inherits(inheritable) {
+                    pairs.append(Declaration(property: inheritable, value: owner.value(at: at)))
+                }
+                at += 1
+            }
+        }
+
+        substitute(&pairs, parent)
+        return interning.intern(ComputedStyle.of(pairs))
+    }
+
+    fn substitute(_ pairs: inout Declaration[>..], _ parent: ComputedStyle?) {
+        var needed = false
+        var at = 0
+        while at < pairs.count {
+            if VarSubstitution.needsSubstitution(rules.values, pairs[at].value) {
+                needed = true
+                break
+            }
+            at += 1
+        }
+        if !needed {
+            return
+        }
+        // The custom properties this element ended up with, inherited ones
+        // among them, which is what a 'var()' on it sees.
+        var custom: [Int: Int] = [:]
+        for pair in pairs {
+            if InheritedProperties.isCustom(rules.properties.nameOf(pair.property)) {
+                custom[pair.property] = pair.value
+            }
+        }
+        var substituted: Declaration[>..] = []
+        for pair in pairs {
+            if !VarSubstitution.needsSubstitution(rules.values, pair.value) {
+                substituted.append(pair)
+                continue
+            }
+            if let value = VarSubstitution.substitute(
+                rules.values,
+                pair.value,
+                custom: custom,
+                properties: rules.properties
+            ) {
+                substituted.append(Declaration(property: pair.property, value: value))
+                continue
+            }
+            // Invalid at computed-value time: the property behaves as though
+            // nothing had set it, which for an inherited one means the
+            // parent's value and not the next declaration down. Leaving it out
+            // and re-inheriting is exactly that.
+            if inherited.inherits(pair.property) {
+                if let owner = parent {
+                    if let value = owner.value(of: pair.property) {
+                        substituted.append(Declaration(property: pair.property, value: value))
+                    }
+                }
+            }
+        }
+        pairs = substituted
+    }
+
+    /// Which CSS-wide keyword a value is, if any: 0 for none, 1 `inherit`,
+    /// 2 `initial`, 3 `unset`, 4 `revert`.
+    ///
+    /// Kept against the value's id, so the comparison happens once per
+    /// distinct value rather than once per element. The keywords are
+    /// ASCII case-insensitive, which is why this is a fold rather than four
+    /// id comparisons.
+    fn wideKeyword(_ value: Int) -> Int {
+        if let held = wideKeywords[value] {
+            return held
+        }
+        var answer = 0
+        if value == inheritValue {
+            answer = 1
+        } else if value == initialValue {
+            answer = 2
+        } else if value == unsetValue {
+            answer = 3
+        } else if value == revertValue {
+            answer = 4
+        } else if rules.values.count(of: value) == 1 {
+            let folded = AcssText.fold(rules.values.text(of: value))
+            answer = match folded {
+                case "inherit" => 1
+                case "initial" => 2
+                case "unset"   => 3
+                case "revert"  => 4
+                default        => 0
+            }
+        }
+        wideKeywords[value] = answer
+        return answer
+    }
+
+    // What a property has been offered so far: the value and what it won with.
+    struct Winner {
+        var value: Int
+        var precedence: CascadePrecedence
+    }
+}
