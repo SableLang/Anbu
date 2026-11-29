@@ -1,0 +1,531 @@
+module Anbu.Styling
+
+/// Runs the transitions and the animations: what an element's style *is* while
+/// it is moving, as against what the cascade settled.
+///
+/// ⚠ **Time is a parameter and never a clock.** Every method that needs to
+/// know when it is takes `now` in seconds, so a test steps a `TestClock` and
+/// gets exactly the frame it asked for — no sleeping, no scheduling, and the
+/// same answer on a loaded machine. That is `AGENTS.md`'s rule about the clock
+/// made structural rather than remembered.
+///
+/// Two things move, and they move differently. A **transition** is started by
+/// a change: `observe` is handed the style before and the style after, and
+/// starts one per property whose value moved and whose `transition` says how
+/// long. An **animation** is started by a declaration: `animation: fade 1s`
+/// runs whether or not anything changed, and takes its values from the
+/// `@keyframes` of that name.
+///
+/// `apply` is where both are read back, and it hands back the style it was
+/// given when nothing is moving — so a document with nothing animating pays
+/// one dictionary probe per element per frame.
+///
+/// ```sable
+/// let tree = StyleTree()
+/// let rules = StyleRuleSet(names: tree.names, properties: NameTable(), values: ValueTable())
+/// _ = StyleSheetLoader(rules: rules).load(".card { transition: opacity 1s linear; opacity: 1 } .card.dim { opacity: 0 }")
+/// let animator = Animator(rules: rules)
+/// let card = tree.createElement("panel", classes: ["card"])
+/// let resolver = StyleResolver(rules: rules, inlineStyles: InlineStyleStore(), interning: ComputedStyleCache())
+/// let opaque = resolver.resolve(tree, card)
+/// _ = tree.addClass(card, "dim")
+/// let clear = resolver.resolve(tree, card)
+/// animator.observe(card, before: opaque, after: clear, now: 0)
+/// assert(animator.runningCount == 1)
+/// // Halfway through, the opacity is halfway between.
+/// let halfway = animator.apply(card, clear, now: 0.5)
+/// assert(rules.values.text(of: halfway.value(of: rules.properties.intern("opacity"))!) == "0.5")
+/// assert(animator.advance(to: 1.5) == 1)
+/// assert(animator.isIdle)
+/// ```
+public final class Animator {
+    /// The rules, for the `@keyframes` and the tables.
+    public let rules: StyleRuleSet
+
+    /// What reads a value far enough to interpolate it.
+    public let parser: StyleValueParser
+
+    /// What reads the `transition` shorthand and its longhands.
+    public let transitions: TransitionParser
+
+    /// What reads the `animation` shorthand and its longhands.
+    public let animations: AnimationParser
+
+    /// Whether to hold a transition at its destination rather than running it,
+    /// which is what `prefers-reduced-motion: reduce` asks for.
+    ///
+    /// ⚠ It stops a *transition* and not an *animation*: an animation is often
+    /// the content rather than the decoration — a spinner that stopped would
+    /// say the application had hung — and CSS leaves which to reduce to the
+    /// author, who writes the `@media` block. What this switch is for is the
+    /// movement nobody asked for.
+    public var reduceMotion: Bool = false
+
+    var running: [Int: TransitionsOf] = [:]
+    var playing: [Int: AnimationsOf] = [:]
+
+    /// An animator over one rule set.
+    public init(rules: StyleRuleSet) {
+        self.rules = rules
+        parser = StyleValueParser(values: rules.values, keywords: rules.properties)
+        transitions = TransitionParser(properties: rules.properties, values: rules.values, parser: parser)
+        animations = AnimationParser(properties: rules.properties, values: rules.values, parser: parser)
+    }
+
+    /// How many transitions are running.
+    public var runningCount: Int {
+        get {
+            var count = 0
+            for (_, held) in running {
+                count += held.byProperty.count
+            }
+            return count
+        }
+    }
+
+    /// How many animations are playing.
+    public var playingCount: Int {
+        get {
+            var count = 0
+            for (_, held) in playing {
+                count += held.specs.count
+            }
+            return count
+        }
+    }
+
+    /// Whether nothing is moving at all, which is what lets a host stop asking
+    /// for frames.
+    public var isIdle: Bool => runningCount == 0 && playingCount == 0
+
+    /// Takes in what the cascade decided about an element, and starts whatever
+    /// that change asks for.
+    ///
+    /// `before` is none for an element being styled for the first time, which
+    /// starts no transition: CSS Transitions 1 § 3 says a transition needs a
+    /// change, and an element appearing is not one.
+    public fn observe(_ element: StyleNodeId, before: ComputedStyle?, after: ComputedStyle, now: F64) {
+        startAnimations(element, after, now)
+        guard let was = before else {
+            return
+        }
+        if was === after || reduceMotion {
+            return
+        }
+        let specs = transitions.read(after)
+        if specs.isEmpty {
+            // Nothing says how long, so nothing transitions — and anything
+            // that was running is finished with, because the declaration that
+            // started it is gone.
+            running.remove(element.index)
+            return
+        }
+        var at = 0
+        while at < after.count {
+            start(element, after.property(at: at), was, after, specs, now)
+            at += 1
+        }
+        at = 0
+        while at < was.count {
+            let property = was.property(at: at)
+            if !after.holds(property) {
+                start(element, property, was, after, specs, now)
+            }
+            at += 1
+        }
+    }
+
+    fn start(
+        _ element: StyleNodeId,
+        _ property: Int,
+        _ before: ComputedStyle,
+        _ after: ComputedStyle,
+        _ specs: TransitionSpec[:],
+        _ now: F64
+    ) {
+        guard let spec = transitions.spec(for: property, in: specs) else {
+            return
+        }
+        if spec.runningTime() <= 0 {
+            return
+        }
+        let held = running[element.index]
+        var current: RunningTransition? = none
+        if let list = held {
+            current = list.byProperty[property]
+        }
+        // What is on the screen now, which for a transition already running is
+        // where it has got to rather than where it started.
+        var displayed = StyleValue.Unknown
+        if let found = current {
+            displayed = found.valueAt(now)
+        } else if let value = before.value(of: property) {
+            displayed = parser.parse(value)
+        }
+        var destination = StyleValue.Unknown
+        if let value = after.value(of: property) {
+            destination = parser.parse(value)
+        }
+        if displayed.isUnknown || destination.isUnknown || displayed == destination {
+            forget(element, property)
+            return
+        }
+        if !spec.allowsDiscrete && !StyleValue.canInterpolate(displayed, destination) {
+            // No midpoint and no 'allow-discrete': CSS says the property does
+            // not transition at all rather than flipping.
+            forget(element, property)
+            return
+        }
+        var duration = spec.runningTime()
+        if let found = current {
+            if found.to == destination {
+                // Already going there: leave it alone rather than restarting
+                // it, which is what makes a class toggled twice in one frame
+                // not stutter.
+                return
+            }
+            if found.from == destination {
+                // Reversed before it finished. CSS Transitions 1 § 3's
+                // reversing shortening factor: it comes back from where it got
+                // to, in proportion.
+                let reached = found.timing.evaluate(found.progress(now))
+                let fraction = reached.abs()
+                duration = duration * (fraction < 0.001 ? 0.001 : fraction)
+            }
+        }
+        list(element).byProperty[property] = RunningTransition(
+            property: property,
+            from: displayed,
+            to: destination,
+            startedAt: now,
+            duration: duration,
+            delay: spec.delay,
+            timing: spec.timing
+        )
+    }
+
+    fn startAnimations(_ element: StyleNodeId, _ style: ComputedStyle, _ now: F64) {
+        let specs = animations.read(style)
+        if specs.isEmpty {
+            playing.remove(element.index)
+            return
+        }
+        let held = playing[element.index]
+        var started: RunningAnimation[>..] = []
+        for spec in specs {
+            if !spec.runs || !rules.keyframes.holds(spec.name) {
+                continue
+            }
+            // An animation of a name that was already playing keeps the time
+            // it started at, so a restyle that leaves 'animation' alone does
+            // not start it again. CSS Animations 1 § 4: the animation is the
+            // same animation.
+            var startedAt = now
+            if let list = held {
+                for was in list.specs {
+                    if was.spec.name == spec.name && was.spec.duration == spec.duration {
+                        startedAt = was.startedAt
+                    }
+                }
+            }
+            started.append(RunningAnimation(spec: spec, startedAt: startedAt))
+        }
+        if started.isEmpty {
+            playing.remove(element.index)
+            return
+        }
+        let list = AnimationsOf()
+        list.specs = started
+        playing[element.index] = list
+    }
+
+    /// Finishes whatever has run out at `now`; how many ended.
+    ///
+    /// A host calls this once a frame and stops asking for frames when
+    /// `isIdle`. An animation ends only when it has run its iterations out and
+    /// nothing holds its last frame — one with `infinite` never does.
+    public fn advance(to now: F64) -> Int {
+        var ended = 0
+        var emptied: Int[>..] = []
+        for (element, held) in running {
+            var finished: Int[>..] = []
+            for (property, transition) in held.byProperty {
+                if transition.isFinished(now) {
+                    finished.append(property)
+                }
+            }
+            for property in finished {
+                held.byProperty.remove(property)
+                ended += 1
+            }
+            if held.byProperty.count == 0 {
+                emptied.append(element)
+            }
+        }
+        for element in emptied {
+            running.remove(element)
+        }
+
+        emptied = []
+        for (element, held) in playing {
+            var alive: RunningAnimation[>..] = []
+            for animation in held.specs {
+                if animation.isFinished(now) {
+                    ended += 1
+                    continue
+                }
+                alive.append(animation)
+            }
+            held.specs = alive
+            if alive.isEmpty {
+                emptied.append(element)
+            }
+        }
+        for element in emptied {
+            playing.remove(element)
+        }
+        return ended
+    }
+
+    /// The style an element is *showing* at `now`: what the cascade settled,
+    /// with whatever is moving written over it.
+    ///
+    /// The instance handed in comes back unchanged when nothing is moving,
+    /// which is what makes "is this element animating" a pointer comparison
+    /// one level up.
+    ///
+    /// ⚠ An animation's values sit above the cascade's and a transition's above
+    /// both, which is CSS Cascading 5 § 6.2's order — but an `!important`
+    /// declaration ought to beat an animation and here it does not, because a
+    /// `ComputedStyle` does not carry importance. `CascadeRank` has the tiers
+    /// for the day the two are offered into the cascade instead of written
+    /// over it.
+    public fn apply(_ element: StyleNodeId, _ style: ComputedStyle, now: F64) -> ComputedStyle {
+        var overlaid: [Int: Int] = [:]
+        if let held = playing[element.index] {
+            for animation in held.specs {
+                overlayAnimation(animation, style, now, &overlaid)
+            }
+        }
+        if let held = running[element.index] {
+            for (property, transition) in held.byProperty {
+                let value = transition.valueAt(now)
+                if value.isUnknown {
+                    continue
+                }
+                overlaid[property] = rules.values.intern(text: value.toAcss(rules.properties))
+            }
+        }
+        if overlaid.count == 0 {
+            return style
+        }
+        var pairs: Declaration[>..] = []
+        var at = 0
+        while at < style.count {
+            let property = style.property(at: at)
+            if let value = overlaid[property] {
+                pairs.append(Declaration(property: property, value: value))
+                overlaid.remove(property)
+            } else {
+                pairs.append(Declaration(property: property, value: style.value(at: at)))
+            }
+            at += 1
+        }
+        // A keyframe may name a property the cascade never settled, which is
+        // the whole point of 'from { translate: 0 }' on an element that has
+        // none.
+        for (property, value) in overlaid {
+            pairs.append(Declaration(property: property, value: value))
+        }
+        return ComputedStyle.of(pairs)
+    }
+
+    /// Writes an animation's current values into `overlaid`.
+    ///
+    /// Each property is interpolated between the two stops *that set it* and
+    /// not between the two nearest stops, which is CSS Animations 1 § 4.1: a
+    /// property set at 0% and 100% with a 50% stop that does not mention it
+    /// crosses the middle without a kink. A property that no stop at the far
+    /// end sets takes the element's own cascaded value there — the implicit
+    /// keyframe, which is what makes `to { opacity: 0 }` alone a fade *out*
+    /// from whatever it was.
+    fn overlayAnimation(
+        _ animation: RunningAnimation,
+        _ style: ComputedStyle,
+        _ now: F64,
+        _ overlaid: inout [Int: Int]
+    ) {
+        guard let offset = animation.spec.offset(at: F32(now - animation.startedAt)) else {
+            return
+        }
+        let stops = rules.keyframes.stops(of: animation.spec.name)
+        if stops.isEmpty {
+            return
+        }
+        // Every property any stop names.
+        var mentioned: [Int: Bool] = [:]
+        for stop in stops {
+            for declaration in rules.keyframes.declarations(of: stop) {
+                mentioned[declaration.property] = true
+            }
+        }
+        for (property, _) in mentioned {
+            var fromOffset: F32 = 0
+            var toOffset: F32 = 1
+            var from: Int? = none
+            var to: Int? = none
+            for stop in stops {
+                guard let value = Animator.valueOf(rules, stop, property) else {
+                    continue
+                }
+                if stop.offset <= offset {
+                    from = value
+                    fromOffset = stop.offset
+                }
+                if stop.offset >= offset && to == none {
+                    to = value
+                    toOffset = stop.offset
+                }
+            }
+            // The implicit keyframes: the element's own value stands in at
+            // whichever end no stop sets.
+            let own = style.value(of: property)
+            if from == none {
+                from = own
+                fromOffset = 0
+            }
+            if to == none {
+                to = own
+                toOffset = 1
+            }
+            guard let start = from else {
+                continue
+            }
+            guard let end = to else {
+                continue
+            }
+            if start == end {
+                overlaid[property] = start
+                continue
+            }
+            var fraction: F32 = 0
+            if toOffset > fromOffset {
+                fraction = (offset - fromOffset) / (toOffset - fromOffset)
+            }
+            let value = StyleValue.lerp(parser.parse(start), parser.parse(end), fraction)
+            if value.isUnknown {
+                continue
+            }
+            overlaid[property] = rules.values.intern(text: value.toAcss(rules.properties))
+        }
+    }
+
+    /// Forgets everything an element was doing, which is what removing it from
+    /// the tree asks for.
+    public fn forget(_ element: StyleNodeId) {
+        running.remove(element.index)
+        playing.remove(element.index)
+    }
+
+    /// Forgets everything, which a sheet being reloaded asks for: the values
+    /// behind those ids are about to mean something else.
+    public fn clear() {
+        running = [:]
+        playing = [:]
+    }
+
+    fn forget(_ element: StyleNodeId, _ property: Int) {
+        guard let held = running[element.index] else {
+            return
+        }
+        held.byProperty.remove(property)
+        if held.byProperty.count == 0 {
+            running.remove(element.index)
+        }
+    }
+
+    fn list(_ element: StyleNodeId) -> TransitionsOf {
+        if let held = running[element.index] {
+            return held
+        }
+        let fresh = TransitionsOf()
+        running[element.index] = fresh
+        return fresh
+    }
+
+    static fn valueOf(_ rules: StyleRuleSet, _ stop: Keyframe, _ property: Int) -> Int? {
+        for declaration in rules.keyframes.declarations(of: stop) {
+            if declaration.property == property {
+                return declaration.value
+            }
+        }
+        return none
+    }
+
+    /// One transition being run: where it came from, where it is going, and
+    /// when it started.
+    struct RunningTransition {
+        var property: Int
+        var from: StyleValue
+        var to: StyleValue
+        var startedAt: F64
+        var duration: F32
+        var delay: F32
+        var timing: TimingFunction
+
+        /// How far through it is, from zero to one, the delay counted.
+        fn progress(_ now: F64) -> F32 {
+            if duration <= 0 {
+                return 1
+            }
+            let elapsed = F32(now - startedAt) - delay
+            if elapsed <= 0 {
+                return 0
+            }
+            let fraction = elapsed / duration
+            return fraction > 1 ? 1 : fraction
+        }
+
+        /// What it is showing at `now`.
+        fn valueAt(_ now: F64) -> StyleValue {
+            return StyleValue.lerp(from, to, timing.evaluate(progress(now)))
+        }
+
+        /// Whether it has run out.
+        fn isFinished(_ now: F64) -> Bool => F32(now - startedAt) >= delay + duration
+    }
+
+    /// One animation being played, and when it started — which is kept across
+    /// restyles so that a declaration that did not change does not restart it.
+    struct RunningAnimation {
+        var spec: AnimationSpec
+        var startedAt: F64
+
+        fn isFinished(_ now: F64) -> Bool {
+            guard let active = spec.activeDuration else {
+                return false
+            }
+            if spec.fill.fillsForwards {
+                // Its last frame holds, so it is still what the element is
+                // showing and may not be forgotten.
+                return false
+            }
+            return F32(now - startedAt) >= spec.delay + active
+        }
+    }
+
+    /// An element's transitions, by property. A class so that the map is
+    /// written through rather than copied back.
+    final class TransitionsOf {
+        var byProperty: [Int: RunningTransition] = [:]
+
+        init() { }
+    }
+
+    /// An element's animations, in the order they were declared.
+    final class AnimationsOf {
+        var specs: RunningAnimation[>..] = []
+
+        init() { }
+    }
+}

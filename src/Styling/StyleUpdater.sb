@@ -1,0 +1,258 @@
+module Anbu.Styling
+
+/// The style pass: what every element's style is, kept up to date as little as
+/// possible.
+///
+/// A full pass walks the store's slots in ascending order, which is
+/// parents-before-children by construction (`StyleTree`'s one invariant), so
+/// inheritance is one step per element rather than a climb. A change does not
+/// do that: the invalidator says which elements a change could have reached,
+/// and this resolves those — descending into a subtree only where what a child
+/// would have inherited actually moved.
+///
+/// ⚠ **The sweep is forward and never backward**, which is what makes the
+/// incremental pass linear: an element added to the work list is always at a
+/// higher slot than the one that added it, because a parent's slot is below
+/// its children's. So one ascending walk from the lowest root does the whole
+/// job without a queue or a sort.
+///
+/// Two styles are kept per element: what the cascade settled, which is what a
+/// child inherits from, and what is being *shown*, which is that with whatever
+/// is animating written over it. Reading them apart is what keeps a transition
+/// from being inherited as though it were a declaration.
+///
+/// ```sable
+/// let engine = StyleEngine()
+/// _ = engine.load(".card { color: red } .card .row { color: blue }")
+/// let card = engine.tree.createElement("panel", classes: ["card"])
+/// let row = engine.tree.createElement("row", parent: card, classes: ["row"])
+/// engine.updater.resolveAll()
+/// assert(engine.text(of: row, "color") == "blue")
+/// // A class change restyles what it reaches and nothing else.
+/// _ = engine.tree.addClass(card, "dim")
+/// let resolved = engine.updater.classChanged(card, ["dim"])
+/// assert(resolved == 1)
+/// ```
+public final class StyleUpdater {
+    /// The store whose elements are styled.
+    public let tree: StyleTree
+
+    /// The rules being cascaded.
+    public let rules: StyleRuleSet
+
+    /// What runs one element's cascade.
+    public let resolver: StyleResolver
+
+    /// What says how far a change reaches.
+    public let invalidator: StyleInvalidator
+
+    /// What runs the transitions and the animations.
+    public let animator: Animator
+
+    /// What time it is, in seconds, which is the only clock anything here has.
+    /// A host writes it once a frame; a test steps a `TestClock` into it.
+    public var now: F64 = 0
+
+    /// How many elements the last pass resolved, which is what a test counts
+    /// to say that invalidation restyled what it must and nothing else.
+    public var lastPassResolved: Int = 0
+
+    var cascaded: ComputedStyle[>..] = []
+    var shown: ComputedStyle[>..] = []
+    var roots: StyleNodeId[>..] = []
+    var changedNames: Int[>..] = []
+
+    /// A pass over one store and one rule set.
+    public init(tree: StyleTree, rules: StyleRuleSet, resolver: StyleResolver, animator: Animator) {
+        self.tree = tree
+        self.rules = rules
+        self.resolver = resolver
+        self.animator = animator
+        invalidator = StyleInvalidator(table: rules.selectors)
+    }
+
+    /// What the cascade settled for an element: what a child inherits from.
+    public fn cascadedStyle(of element: StyleNodeId) -> ComputedStyle {
+        grow()
+        return cascaded[element.index]
+    }
+
+    /// What the element is *showing*: the cascade's answer with whatever is
+    /// animating written over it.
+    public fn style(of element: StyleNodeId) -> ComputedStyle {
+        grow()
+        return shown[element.index]
+    }
+
+    /// The text a property resolved to, or none where nothing set it.
+    public fn text(of element: StyleNodeId, _ property: String) -> String? {
+        guard let value = style(of: element).value(of: rules.properties.intern(property)) else {
+            return none
+        }
+        return rules.values.text(of: value)
+    }
+
+    /// Resolves every element, parents before children.
+    ///
+    /// What a document does once, and what it does again after a sheet is
+    /// loaded or replaced: a new rule can reach anything.
+    public fn resolveAll() {
+        invalidator.read(rules)
+        grow()
+        lastPassResolved = 0
+        var at = 0
+        while at < tree.count {
+            if tree.isAlive(StyleNodeId(at)) {
+                resolve(at)
+                lastPassResolved += 1
+            }
+            at += 1
+        }
+    }
+
+    /// Restyles after classes were added or removed; how many elements were
+    /// resolved.
+    public fn classChanged(_ element: StyleNodeId, _ classNames: String[:]) -> Int {
+        changedNames.removeAll()
+        for name in classNames {
+            let id = tree.names.lookup(name)
+            if id != NameTable.missing {
+                changedNames.append(id)
+            }
+        }
+        return update(element, stateChanged: false)
+    }
+
+    /// Restyles after an attribute was set; how many elements were resolved.
+    public fn attributeChanged(_ element: StyleNodeId, _ name: String) -> Int {
+        changedNames.removeAll()
+        let id = tree.names.lookup(name)
+        if id != NameTable.missing {
+            changedNames.append(id)
+        }
+        return update(element, stateChanged: false)
+    }
+
+    /// Restyles after an element's transient state moved; how many elements
+    /// were resolved.
+    public fn stateChanged(_ element: StyleNodeId) -> Int {
+        changedNames.removeAll()
+        return update(element, stateChanged: true)
+    }
+
+    /// Restyles after an element's own declarations were written; how many
+    /// elements were resolved.
+    ///
+    /// An inline block cannot change what *matches* anything — no selector can
+    /// ask about one — so this resolves the element and descends only where
+    /// what a child inherits moved.
+    public fn inlineChanged(_ element: StyleNodeId) -> Int {
+        grow()
+        lastPassResolved = 0
+        sweep(element.index, only: element.index)
+        return lastPassResolved
+    }
+
+    /// Moves time on and re-reads whatever is animating; how many transitions
+    /// and animations ended.
+    ///
+    /// Nothing is re-cascaded: an animation does not change what matches, so
+    /// what moves is only what is shown. A host calls this once a frame and
+    /// stops calling it when the animator is idle.
+    public fn advance(to time: F64) -> Int {
+        now = time
+        let ended = animator.advance(to: time)
+        grow()
+        var at = 0
+        while at < tree.count {
+            if tree.isAlive(StyleNodeId(at)) {
+                shown[at] = animator.apply(StyleNodeId(at), cascaded[at], now: now)
+            }
+            at += 1
+        }
+        return ended
+    }
+
+    fn update(_ element: StyleNodeId, stateChanged: Bool) -> Int {
+        invalidator.read(rules)
+        grow()
+        lastPassResolved = 0
+        invalidator.collect(tree, element, changed: changedNames, stateChanged: stateChanged, into: &roots)
+        if roots.isEmpty {
+            return 0
+        }
+        var wanted: [Int: Bool] = [:]
+        for root in roots {
+            wanted[root.index] = true
+        }
+        var at = roots[0].index
+        while at < tree.count {
+            if wanted[at] != none && tree.isAlive(StyleNodeId(at)) {
+                let before = cascaded[at]
+                resolve(at)
+                lastPassResolved += 1
+                // A child is only resolved again when what it would have
+                // inherited actually moved — which is what keeps hovering a
+                // row from restyling its cells for nothing.
+                if resolver.inherited.inheritedPortionDiffers(before, cascaded[at]) {
+                    let owner = StyleNodeId(at)
+                    var child = 0
+                    while child < tree.childCount(of: owner) {
+                        wanted[tree.child(of: owner, at: child).index] = true
+                        child += 1
+                    }
+                }
+            }
+            at += 1
+        }
+        return lastPassResolved
+    }
+
+    // One element resolved from the lowest slot upward, with its own subtree
+    // followed where inheritance moved. Used by `inlineChanged`, which knows
+    // exactly one element changed.
+    fn sweep(_ from: Int, only: Int) {
+        var wanted: [Int: Bool] = [:]
+        wanted[only] = true
+        var at = from
+        while at < tree.count {
+            if wanted[at] != none && tree.isAlive(StyleNodeId(at)) {
+                let before = cascaded[at]
+                resolve(at)
+                lastPassResolved += 1
+                if resolver.inherited.inheritedPortionDiffers(before, cascaded[at]) {
+                    let owner = StyleNodeId(at)
+                    var child = 0
+                    while child < tree.childCount(of: owner) {
+                        wanted[tree.child(of: owner, at: child).index] = true
+                        child += 1
+                    }
+                }
+            }
+            at += 1
+        }
+    }
+
+    fn resolve(_ slot: Int) {
+        let element = StyleNodeId(slot)
+        let parent = tree.parent(of: element)
+        var inherited: ComputedStyle? = none
+        if parent.isValid {
+            inherited = cascaded[parent.index]
+        }
+        let before = cascaded[slot]
+        let style = resolver.resolve(tree, element, parent: inherited, inline: tree.inlineStyle(of: element))
+        cascaded[slot] = style
+        // The animator is told what moved before anything is shown, because
+        // what it starts is decided by the change rather than by the frame.
+        animator.observe(element, before: before === ComputedStyle.empty ? none : before, after: style, now: now)
+        shown[slot] = animator.apply(element, style, now: now)
+    }
+
+    fn grow() {
+        while cascaded.count < tree.count {
+            cascaded.append(ComputedStyle.empty)
+            shown.append(ComputedStyle.empty)
+        }
+    }
+}

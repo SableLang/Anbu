@@ -32,6 +32,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `layout-deep-tree` | one flexbox pass over 2,047 boxes, eleven deep |
 | `block-margin-collapse` | one block pass over 2,047 boxes whose margins fold |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
+| `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
 
-What is worth measuring, once there is something to measure: the cascade
-over a large stylesheet, and shaping and breaking a paragraph.
+What is worth measuring, once there is something to measure: shaping and
+breaking a paragraph.

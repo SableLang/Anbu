@@ -1,0 +1,934 @@
+module Anbu.Styling
+
+import Sable.Drawing
+import Sable.Syntax
+
+/// Reads a declaration's component values into something that can be
+/// interpolated and compared: the per-property parsing the ACSS parser
+/// deliberately left alone.
+///
+/// Nothing is resolved at parse time and nothing is resolved here either,
+/// beyond what needs no context: an angle in `turn` becomes degrees because
+/// the ratio is fixed, and `2em` stays `2em` because the font size is the
+/// element tree's to know. A colour is resolved — `#f00`, `rgb()`, `oklch()`,
+/// `color-mix()` and the named colours all become a `Color` — because colour
+/// space conversion needs nothing but the value.
+///
+/// ⚠ **A system colour keyword is kept as the keyword it was written as.**
+/// `CanvasText` is not a colour this module can know: it is whatever the
+/// platform says today, and the engine Anbu is ported from had to work around
+/// a parser that froze it into `rgb(…)` at load time. Here it stays an
+/// identifier and the consumer with a palette resolves it. `currentcolor` is
+/// kept for the same reason — it is the element's own `color`, which the
+/// cascade has not finished deciding.
+///
+/// Results are cached by value id, so a sheet that says `rgb(255 0 0)` in
+/// forty places parses it once.
+///
+/// ```sable
+/// let values = ValueTable()
+/// let parser = StyleValueParser(values: values, keywords: NameTable())
+/// assert(parser.parse(values.intern(text: "16px")) == StyleValue.Length(number: 16, unit: .Pixels))
+/// assert(parser.parse(values.intern(text: "calc(2px + 2px)")) == StyleValue.Length(number: 4, unit: .Pixels))
+/// assert(parser.parse(values.intern(text: "rgb(255 0 0)")) == StyleValue.Colour(Color.red))
+/// assert(parser.parse(values.intern(text: "100% - 4px")).isUnknown)
+/// ```
+public final class StyleValueParser {
+    /// The table the values being read are interned in.
+    public let values: ValueTable
+
+    /// The table a keyword is interned in. Shared with the cascade's property
+    /// names, as in the engine this is ported from: a keyword is folded to
+    /// lower case here rather than in the table, because the table also holds
+    /// tag and class names, where case carries meaning.
+    public let keywords: NameTable
+
+    var cache: [Int: StyleValue] = [:]
+
+    /// A parser over one value table.
+    public init(values: ValueTable, keywords: NameTable) {
+        self.values = values
+        self.keywords = keywords
+    }
+
+    /// Reads an interned value, once: the answer is kept against its id.
+    public fn parse(_ value: Int) -> StyleValue {
+        if let held = cache[value] {
+            return held
+        }
+        let read = parse(values.components(of: value))
+        cache[value] = read
+        return read
+    }
+
+    /// Forgets what it has read, which a sheet being reloaded asks for.
+    public fn clear() {
+        cache = [:]
+    }
+
+    /// Reads a run of component values, whether or not they were interned.
+    ///
+    /// A comma at the top level makes a comma list, whose parts are each a
+    /// whole value — `0 0 2px red, inset 0 0 4px blue` is two shadows and not
+    /// nine things. Without one, several component values are a space list,
+    /// and one on its own is itself rather than a list of one.
+    ///
+    /// ```sable
+    /// let values = ValueTable()
+    /// let parser = StyleValueParser(values: values, keywords: NameTable())
+    /// let shadows = parser.parse(values.components(of: values.intern(text: "0 0 2px red, 0 0 4px blue")))
+    /// assert(shadows.items.count == 2)
+    /// assert(shadows.items[0].items.count == 4)
+    /// ```
+    public fn parse(_ components: ComponentValueSyntax[:]) -> StyleValue {
+        var groups: StyleValue[>..] = []
+        var group: ComponentValueSyntax[>..] = []
+        var sawComma = false
+        for component in components {
+            if StyleValueParser.isComma(component) {
+                sawComma = true
+                groups.append(spaceList(group))
+                group = []
+                continue
+            }
+            group.append(component)
+        }
+        if !sawComma {
+            return spaceList(group)
+        }
+        groups.append(spaceList(group))
+        for one in groups {
+            if one.isUnknown {
+                return .Unknown
+            }
+        }
+        return .List(values: groups, commas: true)
+    }
+
+    fn spaceList(_ components: ComponentValueSyntax[:]) -> StyleValue {
+        if components.count == 0 {
+            return .Unknown
+        }
+        if components.count == 1 {
+            return one(components[0])
+        }
+        var parts: StyleValue[>..] = []
+        for component in components {
+            let read = one(component)
+            if read.isUnknown {
+                return .Unknown
+            }
+            parts.append(read)
+        }
+        return .List(values: parts, commas: false)
+    }
+
+    /// Reads one component value: a token, a function, or a block.
+    public fn one(_ component: ComponentValueSyntax) -> StyleValue {
+        if let preserved = component.asPreservedToken {
+            return token(preserved.token)
+        }
+        if let function = component.asFunctionValue {
+            return self.function(function)
+        }
+        // A '{…}', '[…]' or '(…)' in a value: a grid line name, a
+        // parenthesised group outside a 'calc()'. Nothing here reads one.
+        return .Unknown
+    }
+
+    fn token(_ token: SyntaxToken) -> StyleValue {
+        let kind = AcssKind.of(token.kind)
+        if kind == AcssKind.NumberToken {
+            guard let number = StyleValueParser.single(token.text.toF64()) else {
+                return .Unknown
+            }
+            return .Number(number)
+        }
+        if kind == AcssKind.PercentageToken {
+            let text = token.text
+            guard let number = StyleValueParser.single(text.slice(from: 0, to: text.count - 1).toF64()) else {
+                return .Unknown
+            }
+            return .Length(number: number, unit: .Percent)
+        }
+        if kind == AcssKind.DimensionToken {
+            return dimension(token.text)
+        }
+        if kind == AcssKind.HashToken {
+            guard let colour = Color.parse(token.text) else {
+                return .Unknown
+            }
+            return .Colour(colour)
+        }
+        if kind == AcssKind.IdentToken {
+            let name = AcssText.unescape(token.text)
+            // A named colour, and 'transparent', which 'Color' already reads.
+            // 'currentcolor' and the system colours deliberately fall through
+            // to a keyword — see the type's own remarks.
+            if !AcssTokenizer.asciiEquals(name, "currentcolor") {
+                if let colour = Color.parse(AcssText.fold(name)) {
+                    return .Colour(colour)
+                }
+            }
+            return .Keyword(keywords.intern(AcssText.fold(name)))
+        }
+        if kind == AcssKind.StringToken {
+            // A quoted atom — a font family, a `content` string. Not folded:
+            // 'Inter' is a name and not a keyword.
+            return .Keyword(keywords.intern(AcssText.unquote(token.text)))
+        }
+        return .Unknown
+    }
+
+    fn dimension(_ text: String) -> StyleValue {
+        guard let split = StyleValueParser.splitDimension(text) else {
+            return .Unknown
+        }
+        let (number, suffix) = split
+        guard let unit = StyleUnit.of(suffix) else {
+            return .Unknown
+        }
+        guard let scaled = StyleValueParser.single(number * F64(StyleUnit.factor(of: suffix))) else {
+            return .Unknown
+        }
+        return .Length(number: scaled, unit: unit)
+    }
+
+    /// A number narrowed to the single precision a `StyleValue` holds, or
+    /// none where it will not fit.
+    ///
+    /// ⚠ **The narrowing is where an infinity gets in, and the text parses
+    /// perfectly well.** `1e39` is an ordinary double and overflows an `F32`,
+    /// so `width: 1e39px` became an *infinite* length — a value every
+    /// consumer downstream accepts and none of them draws, which is a box
+    /// that vanishes rather than a declaration that was refused. It is the
+    /// same rule `calc()`'s folding already applied to its own arithmetic
+    /// (`finite`), applied where the number arrives rather than only where it
+    /// is operated on.
+    ///
+    /// ```sable
+    /// let values = ValueTable()
+    /// let parser = StyleValueParser(values: values, keywords: NameTable())
+    /// assert(parser.parse(values.intern(text: "1e39px")).isUnknown)
+    /// assert(parser.parse(values.intern(text: "1e38px")).number!.isFinite)
+    /// ```
+    static fn single(_ number: F64?) -> F32? {
+        guard let value = number else {
+            return none
+        }
+        let narrowed = F32(value)
+        return narrowed.isFinite ? narrowed : none
+    }
+
+    /// Where a dimension token's number ends and its unit begins.
+    ///
+    /// The tokenizer has already decided it is one, so this is a scan rather
+    /// than a grammar: a sign, digits, a point and digits, and an exponent
+    /// whose `e` belongs to the number only when a number follows it — which
+    /// is the rule that makes `2em` the number two in ems rather than the
+    /// number `2e` in `m`.
+    ///
+    /// ```sable
+    /// assert(StyleValueParser.splitDimension("16px")! == (16.0, "px"))
+    /// assert(StyleValueParser.splitDimension("1.5e-2rem")! == (0.015, "rem"))
+    /// assert(StyleValueParser.splitDimension("2em")! == (2.0, "em"))
+    /// assert(StyleValueParser.splitDimension("px") == none)
+    /// ```
+    public static fn splitDimension(_ text: String) -> (F64, String)? {
+        let bytes = text.utf8Bytes()
+        var at = 0
+        if at < bytes.count && (bytes[at] == 0x2B || bytes[at] == 0x2D) {
+            at += 1
+        }
+        at = StyleValueParser.digits(bytes, at)
+        if at < bytes.count && bytes[at] == 0x2E {
+            at = StyleValueParser.digits(bytes, at + 1)
+        }
+        if at < bytes.count && (bytes[at] == 0x65 || bytes[at] == 0x45) {
+            var after = at + 1
+            if after < bytes.count && (bytes[after] == 0x2B || bytes[after] == 0x2D) {
+                after += 1
+            }
+            let digitsEnd = StyleValueParser.digits(bytes, after)
+            if digitsEnd > after {
+                at = digitsEnd
+            }
+        }
+        if at == 0 {
+            return none
+        }
+        guard let number = text.slice(from: 0, to: at).toF64() else {
+            return none
+        }
+        return (number, text.slice(from: at, to: text.count))
+    }
+
+    static fn digits(_ bytes: U8[:], _ from: Int) -> Int {
+        var at = from
+        while at < bytes.count && bytes[at] >= 0x30 && bytes[at] <= 0x39 {
+            at += 1
+        }
+        return at
+    }
+
+    // ---- Functions --------------------------------------------------------
+
+    fn function(_ function: FunctionValueSyntax) -> StyleValue {
+        let name = AcssText.fold(SelectorParser.functionName(function.name.text))
+        var arguments: ComponentValueSyntax[>..] = []
+        for argument in function.values {
+            arguments.append(argument)
+        }
+
+        if name == "calc" {
+            // ⚠ The whole body must be consumed, and that check is the one
+            // carrying the refusals. Every rule below leaves the cursor where
+            // it stopped rather than throwing, so an expression this
+            // evaluator does not understand would otherwise fold to its own
+            // first half: 'calc(2px -1px)' would be '2px', silently, which is
+            // a box at the wrong size rather than a declaration that was
+            // refused.
+            var at = 0
+            let folded = sum(arguments, &at)
+            return at == arguments.count ? folded : .Unknown
+        }
+        if name == "rgb" || name == "rgba" {
+            return rgb(arguments)
+        }
+        if name == "hsl" || name == "hsla" {
+            return hsl(arguments)
+        }
+        if name == "oklch" {
+            return oklab(arguments, polar: true)
+        }
+        if name == "oklab" {
+            return oklab(arguments, polar: false)
+        }
+        if name == "color-mix" {
+            return colorMix(arguments)
+        }
+        if let filter = StyleValueParser.filterShape(name) {
+            return self.filter(name, filter, arguments)
+        }
+        if name == "drop-shadow" {
+            return dropShadow(arguments)
+        }
+        // Anything else — 'url()', 'min()', 'env()', one nobody has heard of.
+        // A value this engine has no reading of is not a value it may guess
+        // at: the declaration resolves to nothing and the property keeps
+        // whatever it had.
+        return .Unknown
+    }
+
+    // ---- calc() -----------------------------------------------------------
+
+    /// A sum, which is the lowest precedence.
+    ///
+    /// ⚠ `+` and `-` are operators only with whitespace on both sides, and
+    /// that is Values 4 § 10.1 rather than a house style: CSS cannot otherwise
+    /// tell the operator from a sign, so `calc(2px -1px)` is two values and
+    /// invalid rather than a subtraction. The tokenizer makes most of that
+    /// decision — `-1px` is one dimension token — and the space *before* the
+    /// operator is what is checked here.
+    fn sum(_ components: ComponentValueSyntax[:], _ at: inout Int) -> StyleValue {
+        var left = product(components, &at)
+        while !left.isUnknown && at < components.count {
+            guard let op = StyleValueParser.delimiter(components[at]) else {
+                return left
+            }
+            if op != "+" && op != "-" {
+                return left
+            }
+            if !StyleValueParser.spaced(components[at]) {
+                return .Unknown
+            }
+            if at + 1 >= components.count || !StyleValueParser.spaced(components[at + 1]) {
+                return .Unknown
+            }
+            at += 1
+            let right = product(components, &at)
+            left = StyleValueParser.add(left, right, subtract: op == "-")
+        }
+        return left
+    }
+
+    /// A product, which binds tighter than a sum. `*` and `/` need no
+    /// surrounding whitespace, and the asymmetry with a sum is CSS's: neither
+    /// character can begin a number, so there is nothing to be ambiguous
+    /// about.
+    fn product(_ components: ComponentValueSyntax[:], _ at: inout Int) -> StyleValue {
+        var left = unary(components, &at)
+        while !left.isUnknown && at < components.count {
+            guard let op = StyleValueParser.delimiter(components[at]) else {
+                return left
+            }
+            if op != "*" && op != "/" {
+                return left
+            }
+            at += 1
+            let right = unary(components, &at)
+            left = op == "/" ? StyleValueParser.divide(left, right) : StyleValueParser.multiply(left, right)
+        }
+        return left
+    }
+
+    fn unary(_ components: ComponentValueSyntax[:], _ at: inout Int) -> StyleValue {
+        if at >= components.count {
+            return .Unknown
+        }
+        let component = components[at]
+        at += 1
+        // A parenthesised group, and a nested 'calc()', which Values 4 says
+        // are the same thing.
+        if let block = component.asSimpleBlock {
+            if AcssKind.of(block.open.kind) != AcssKind.OpenParenToken {
+                return .Unknown
+            }
+            var inner: ComponentValueSyntax[>..] = []
+            for value in block.values {
+                inner.append(value)
+            }
+            var innerAt = 0
+            let folded = sum(inner, &innerAt)
+            return innerAt == inner.count ? folded : .Unknown
+        }
+        if let function = component.asFunctionValue {
+            if AcssText.fold(SelectorParser.functionName(function.name.text)) != "calc" {
+                return .Unknown
+            }
+            var inner: ComponentValueSyntax[>..] = []
+            for value in function.values {
+                inner.append(value)
+            }
+            var innerAt = 0
+            let folded = sum(inner, &innerAt)
+            return innerAt == inner.count ? folded : .Unknown
+        }
+        let term = one(component)
+        return term.number != none ? term : .Unknown
+    }
+
+    /// Adds or subtracts, which is the operation that can refuse on units.
+    ///
+    /// ⚠ A bare zero is *not* accepted as a length here, and it is accepted
+    /// everywhere else: `canInterpolate` says zero belongs to every unit, and
+    /// for interpolation it does. Values 4 § 10.2 does not extend that to
+    /// arithmetic — `calc(100px + 0)` is a length plus a number and is
+    /// invalid, because the alternative is a grammar in which the type of an
+    /// expression depends on the value of a term.
+    static fn add(_ left: StyleValue, _ right: StyleValue, subtract: Bool) -> StyleValue {
+        guard let a = left.number else {
+            return .Unknown
+        }
+        guard let b = right.number else {
+            return .Unknown
+        }
+        let value = subtract ? a - b : a + b
+        if left.unit == none && right.unit == none {
+            return StyleValueParser.finite(.Number(value))
+        }
+        if let unit = left.unit {
+            if right.unit == unit {
+                return StyleValueParser.finite(.Length(number: value, unit: unit))
+            }
+        }
+        return .Unknown
+    }
+
+    /// Multiplies, where one side has to be a plain number.
+    static fn multiply(_ left: StyleValue, _ right: StyleValue) -> StyleValue {
+        guard let a = left.number else {
+            return .Unknown
+        }
+        guard let b = right.number else {
+            return .Unknown
+        }
+        let value = a * b
+        if right.unit == none {
+            if let unit = left.unit {
+                return StyleValueParser.finite(.Length(number: value, unit: unit))
+            }
+            return StyleValueParser.finite(.Number(value))
+        }
+        if left.unit == none {
+            return StyleValueParser.finite(.Length(number: value, unit: right.unit!))
+        }
+        return .Unknown
+    }
+
+    /// Divides, where the divisor has to be a plain non-zero number.
+    ///
+    /// ⚠ Dividing by zero is refused rather than folded. IEEE would answer
+    /// infinity, and an infinite length is a value every consumer accepts and
+    /// none of them draws — a box that vanishes rather than a declaration that
+    /// was rejected.
+    static fn divide(_ left: StyleValue, _ right: StyleValue) -> StyleValue {
+        guard let b = right.number else {
+            return .Unknown
+        }
+        if right.unit != none || b == 0 {
+            return .Unknown
+        }
+        guard let a = left.number else {
+            return .Unknown
+        }
+        let value = a / b
+        if let unit = left.unit {
+            return StyleValueParser.finite(.Length(number: value, unit: unit))
+        }
+        return StyleValueParser.finite(.Number(value))
+    }
+
+    static fn finite(_ value: StyleValue) -> StyleValue {
+        guard let number = value.number else {
+            return .Unknown
+        }
+        return number.isFinite ? value : .Unknown
+    }
+
+    // ---- Colours ----------------------------------------------------------
+
+    fn rgb(_ arguments: ComponentValueSyntax[:]) -> StyleValue {
+        guard let parts = StyleValueParser.colourArguments(arguments, most: 4) else {
+            return .Unknown
+        }
+        if parts.count < 3 || parts.count > 4 {
+            return .Unknown
+        }
+        var channels: F32[>..] = []
+        var at = 0
+        while at < 3 {
+            guard let channel = component(parts[at], reference: 255) else {
+                return .Unknown
+            }
+            channels.append(channel / 255)
+            at += 1
+        }
+        var alpha: F32 = 1
+        if parts.count == 4 {
+            guard let read = component(parts[3], reference: 1) else {
+                return .Unknown
+            }
+            alpha = read
+        }
+        return .Colour(Color(r: channels[0], g: channels[1], b: channels[2], a: StyleValueParser.clamped(alpha)))
+    }
+
+    fn hsl(_ arguments: ComponentValueSyntax[:]) -> StyleValue {
+        guard let parts = StyleValueParser.colourArguments(arguments, most: 4) else {
+            return .Unknown
+        }
+        if parts.count < 3 || parts.count > 4 {
+            return .Unknown
+        }
+        guard let hue = angle(parts[0]) else {
+            return .Unknown
+        }
+        guard let saturation = component(parts[1], reference: 1) else {
+            return .Unknown
+        }
+        guard let lightness = component(parts[2], reference: 1) else {
+            return .Unknown
+        }
+        var alpha: F32 = 1
+        if parts.count == 4 {
+            guard let read = component(parts[3], reference: 1) else {
+                return .Unknown
+            }
+            alpha = read
+        }
+        return .Colour(
+            Color.hsl(
+                hue,
+                StyleValueParser.clamped(saturation),
+                StyleValueParser.clamped(lightness),
+                StyleValueParser.clamped(alpha)
+            )
+        )
+    }
+
+    /// `oklab(L a b / α)` and `oklch(L C H / α)`.
+    ///
+    /// ⚠ The percentage references differ per component and getting one wrong
+    /// is invisible: CSS Color 4 § 9.3 takes 100% as 1 for lightness and as
+    /// **0.4** for the `a`, `b` and chroma axes — a number chosen because it is
+    /// about the chroma of the most saturated colours sRGB can show. Reading
+    /// chroma against 1 instead makes `oklch(0.6 50% 260)` two and a half
+    /// times too vivid, which reads as a palette that is merely bolder than
+    /// expected rather than as a defect.
+    fn oklab(_ arguments: ComponentValueSyntax[:], polar: Bool) -> StyleValue {
+        guard let parts = StyleValueParser.colourArguments(arguments, most: 5) else {
+            return .Unknown
+        }
+        if parts.count < 3 || parts.count > 4 {
+            return .Unknown
+        }
+        guard let lightness = component(parts[0], reference: 1) else {
+            return .Unknown
+        }
+        guard let second = component(parts[1], reference: 0.4) else {
+            return .Unknown
+        }
+        var third: F32 = 0
+        if polar {
+            guard let hue = angle(parts[2]) else {
+                return .Unknown
+            }
+            third = hue
+        } else {
+            guard let axis = component(parts[2], reference: 0.4) else {
+                return .Unknown
+            }
+            third = axis
+        }
+        var alpha: F32 = 1
+        if parts.count == 4 {
+            guard let read = component(parts[3], reference: 1) else {
+                return .Unknown
+            }
+            alpha = read
+        }
+        // Lightness and chroma are clamped and the hue is not, because only
+        // the first two have a meaningless side: a negative chroma is folded
+        // to zero by CSS Color 4 § 9.3, and a hue of -30° is 330°.
+        if polar {
+            return .Colour(StyleValue.fromOklch(lightness, second, third, StyleValueParser.clamped(alpha)))
+        }
+        let chroma = (second * second + third * third).squareRoot()
+        var hue = F32.atan2(y: third, x: second) * 180 / F32.pi
+        if hue < 0 {
+            hue += 360
+        }
+        return .Colour(StyleValue.fromOklch(lightness, chroma, hue, StyleValueParser.clamped(alpha)))
+    }
+
+    /// `color-mix(in <space>, <colour> <percentage>?, <colour> <percentage>?)`.
+    ///
+    /// The interpolation space is read and only the ones this engine mixes in
+    /// are taken: `oklab` and `oklch`, which are the same mix here, and
+    /// `srgb`, which is the linear-light one `Color.mixed` does. An
+    /// unrecognised space is refused rather than defaulted, because a mix in a
+    /// space nobody implemented would come out as a colour nobody asked for.
+    fn colorMix(_ arguments: ComponentValueSyntax[:]) -> StyleValue {
+        var groups: ComponentValueSyntax[>..][>..] = []
+        var group: ComponentValueSyntax[>..] = []
+        for argument in arguments {
+            if StyleValueParser.isComma(argument) {
+                groups.append(group)
+                group = []
+                continue
+            }
+            group.append(argument)
+        }
+        groups.append(group)
+        if groups.count != 3 {
+            return .Unknown
+        }
+        guard let perceptual = StyleValueParser.interpolationSpace(groups[0]) else {
+            return .Unknown
+        }
+        guard let first = mixArgument(groups[1]) else {
+            return .Unknown
+        }
+        guard let second = mixArgument(groups[2]) else {
+            return .Unknown
+        }
+        // CSS Color 5 § 3: with neither percentage given both are half; with
+        // one, the other is its complement; and two that do not add up to a
+        // hundred are normalised.
+        let (one, weightOne) = first
+        let (two, weightTwo) = second
+        var share: F32 = 50
+        var otherShare: F32 = 50
+        if let written = weightOne {
+            share = written
+            otherShare = weightTwo ?? (100 - written)
+        } else if let written = weightTwo {
+            otherShare = written
+            share = 100 - written
+        }
+        let total = share + otherShare
+        if total <= 0 {
+            return .Unknown
+        }
+        let amount = otherShare / total
+        if perceptual {
+            return .Colour(StyleValue.mixOklab(one, two, amount))
+        }
+        return .Colour(one.mixed(with: two, by: amount))
+    }
+
+    fn mixArgument(_ components: ComponentValueSyntax[:]) -> (Color, F32?)? {
+        var colour: Color? = none
+        var percentage: F32? = none
+        // The grammar is '<color> && <percentage>?', and '&&' is order-free:
+        // '50% red' is as legal as 'red 50%'.
+        for component in components {
+            if let preserved = component.asPreservedToken {
+                if AcssKind.of(preserved.token.kind) == AcssKind.PercentageToken {
+                    let text = preserved.token.text
+                    guard let written = text.slice(from: 0, to: text.count - 1).toF64() else {
+                        return none
+                    }
+                    // Negative is invalid rather than clamped — CSS Color 5
+                    // § 3 says so, and it has to, because a negative weight
+                    // would make a mix that brightens past both its ends.
+                    if written < 0 {
+                        return none
+                    }
+                    if percentage != none {
+                        return none
+                    }
+                    percentage = F32(written)
+                    continue
+                }
+            }
+            if colour != none {
+                return none
+            }
+            // Recursive, which is what makes a mix of a mix work and what
+            // makes the ends accept every spelling this parser knows.
+            guard let read = one(component).colour else {
+                return none
+            }
+            colour = read
+        }
+        guard let found = colour else {
+            return none
+        }
+        return (found, percentage)
+    }
+
+    // 'in oklab', 'in srgb': whether the mix is perceptual, or none for a
+    // space this engine does not mix in.
+    static fn interpolationSpace(_ components: ComponentValueSyntax[:]) -> Bool? {
+        if components.count != 2 {
+            return none
+        }
+        guard let keyword = StyleValueParser.identifier(components[0]) else {
+            return none
+        }
+        if !AcssTokenizer.asciiEquals(keyword, "in") {
+            return none
+        }
+        guard let space = StyleValueParser.identifier(components[1]) else {
+            return none
+        }
+        let folded = AcssText.fold(space)
+        if folded == "oklab" || folded == "oklch" {
+            return true
+        }
+        if folded == "srgb" || folded == "srgb-linear" {
+            return false
+        }
+        return none
+    }
+
+    /// One colour component: a number, a percentage against a reference, or
+    /// `none`.
+    ///
+    /// A missing component has no model here — the concept only earns its keep
+    /// when interpolating two colours missing the same one — so `none` takes
+    /// the value CSS Color 4 § 4.4 says a missing component behaves as
+    /// everywhere else: zero.
+    fn component(_ component: ComponentValueSyntax, reference: F32) -> F32? {
+        if let keyword = StyleValueParser.identifier(component) {
+            return AcssTokenizer.asciiEquals(keyword, "none") ? 0 : none
+        }
+        let read = one(component)
+        if let unit = read.unit {
+            if unit == StyleUnit.Percent {
+                return read.number! / 100 * reference
+            }
+            return none
+        }
+        return read.number
+    }
+
+    /// A hue: a bare number of degrees, or an angle with a unit.
+    ///
+    /// ⚠ A bare number is degrees. `<hue>` is `<number> | <angle>`, which is
+    /// why a whole generated palette can write `oklch(62.3% 0.214 259.815)`
+    /// with no unit on the third component, and why a parser that demanded one
+    /// would refuse every colour in it.
+    fn angle(_ component: ComponentValueSyntax) -> F32? {
+        if let keyword = StyleValueParser.identifier(component) {
+            return AcssTokenizer.asciiEquals(keyword, "none") ? 0 : none
+        }
+        let read = one(component)
+        if let unit = read.unit {
+            return unit == StyleUnit.Degrees ? read.number : none
+        }
+        return read.number
+    }
+
+    static fn clamped(_ value: F32) -> F32 {
+        if value < 0 {
+            return 0
+        }
+        return value > 1 ? 1 : value
+    }
+
+    /// Splits a colour function's arguments on commas or on the spaces and
+    /// slash CSS Color 4 allows, which are the two spellings of one function.
+    static fn colourArguments(_ arguments: ComponentValueSyntax[:], most: Int) -> ComponentValueSyntax[>..]? {
+        var parts: ComponentValueSyntax[>..] = []
+        for argument in arguments {
+            if StyleValueParser.isComma(argument) {
+                continue
+            }
+            if let delimiter = StyleValueParser.delimiter(argument) {
+                // The slash before the alpha, and nothing else.
+                if delimiter != "/" {
+                    return none
+                }
+                continue
+            }
+            if parts.count >= most {
+                return none
+            }
+            parts.append(argument)
+        }
+        return parts
+    }
+
+    // ---- Filters ----------------------------------------------------------
+
+    // What a filter function takes: a length, an angle, or a number that may
+    // be written as a percentage. The *meaning* — a ratio, a proportion of the
+    // way to grey, a range that clamps for some and not others — belongs to
+    // whatever draws it, which is the only thing that reads one.
+    static fn filterShape(_ name: String) -> Int? {
+        return match name {
+            case "blur"                                                                          => 0
+            case "hue-rotate"                                                                    => 1
+            case "brightness", "contrast", "grayscale", "invert", "saturate", "sepia", "opacity" => 2
+            default                                                                              => none
+        }
+    }
+
+    fn filter(_ name: String, _ shape: Int, _ arguments: ComponentValueSyntax[:]) -> StyleValue {
+        // The argument is refused rather than defaulted when it is the wrong
+        // shape. CSS says 'blur()' with no argument is zero, which is a filter
+        // that does nothing and is therefore indistinguishable from the
+        // declaration having been rejected — so accepting it would buy a
+        // caller nothing and cost the reader the ability to tell a typo from a
+        // no-op.
+        if arguments.count != 1 {
+            return .Unknown
+        }
+        let argument = one(arguments[0])
+        var fits = false
+        if shape == 0 {
+            fits = argument.unit == StyleUnit.Pixels || argument.unit == StyleUnit.Em
+                || argument.unit == StyleUnit.Rem || argument.isZero
+        } else if shape == 1 {
+            // An angle and not a number: 'hue-rotate(90)' is refused, because
+            // CSS has no unitless angle outside a very few legacy properties
+            // and the plausible reading is exactly what would make it
+            // invisible. Zero is the exception every angle grammar makes.
+            fits = argument.unit == StyleUnit.Degrees || argument.isZero
+        } else {
+            fits = argument.unit == none && argument.number != none
+            if let unit = argument.unit {
+                fits = unit == StyleUnit.Percent
+            }
+        }
+        if !fits {
+            return .Unknown
+        }
+        var parts: StyleValue[>..] = []
+        parts.append(.Keyword(keywords.intern(name)))
+        parts.append(argument)
+        return .List(values: parts, commas: false)
+    }
+
+    /// `drop-shadow(<length>{2,3} <colour>?)`, whose arguments are separated
+    /// by spaces rather than commas.
+    ///
+    /// Validated for shape only, and the grammar checked one level up: two of
+    /// the answers need the *element* — `currentcolor` is its computed
+    /// `color`, and a relative length is relative to its font size — so a
+    /// parser that resolved either would be resolving something it cannot see,
+    /// and one that refused them both would refuse the default colour CSS
+    /// gives this function. The order is not normalised either: Filter
+    /// Effects 1 § 8.4 allows the colour at either end.
+    fn dropShadow(_ arguments: ComponentValueSyntax[:]) -> StyleValue {
+        if arguments.count < 2 || arguments.count > 4 {
+            return .Unknown
+        }
+        var parts: StyleValue[>..] = []
+        parts.append(.Keyword(keywords.intern("drop-shadow")))
+        for argument in arguments {
+            let read = one(argument)
+            if read.isUnknown {
+                return .Unknown
+            }
+            parts.append(read)
+        }
+        return .List(values: parts, commas: false)
+    }
+
+    /// Splits a run of component values on its top-level commas, which is
+    /// what every comma-separated list in CSS is — a shadow list, a transition
+    /// list, the arguments of a colour function.
+    ///
+    /// ⚠ Depth-aware by construction, and that is the point: a comma *inside*
+    /// a function is one of that function's own, so splitting on text would
+    /// cut `spring(1, 100, 10)` into three pieces, none of them a timing
+    /// function. Component values nest, so there is nothing to get wrong here.
+    ///
+    /// ```sable
+    /// let values = ValueTable()
+    /// let written = values.intern(text: "color 1s spring(1, 100, 10), width 2s")
+    /// let parts = StyleValueParser.splitOnCommas(values.components(of: written))
+    /// assert(parts.count == 2)
+    /// assert(parts[0].count == 3)
+    /// ```
+    public static fn splitOnCommas(_ components: ComponentValueSyntax[:]) -> ComponentValueSyntax[>..][>..] {
+        var groups: ComponentValueSyntax[>..][>..] = []
+        var group: ComponentValueSyntax[>..] = []
+        for component in components {
+            if StyleValueParser.isComma(component) {
+                groups.append(group)
+                group = []
+                continue
+            }
+            group.append(component)
+        }
+        groups.append(group)
+        return groups
+    }
+
+    // ---- Tokens -----------------------------------------------------------
+
+    static fn isComma(_ component: ComponentValueSyntax) -> Bool {
+        guard let preserved = component.asPreservedToken else {
+            return false
+        }
+        return AcssKind.of(preserved.token.kind) == AcssKind.CommaToken
+    }
+
+    static fn delimiter(_ component: ComponentValueSyntax) -> String? {
+        guard let preserved = component.asPreservedToken else {
+            return none
+        }
+        return AcssKind.of(preserved.token.kind) == AcssKind.DelimToken ? preserved.token.text : none
+    }
+
+    static fn identifier(_ component: ComponentValueSyntax) -> String? {
+        guard let preserved = component.asPreservedToken else {
+            return none
+        }
+        return AcssKind.of(preserved.token.kind) == AcssKind.IdentToken
+            ? AcssText.unescape(preserved.token.text)
+            : none
+    }
+
+    static fn spaced(_ component: ComponentValueSyntax) -> Bool {
+        guard let token = component.node.green.firstToken else {
+            return false
+        }
+        return AcssParser.spacedBefore(token)
+    }
+}
