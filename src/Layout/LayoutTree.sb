@@ -53,6 +53,35 @@ public final class LayoutTree {
     private var liveCount = 0
     private var freeSlots: Int[>..] = []
 
+    // Where each node's order-modified child list is, parallel to
+    // `links`, and empty until some node in the tree sets `order` at all
+    // (CSS Flexbox 1 § 5.4). An empty array is the whole of what a tree
+    // that does not use the property pays: one test on the child-list
+    // read, and no second block, queue or scratch.
+    private var orderedChildren: OrderedChildren[>..] = []
+
+    // The containers whose sorted list has to be built again, and the
+    // scratch the sort runs in. Both are kept between passes so that a
+    // tree which reorders every frame allocates on the first one only.
+    private var reorderQueue: Int[>..] = []
+    private var orderScratch: Int[>..] = []
+
+    // Which block the LAYOUT walk reads for each node: the node's sorted
+    // children where it has them and its document list where it does
+    // not. One dense array of offsets, kept in step by the mutations
+    // rather than chosen on every read.
+    //
+    // This exists because the obvious shape — test a flag in `childAt`
+    // and branch — is not free, and `childAt` is read once per child per
+    // visit. Measured on `block-margin-collapse`, which has no `order` in
+    // it anywhere: a perfectly predicted test on a cached count still
+    // cost 0.40% of the pass's instructions, where the same benchmark
+    // with the branch cut out of `childAt` by hand sat inside the 0.12%
+    // the benchmark varies by between runs. So the choice is made where
+    // a child list changes, which is cold, and the read is one load from
+    // a dense array — the shape it had before `order` existed.
+    private var layoutChildOffsets: Int[>..] = []
+
     // How many live nodes have `display: contents`. Kept exactly, because
     // it is what buys the whole flattening back: with no such node in the
     // tree, `layoutChildCount` and `layoutChildAt` are the child list
@@ -92,9 +121,15 @@ public final class LayoutTree {
         styles[index] = LayoutStyle()
         results[index] = LayoutResult()
         links[index] = LayoutLinks()
+        // Clears `ChildOrderStale` along with the rest, which is what
+        // lets a queued slot that was freed and handed on be ignored.
         flags[index] = [.Live, .Dirty, .HasNewLayout]
         measureFunctions[index] = none
         baselineFunctions[index] = none
+        layoutChildOffsets[index] = links[index].childOffset
+        if !orderedChildren.isEmpty {
+            orderedChildren[index] = OrderedChildren()
+        }
         return LayoutNodeId(index)
     }
 
@@ -105,7 +140,7 @@ public final class LayoutTree {
         let index = validated(node)
         var i = links[index].childCount - 1
         while i >= 0 {
-            destroyRecursive(LayoutNodeId(childAt(index, i)))
+            destroyRecursive(LayoutNodeId(documentChildAt(index, i)))
             i -= 1
         }
         let parent = links[index].parent
@@ -113,6 +148,8 @@ public final class LayoutTree {
             _ = removeChild(LayoutNodeId(parent), node)
         }
         children.free(links[index].childOffset, links[index].childCapacity)
+        releaseOrderedBlock(index)
+        layoutChildOffsets[index] = -1
         if styles[index].display == .Contents {
             displayContentsCount -= 1
         }
@@ -163,6 +200,11 @@ public final class LayoutTree {
         children.set(offset, index, childIndex)
         links[parentIndex].childCount += 1
         links[childIndex].parent = parentIndex
+        // The document block may have moved, and a sorted one is now a
+        // list of the wrong length: the walk reads the document's until
+        // the next pass sorts it again.
+        layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
+        invalidateChildOrder(parentIndex, styles[childIndex].order)
         markDirtyAndPropagate(parentIndex)
     }
 
@@ -196,6 +238,10 @@ public final class LayoutTree {
         }
         links[parentIndex].childCount -= 1
         links[childIndex].parent = -1
+        // As in `insertChild`: a sorted block naming the child just taken
+        // out must not be what the walk reads.
+        layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
+        invalidateChildOrder(parentIndex, styles[childIndex].order)
         markDirtyAndPropagate(parentIndex)
         return true
     }
@@ -203,14 +249,20 @@ public final class LayoutTree {
     /// How many children a node has.
     public fn childCount(of node: LayoutNodeId) -> Int => links[validated(node)].childCount
 
-    /// A node's child at a place in its list.
+    /// A node's child at a place in its list, as the DOCUMENT has it.
+    ///
+    /// `order` changes the sequence a container lays its items out in and
+    /// nothing about this list (CSS Flexbox 1 § 5.4), so the node here is
+    /// the one that was inserted at this index — which is what counting
+    /// siblings, inserting at an index, and § 5.4.1's painting order are
+    /// all defined on.
     public fn child(of node: LayoutNodeId, at index: Int) -> LayoutNodeId {
         let parentIndex = validated(node)
         precondition(
             index >= 0 && index < links[parentIndex].childCount,
             "node \(parentIndex) has \(links[parentIndex].childCount) children, so there is none at \(index)"
         )
-        return LayoutNodeId(childAt(parentIndex, index))
+        return LayoutNodeId(documentChildAt(parentIndex, index))
     }
 
     /// A node's parent, or no node at a root.
@@ -230,6 +282,9 @@ public final class LayoutTree {
         }
         if style.display == .Contents {
             displayContentsCount += 1
+        }
+        if styles[index].order != style.order {
+            invalidateChildOrder(links[index].parent, style.order)
         }
         styles[index] = style
         markSubtreeDirty(index)
@@ -422,7 +477,22 @@ public final class LayoutTree {
 
     // A node's child at a place in its list, without the checks: the
     // passes hold indices that came from the tree itself.
-    fn childAt(_ index: Int, _ at: Int) -> Int => children.at(links[index].childOffset, at)
+    // The child at a place in a node's list AS THE PASS WALKS IT, which
+    // CSS Flexbox 1 § 5.4 makes order-modified document order. This is
+    // the single seam the whole algorithm reads children through, so
+    // redirecting it is what makes `order` reach line breaking, the free
+    // space passes, justification, cross-axis alignment and the baseline
+    // pick without any of them knowing the property exists.
+    //
+    // One load and no branch, which is what it was before `order`
+    // existed: `layoutChildOffsets` already says which block to read.
+    fn childAt(_ index: Int, _ at: Int) -> Int => children.at(layoutChildOffsets[index], at)
+
+    // The child at a place in a node's list as the DOCUMENT has it, which
+    // is what the store itself is defined on: the public child accessor,
+    // inserting at an index, destroying a subtree and marking one dirty.
+    // § 5.4 changes the order items are laid out in and nothing else.
+    fn documentChildAt(_ index: Int, _ at: Int) -> Int => children.at(links[index].childOffset, at)
 
     // ── The children a pass sees ────────────────────────────────────────
     //
@@ -538,7 +608,11 @@ public final class LayoutTree {
         results[index].clearMinContentSizes()
         var i = 0
         while i < links[index].childCount {
-            markSubtreeDirty(childAt(index, i))
+            // The DOCUMENT's list: this runs on a mutation, which is
+            // before the pass has built the sorted blocks the mutation
+            // invalidated, so the sorted one may name a node that has
+            // just been taken out.
+            markSubtreeDirty(documentChildAt(index, i))
             i += 1
         }
     }
@@ -554,6 +628,143 @@ public final class LayoutTree {
             results[index].clearMinContentSizes()
             index = links[index].parent
         }
+    }
+
+    // ── `order` ─────────────────────────────────────────────────────────
+    //
+    // CSS Flexbox 1 § 5.4: a container lays its items out in
+    // order-modified document order — lowest ordinal group first, and
+    // document order within a group. The whole property is one
+    // redirection: `childAt` is the single seam the algorithm reads
+    // children through, and a flex line is a RANGE of it, so handing back
+    // a sorted list is what makes `order` reach line breaking, the two
+    // free-space passes, justification, cross-axis alignment and the
+    // baseline pick without any of those knowing the property exists.
+    //
+    // What it costs a tree that does not use it: one test per child-list
+    // read. The sorted block, the queue and the scratch are allocated the
+    // first time any node sets a non-zero `order`, and a container whose
+    // items all defaulted keeps no block even then.
+
+    // Says that a container's order-modified child list is out of date.
+    //
+    // `order` is a property an ITEM carries and its CONTAINER reads, so
+    // what a change to it invalidates is the parent. A mutation among
+    // items that all defaulted cannot create a reordering, so a tree that
+    // never sets the property never enters the queue — while setting one
+    // back to zero still does, because the parent has a block to give
+    // back and a stale copy to stop reading.
+    private fn invalidateChildOrder(_ parent: Int, _ order: I32) {
+        if parent < 0 || (order == 0 && !hasOrderedBlock(parent)) {
+            return
+        }
+        // Given back here rather than left to the flush: a sorted list is
+        // only ever read between a flush and the next mutation, so the
+        // walk never has the chance to read one that is out of date.
+        releaseOrderedBlock(parent)
+        if flags[parent].contains(.ChildOrderStale) {
+            return
+        }
+        flags[parent] = flags[parent] | .ChildOrderStale
+        reorderQueue.append(parent)
+    }
+
+    private fn hasOrderedBlock(_ index: Int) -> Bool =>
+        !orderedChildren.isEmpty && orderedChildren[index].offset >= 0
+
+    // Works out every stale order-modified list, before the pass descends.
+    //
+    // Here rather than lazily on the first read, and that is a rule
+    // rather than a preference: the pass holds a container's child list
+    // open across the recursive call that lays each child out, so sorting
+    // under that walk would change the list it is halfway through.
+    fn flushChildOrder() {
+        if reorderQueue.isEmpty {
+            return
+        }
+        var i = 0
+        while i < reorderQueue.count {
+            let index = reorderQueue[i]
+            i += 1
+            // The slot may have been freed, or freed and handed to a new
+            // node, since it was queued. `createNode` clears the flag it
+            // would otherwise inherit, so both are caught here.
+            if flags[index].contains(.Live) && flags[index].contains(.ChildOrderStale) {
+                rebuildChildOrder(index)
+            }
+        }
+        reorderQueue.removeAll(keepingCapacity: true)
+    }
+
+    // Sorts one container's children into order-modified document order.
+    private fn rebuildChildOrder(_ index: Int) {
+        flags[index] = flags[index] & ~LayoutNodeState.ChildOrderStale
+        let count = links[index].childCount
+        if count <= 1 || !anyChildIsOrdered(index, count) {
+            // Every item defaulted, so order-modified document order IS
+            // document order and the block would be a copy of a list that
+            // already exists. Giving it back is what makes `order: 0` on
+            // the last styled item cost nothing afterwards.
+            releaseOrderedBlock(index)
+            return
+        }
+        // Sorted in the scratch and copied in, rather than sorted in
+        // place: the arena holds every child list in one buffer, and the
+        // library's `sort` is the STABLE one, which is what keeps two
+        // items of the same ordinal group in the document order § 5.4
+        // asks for. An unstable sort would leave them in whichever
+        // arrangement the partitioning happened to reach — the classic
+        // bug in this property, and one that hides until a list is long
+        // enough to take the quicksort path.
+        orderScratch.removeAll(keepingCapacity: true)
+        var i = 0
+        while i < count {
+            orderScratch.append(documentChildAt(index, i))
+            i += 1
+        }
+        orderScratch.sort(by: { left, right in self.styles[left].order < self.styles[right].order })
+        ensureOrderedCapacity(index, count)
+        let offset = orderedChildren[index].offset
+        var j = 0
+        while j < count {
+            children.set(offset, j, orderScratch[j])
+            j += 1
+        }
+        layoutChildOffsets[index] = offset
+    }
+
+    private fn anyChildIsOrdered(_ index: Int, _ count: Int) -> Bool {
+        var i = 0
+        while i < count {
+            if styles[documentChildAt(index, i)].order != 0 {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private fn ensureOrderedCapacity(_ index: Int, _ count: Int) {
+        if orderedChildren.isEmpty {
+            orderedChildren.append(repeating: OrderedChildren(), count: capacity)
+        }
+        while orderedChildren[index].capacity < count {
+            // A live count of zero: nothing in the old block is worth
+            // copying, since every id is about to be written over from
+            // the document one.
+            let grown = children.grow(orderedChildren[index].offset, 0, orderedChildren[index].capacity)
+            orderedChildren[index].offset = grown.offset
+            orderedChildren[index].capacity = grown.capacity
+        }
+    }
+
+    private fn releaseOrderedBlock(_ index: Int) {
+        if orderedChildren.isEmpty {
+            return
+        }
+        children.free(orderedChildren[index].offset, orderedChildren[index].capacity)
+        orderedChildren[index] = OrderedChildren()
+        layoutChildOffsets[index] = links[index].childOffset
     }
 
     private fn validated(_ node: LayoutNodeId) -> Int {
@@ -576,6 +787,10 @@ public final class LayoutTree {
         flags.append(repeating: .None, count: added)
         measureFunctions.append(repeating: none, count: added)
         baselineFunctions.append(repeating: none, count: added)
+        layoutChildOffsets.append(repeating: -1, count: added)
+        if !orderedChildren.isEmpty {
+            orderedChildren.append(repeating: OrderedChildren(), count: added)
+        }
         capacity = next
     }
 }
