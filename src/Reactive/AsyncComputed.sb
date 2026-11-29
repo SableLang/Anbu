@@ -1,0 +1,302 @@
+module Anbu.Reactive
+
+/// A value derived by work that runs off the owning thread, re-derived when
+/// what it was asked for changes.
+///
+/// Split in two on purpose. The *request* is a synchronous function of
+/// signals and is what dependency tracking sees; the *load* is
+/// asynchronous and is tracked by nothing. That split is not decoration —
+/// tracking stops at the first `await`, because the consumer that records
+/// the edge belongs to the graph and the continuation may be on another
+/// thread, so an asynchronous function that read signals after awaiting
+/// would silently record half its dependencies. Making the tracked half
+/// separate and synchronous means what the graph can observe is what the
+/// graph is told.
+///
+/// The load is handed an `AsyncLoad` to answer through, and answers from
+/// wherever it likes. Results reach the graph in `EffectScheduler.flush`,
+/// on the owning thread, at the point in the frame the toolkit chose — the
+/// same guarantee everything else here makes, and the reason nothing in
+/// this module is synchronised. A value handed in during a flush is applied
+/// by the next one.
+///
+/// A new request supersedes the one in flight: the old `AsyncLoad` is
+/// cancelled, and the derivation reads only the load it currently holds, so
+/// an overtaken answer is dropped whether or not it was cancellable. A
+/// token alone would not do — work that has already produced its value is
+/// past cancelling.
+///
+/// ```sable
+/// let scheduler = EffectScheduler(in: ReactiveGraph())
+/// let query = Signal("cube", in: scheduler.graph)
+/// var handed: AsyncLoad<Int>? = none
+///
+/// // Asked for by `query`; answered by whoever holds the load.
+/// let hits = AsyncComputed(on: scheduler, request: { query.value }) {
+///     (text: String, load: AsyncLoad<Int>) in handed = load
+/// }
+///
+/// _ = scheduler.flush()
+/// assert(hits.peek().isLoading)
+///
+/// if let load = handed { _ = load.succeed(4) }
+/// _ = scheduler.flush()
+/// assert(hits.peek().status == .Success && hits.peek().value == 4)
+///
+/// // A new request keeps the old value while the new work runs.
+/// query.value = "sphere"
+/// _ = scheduler.flush()
+/// assert(hits.peek().isLoading && hits.peek().value == 4)
+/// hits.dispose()
+/// ```
+///
+/// **What is safe to call from where.** Everything on this type is the
+/// owning thread's, `AsyncLoad`'s members and `PostBox.post` apart. A load
+/// running on another thread holds the `AsyncLoad` and nothing else: it
+/// cannot reach this object, the signal it writes, or the graph, so it can
+/// neither race them nor keep them alive.
+public final class AsyncComputed<TRequest, T: Sendable>: ReadOnlySignal<AsyncValue<T>> {
+    public alias Value = AsyncValue<T>
+
+    /// Where this derivation queues, and where its results come back.
+    public let scheduler: EffectScheduler
+
+    let state: Signal<AsyncValue<T>>
+    let load: (TRequest, AsyncLoad<T>) throws -> Void
+    var trigger: Effect? = none
+    var inFlight: AsyncLoad<T>? = none
+    var disposed = false
+
+    /// An asynchronous derivation whose first run is queued, which decides
+    /// a run produced the same answer as the last by `equals`.
+    ///
+    /// `request` runs with tracking on, so a change to anything it read
+    /// starts the work again. `load` runs untracked, on the owning thread,
+    /// and is expected to hand the work off and return; what it reads is
+    /// deliberately not a dependency, since what it would read after
+    /// awaiting could not be one either.
+    ///
+    /// A `load` that throws before it has handed anything off lands in the
+    /// same `Failure` state as one that answers with a failure. The trigger
+    /// is not suspended for it: a derivation whose load threw once is still
+    /// a derivation.
+    ///
+    /// ```sable
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// // An 'equals' that is never true makes every answer propagate.
+    /// let rows = AsyncComputed(
+    ///     on: scheduler,
+    ///     equals: (a: Int, b: Int) => false,
+    ///     request: { 1 }
+    /// ) { (page: Int, load: AsyncLoad<Int>) in _ = load.succeed(page) }
+    /// _ = scheduler.flush()
+    /// _ = scheduler.flush()
+    /// assert(rows.peek().value == 1)
+    /// rows.dispose()
+    /// ```
+    public init(
+        on scheduler: EffectScheduler = EffectScheduler.shared,
+        equals: @escaping (T, T) -> Bool,
+        file: String = #file,
+        line: Int = #line,
+        request: @escaping () -> TRequest,
+        _ load: @escaping (TRequest, AsyncLoad<T>) throws -> Void
+    ) {
+        self.scheduler = scheduler
+        self.load = load
+        state = Signal(
+            AsyncValue<T> { status: .Loading },
+            in: scheduler.graph,
+            equals: (a: AsyncValue<T>, b: AsyncValue<T>) => AsyncComputed.isSame(a, b, equals)
+        )
+
+        // Weak, both of them: the trigger is held here, and the collector by
+        // the scheduler, so a strong capture would be a cycle that keeps this
+        // derivation — and its graph — alive for ever.
+        trigger = Effect(on: scheduler, file: file, line: line, [weak self] () -> Void => {
+            guard let self else {
+                return
+            }
+            self.start(request())
+        })
+
+        scheduler.onPosted([weak self] () -> Bool => {
+            guard let self else {
+                return false
+            }
+
+            if self.isDisposed {
+                return false
+            }
+
+            self.collect()
+            return true
+        })
+    }
+
+    /// The current state of the derivation. Reading records a dependency,
+    /// so whatever reads it is woken when a result lands.
+    public var value: AsyncValue<T> => state.value
+
+    /// Whether this derivation has stopped, because `dispose()` was called
+    /// or because the owner holding its trigger disposed it. A stopped
+    /// derivation starts nothing further and collects nothing.
+    public var isDisposed: Bool => disposed || isTriggerDisposed
+
+    /// The current state without recording a dependency.
+    public fn peek() -> AsyncValue<T> => state.peek()
+
+    /// Cancels anything in flight and stops re-deriving. The value stays
+    /// readable at whatever it last reached.
+    ///
+    /// ```sable
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// var handed: AsyncLoad<Int>? = none
+    /// let rows = AsyncComputed(on: scheduler, request: { 1 }) {
+    ///     (page: Int, load: AsyncLoad<Int>) in handed = load
+    /// }
+    /// _ = scheduler.flush()
+    /// rows.dispose()
+    ///
+    /// // A late answer is refused outright: the run was cancelled.
+    /// if let load = handed { assert(!load.succeed(7)) }
+    /// _ = scheduler.flush()
+    /// assert(rows.peek().isLoading && rows.peek().value == none)
+    /// assert(rows.isDisposed)
+    /// ```
+    public fn dispose() {
+        if disposed {
+            return
+        }
+
+        disposed = true
+
+        if let stopping = trigger {
+            stopping.dispose()
+        }
+
+        if let running = inFlight {
+            running.cancel()
+        }
+
+        inFlight = none
+
+        // The collector the scheduler holds is forgotten the next time it
+        // collects, and this is what makes sure that happens: a derivation
+        // that has stopped is not left in the list until something else
+        // answers.
+        scheduler.postBox.post()
+    }
+
+    var isTriggerDisposed: Bool => if let running = trigger { running.isDisposed } else { false }
+
+    /// Starts a run for `request`, superseding whatever was in flight.
+    ///
+    /// There is no check here that the derivation is still running, and no
+    /// window for one to guard: this is called from the trigger alone, and a
+    /// derivation that has stopped has a disposed trigger, which the
+    /// scheduler never runs.
+    fn start(_ request: TRequest) {
+        if let overtaken = inFlight {
+            overtaken.cancel()
+        }
+
+        let next = AsyncLoad<T>(into: scheduler.postBox)
+        inFlight = next
+
+        // Whatever is already there is kept, which is what stops a panel
+        // blanking on every keystroke of a search box.
+        state.value = AsyncValue<T> { status: .Loading, value: state.peek().value }
+
+        scheduler.graph.untracked {
+            do {
+                try load(request, next)
+            } catch {
+                // The same state an answered failure reaches, by the same
+                // path: there is one way a failure becomes visible.
+                _ = next.fail(error)
+            }
+        }
+    }
+
+    /// Takes the answer of the run in flight, if it has arrived. Called on
+    /// the owning thread, by the scheduler, as a flush begins.
+    fn collect() {
+        guard let running = inFlight else {
+            return
+        }
+
+        guard let answer = running.take() else {
+            return
+        }
+
+        inFlight = none
+
+        if let value = answer.ok {
+            state.value = AsyncValue<T> { status: .Success, value: value }
+            return
+        }
+
+        if let failure = answer.error {
+            // The last value is carried through, so an error can be shown
+            // over what was there rather than instead of it.
+            state.value = AsyncValue<T> {
+                status: .Failure,
+                value: state.peek().value,
+                failure: failure
+            }
+        }
+    }
+
+    /// Whether two states say the same thing, which is what stops an
+    /// unchanged answer waking everything downstream. A failure is never
+    /// the same as a failure: there is nothing to compare two errors by,
+    /// and a fresh one is news.
+    static fn isSame(_ a: AsyncValue<T>, _ b: AsyncValue<T>, _ equals: (T, T) -> Bool) -> Bool {
+        if a.status != b.status || a.status == .Failure {
+            return false
+        }
+
+        if let before = a.value {
+            if let after = b.value {
+                return equals(before, after)
+            }
+
+            return false
+        }
+
+        return b.value.isNone
+    }
+}
+
+extension AsyncComputed where T: Equatable {
+    /// An asynchronous derivation whose first run is queued, where an
+    /// answer equal to the last one tells nothing downstream.
+    ///
+    /// ```sable
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// let rows = AsyncComputed(on: scheduler, request: { 2 }) {
+    ///     (page: Int, load: AsyncLoad<Int>) in _ = load.succeed(page * 10)
+    /// }
+    /// _ = scheduler.flush()
+    /// _ = scheduler.flush()
+    /// assert(rows.peek().value == 20)
+    /// rows.dispose()
+    /// ```
+    public convenience init(
+        on scheduler: EffectScheduler = EffectScheduler.shared,
+        file: String = #file,
+        line: Int = #line,
+        request: @escaping () -> TRequest,
+        _ load: @escaping (TRequest, AsyncLoad<T>) throws -> Void
+    ) {
+        self.init(
+            on: scheduler,
+            equals: (a: T, b: T) => a == b,
+            file: file,
+            line: line,
+            request: request,
+            load
+        )
+    }
+}
