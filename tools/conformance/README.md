@@ -43,8 +43,12 @@ makes them worth passing — and Chrome's own geometry is fixed-point in
 sixty-fourths of a pixel, so a fixture compared unrounded is only ever right
 to within one of those. The comparison allows that much, and the handful of
 cases where a suite and the pass genuinely disagree are named one at a time
-in `tests/ConformanceTests.sb`, with what each one disagrees about. Nothing
-is skipped without a reason said.
+in `tests/LayoutDivergences.txt`, with what each one disagrees about. None of
+them is skipped: a fixture a row names is laid out and compared like any
+other and is expected to disagree, so the suite fails the day one starts to
+agree and the row should come out. What IS skipped is a fixture that cannot
+run — one needing a mode this pass has not got — and nothing is skipped
+without a reason said.
 
 ⚠ **WPT's selector verdict is a browser's, not a grammar's.**
 `querySelector` knows which pseudo-classes a browser implements, so
