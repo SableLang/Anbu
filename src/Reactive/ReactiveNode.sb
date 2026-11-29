@@ -1,0 +1,397 @@
+module Anbu.Reactive
+
+/// A node in the signal graph: something that produces a value, consumes
+/// one, or both.
+///
+/// The whole propagation model lives here. Writing pushes invalidation
+/// without evaluating anything, and reading pulls evaluation only as far as
+/// it has to go. A `Signal` is a producer only, an `Effect` is a consumer
+/// only, and a `Computed` is both — which is why the two halves are on one
+/// type rather than two.
+///
+/// **Liveness is the subtle part.** A producer only pushes to consumers that
+/// are *live*, meaning an effect, or a computed that some live consumer is
+/// (transitively) watching. A computed nobody is watching registers no edge
+/// back from its dependencies at all, so it neither costs anything on write
+/// nor keeps itself alive through them — it is re-verified by polling on the
+/// next read instead. Without this, every computed ever created would be
+/// retained for ever by whatever signal it happened to read once, which is
+/// the classic way a reactive graph turns into a memory leak.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let source = Signal(1, in: graph)
+/// let doubled = Computed(in: graph) { source.value * 2 }
+/// assert(doubled.value == 2)
+/// assert(doubled.dependencyCount == 1)
+/// assert(source.liveConsumerCount == 0)   // nothing is watching it
+/// ```
+public abstract class ReactiveNode {
+    /// One end of a dependency edge.
+    ///
+    /// Every edge is recorded twice — once in the consumer's producer list
+    /// and once in the producer's live-consumer list — and each copy carries
+    /// the index of its twin. That is what makes removing an edge constant
+    /// time from either side, which matters because a computed that stops
+    /// reading a signal has to be unhooked from it without either of them
+    /// scanning a list.
+    struct Edge {
+        /// The node at the other end. None in a slot that is not in use.
+        var node: ReactiveNode?
+
+        /// The producer's revision when this consumer last read it. Only
+        /// meaningful in a producer list; a live-consumer edge leaves it at
+        /// `Revision.initial`.
+        var seen: Revision
+
+        /// Where the twin of this edge is in the other node's list.
+        var twin: Int
+    }
+
+    /// What this node read on its last completed run, in read order.
+    var producers: Edge[>..] = []
+
+    /// What is watching this node, each edge carrying the index of its twin.
+    var liveConsumers: Edge[>..] = []
+
+    /// How far into `producers` the run in progress has got.
+    var nextProducer = 0
+
+    /// The graph this node belongs to.
+    public let graph: ReactiveGraph
+
+    /// Bumped whenever this node's value actually changed.
+    ///
+    /// Only ever bumped on a real change: a computed that re-runs and
+    /// produces an equal value leaves this alone, and that is the whole of
+    /// the glitch-free, equality short-circuit property — a dependent
+    /// comparing revisions sees nothing moved and does not re-run.
+    var revision: Revision = Revision.initial
+
+    /// The graph epoch at which this node was last verified clean.
+    var verifiedAt: Revision = Revision.initial
+
+    /// Whether a producer has said it may have changed. Set by push, cleared
+    /// by pull.
+    var isDirty = false
+
+    init(in graph: ReactiveGraph) {
+        self.graph = graph
+    }
+
+    /// How many producers this node read on its last completed run.
+    ///
+    /// Zero on a node that tracks what it reads is a node nothing can ever
+    /// wake, and that is a silent failure rather than an idle one: a
+    /// computed or an effect whose computation read no signal is finished,
+    /// permanently, having produced one value that will never be revised.
+    /// Always zero for a plain signal, which reads nothing, and zero for a
+    /// node that has not run yet.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let left = Signal(1, in: graph)
+    /// let right = Signal(2, in: graph)
+    /// let sum = Computed(in: graph) { left.value + right.value }
+    /// assert(sum.dependencyCount == 0)   // it has not run
+    /// assert(sum.value == 3)
+    /// assert(sum.dependencyCount == 2)
+    /// ```
+    public var dependencyCount: Int => producers.count
+
+    /// How many live consumers are registered on this node. For tests and
+    /// diagnostics: it is the one way to see liveness from outside.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let source = Signal(1, in: graph)
+    /// let watch = Effect(on: scheduler) { _ = source.value }
+    /// _ = scheduler.flush()
+    /// assert(source.liveConsumerCount == 1)
+    /// watch.dispose()
+    /// assert(source.liveConsumerCount == 0)
+    /// ```
+    public var liveConsumerCount: Int => liveConsumers.count
+
+    /// The revision at which this node's value last changed. What a reader
+    /// compares against to know whether what it cached is still good, and
+    /// what makes the equality short-circuit visible from outside: a
+    /// computed that re-ran and produced an equal value leaves this alone.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let count = Signal(0, in: graph)
+    /// let before = count.lastChangedAt
+    /// count.value = 1
+    /// assert(count.lastChangedAt.isNewerThan(before))
+    /// ```
+    public var lastChangedAt: Revision => revision
+
+    /// Whether this node records what it reads. False for a plain signal,
+    /// which reads nothing.
+    open var tracksDependencies: Bool => false
+
+    /// Whether this node is watched whether or not anything watches it. True
+    /// for effects.
+    open var isAlwaysLive: Bool => false
+
+    /// Whether writing a signal from inside this node's computation is
+    /// allowed.
+    open var allowsSignalWrites: Bool => true
+
+    /// Whether a recomputation is needed whatever the dependencies say.
+    open var mustRecompute: Bool => false
+
+    /// Whether anything is watching, directly or through a chain of live
+    /// consumers.
+    var isLive: Bool => isAlwaysLive || liveConsumers.count > 0
+
+    /// Records that `producer` was read by whoever is computing.
+    ///
+    /// Vixen refused a read here while a write was notifying its dependents,
+    /// because a change callback reading the graph mid-propagation sees half
+    /// of it marked dirty and half not. There is no such window to guard:
+    /// nothing written outside this module runs during that walk — see
+    /// `notifyConsumers` — so the check would be unreachable code.
+    static fn producerAccessed(_ producer: ReactiveNode) {
+        if let consumer = producer.graph.activeConsumer {
+            consumer.recordDependency(producer)
+        }
+    }
+
+    /// Brings this node's revision up to date, recomputing only if it must.
+    fn updateValueRevision() {
+        if isLive && !isDirty {
+            // A live node is told when something changes, so a clean one is
+            // genuinely clean.
+            return
+        }
+
+        if !isDirty && verifiedAt == graph.epoch {
+            // Nothing anywhere has been written since this was last verified.
+            return
+        }
+
+        if !mustRecompute && !pollProducersForChange() {
+            isDirty = false
+            verifiedAt = graph.epoch
+            return
+        }
+
+        recomputeValue()
+        isDirty = false
+        verifiedAt = graph.epoch
+    }
+
+    /// Recomputes the value. Only called when something actually moved.
+    open fn recomputeValue() { }
+
+    /// Called when a dependency may have changed: the push half of the model.
+    open fn onDependencyMayHaveChanged() { }
+
+    /// Tells every live consumer that this node's value moved.
+    ///
+    /// Nothing written outside this module runs here. A computed passes the
+    /// invalidation on and evaluates nothing; an effect queues. That is what
+    /// makes the half-settled graph this walk leaves behind unobservable,
+    /// and whoever gives this walk a callback of its own has to guard reads
+    /// in `producerAccessed` again.
+    fn notifyConsumers() {
+        // The count is re-read each turn: marking a consumer dirty can unhook
+        // it, and iterating over a stale bound would walk a slot that has
+        // already been swapped out.
+        var index = 0
+        while index < liveConsumers.count {
+            if let consumer = liveConsumers[index].node {
+                if !consumer.isDirty {
+                    consumer.isDirty = true
+                    consumer.onDependencyMayHaveChanged()
+                }
+            }
+            index += 1
+        }
+    }
+
+    /// Makes this node the active consumer for the length of a computation,
+    /// giving back the consumer that was active before.
+    fn beforeComputation() -> ReactiveNode? {
+        nextProducer = 0
+        let previous = graph.activeConsumer
+        graph.activeConsumer = self
+        return previous
+    }
+
+    /// Restores the previous consumer and drops the dependencies that were
+    /// not read again.
+    fn afterComputation(_ previous: ReactiveNode?) {
+        graph.activeConsumer = previous
+
+        let live = isLive
+        var index = nextProducer
+        while index < producers.count {
+            if live {
+                if let node = producers[index].node {
+                    node.removeLiveConsumer(at: producers[index].twin)
+                }
+            }
+
+            producers[index].node = none
+            index += 1
+        }
+
+        truncateProducers(to: nextProducer)
+    }
+
+    /// Unhooks this node from everything it reads, so that nothing pushes to
+    /// it again.
+    ///
+    /// Only an effect detaches, and nothing ever reads an effect, so there is
+    /// never a consumer of this node to tell. A node that is both read and
+    /// detachable would have to clear its consumers' slots here as well,
+    /// leaving them holding an edge to something inert rather than to
+    /// something that will keep firing.
+    fn detachFromGraph() {
+        let live = isLive
+        var index = 0
+        while index < producers.count {
+            if live {
+                if let node = producers[index].node {
+                    node.removeLiveConsumer(at: producers[index].twin)
+                }
+            }
+
+            producers[index].node = none
+            index += 1
+        }
+
+        truncateProducers(to: 0)
+        nextProducer = 0
+    }
+
+    /// Whether any dependency's revision has moved since this node last read
+    /// it.
+    fn pollProducersForChange() -> Bool {
+        var index = 0
+        while index < producers.count {
+            if let producer = producers[index].node {
+                let seen = producers[index].seen
+                if seen != producer.revision {
+                    return true
+                }
+
+                // The producer may itself be a stale computed. Ask it to
+                // settle, then look again.
+                producer.updateValueRevision()
+                if seen != producer.revision {
+                    return true
+                }
+            }
+
+            index += 1
+        }
+
+        return false
+    }
+
+    /// Records an edge from this consumer to `producer`.
+    ///
+    /// Dependencies are recorded positionally, in read order, and overwritten
+    /// in place on the next run. A computation whose branches read different
+    /// signals therefore costs no bookkeeping at all in the common case
+    /// where the shape did not change, and the general case degrades to
+    /// replacing one slot.
+    fn recordDependency(_ producer: ReactiveNode) {
+        let index = nextProducer
+        nextProducer += 1
+        let live = isLive
+
+        if index == producers.count {
+            producers.append(Edge { node: producer, seen: producer.revision, twin: 0 })
+            if live {
+                let twin = producer.addLiveConsumer(self, twin: index)
+                producers[index].twin = twin
+            }
+            return
+        }
+
+        var isSameProducer = false
+        if let recorded = producers[index].node {
+            isSameProducer = recorded === producer
+        }
+
+        if !isSameProducer {
+            if live {
+                if let previous = producers[index].node {
+                    previous.removeLiveConsumer(at: producers[index].twin)
+                }
+            }
+
+            producers[index].node = producer
+            let twin = live ? producer.addLiveConsumer(self, twin: index) : 0
+            producers[index].twin = twin
+        }
+
+        producers[index].seen = producer.revision
+    }
+
+    /// Registers a live consumer, making this node — and its dependencies —
+    /// live. Gives back the index of the edge, for the consumer to record as
+    /// its twin.
+    fn addLiveConsumer(_ consumer: ReactiveNode, twin: Int) -> Int {
+        if liveConsumers.count == 0 && tracksDependencies {
+            // This node was being polled and is now being watched, so it has
+            // to start watching in turn — otherwise a write three levels down
+            // would never reach the effect at the top.
+            var index = 0
+            while index < producers.count {
+                if let node = producers[index].node {
+                    let own = node.addLiveConsumer(self, twin: index)
+                    producers[index].twin = own
+                }
+                index += 1
+            }
+        }
+
+        liveConsumers.append(Edge { node: consumer, seen: Revision.initial, twin: twin })
+        return liveConsumers.count - 1
+    }
+
+    /// Removes the live-consumer edge at `index`, in constant time.
+    fn removeLiveConsumer(at index: Int) {
+        let last = liveConsumers.count - 1
+        if index < last {
+            let moved = liveConsumers[last]
+            liveConsumers[index] = moved
+
+            // The edge that was swapped into this slot has a twin that still
+            // believes it lives at the end of the list. Nothing else knows
+            // where it went.
+            if let node = moved.node {
+                node.producers[moved.twin].twin = index
+            }
+        }
+
+        _ = liveConsumers.removeLast()
+
+        if liveConsumers.count == 0 && tracksDependencies {
+            // Nothing is watching any more, so stop watching. This is what
+            // keeps a discarded computed from being retained by the signals
+            // it read.
+            var own = 0
+            while own < producers.count {
+                if let node = producers[own].node {
+                    node.removeLiveConsumer(at: producers[own].twin)
+                    producers[own].twin = 0
+                }
+                own += 1
+            }
+        }
+    }
+
+    fn truncateProducers(to count: Int) {
+        while producers.count > count {
+            _ = producers.removeLast()
+        }
+    }
+}
