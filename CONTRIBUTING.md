@@ -82,10 +82,13 @@ tools/conformance/markup/collect.sh --vixen ~/Projects/Vixen
 
 None of them runs in the unit-test job, and a test that reads a suite skips
 with the reason until its script has been run. The layout and CSS ones run
-nightly in CI; the styling and markup ones read a Vixen checkout on the
-machine, so they are local only.
-[tools/conformance/README.md](tools/conformance/README.md) says what each
-one fetches and where the two differ from a browser on purpose.
+nightly in CI, with the golden-image comparisons
+(`.github/workflows/conformance.yml`); the styling and markup ones read a
+Vixen checkout on the machine, so they are local only, and will stay that
+way — a job for either could only skip every case and report success over
+data a runner never had. [tools/conformance/README.md](tools/conformance/README.md)
+says what each one fetches, which revision it is at, and where the two
+differ from a browser on purpose.
 
 ## Before opening a pull request
 
