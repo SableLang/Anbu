@@ -30,6 +30,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | Benchmark | What it measures |
 |---|---|
 | `layout-deep-tree` | one flexbox pass over 2,047 boxes, eleven deep |
+| `block-margin-collapse` | one block pass over 2,047 boxes whose margins fold |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
 
 What is worth measuring, once there is something to measure: the cascade
