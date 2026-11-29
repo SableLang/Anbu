@@ -62,6 +62,22 @@ sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sa
 4. Add a `tests/<Type>Tests.sb` per type, and a row to the table in
    [README.md](README.md).
 
+## The conformance suites
+
+```bash
+tools/conformance/css/fetch.sh
+```
+
+```bash
+tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
+```
+
+Neither runs in the unit-test job, and a test that reads a suite skips with
+the reason until its script has been run. The CSS one runs nightly in CI;
+the styling one reads a Vixen checkout on the machine, so it is local only.
+[tools/conformance/README.md](tools/conformance/README.md) says what each
+one fetches and where the two differ from a browser on purpose.
+
 ## Before opening a pull request
 
 - `sable fmt --check`, `sable check`, `sable test` and `sable test --doc` all
