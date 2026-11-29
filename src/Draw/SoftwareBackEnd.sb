@@ -1,0 +1,177 @@
+module Anbu.Draw
+
+import Sable.Drawing
+import Sable.Math.Geometry
+
+/// Plays a draw list back onto `Sable.Drawing`'s canvas, in software.
+///
+/// This is the back end the tests compare images from, and the one a program
+/// with nothing else to draw with can use. It is deterministic: the canvas
+/// rasterises in F32 and composites in 8-bit integers, in the same order
+/// every time, so the same list gives the same pixels on every machine. A
+/// list played back twice onto the same surface gives the same image as
+/// playing it back once.
+///
+/// Given a `DrawDamage`, it cuts the canvas to it and skips the commands
+/// that fall outside, which is what makes a frame that changed one button
+/// cost one button. The commands that change state are always played, since
+/// what follows them depends on them.
+///
+/// Glyph runs are recorded by the list but cannot be drawn here: there is no
+/// font and no shaper in `Sable.Drawing` yet (#16). A run is counted in
+/// `skippedGlyphRuns` and nothing is drawn for it.
+///
+/// ```sable
+/// var recorder = DrawRecorder()
+/// recorder.fill(rect: RectF(x: 1, y: 1, width: 2, height: 2), with: .Solid(Color.red))
+/// var back = SoftwareBackEnd()
+/// let image = back.render(recorder.list, width: 4, height: 4, background: Color.white)
+/// assert(image[2, 2] == Rgba8(r: 255, g: 0, b: 0) && image[0, 0] == Rgba8(r: 255, g: 255, b: 255))
+/// assert(back.skippedGlyphRuns == 0)
+/// ```
+public struct SoftwareBackEnd {
+    /// How far, in pixels, the lines a curve is drawn with may stray from
+    /// it: the canvas's own default unless it is changed.
+    public var tolerance: F32 = 0.02
+
+    /// How many glyph runs it has been given and could not draw (#16).
+    public var skippedGlyphRuns: Int = 0
+
+    /// A back end that has drawn nothing yet.
+    public init() { }
+
+    /// Plays every command of the list onto the canvas, in order.
+    ///
+    /// The list is drawn in the coordinates it was recorded in, after
+    /// whatever transform the canvas already has.
+    public mutating fn replay(_ list: DrawList, into canvas: inout Canvas) {
+        play(list, &canvas, none)
+    }
+
+    /// Plays the list onto the canvas, cut to the damage and leaving out
+    /// every command that falls outside it.
+    ///
+    /// The damage's rectangles are in the list's own coordinates. Replaying
+    /// a frame's list over the surface the frame before it left, cut to the
+    /// damage between the two lists, gives the image a replay of the whole
+    /// list onto a fresh surface would.
+    public mutating fn replay(_ list: DrawList, into canvas: inout Canvas, damage: DrawDamage) {
+        play(list, &canvas, damage)
+    }
+
+    /// Paints every damaged pixel the colour and nothing else, the colour's
+    /// own alpha and all: what a partial replay does before it draws, so
+    /// that what the frame before left is gone from under it.
+    ///
+    /// ```sable
+    /// var canvas = Canvas(width: 4, height: 1, background: Color.red)
+    /// var damage = DrawDamage()
+    /// damage.add(Rect(x: 1, y: 0, width: 2, height: 1))
+    /// let back = SoftwareBackEnd()
+    /// back.clear(damage, in: &canvas, to: Color.white)
+    /// assert(canvas.image.pixels.map { $0.r } == [255, 255, 255, 255])
+    /// assert(canvas.image.pixels.map { $0.g } == [0, 255, 255, 0])
+    /// ```
+    public fn clear(_ damage: DrawDamage, in canvas: inout Canvas, to colour: Color) {
+        if damage.isEmpty {
+            return
+        }
+        canvas.save()
+        canvas.transform = Matrix3x2.identity
+        canvas.blendMode = .Copy
+        canvas.fill(damage.path(), with: .Solid(colour))
+        canvas.restore()
+    }
+
+    /// A surface of the size, the background, with the list drawn on it.
+    public mutating fn render(_ list: DrawList, width: Int, height: Int, background: Color = Color(r: 0, g: 0, b: 0, a: 0)) -> Image<Rgba8> {
+        var canvas = Canvas(width: width, height: height, background: background)
+        canvas.tolerance = tolerance
+        replay(list, into: &canvas)
+        return canvas.image
+    }
+
+    mutating fn play(_ list: DrawList, _ canvas: inout Canvas, _ damage: DrawDamage?) {
+        precondition(list.isBalanced, "a list whose pushes and pops do not pair up cannot be played back")
+        var cutting = false
+        if let cut = damage {
+            if cut.isEmpty {
+                return
+            }
+            canvas.save()
+            let base = canvas.transform
+            canvas.transform = Matrix3x2.identity
+            canvas.clip(cut.path())
+            canvas.transform = base
+            cutting = true
+        }
+        for index in 0..<list.count {
+            let command = list.command(at: index)
+            if cutting && !command.kind.changesState && !damage!.intersects(list.bounds(at: index)) {
+                continue
+            }
+            one(command, list, &canvas)
+        }
+        if cutting {
+            canvas.restore()
+        }
+    }
+
+    mutating fn one(_ command: DrawCommand, _ list: DrawList, _ canvas: inout Canvas) {
+        match command {
+            case .FillPath(let path, let paint, let rule) => {
+                canvas.fill(list.geometry.path(path), with: list.paint(at: paint), rule: rule)
+            }
+            case .StrokePath(let path, let paint, let stroke) => {
+                canvas.stroke(list.geometry.path(path), list.stroke(at: stroke), with: list.paint(at: paint))
+            }
+            case .DrawGlyphs(_, _, _, _) => {
+                skippedGlyphRuns += 1
+            }
+            case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
+                drawImage(list.image(at: image), source, destination, opacity, filter, &canvas)
+            }
+            case .PushClip(let path, let rule) => {
+                canvas.save()
+                canvas.clip(list.geometry.path(path), rule: rule)
+            }
+            case .PopClip                           => canvas.restore()
+            case .PushLayer(let opacity, let blend) => canvas.beginLayer(opacity: opacity, blend: blend)
+            case .PopLayer                          => canvas.endLayer()
+            case .PushTransform(let matrix) => {
+                canvas.save()
+                canvas.transform = matrix * canvas.transform
+            }
+            case .PopTransform => canvas.restore()
+        }
+    }
+
+    /// The image's source rectangle painted into the destination, as a
+    /// pattern that maps the one onto the other. An opacity of less than one
+    /// costs a layer, which the canvas composites over the whole surface.
+    fn drawImage(
+        _ image: Image<Rgba8>,
+        _ source: Rect,
+        _ destination: RectF,
+        _ opacity: F32,
+        _ filter: SamplingFilter,
+        _ canvas: inout Canvas
+    ) {
+        if source.isEmpty || destination.isEmpty || !(opacity > 0) {
+            return
+        }
+        let scaleX = destination.width / F32(source.width)
+        let scaleY = destination.height / F32(source.height)
+        let placing = Matrix3x2(translation: Vector2(-F32(source.x), -F32(source.y)))
+            * Matrix3x2(scale: Vector2(scaleX, scaleY))
+            * Matrix3x2(translation: Vector2(destination.x, destination.y))
+        let paint = Paint.Pattern(ImagePattern(image, filter: filter, transform: placing))
+        if opacity >= 1 {
+            canvas.fill(Path2D.rect(destination), with: paint)
+            return
+        }
+        canvas.beginLayer(opacity: opacity)
+        canvas.fill(Path2D.rect(destination), with: paint)
+        canvas.endLayer()
+    }
+}
