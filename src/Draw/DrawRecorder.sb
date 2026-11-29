@@ -1,0 +1,438 @@
+module Anbu.Draw
+
+import Sable.Drawing
+import Sable.Math.Geometry
+
+/// What the toolkit draws into: it takes shapes, paints and glyph runs and
+/// appends them to a `DrawList`, and draws nothing itself.
+///
+/// Recording is meant to cost almost nothing, because it happens every
+/// frame. Give the list its room once (`reserve`), and a command is an
+/// append to a buffer of commands, an append of a shape's verbs and points,
+/// and an append of a paint — no allocation of any kind, which
+/// `DrawRecorderTests` holds it to and `benches/draw-record` measures.
+/// Between frames, `restart` empties it and keeps the room.
+///
+/// It keeps the transform and the clip as it goes, so that every command is
+/// recorded with the rectangle of the surface it covers. That is what makes
+/// partial replay possible without drawing anything twice.
+///
+/// ```sable
+/// var recorder = DrawRecorder(clippedTo: RectF(x: 0, y: 0, width: 200, height: 100))
+/// recorder.reserve(commands: 64)
+/// recorder.pushTransform(Matrix3x2(translation: Vector2(10, 10)))
+/// recorder.fill(roundedRect: RectF(x: 0, y: 0, width: 80, height: 24), radiusX: 4, radiusY: 4, with: .Solid(Color.rgb(hex: 0x3366FF)))
+/// recorder.popTransform()
+/// let list = recorder.list
+/// assert(list.count == 3 && list.isBalanced)
+/// assert(list.bounds == RectF(x: 9, y: 9, width: 82, height: 26))
+/// ```
+public struct DrawRecorder {
+    var recorded: DrawList
+    var transform: Matrix3x2
+    var transforms: Matrix3x2[>..]
+    var clip: RectF?
+    var clips: RectF?[>..]
+    var pushed: DrawCommandKind[>..]
+    var shapeMark: DrawPath?
+    var surface: RectF?
+
+    /// A recorder of an empty list, clipped to nothing.
+    public init() {
+        recorded = DrawList()
+        transform = Matrix3x2.identity
+        transforms = []
+        clip = none
+        clips = []
+        pushed = []
+        shapeMark = none
+        surface = none
+    }
+
+    /// A recorder whose commands are recorded as covering no more of the
+    /// surface than the rectangle: what a surface of a known size gives, so
+    /// that a shape hanging over its edge dirties only what is on it.
+    public init(clippedTo surface: RectF) {
+        self.init()
+        self.surface = surface
+        clip = surface
+    }
+
+    /// What has been recorded.
+    public var list: DrawList => recorded
+
+    /// How many commands have been recorded.
+    public var count: Int => recorded.count
+
+    /// Where the commands recorded from now on are placed: every transform
+    /// pushed so far, together.
+    public var currentTransform: Matrix3x2 => transform
+
+    /// What the commands recorded from now on are cut to, or none for
+    /// nothing at all: the surface and every clip pushed so far.
+    public var currentClip: RectF? => clip
+
+    /// Room for that many commands, verbs and points, so that recording
+    /// allocates nothing until they are used up. A screenful of controls is
+    /// a few hundred commands.
+    public mutating fn reserve(commands: Int, verbs: Int = 0, points: Int = 0) {
+        let verbRoom = verbs == 0 ? commands * 12 : verbs
+        let pointRoom = points == 0 ? commands * 20 : points
+        recorded.reserve(commands: commands, verbs: verbRoom, points: pointRoom)
+    }
+
+    /// Empties the list for the next frame, keeping the room it took and the
+    /// surface it is clipped to. Every push is taken off.
+    ///
+    /// A recorder whose list has been taken out and is still held elsewhere
+    /// copies its buffers on the next command, as any value does; keep the
+    /// recorder and restart it, and nothing is copied at all.
+    public mutating fn restart() {
+        recorded.removeAll()
+        transform = Matrix3x2.identity
+        transforms.removeAll(keepingCapacity: true)
+        clip = surface
+        clips.removeAll(keepingCapacity: true)
+        pushed.removeAll(keepingCapacity: true)
+        shapeMark = none
+    }
+
+    // ---- Shapes, built a step at a time -------------------------------------
+
+    /// Starts a shape of its own in the list's geometry, for the steps that
+    /// follow; `endShape` gives it back, to fill, stroke or clip to.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.beginShape()
+    /// recorder.moveTo(PointF(x: 0, y: 0))
+    /// recorder.lineTo(PointF(x: 10, y: 0))
+    /// recorder.lineTo(PointF(x: 5, y: 8))
+    /// recorder.closeShape()
+    /// let triangle = recorder.endShape()
+    /// recorder.fill(triangle, with: .Solid(Color.black))
+    /// assert(recorder.list.bounds == RectF(x: -1, y: -1, width: 12, height: 10))
+    /// ```
+    public mutating fn beginShape() {
+        precondition(shapeMark == none, "a shape is already being built")
+        shapeMark = recorded.shapes.end
+    }
+
+    /// Starts a contour of the shape being built, at the point.
+    public mutating fn moveTo(_ point: PointF) {
+        precondition(shapeMark != none, "no shape is being built")
+        recorded.shapes.moveTo(point)
+    }
+
+    /// A straight line to the point.
+    public mutating fn lineTo(_ point: PointF) {
+        precondition(shapeMark != none, "no shape is being built")
+        recorded.shapes.lineTo(point)
+    }
+
+    /// A quadratic Bézier curve to `end`, pulled toward `control`.
+    public mutating fn quadTo(_ control: PointF, _ end: PointF) {
+        precondition(shapeMark != none, "no shape is being built")
+        recorded.shapes.quadTo(control, end)
+    }
+
+    /// A cubic Bézier curve to `end`, pulled toward the two controls.
+    public mutating fn cubicTo(_ control1: PointF, _ control2: PointF, _ end: PointF) {
+        precondition(shapeMark != none, "no shape is being built")
+        recorded.shapes.cubicTo(control1, control2, end)
+    }
+
+    /// Ends the contour with a line back to where it started.
+    public mutating fn closeShape() {
+        precondition(shapeMark != none, "no shape is being built")
+        recorded.shapes.close()
+    }
+
+    /// The shape built since `beginShape`.
+    public mutating fn endShape() -> DrawPath {
+        precondition(shapeMark != none, "no shape is being built")
+        let built = recorded.shapes.path(since: shapeMark!)
+        shapeMark = none
+        return built
+    }
+
+    // ---- Filling ------------------------------------------------------------
+
+    /// Fills a shape already in the list's geometry.
+    public mutating fn fill(_ path: DrawPath, with paint: Paint, rule: FillRule = .NonZero) {
+        let index = intern(paint)
+        append(.FillPath(path: path, paint: index, rule: rule), covering: recorded.shapes.bounds(path))
+    }
+
+    /// Fills the rectangle.
+    public mutating fn fill(rect: RectF, with paint: Paint) {
+        fill(recorded.shapes.append(rect: rect), with: paint)
+    }
+
+    /// Fills the rectangle with its corners rounded, which is most of what a
+    /// control draws.
+    public mutating fn fill(roundedRect rect: RectF, radiusX: F32, radiusY: F32, with paint: Paint) {
+        fill(recorded.shapes.append(roundedRect: rect, radiusX: radiusX, radiusY: radiusY), with: paint)
+    }
+
+    /// Fills the ellipse that fills the rectangle.
+    public mutating fn fill(ellipseIn rect: RectF, with paint: Paint) {
+        fill(recorded.shapes.append(ellipseIn: rect), with: paint)
+    }
+
+    /// Fills a path built elsewhere, which costs the one allocation
+    /// `DrawGeometry.append(path:)` costs.
+    public mutating fn fill(path: Path2D, with paint: Paint, rule: FillRule = .NonZero) {
+        fill(recorded.shapes.append(path: path), with: paint, rule: rule)
+    }
+
+    // ---- Stroking -----------------------------------------------------------
+
+    /// Strokes a shape already in the list's geometry.
+    public mutating fn stroke(_ path: DrawPath, _ stroke: Stroke, with paint: Paint) {
+        let paintIndex = intern(paint)
+        let strokeIndex = intern(stroke)
+        append(.StrokePath(path: path, paint: paintIndex, stroke: strokeIndex), covering: outset(recorded.shapes.bounds(path), by: reach(stroke)))
+    }
+
+    /// Strokes the rectangle's outline.
+    public mutating fn stroke(rect: RectF, _ stroke: Stroke, with paint: Paint) {
+        self.stroke(recorded.shapes.append(rect: rect), stroke, with: paint)
+    }
+
+    /// Strokes the rectangle's rounded outline.
+    public mutating fn stroke(roundedRect rect: RectF, radiusX: F32, radiusY: F32, _ stroke: Stroke, with paint: Paint) {
+        self.stroke(recorded.shapes.append(roundedRect: rect, radiusX: radiusX, radiusY: radiusY), stroke, with: paint)
+    }
+
+    /// Strokes a straight line between the two points.
+    public mutating fn stroke(line from: PointF, to: PointF, _ stroke: Stroke, with paint: Paint) {
+        self.stroke(recorded.shapes.append(line: from, to: to), stroke, with: paint)
+    }
+
+    /// Strokes a path built elsewhere.
+    public mutating fn stroke(path: Path2D, _ stroke: Stroke, with paint: Paint) {
+        self.stroke(recorded.shapes.append(path: path), stroke, with: paint)
+    }
+
+    // ---- Glyphs and images --------------------------------------------------
+
+    /// A run of glyphs, in one font at one size, at the positions a shaper
+    /// gave them.
+    ///
+    /// The run is recorded as it is: no font is opened, no outline is read.
+    /// The rectangle it is recorded as covering is taken from the positions
+    /// and the size, which is wider than the glyphs are until there are
+    /// metrics to ask (#16).
+    public mutating fn drawGlyphs(_ glyphs: PositionedGlyph[:], font: FontHandle, size: F32, with paint: Paint) {
+        let paintIndex = intern(paint)
+        let first = recorded.glyphRuns.count
+        for glyph in glyphs {
+            recorded.glyphRuns.append(glyph)
+        }
+        let slice = DrawSlice(first: first, count: recorded.glyphRuns.count - first)
+        append(.DrawGlyphs(glyphs: slice, font: font, size: size, paint: paintIndex), covering: runBounds(slice, size))
+    }
+
+    /// The pixels of `source` in the image, drawn into `destination` and
+    /// scaled to it. The whole image is drawn when no source is given.
+    public mutating fn drawImage(
+        _ image: Image<Rgba8>,
+        into destination: RectF,
+        source: Rect? = none,
+        opacity: F32 = 1,
+        filter: SamplingFilter = .Nearest
+    ) {
+        let from = source ?? image.bounds
+        recorded.images.append(image)
+        let index = recorded.images.count - 1
+        append(.DrawImage(image: index, source: from, destination: destination, opacity: opacity, filter: filter), covering: destination)
+    }
+
+    // ---- State --------------------------------------------------------------
+
+    /// Cuts what follows to the inside of a shape already in the geometry,
+    /// until `popClip`.
+    public mutating fn pushClip(_ path: DrawPath, rule: FillRule = .NonZero) {
+        append(.PushClip(path: path, rule: rule), covering: RectF.zero)
+        clips.append(clip)
+        clip = narrow(clip, to: outset(placed(recorded.shapes.bounds(path)), by: 1))
+        pushed.append(.PopClip)
+    }
+
+    /// Cuts what follows to the rectangle.
+    public mutating fn pushClip(rect: RectF) {
+        pushClip(recorded.shapes.append(rect: rect))
+    }
+
+    /// Cuts what follows to the rectangle with its corners rounded.
+    public mutating fn pushClip(roundedRect rect: RectF, radiusX: F32, radiusY: F32) {
+        pushClip(recorded.shapes.append(roundedRect: rect, radiusX: radiusX, radiusY: radiusY))
+    }
+
+    /// Cuts what follows to a path built elsewhere.
+    public mutating fn pushClip(path: Path2D, rule: FillRule = .NonZero) {
+        pushClip(recorded.shapes.append(path: path), rule: rule)
+    }
+
+    /// Takes off the clip last pushed.
+    public mutating fn popClip() {
+        precondition(!pushed.isEmpty && pushed[pushed.count - 1] == .PopClip, "popClip with no clip pushed")
+        _ = pushed.removeLast()
+        clip = clips.removeLast()
+        append(.PopClip, covering: RectF.zero)
+    }
+
+    /// Draws what follows apart, to be composited at the opacity by the
+    /// blend mode when `popLayer` comes.
+    public mutating fn pushLayer(opacity: F32 = 1, blend: BlendMode = .SourceOver) {
+        append(.PushLayer(opacity: opacity, blend: blend), covering: RectF.zero)
+        pushed.append(.PopLayer)
+    }
+
+    /// Composites the layer last pushed.
+    public mutating fn popLayer() {
+        precondition(!pushed.isEmpty && pushed[pushed.count - 1] == .PopLayer, "popLayer with no layer pushed")
+        _ = pushed.removeLast()
+        append(.PopLayer, covering: RectF.zero)
+    }
+
+    /// Places what follows by the transform, after whatever is pushed
+    /// already, until `popTransform`.
+    public mutating fn pushTransform(_ matrix: Matrix3x2) {
+        append(.PushTransform(transform: matrix), covering: RectF.zero)
+        transforms.append(transform)
+        transform = matrix * transform
+        pushed.append(.PopTransform)
+    }
+
+    /// Takes off the transform last pushed.
+    public mutating fn popTransform() {
+        precondition(!pushed.isEmpty && pushed[pushed.count - 1] == .PopTransform, "popTransform with no transform pushed")
+        _ = pushed.removeLast()
+        transform = transforms.removeLast()
+        append(.PopTransform, covering: RectF.zero)
+    }
+
+    // ---- What a command covers ----------------------------------------------
+
+    mutating fn append(_ command: DrawCommand, covering local: RectF) {
+        recorded.commands.append(command)
+        recorded.commandBounds.append(command.kind.changesState ? RectF.zero : covered(local))
+    }
+
+    /// The rectangle of the surface a shape of those local coordinates
+    /// covers: moved by the transform, grown by the pixel anti-aliasing
+    /// reaches, and cut to the clip.
+    fn covered(_ local: RectF) -> RectF {
+        if local.isEmpty {
+            return RectF.zero
+        }
+        return narrow(clip, to: outset(placed(local), by: 1)) ?? RectF.zero
+    }
+
+    /// The rectangle of those local coordinates, placed on the surface by
+    /// every transform pushed so far.
+    fn placed(_ local: RectF) -> RectF => moved(local, by: transform)
+
+    /// The paint's index in the list's pool: the one last recorded when it
+    /// is the same colour, which is most of what a control draws.
+    mutating fn intern(_ paint: Paint) -> Int {
+        let last = recorded.paints.count - 1
+        if last >= 0 {
+            if case .Solid(let colour) = paint {
+                if case .Solid(let previous) = recorded.paints[last] {
+                    if colour == previous {
+                        return last
+                    }
+                }
+            }
+        }
+        recorded.paints.append(paint)
+        return recorded.paints.count - 1
+    }
+
+    /// The stroke's index in the list's pool: the one last recorded when it
+    /// is the same stroke.
+    mutating fn intern(_ stroke: Stroke) -> Int {
+        let last = recorded.strokes.count - 1
+        if last >= 0 && recorded.strokes[last] == stroke {
+            return last
+        }
+        recorded.strokes.append(stroke)
+        return recorded.strokes.count - 1
+    }
+
+    /// Where the glyphs of a run reach, from their origins and the size:
+    /// an em above the baseline and half of one below it, and an em past the
+    /// last origin, which is more than any usual face needs.
+    fn runBounds(_ run: DrawSlice, _ size: F32) -> RectF {
+        if run.isEmpty || !(size > 0) {
+            return RectF.zero
+        }
+        var minX = recorded.glyphRuns[run.first].position.x
+        var maxX = minX
+        var minY = recorded.glyphRuns[run.first].position.y
+        var maxY = minY
+        for index in (run.first + 1)..<run.end {
+            let at = recorded.glyphRuns[index].position
+            if at.x < minX { minX = at.x }
+            if at.x > maxX { maxX = at.x }
+            if at.y < minY { minY = at.y }
+            if at.y > maxY { maxY = at.y }
+        }
+        return RectF(x: minX - size, y: minY - size, width: (maxX - minX) + 2 * size, height: (maxY - minY) + 1.5 * size)
+    }
+}
+
+/// How far outside the path a stroke of it can reach: half its width, and as
+/// far again as a miter is allowed to run past the corner.
+fn reach(_ stroke: Stroke) -> F32 {
+    let half = stroke.width / 2
+    if stroke.join == .Miter && stroke.miterLimit > 1 {
+        return half * stroke.miterLimit
+    }
+    return half
+}
+
+/// The rectangle moved by the transform: the smallest along the axes that
+/// holds its four corners once moved. A transform that moves nothing leaves
+/// it as it is.
+///
+/// `Sable.Drawing`'s `Matrix3x2.transform(_ rect:)` answers this, and
+/// allocates an array of the corners to do it, which would be an allocation
+/// for every command recorded (#43). This is the same arithmetic with no
+/// array at all; take it out when that is fixed.
+fn moved(_ rect: RectF, by matrix: Matrix3x2) -> RectF {
+    if matrix == Matrix3x2.identity {
+        return rect
+    }
+    let topLeft = matrix.transform(PointF(x: rect.minX, y: rect.minY))
+    let topRight = matrix.transform(PointF(x: rect.maxX, y: rect.minY))
+    let bottomRight = matrix.transform(PointF(x: rect.maxX, y: rect.maxY))
+    let bottomLeft = matrix.transform(PointF(x: rect.minX, y: rect.maxY))
+    let minX = least(least(topLeft.x, topRight.x), least(bottomRight.x, bottomLeft.x))
+    let minY = least(least(topLeft.y, topRight.y), least(bottomRight.y, bottomLeft.y))
+    let maxX = most(most(topLeft.x, topRight.x), most(bottomRight.x, bottomLeft.x))
+    let maxY = most(most(topLeft.y, topRight.y), most(bottomRight.y, bottomLeft.y))
+    return RectF(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+}
+
+/// The smaller of the two.
+fn least(_ a: F32, _ b: F32) -> F32 => a < b ? a : b
+
+/// The larger of the two.
+fn most(_ a: F32, _ b: F32) -> F32 => a > b ? a : b
+
+/// The rectangle grown by the amount on every side.
+fn outset(_ rect: RectF, by amount: F32) -> RectF {
+    return RectF(x: rect.x - amount, y: rect.y - amount, width: rect.width + 2 * amount, height: rect.height + 2 * amount)
+}
+
+/// The rectangle cut to the clip, or itself where there is no clip.
+fn narrow(_ clip: RectF?, to rect: RectF) -> RectF? {
+    if let bounds = clip {
+        return rect.intersection(bounds)
+    }
+    return rect
+}
