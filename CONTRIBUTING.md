@@ -72,9 +72,14 @@ tools/conformance/css/fetch.sh
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 
-Neither runs in the unit-test job, and a test that reads a suite skips with
-the reason until its script has been run. The CSS one runs nightly in CI;
-the styling one reads a Vixen checkout on the machine, so it is local only.
+```bash
+tools/conformance/markup/collect.sh --vixen ~/Projects/Vixen
+```
+
+None of them runs in the unit-test job, and a test that reads a suite skips
+with the reason until its script has been run. The CSS one runs nightly in
+CI; the styling and markup ones read a Vixen checkout on the machine, so
+they are local only.
 [tools/conformance/README.md](tools/conformance/README.md) says what each
 one fetches and where the two differ from a browser on purpose.
 
