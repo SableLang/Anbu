@@ -6,16 +6,23 @@
 |---|---|
 | `package.sb` | the manifest: the modules and their tiers |
 | `sable-toolchain` | the toolchain version this repository is built with |
-| `src/lib.sb` | the `Anbu` module: the element tree and the passes |
-| `src/<Module>/` | one directory per module, its files declaring `module Anbu.<Module>` |
-| `tests/` | `<Type>Tests.sb`, one per type |
+| `src/lib.sb` | the `Anbu` module's index: its comment, and no declarations |
+| `src/<Type>.sb` | one file per type of `Anbu` itself |
+| `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
+| `src/<Module>/<Type>.sb` | one file per type, named after it |
+| `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `benchmarks/` | `@bench` programs and their C# ports |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
 
 A module's directory name is the part of its name after `Anbu.`, dots and
-all: `Anbu.Styling.Utilities` is `src/Styling.Utilities/`.
+all: `Anbu.Styling.Utilities` is `src/Styling.Utilities/`, whose index file
+is `Utilities.sb`.
+
+**One public type per file, named after it**, and nothing else in it — see
+[AGENTS.md](AGENTS.md). A file holds a type, or it holds a module's comment
+and no declarations. It never holds two types because they are both short.
 
 ## The commands
 
@@ -47,10 +54,12 @@ sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sa
 
 ## Adding a module
 
-1. Make `src/<Name>/`, its files declaring `module Anbu.<Name>`.
-2. Add it to `modules:` in `package.sb` with its tier, `.core` or
+1. Make `src/<Name>/` with an index file `src/<Name>/<Name>.sb` holding the
+   module's comment and no declarations.
+2. Give each type its own file beside it, named after the type.
+3. Add the module to `modules:` in `package.sb` with its tier, `.core` or
    `.extension`. A core module may not import an extension one.
-3. Add its tests under `tests/`, and a row to the table in
+4. Add a `tests/<Type>Tests.sb` per type, and a row to the table in
    [README.md](README.md).
 
 ## Before opening a pull request

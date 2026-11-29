@@ -48,10 +48,14 @@ imports one (the compiler reports S3239 if one does).
 
 Two things replace a dependency Vixen had rather than being ported:
 
-- **The ACSS parser** replaces ExCSS 4.3.2, by hand, to CSS Syntax Level 3
-  with a selector parser over `Sable.Syntax`'s trees. It is to be right where
-  Vixen worked around ExCSS: `@layer`, system colour keywords kept as
-  written, and relative selectors in `:has()`.
+- **The ACSS parser** replaces ExCSS 4.3.2, by hand, over `Sable.Syntax`'s
+  trees. It targets the **current level of each CSS module** (the CSS
+  Snapshot 2026) rather than what ExCSS supported — so nesting, `@scope`,
+  container queries, `@property` and modern colour are in scope, and
+  Selectors 4 in full. It is to be right where Vixen worked around ExCSS:
+  `@layer`, system colour keywords kept as written, and relative selectors
+  in `:has()`. There is no CSS Syntax Level 4; Level 3 is the current level
+  for tokenizing and parsing.
 - **Text shaping** uses `Sable.Drawing`'s OpenType shaper, written in Sable,
   in place of HarfBuzzSharp.
 

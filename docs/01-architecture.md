@@ -59,7 +59,22 @@ reflection and its docking layout needs YAML.
 
 - `.axml` — markup. Parsed into `Sable.Syntax`'s lossless trees, so a
   reparse is incremental and the editor can see the trivia.
-- `.acss` — stylesheets. Tokenized and parsed to CSS Syntax Level 3 by hand,
-  with a selector parser on top. Values are parsed per property.
+- `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
+  parser on top; values are parsed per property. The target is the current
+  level of each CSS module (the CSS Snapshot 2026):
+
+  | Module | Level | Maturity | What it brings |
+  |---|---|---|---|
+  | css-syntax | 3 | CRD | tokenizing and parsing. **There is no Level 4.** |
+  | selectors | 4 | WD | `:is()`, `:where()`, `:has()`, `nth-child(… of …)`; Level 5 (FPWD) tracked |
+  | css-cascade | 5 | CR | `@layer`; Level 6 (WD) for the scoped cascade |
+  | css-nesting | 1 | WD | nested rules and `&` |
+  | css-scoping | 1 | FPWD | `@scope` |
+  | css-contain | 3 | WD | container queries, `@container` |
+  | css-conditional | 4 | CR | `@supports`; Level 5 (WD) tracked |
+  | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
+  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
+  | css-color | 4 | CRD | `oklch()`, `lab()`; Level 5 (WD) for `color-mix()` and relative colours |
+  | css-properties-values-api | 1 | WD | `@property` |
 
 Both are data, which is why hot reload of them needs no hot reload of code.

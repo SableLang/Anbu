@@ -24,9 +24,25 @@ commands; this file is what to hold to while changing things.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
 - **One spelling for each thing.** Before adding API, look for what exists
   (and in the other modules); extend it rather than add a rival.
+- **One public type per file, named after it.** `Specificity` is in
+  `src/Styling/Specificity.sb` and nothing else is. Not two enums because
+  they are short, not a struct and its error, not a type and its helpers —
+  a type is a domain boundary and the file is that boundary. A private type
+  that exists only to serve the public one in the same file may stay with
+  it; the moment it is used elsewhere it gets its own file.
+- **Each module has an index file,** `src/<Module>/<Module>.sb`
+  (`src/lib.sb` for `Anbu` itself), holding the module's own comment — what
+  belongs in it, what it was ported from, what it is waiting on — and
+  declaring nothing at all.
 - **Every module is core or an extension,** listed in `package.sb`. A core
   module never imports an extension one, even through another (S3239); a new
   module gets a tier.
+- **ACSS targets the current level of each CSS module** (the CSS Snapshot
+  2026), not what ExCSS supported: Syntax 3, Selectors 4, Cascade 5,
+  Nesting 1, Scoping 1, Containment 3, Conditional 4, Media Queries 4,
+  Values 4, Color 4 and the Properties and Values API 1. `src/Styling/
+  Styling.sb` has the list with each one's maturity. There is no CSS Syntax
+  Level 4: Level 3 is the current level.
 - Conformance data from official sources (Yoga, Taffy, web-platform-tests,
   Unicode) may be downloaded into `tools/conformance/data`, treated as
   untrusted and never executed. It is not committed: a repeatable script goes

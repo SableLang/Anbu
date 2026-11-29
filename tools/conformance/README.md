@@ -8,7 +8,7 @@ read, never executed.
 | Area | Suite | Source |
 |---|---|---|
 | `layout/` | Yoga's and Taffy's fixtures | facebook/yoga, DioxusLabs/taffy |
-| `css/` | CSS Syntax Level 3 and Selectors parsing tests | web-platform-tests/wpt |
+| `css/` | the parsing tests for each CSS module ACSS targets — Syntax 3, Selectors 4, Cascade 5, Nesting 1, Scoping 1, Containment 3, Conditional 4, Media Queries 4, Values 4, Color 4, `@property` | web-platform-tests/wpt |
 | `text/` | UAX #14 line breaking, UAX #9 bidi | unicode.org |
 | `shaping/` | HarfBuzz's shaping cases | harfbuzz/harfbuzz |
 | `styling/` | every stylesheet of Vixen's editor and tests | ~/Projects/Vixen |
