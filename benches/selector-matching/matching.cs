@@ -5,9 +5,19 @@
 // the same loop, against Vixen.Ui.Styling's own matcher, so that the
 // comparison is against Vixen itself rather than against a guess.
 //
-// It is not part of any solution. To run it, see README.md in this directory:
-// a four-line csproj referencing the built Vixen.Ui.Styling.dll and ExCSS is
-// all it needs.
+// It is not built by this repository — Anbu depends on nothing but the Sable
+// toolchain — and is run against Vixen itself:
+//
+//     cd /path/to/Vixen && dotnet new console -o /tmp/matching-bench
+//     cd /tmp/matching-bench
+//     dotnet add reference ../../Vixen/Core/Vixen.Ui.Styling/Vixen.Ui.Styling.csproj
+//     dotnet add package ExCSS --version 4.3.2
+//     cp .../matching.cs Program.cs && dotnet run -c Release
+//
+// What it prints is the mean, the median and the floor of the samples, the
+// allocations an iteration makes (`GC.GetAllocatedBytesForCurrentThread`),
+// and how many matches it found — which must be the number the Sable
+// benchmark finds, and is: 3,214.
 
 using System.Diagnostics;
 using ExCSS;
