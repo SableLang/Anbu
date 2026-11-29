@@ -38,6 +38,38 @@ green and says which script to run.
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
 
+## Which revision each suite is at
+
+The script is the source of truth; this table is what it said on 2026-11-29.
+
+| Suite | Pinned where | At |
+|---|---|---|
+| `layout/` Yoga | `YOGA_REVISION` in `layout/fetch.py` | `3a201ff472877df6558e05a1719edd273c2373e7`, 1,086 cases |
+| `layout/` Taffy | `TAFFY_REVISION` in `layout/fetch.py` | `497de49c200daee81a18ce627bec98d5340ae57a`, 6,696 cases |
+| `css/` | **nothing**: see below | the tip of `master` the last run saw, written to `data/css/REVISION` |
+| `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
+| `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |
+| `text/`, `shaping/` | — | no script yet: they wait on a Sable release carrying the OpenType shaper (#5, #16) |
+
+The goldens of the image comparisons are not a revision of anything: the nine
+PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
+(`SABLE_UPDATE_SNAPSHOTS=1`) is what moves them. A comparison that fails
+writes what it drew, the golden and a map of where they differ to
+`target/golden-failures/`, which the `images` job of
+`.github/workflows/conformance.yml` and the test job of `ci.yml` upload as
+artefacts — a log line about a pixel at (5, 7) is not a thing anyone can read.
+
+⚠ **The CSS suite is the one that pins nothing.** `css/fetch.sh` clones the
+tip of web-platform-tests' `master` unless `--revision <sha>` says otherwise,
+and records what it got in `data/css/REVISION` and `data/css/MANIFEST`. That
+is deliberate — a case WPT adds should arrive as a failure for somebody to
+read, which is what `tests/WptSelectorDifferences.txt` says of itself — but it
+means a run is only reproducible by passing the revision the failing run
+recorded, and that a pull request can fail for something upstream did
+overnight. The nightly job uploads the manifest on a failure so the revision
+is at least known afterwards. Whether to pin it and raise the pin on purpose,
+as the layout suites do, is not settled.
+
 ⚠ **Both layout suites' expected numbers come from Chrome**, which is what
 makes them worth passing — and Chrome's own geometry is fixed-point in
 sixty-fourths of a pixel, so a fixture compared unrounded is only ever right
