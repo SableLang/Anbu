@@ -11,9 +11,11 @@
 //     dotnet run -c Release draw-record.cs
 //
 // It is not built by this repository — Anbu depends on nothing but the
-// Sable toolchain. What it prints is the time for one frame, the bytes a
-// frame allocates (GC.GetAllocatedBytesForCurrentThread), and the check
-// string, which must be the one the Sable benchmark prints.
+// Sable toolchain. It ports 'recordingAScreenful', the one of the three
+// that is about the toolkit rather than about Sable.Drawing's canvas. What
+// it prints is the time for one frame, the bytes a frame allocates
+// (GC.GetAllocatedBytesForCurrentThread), and the check string, which must
+// be the one the Sable benchmark prints.
 
 using System.Diagnostics;
 using System.Globalization;
@@ -53,9 +55,9 @@ for (var i = 0; i < rounds; i++) {
 watch.Stop();
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-Console.WriteLine($"check {commands}");
-Console.WriteLine($"{watch.Elapsed.TotalMicroseconds / rounds:F2} us a frame");
-Console.WriteLine($"{perFrame} bytes allocated a frame");
+var check = $"{commands} commands, {recorder.VerbCount} verbs, {recorder.PointCount} points";
+Console.WriteLine($"{watch.Elapsed.TotalMicroseconds / rounds:F2} us a frame, allocations {perFrame} B a frame");
+Console.WriteLine($"check: {check}");
 
 static PositionedGlyph[] Label(int count) {
     var glyphs = new PositionedGlyph[count];
@@ -283,6 +285,10 @@ struct DrawRecorder(RectF surface) {
     RectF? clip = surface;
 
     public readonly int Count => recorded.Commands.Count;
+
+    public readonly int VerbCount => recorded.Shapes.Verbs.Count;
+
+    public readonly int PointCount => recorded.Shapes.Points.Count;
 
     public readonly void Reserve(int commands) => recorded.Reserve(commands, commands * 12, commands * 20);
 
