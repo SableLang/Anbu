@@ -12,7 +12,7 @@
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
-| `benchmarks/` | `@bench` programs and their C# ports |
+| `benches/` | `@bench` programs and their C# ports, as `sable bench` finds them |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
 
