@@ -27,6 +27,15 @@ import Sable.Syntax
 /// `ConditionGroups.document`, and an element says which it is shown on
 /// (`StyleNodes.surface(of:)`).
 ///
+/// **And per container chain** (#49). An `@container` group is a question
+/// about a box, so it is answered once per `ContainerScopes` scope — a chain
+/// of containers — rather than per surface: the same rule applies inside one
+/// panel and not inside its neighbour. One table still, because the two nest
+/// through each other (`@media (…) { @container (…) { … } }`): a surface's row
+/// answers every container group yes, a scope's row answers every other group
+/// yes, and a rule holds where both rows do. `asksContainer` is what tells the
+/// cascade a scope's row is worth reading at all.
+///
 /// ```sable
 /// let tree = AcssParser.parse("@media (min-width: 40rem) { a { color: red } }")
 /// let media = StylesheetSyntax.cast(tree.root)!.rules[0].asMediaRule!
@@ -44,19 +53,61 @@ import Sable.Syntax
 public final class ConditionGroups {
     var parents: Int[>..] = []
     var nodes: SyntaxNode?[>..] = []
-    var isMedia: Bool[>..] = []
+    // What each group is, as bits: one array however many kinds there are,
+    // so a rule set costs no more allocations for knowing about containers.
+    var kinds: U8[>..] = []
     var surfaces: MediaContext[>..] = []
     // One row per surface, 'stride' groups wide: the groups as they were the
     // last time every row was answered.
     var verdicts: Bool[>..] = []
     var stride: Int = 0
+    // One row per container scope, the same width: the container groups as
+    // the scope's chain answers them, everything else true.
+    var scopeVerdicts: Bool[>..] = []
+    var scopeStride: Int = 0
+    var scopeGeneration: Int = 0
+    var containerGroups: Int = 0
+
+    /// The chains of containers the container groups are answered against.
+    ///
+    /// Held here so the cascade reaches them through the rules it already
+    /// has; a host that reloads its sheets hands the old table to the new
+    /// groups, so the scopes on its elements stay valid (`StyleEngine.reload`).
+    public var containers: ContainerScopes {
+        get {
+            if let held = scopes {
+                return held
+            }
+            let made = ContainerScopes()
+            scopes = made
+            return made
+        }
+        set {
+            scopes = newValue
+        }
+    }
+
+    // Made the first time anything asks: most rule sets never do.
+    var scopes: ContainerScopes? = none
+
+    static var media: U8 => 1
+    static var container: U8 => 2
+    static var insideContainer: U8 => 4
+    static var scope: U8 => 8
+    static var insideScope: U8 => 16
+
+    // An '@scope' group's boundaries: its start (none for '@scope' with no
+    // prelude, whose roots are the tree's roots) and its end.
+    var scopeStarts: [Int: CompiledSelector[>..]] = [:]
+    var scopeEnds: [Int: CompiledSelector[>..]] = [:]
+    var boundaryList: CompiledSelector[>..] = []
 
     /// One group, the unconditional one, which always holds, and no surface
     /// yet.
     public init() {
         parents.append(-1)
         nodes.append(none)
-        isMedia.append(false)
+        kinds.append(0)
     }
 
     /// The group a rule written inside no conditional at-rule is in.
@@ -94,25 +145,118 @@ public final class ConditionGroups {
         return declare(supports.node, parent, false)
     }
 
-    /// Declares a group that never holds, for a conditional at-rule this
-    /// engine cannot answer yet — `@container`, whose question is about a box
-    /// that layout has not measured (#49).
-    ///
-    /// ⚠ Never-holds rather than always-holds, deliberately: a container query
-    /// that applied unconditionally would style every element as though the
-    /// box were the right size, which is a layout nobody asked for, where this
-    /// leaves the rules out until the question can be answered.
-    public fn declareUnanswerable(inside parent: Int) -> Int {
-        return declare(none, parent, false)
+    /// Declares the group of an `@container` written inside `parent`: one
+    /// answered per container chain (`holds(_:in:)`) rather than per surface.
+    public fn declare(container: ContainerRuleSyntax, inside parent: Int) -> Int {
+        let group = declare(container.node, parent, false)
+        kinds[group] = kinds[group] | ConditionGroups.container | ConditionGroups.insideContainer
+        containerGroups += 1
+        return group
     }
+
+    /// Declares the group of an `@scope` written inside `parent` (#50).
+    ///
+    /// ⚠ Not a condition that holds or does not: it holds on every surface and
+    /// in every chain of containers, and what it decides is per element and
+    /// per rule — whether a scope root is above the element and no limit is
+    /// between — which the resolver asks it with `scopeStart`/`scopeEnd`.
+    /// `start` is none for an `@scope` with no prelude, whose roots are the
+    /// tree's roots; `end` is empty for one with no limit. Both are compiled
+    /// already: the start as it is written, the end relative to the root
+    /// (`SelectorCompiler.compileScoped`).
+    ///
+    /// ```sable
+    /// let groups = ConditionGroups()
+    /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
+    /// let card = groups.declare(scope: compiler.compile(".card"), end: compiler.compileScoped(".content"), inside: ConditionGroups.unconditional)
+    /// assert(groups.asksScope(card) && groups.innermostScope(of: card) == card)
+    /// assert(groups.scopeStart(card)!.count == 1 && groups.scopeEnd(card).count == 1)
+    /// // It holds everywhere: the resolver decides per element.
+    /// _ = groups.evaluate(in: MediaContext(width: 100, height: 100), parser: StyleValueParser(values: ValueTable(), keywords: NameTable()))
+    /// assert(groups.holds(card))
+    /// ```
+    public fn declare(scope start: CompiledSelector[>..]?, end: CompiledSelector[:], inside parent: Int) -> Int {
+        let group = declare(none, parent, false)
+        kinds[group] = kinds[group] | ConditionGroups.scope | ConditionGroups.insideScope
+        if let written = start {
+            var list: CompiledSelector[>..] = []
+            for selector in written {
+                list.append(selector)
+                boundaryList.append(selector)
+            }
+            scopeStarts[group] = list
+        }
+        var limits: CompiledSelector[>..] = []
+        for selector in end {
+            limits.append(selector)
+            boundaryList.append(selector)
+        }
+        scopeEnds[group] = limits
+        return group
+    }
+
+    /// Whether a group is an `@scope`, or inside one: what tells the resolver
+    /// to match the rule against a scope root.
+    public fn asksScope(_ group: Int) -> Bool => (kinds[group] & ConditionGroups.insideScope) != 0
+
+    /// The nearest `@scope` group a group is, or is written inside; none
+    /// where it is inside no scope.
+    public fn innermostScope(of group: Int) -> Int? {
+        var at = group
+        while at > ConditionGroups.unconditional {
+            if (kinds[at] & ConditionGroups.scope) != 0 {
+                return at
+            }
+            at = parents[at]
+        }
+        return none
+    }
+
+    /// The `@scope` group an `@scope` group is written inside, or none.
+    public fn enclosingScope(of group: Int) -> Int? {
+        if group <= ConditionGroups.unconditional {
+            return none
+        }
+        return innermostScope(of: parents[group])
+    }
+
+    /// An `@scope` group's start boundary, or none where it was written with
+    /// no prelude.
+    public fn scopeStart(_ group: Int) -> CompiledSelector[>..]? => scopeStarts[group]
+
+    /// An `@scope` group's end boundary: empty where it has no limit.
+    public fn scopeEnd(_ group: Int) -> CompiledSelector[>..] {
+        guard let limits = scopeEnds[group] else {
+            return []
+        }
+        return limits
+    }
+
+    /// How many boundary selectors the `@scope` groups declared, starts and
+    /// ends together: what the invalidator reads, since a change to an
+    /// element a boundary names moves which rules reach everything under it.
+    public var boundaryCount: Int => boundaryList.count
+
+    /// One boundary selector, in the order they were declared.
+    public fn boundary(at index: Int) -> CompiledSelector => boundaryList[index]
 
     fn declare(_ node: SyntaxNode?, _ parent: Int, _ media: Bool) -> Int {
         precondition(parent >= 0 && parent < parents.count, "a group already declared")
         parents.append(parent)
         nodes.append(node)
-        isMedia.append(media)
+        var kind: U8 = media ? ConditionGroups.media : 0
+        kind = kind | (kinds[parent] & (ConditionGroups.insideContainer | ConditionGroups.insideScope))
+        kinds.append(kind)
         return parents.count - 1
     }
+
+    /// Whether a group, or one it is written inside, is an `@container`: the
+    /// cascade's test for whether an element's scope has to be asked at all.
+    public fn asksContainer(_ group: Int) -> Bool => (kinds[group] & ConditionGroups.insideContainer) != 0
+
+    /// Whether any group is an `@container`: what lets a host skip asking
+    /// layout about containers for a document that writes no container query.
+    public var hasContainerGroups: Bool => containerGroups > 0
 
     /// Answers every group against a surface's context, which is what a
     /// change of context asks for: a resize re-evaluates the groups and
@@ -167,6 +311,91 @@ public final class ConditionGroups {
             _ = answer(surface, parser)
             surface += 1
         }
+        scopeStride = 0
+        answerContainers(parser: parser)
+    }
+
+    /// Answers the container groups for every scope of `containers` not
+    /// answered yet — all of them where groups were declared or the scopes
+    /// were reset since. What a host calls after entering scopes; a load and
+    /// a change of context call it themselves.
+    ///
+    /// ```sable
+    /// let tree = AcssParser.parse("@container (width > 400px) { a { color: red } }")
+    /// let rule = StylesheetSyntax.cast(tree.root)!.rules[0].asContainerRule!
+    /// let groups = ConditionGroups()
+    /// let wide = groups.declare(container: rule, inside: ConditionGroups.unconditional)
+    /// let parser = StyleValueParser(values: ValueTable(), keywords: NameTable())
+    /// let panel = groups.containers.enter(ContainerScopes.root, names: [], type: .InlineSize, box: ContainerBox(width: 600, height: 50))
+    /// groups.answerContainers(parser: parser)
+    /// assert(groups.holds(wide, in: panel))
+    /// assert(!groups.holds(wide, in: ContainerScopes.root))
+    /// ```
+    public fn answerContainers(parser: StyleValueParser) {
+        if scopes == none && containerGroups == 0 {
+            // Nothing to answer, and no table worth making to answer it in.
+            return
+        }
+        if scopeStride != parents.count || scopeGeneration != containers.generation {
+            scopeStride = parents.count
+            scopeGeneration = containers.generation
+            scopeVerdicts = []
+        }
+        var scope = scopeStride == 0 ? containers.count : scopeVerdicts.count / scopeStride
+        while scope < containers.count {
+            let row = scopeVerdicts.count
+            var at = 0
+            while at < scopeStride {
+                let parent = parents[at]
+                var verdict = parent < 0 || scopeVerdicts[row + parent]
+                if verdict && (kinds[at] & ConditionGroups.container) != 0 {
+                    verdict = contained(at, scope, parser)
+                }
+                scopeVerdicts.append(verdict)
+                at += 1
+            }
+            scope += 1
+        }
+    }
+
+    // Whether any condition of an '@container' holds for an element inside a
+    // scope: each condition finds its own container in the chain.
+    fn contained(_ group: Int, _ scope: Int, _ parser: StyleValueParser) -> Bool {
+        guard let node = nodes[group] else {
+            return false
+        }
+        guard let rule = ContainerRuleSyntax.cast(node) else {
+            return false
+        }
+        for condition in rule.conditions {
+            if ContainerQuery.evaluate(condition, in: scope, of: containers, parser: parser) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether a group holds for an element inside a container scope, its
+    /// parents counted: the other half of `holds(_:on:)`, and a rule applies
+    /// where both do.
+    ///
+    /// A group that is not an `@container` and is inside none holds in every
+    /// scope. A scope not answered yet — or one a `ContainerScopes.reset()`
+    /// left behind — holds no container group: an element whose chain nobody
+    /// has answered shows the rules outside every `@container`, never all of
+    /// them at once.
+    public fn holds(_ group: Int, in scope: Int) -> Bool {
+        if (kinds[group] & ConditionGroups.insideContainer) == 0 {
+            return true
+        }
+        if group >= scopeStride || scopeGeneration != containers.generation {
+            return false
+        }
+        let at = scope * scopeStride + group
+        if scope < 0 || at >= scopeVerdicts.count {
+            return false
+        }
+        return scopeVerdicts[at]
     }
 
     // One surface's row; whether any verdict in it changed.
@@ -191,10 +420,18 @@ public final class ConditionGroups {
         if group == ConditionGroups.unconditional {
             return true
         }
+        if (kinds[group] & ConditionGroups.container) != 0 {
+            // A box's question, answered in the scope's row.
+            return true
+        }
+        if (kinds[group] & ConditionGroups.scope) != 0 {
+            // A question per element, answered by the resolver.
+            return true
+        }
         guard let node = nodes[group] else {
             return false
         }
-        if isMedia[group] {
+        if (kinds[group] & ConditionGroups.media) != 0 {
             guard let list = MediaQueryListSyntax.cast(node) else {
                 return false
             }

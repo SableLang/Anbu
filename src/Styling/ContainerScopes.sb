@@ -1,0 +1,210 @@
+module Anbu.Styling
+
+/// The chains of query containers a document's elements are inside: what a
+/// container query is asked about and what a container unit measures.
+///
+/// A scope is a container and every container above it, nearest first. An
+/// element carries the scope it is *inside* (`StyleNodes.containerScope(of:)`),
+/// the cascade reads one integer per conditional candidate, and
+/// `ConditionGroups` keeps a row of verdicts per scope, as it keeps one per
+/// surface.
+///
+/// ⚠ **Interned by value, on the whole chain.** The obvious design is a scope
+/// per container element, and it would give every row of a thousand-row list
+/// a scope of its own — so no two rows would ever intern to one computed
+/// style, and a document that used one container query would lose the
+/// sharing it had for nothing. Interning on (parent, names, type, box) makes a
+/// thousand rows of one size one scope.
+///
+/// ⚠ **A container is not inside itself.** CSS Containment 3 § 5.1 asks a
+/// query of the elements *within* a container, so the scope an element asks
+/// is its parent's provided one: a box with `container-type: inline-size`
+/// still answers `@container` against whatever is above it. Getting that
+/// wrong matches slightly too often rather than never, which is why
+/// `StyleTree` keeps the two apart.
+///
+/// ⚠ **The cost of interning by value is churn while a box moves**: a
+/// container dragged a pixel a frame interns a scope a frame, and nothing
+/// evicts the old ones. `reset()` is the whole eviction policy, for a host
+/// that re-enters every scope after it (`StyleEngine.contain(_:)` does).
+///
+/// ```sable
+/// let scopes = ContainerScopes()
+/// let panel = scopes.enter(ContainerScopes.root, names: ["panel"], type: .Size, box: ContainerBox(width: 800, height: 600))
+/// let card = scopes.enter(panel, names: ["card"], type: .InlineSize, box: ContainerBox(width: 300, height: 200))
+/// // Interned: the same chain is the same scope.
+/// assert(scopes.enter(panel, names: ["card"], type: .InlineSize, box: ContainerBox(width: 300, height: 200)) == card)
+/// // The nearest that can answer a height is the panel, past the card.
+/// assert(scopes.nearest(from: card, named: none, atLeast: .Size) == panel)
+/// assert(scopes.nearest(from: card, named: "card", atLeast: .InlineSize) == card)
+/// assert(scopes.nearest(from: card, named: "side", atLeast: .InlineSize) == none)
+/// ```
+public final class ContainerScopes {
+    var parents: Int[>..] = []
+    var names: String[>..][>..] = []
+    var types: ContainerType[>..] = []
+    var boxes: ContainerBox[>..] = []
+    var interned: [ContainerScopeKey: Int] = [:]
+
+    /// How many times every scope but the root has been forgotten: a verdict
+    /// cached against an older generation is about chains that are gone.
+    public var generation: Int = 0
+
+    /// The root scope and nothing else.
+    public init() {
+        addRoot()
+    }
+
+    /// The scope of an element with no container above it, where every
+    /// container query is false and every container unit is a viewport unit.
+    public static var root: Int => 0
+
+    /// How many distinct chains there are, the root counted.
+    public var count: Int => parents.count
+
+    /// The scope inside a container, given the scope that container is
+    /// itself in: what its descendants carry, never what it carries.
+    ///
+    /// `names` is its `container-name` list (empty for none), `type` its
+    /// `container-type`, and `box` what layout measured.
+    public fn enter(_ parent: Int, names: String[:], type: ContainerType, box: ContainerBox) -> Int {
+        precondition(parent >= 0 && parent < parents.count, "a scope of this table")
+        var list: String[>..] = []
+        for name in names {
+            list.append(name)
+        }
+        let key = ContainerScopeKey(parent: parent, names: list, type: type, box: box)
+        if let held = interned[key] {
+            return held
+        }
+        parents.append(parent)
+        self.names.append(list)
+        types.append(type)
+        boxes.append(box)
+        interned[key] = parents.count - 1
+        return parents.count - 1
+    }
+
+    /// The scope a scope's innermost container is itself in; -1 for the root.
+    public fn parent(of scope: Int) -> Int => parents[scope]
+
+    /// The innermost container's `container-type`.
+    public fn type(of scope: Int) -> ContainerType => types[scope]
+
+    /// The innermost container's measured box.
+    public fn box(of scope: Int) -> ContainerBox => boxes[scope]
+
+    /// The innermost container's names.
+    public fn names(of scope: Int) -> String[>..] => names[scope]
+
+    /// The nearest container in a chain, itself first, whose type can answer
+    /// `atLeast` and which carries `named` where a name is asked for; none
+    /// where no container in the chain is eligible.
+    ///
+    /// ⚠ Nearest wins, and an unnamed query does not skip a named container: a
+    /// name is a label a container carries, not a category, so adding one must
+    /// not retarget every unnamed query below it. A container that cannot
+    /// answer is skipped *before* its name is looked at: a box named `card`
+    /// that is only `inline-size` is not the `card` a height query asks.
+    /// A name compares whole and case-sensitively, as a `<custom-ident>` does.
+    public fn nearest(from scope: Int, named: String?, atLeast: ContainerType) -> Int? {
+        var at = scope
+        while at > ContainerScopes.root {
+            if types[at] >= atLeast {
+                guard let wanted = named else {
+                    return at
+                }
+                for name in names[at] {
+                    if name == wanted {
+                        return at
+                    }
+                }
+            }
+            at = parents[at]
+        }
+        return none
+    }
+
+    /// How many pixels one of a container unit is worth for an element inside
+    /// a scope; none for a unit that is not a container unit.
+    ///
+    /// Each axis is answered on its own (CSS Containment 3 § 6.1): `cqw` and
+    /// `cqi` by the nearest container with any size containment, `cqh` and
+    /// `cqb` by the nearest `size` one — often a different ancestor, and
+    /// sometimes none while `cqi` has one. ⚠ An axis with no eligible
+    /// container takes the **small viewport** (§ 6.2), which is why deleting
+    /// a `container-type` reflows a document rather than collapsing it; this
+    /// engine has one viewport size per surface, so that is `viewport`'s
+    /// width and height.
+    ///
+    /// ```sable
+    /// let scopes = ContainerScopes()
+    /// let viewport = MediaContext(width: 1000, height: 500)
+    /// let row = scopes.enter(ContainerScopes.root, names: [], type: .InlineSize, box: ContainerBox(width: 200, height: 40))
+    /// assert(scopes.pixels(per: .ContainerWidth, in: row, viewport: viewport) == 2)
+    /// // No size container above, so the block axis is the viewport's.
+    /// assert(scopes.pixels(per: .ContainerBlock, in: row, viewport: viewport) == 5)
+    /// assert(scopes.pixels(per: .ContainerMin, in: row, viewport: viewport) == 2)
+    /// assert(scopes.pixels(per: .ContainerWidth, in: ContainerScopes.root, viewport: viewport) == 10)
+    /// assert(scopes.pixels(per: .Pixels, in: row, viewport: viewport) == none)
+    /// ```
+    public fn pixels(per unit: StyleUnit, in scope: Int, viewport: MediaContext) -> F32? {
+        return match unit {
+            case .ContainerWidth, .ContainerInline => inlineSize(scope, viewport) / 100
+            case .ContainerHeight, .ContainerBlock => blockSize(scope, viewport) / 100
+            case .ContainerMin                     => smaller(inlineSize(scope, viewport), blockSize(scope, viewport)) / 100
+            case .ContainerMax                     => larger(inlineSize(scope, viewport), blockSize(scope, viewport)) / 100
+            default                                => none
+        }
+    }
+
+    fn smaller(_ a: F32, _ b: F32) -> F32 => a < b ? a : b
+
+    fn larger(_ a: F32, _ b: F32) -> F32 => a > b ? a : b
+
+    fn inlineSize(_ scope: Int, _ viewport: MediaContext) -> F32 {
+        guard let found = nearest(from: scope, named: none, atLeast: .InlineSize) else {
+            return viewport.width
+        }
+        return boxes[found].width
+    }
+
+    fn blockSize(_ scope: Int, _ viewport: MediaContext) -> F32 {
+        guard let found = nearest(from: scope, named: none, atLeast: .Size) else {
+            return viewport.height
+        }
+        return boxes[found].height
+    }
+
+    /// Forgets every scope but the root, which a host does when a resize has
+    /// interned more chains than it wants to keep.
+    ///
+    /// ⚠ Every element carrying a scope is left naming one that no longer
+    /// exists, so the only safe order is reset, then enter every scope again,
+    /// then restyle — which is what `StyleEngine.contain(_:)` does after it.
+    public fn reset() {
+        parents = []
+        names = []
+        types = []
+        boxes = []
+        interned = [:]
+        generation += 1
+        addRoot()
+    }
+
+    fn addRoot() {
+        parents.append(-1)
+        names.append([])
+        types.append(.Normal)
+        boxes.append(ContainerBox(width: 0, height: 0))
+    }
+}
+
+// What a scope is interned under: the whole chain, through its parent's id.
+@derive(Equatable, Hashable)
+struct ContainerScopeKey {
+    var parent: Int
+    var names: String[>..]
+    var type: ContainerType
+    var box: ContainerBox
+}

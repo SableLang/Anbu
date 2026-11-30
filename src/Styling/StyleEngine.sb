@@ -81,6 +81,9 @@ public final class StyleEngine {
     public var updater: StyleUpdater
 
     var sheets: String[>..] = []
+    var containerTypes: [Int: ContainerType] = [:]
+    var enteredGeneration: Int = 0
+    var containerNames: [Int: String[>..]] = [:]
     var origins: StyleOrigin[>..] = []
     var removed: Bool[>..] = []
 
@@ -157,6 +160,154 @@ public final class StyleEngine {
         return surface
     }
 
+    /// The chains of query containers the document's elements are inside.
+    public var containers: ContainerScopes => rules.conditions.containers
+
+    /// Says which elements are query containers and how big each one is, and
+    /// restyles whatever that moves; how many elements are inside a different
+    /// chain of containers than before — zero once it has settled.
+    ///
+    /// ⚠ **The ordering against layout, which is the whole difficulty.** A
+    /// container query is a question about a measured box, so style decides
+    /// layout and layout decides style. The order is: resolve the styles, lay
+    /// out, call this with what layout measured, and lay out again while it
+    /// answers more than zero. Each call reads `container-type` and
+    /// `container-name` off the styles the last pass resolved, asks `boxes`
+    /// for each container's content box, enters the scopes parents first, and
+    /// restyles the elements whose scope moved. A container whose size does
+    /// not depend on what its queries chose — what size containment is for —
+    /// measures the same box the second time, interns the same scopes, and
+    /// the loop ends after one extra pass.
+    ///
+    /// A container unit needs no `@container` rule — `container-type` on a
+    /// panel and `width: 50cqi` on its child is a whole sheet — so the chains
+    /// are entered whether or not any group exists; only the restyle is
+    /// skipped where nothing could answer differently.
+    ///
+    /// ```sable
+    /// struct Panels: ContainerBoxes {
+    ///     var width: F32
+    ///     fn box(of node: StyleNodeId) -> ContainerBox? {
+    ///         return ContainerBox(width: width, height: 300)
+    ///     }
+    /// }
+    /// let engine = StyleEngine()
+    /// _ = engine.load("""
+    ///     .panel { container: panel / inline-size }
+    ///     @container panel (width >= 400px) { .title { color: red } }
+    ///     """)
+    /// let panel = engine.tree.createElement("panel", classes: ["panel"])
+    /// let title = engine.tree.createElement("title", parent: panel, classes: ["title"])
+    /// engine.updater.resolveAll()
+    /// assert(engine.contain(Panels(width: 600)) == 1)
+    /// assert(engine.text(of: title, "color") == "red")
+    /// assert(engine.contain(Panels(width: 600)) == 0)
+    /// assert(engine.contain(Panels(width: 300)) == 1)
+    /// assert(engine.text(of: title, "color") == none)
+    /// ```
+    public fn contain<Boxes: ContainerBoxes>(_ boxes: Boxes) -> Int {
+        updater.grow()
+        let typeId = properties.intern("container-type")
+        let nameId = properties.intern("container-name")
+        var moved: StyleNodeId[>..] = []
+        // After a reset every scope id an element holds is stale, even one
+        // that happens to be re-entered under the same number.
+        let forgotten = containers.generation != enteredGeneration
+        enteredGeneration = containers.generation
+        var at = 0
+        while at < tree.count {
+            let element = StyleNodeId(at)
+            at += 1
+            if !tree.isAlive(element) {
+                continue
+            }
+            let parent = tree.parent(of: element)
+            let asks = parent.isValid ? tree.providedScope(of: parent) : ContainerScopes.root
+            var provides = asks
+            let style = updater.cascadedStyle(of: element)
+            let type = containerType(style.value(of: typeId))
+            let names = containerName(style.value(of: nameId))
+            if type != ContainerType.Normal || !names.isEmpty {
+                if let box = boxes.box(of: element) {
+                    provides = containers.enter(asks, names: names, type: type, box: box)
+                }
+            }
+            if forgotten || asks != tree.containerScope(of: element) {
+                moved.append(element)
+            }
+            tree.setContainerScope(element, asks: asks, provides: provides)
+        }
+        rules.conditions.answerContainers(parser: parser)
+        if !moved.isEmpty && rules.conditions.hasContainerGroups {
+            _ = updater.containersMoved(moved)
+        }
+        return moved.count
+    }
+
+    /// How many pixels one of a container unit — `cqw`, `cqh`, `cqi`, `cqb`,
+    /// `cqmin`, `cqmax` — is worth on an element, or none for any other unit:
+    /// what the element tree's length bridge (#11) asks when it turns a
+    /// `StyleValue` into a layout length.
+    ///
+    /// Measured against the containers the element is *inside*, so `width:
+    /// 50cqw` on a container is half of whatever contains it; an axis with no
+    /// container takes the element's surface's viewport.
+    ///
+    /// ```sable
+    /// struct Fixed: ContainerBoxes {
+    ///     fn box(of node: StyleNodeId) -> ContainerBox? {
+    ///         return ContainerBox(width: 400, height: 300)
+    ///     }
+    /// }
+    /// let engine = StyleEngine()
+    /// _ = engine.load(".panel { container-type: inline-size }")
+    /// let panel = engine.tree.createElement("panel", classes: ["panel"])
+    /// let child = engine.tree.createElement("child", parent: panel)
+    /// engine.updater.resolveAll()
+    /// _ = engine.contain(Fixed())
+    /// assert(engine.containerUnit(.ContainerInline, of: child) == 4)
+    /// // The panel itself is inside no container: the viewport, 1280 by 800.
+    /// assert(engine.containerUnit(.ContainerInline, of: panel) == 12.8)
+    /// assert(engine.containerUnit(.ContainerBlock, of: child) == 8)
+    /// ```
+    public fn containerUnit(_ unit: StyleUnit, of element: StyleNodeId) -> F32? {
+        return containers.pixels(
+            per: unit,
+            in: tree.containerScope(of: element),
+            viewport: media(on: tree.surface(of: element))
+        )
+    }
+
+    fn containerType(_ value: Int?) -> ContainerType {
+        guard let id = value else {
+            return .Normal
+        }
+        if let held = containerTypes[id] {
+            return held
+        }
+        var read = ContainerType.Normal
+        if let parsed = ContainerType.read(values.components(of: id)) {
+            read = parsed
+        }
+        containerTypes[id] = read
+        return read
+    }
+
+    fn containerName(_ value: Int?) -> String[>..] {
+        guard let id = value else {
+            return []
+        }
+        if let held = containerNames[id] {
+            return held
+        }
+        var read: String[>..] = []
+        if let parsed = ContainerQuery.names(values.components(of: id)) {
+            read = parsed
+        }
+        containerNames[id] = read
+        return read
+    }
+
     /// How many sheets have been loaded, the removed ones counted.
     public var sheetCount: Int => sheets.count
 
@@ -203,7 +354,12 @@ public final class StyleEngine {
         // The surfaces outlive the rules: their contexts are answered again
         // against the groups the sheets declare this time.
         let surfaces = rules.conditions.contexts
+        // So do the container chains, which the elements' scopes name.
+        let scopes = rules.conditions.scopes
         rules = StyleRuleSet(names: names, properties: properties, values: values)
+        if let kept = scopes {
+            rules.conditions.containers = kept
+        }
         loader = StyleSheetLoader(rules: rules)
         parser = StyleValueParser(values: values, keywords: properties)
         resolver = StyleResolver(rules: rules, inlineStyles: inlineStyles, interning: interning)
