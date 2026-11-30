@@ -1,0 +1,686 @@
+module Anbu.Layout
+
+// CSS Grid 1 § 8: where every child goes, and how large the grid that
+// holds them ends up.
+//
+// Nothing here is about size. § 8 resolves each item's four placement
+// properties into a start and a span in track coordinates, grows the
+// implicit grid to hold what it finds, and runs § 8.5's auto-placement
+// cursor over whatever is left. § 12 then sizes the tracks this produced,
+// which is why the two are separate files: the placement of an item never
+// depends on a track's size, and a reader who has to hold both at once is
+// reading two algorithms as one.
+struct GridPlacementPass {
+    let tree: LayoutTree
+    let scratch: GridScratch
+
+    init(_ tree: LayoutTree, _ scratch: GridScratch) {
+        self.tree = tree
+        self.scratch = scratch
+    }
+
+    // The widest authored line this module carries through placement,
+    // before the empty tracks between the items are collapsed.
+    //
+    // This is NOT a track ceiling and must not be read as one.
+    // `GridTrackList.maximumTracks` bounds how many tracks are allocated;
+    // this bounds only how large a COORDINATE the arithmetic has to
+    // survive, so that `start + span` and the running sums cannot
+    // overflow. It is far above any line a document writes and far below
+    // what an `Int` holds — and it is never `GridItem.unplaced`, which is
+    // what an undecided start holds.
+    static let maximumAuthoredLine = 268435456
+
+    // ── § 8.3: one axis of one item ─────────────────────────────────────
+
+    // Resolves one axis of one item into a start and a span.
+    //
+    // The two-span case is not an error, it is a documented deletion.
+    // § 8.3: "If the placement contains two spans, remove the one
+    // contributed by the end grid-placement property." So
+    // `grid-row: span 2 / span 3` is an auto-placed item spanning TWO
+    // rows, not five and not three.
+    //
+    // Equal lines are not a zero-track area. A grid area is at least one
+    // track, so `grid-column: 2 / 2` resolves to the single track between
+    // lines 2 and 3, and a reversed pair is swapped rather than refused.
+    // An implementation that allowed a span of zero would divide by it in
+    // § 12.5.1.
+    static fn resolveAxisPlacement(
+        _ start: GridPlacement,
+        _ declaredEnd: GridPlacement,
+        _ explicitCount: Int
+    ) -> (start: Int, span: Int) {
+        // § 8.3: two spans is one span. Done first, so every branch below
+        // sees at most one.
+        var end = declaredEnd
+        if start.isSpan && end.isSpan {
+            end = GridPlacement.auto
+        }
+        // A span against nothing is a span from wherever auto-placement
+        // puts it.
+        if start.isSpan && end.isAuto {
+            return (start: GridItem.unplaced, span: start.value)
+        }
+        if start.isAuto && end.isSpan {
+            return (start: GridItem.unplaced, span: end.value)
+        }
+        if start.isAuto && end.isAuto {
+            return (start: GridItem.unplaced, span: 1)
+        }
+        // Only the end is definite: the item ends there and is one track
+        // long, unless its own start said how many tracks to count back.
+        if start.isAuto || start.isSpan {
+            let endLine = GridPlacementPass.resolveLine(end.value, explicitCount)
+            let span = start.isSpan ? start.value : 1
+            return (start: endLine - span, span: span)
+        }
+        var startLine = GridPlacementPass.resolveLine(start.value, explicitCount)
+        if end.isAuto {
+            return (start: startLine, span: 1)
+        }
+        if end.isSpan {
+            return (start: startLine, span: end.value)
+        }
+        var other = GridPlacementPass.resolveLine(end.value, explicitCount)
+        if other < startLine {
+            let swapped = startLine
+            startLine = other
+            other = swapped
+        }
+        return (start: startLine, span: (other - startLine).max(other: 1))
+    }
+
+    // A line number as a zero-based track index, counted from either end.
+    //
+    // Line 1 is the start edge of the EXPLICIT grid and line −1 is its
+    // end edge, so −1 is index `explicitCount` and not index −1. There is
+    // no line 0; `GridPlacement.line` has already turned one into `auto`.
+    static fn resolveLine(_ line: Int, _ explicitCount: Int) -> Int =>
+        line > 0 ? line - 1 : explicitCount + 1 + line
+
+    // Bounds one axis of one item so that the arithmetic downstream
+    // cannot overflow.
+    //
+    // The start is bounded and NOT saturated at the track ceiling. Two
+    // items whose authored lines are both past the ceiling must keep
+    // distinct positions, or a max-content grid of two 50-point items at
+    // lines 70000 and 80000 comes out 50 wide with both at x = 0, where
+    // lines 2 and 4 give the right 100. The SPAN is capped at the track
+    // ceiling, because a span is a track count and nothing collapses
+    // inside an occupied run.
+    static fn clampPlacement(_ placement: (start: Int, span: Int)) -> (start: Int, span: Int) {
+        let span = placement.span.max(other: 1).min(other: GridTrackList.maximumTracks)
+        if placement.start == GridItem.unplaced {
+            return (start: GridItem.unplaced, span: span)
+        }
+        let bounded = placement.start
+            .max(other: -GridPlacementPass.maximumAuthoredLine)
+            .min(other: GridPlacementPass.maximumAuthoredLine)
+        return (start: bounded, span: span)
+    }
+
+    // ── § 8.5: every child of one container ─────────────────────────────
+
+    // Places every in-flow child into the grid, growing the implicit grid
+    // to fit.
+    //
+    // The passes are ordered, and the order is the specification's. § 8.5
+    // places fully positioned items first, so that the auto-placement
+    // cursor knows what it is avoiding, then the items locked to one
+    // axis, then settles how large the implicit grid ended up, and only
+    // then runs the cursor over what is left. Running the cursor earlier
+    // makes a definitely positioned item collide with an auto-placed one
+    // that had no way to know it was coming, and the symptom is two items
+    // in one cell rather than a diagnostic.
+    fn place(_ index: Int, _ explicitColumns: Int, _ explicitRows: Int) -> GridPlacementResult {
+        let childCount = tree.layoutChildCount(index)
+        let itemsAt = scratch.allocateItems(childCount)
+        var count = 0
+        // Off the style until Rikarin/Sable#408 (`GridStyle`).
+        let flow = tree.gridAutoFlowAt(index)
+        let rowFlow = flow.fillsRows
+        let dense = flow.isDense
+
+        // Explicit-relative coordinates, which may go negative before the
+        // shift at the end.
+        var minColumn = 0
+        var minRow = 0
+        var maxColumn = explicitColumns
+        var maxRow = explicitRows
+
+        var at = 0
+        while at < childCount {
+            let child = tree.layoutChildAt(index, at)
+            at += 1
+            if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
+                continue
+            }
+            // Off the style until Rikarin/Sable#408 (`GridStyle`).
+            let lines = tree.gridPlacementAt(child)
+            let column = GridPlacementPass.clampPlacement(
+                GridPlacementPass.resolveAxisPlacement(
+                    lines.columnStart,
+                    lines.columnEnd,
+                    explicitColumns
+                )
+            )
+            let row = GridPlacementPass.clampPlacement(
+                GridPlacementPass.resolveAxisPlacement(
+                    lines.rowStart,
+                    lines.rowEnd,
+                    explicitRows
+                )
+            )
+            scratch.items[itemsAt + count].node = child
+            scratch.items[itemsAt + count].columnStart = column.start
+            scratch.items[itemsAt + count].columnSpan = column.span
+            scratch.items[itemsAt + count].rowStart = row.start
+            scratch.items[itemsAt + count].rowSpan = row.span
+            if column.start != GridItem.unplaced {
+                minColumn = minColumn.min(other: column.start)
+                maxColumn = maxColumn.max(other: column.start + column.span)
+            }
+            if row.start != GridItem.unplaced {
+                minRow = minRow.min(other: row.start)
+                maxRow = maxRow.max(other: row.start + row.span)
+            }
+            count += 1
+        }
+
+        // ── The axis is compacted before anything reads its extent ──────
+        // A ceiling on how many tracks the module will allocate must not
+        // decide which items share a cell, and while the clamps merely
+        // saturate it does: two items whose authored lines are both past
+        // the ceiling land on the same track and merge, so a max-content
+        // grid of two 50-point items comes out 50 wide with both at x = 0
+        // for lines 70000 and 80000, where lines 2 and 4 give the right
+        // 100. Collapsing the empty runs answers the question the ceiling
+        // was answering by accident, and it runs only for an axis that
+        // has actually asked for more tracks than the module will give —
+        // every ordinary grid takes the identity map and pays nothing.
+        if maxColumn - minColumn > GridTrackList.maximumTracks {
+            let compacted = collapseEmptyRuns(itemsAt, count, true, explicitColumns)
+            minColumn = compacted.min
+            maxColumn = compacted.max
+        }
+        if maxRow - minRow > GridTrackList.maximumTracks {
+            let compacted = collapseEmptyRuns(itemsAt, count, false, explicitRows)
+            minRow = compacted.min
+            maxRow = compacted.max
+        }
+
+        // ── The shift ───────────────────────────────────────────────────
+        // Everything below works in final coordinates, where track 0 is
+        // the first track that exists.
+        let columnOffset = -minColumn
+        let rowOffset = -minRow
+        var i = 0
+        while i < count {
+            if scratch.items[itemsAt + i].columnStart != GridItem.unplaced {
+                scratch.items[itemsAt + i].columnStart += columnOffset
+            }
+            if scratch.items[itemsAt + i].rowStart != GridItem.unplaced {
+                scratch.items[itemsAt + i].rowStart += rowOffset
+            }
+            i += 1
+        }
+        var columns = maxColumn + columnOffset
+        var rows = maxRow + rowOffset
+
+        // ── § 8.5 step 3: the minor axis is fixed before the cursor runs ─
+        // The implicit grid grows on the minor axis exactly once, and it
+        // happens here: "If the largest span among all the items without
+        // a definite position is larger than the size of the implicit
+        // grid, add tracks to accommodate it." Doing it lazily inside the
+        // cursor makes the wrap point move as items are placed, so the
+        // same document lays out differently depending on which item
+        // happened to be widest — and the wide item lands on a row of its
+        // own rather than beside the narrow ones.
+        var widestMinorSpan = 1
+        i = 0
+        while i < count {
+            let item = scratch.items[itemsAt + i]
+            i += 1
+            if !item.isPlaced(on: rowFlow) {
+                widestMinorSpan = widestMinorSpan.max(other: item.spanOn(rowFlow))
+            }
+        }
+        if rowFlow {
+            columns = columns.max(other: widestMinorSpan)
+        } else {
+            rows = rows.max(other: widestMinorSpan)
+        }
+
+        // ── § 8.5 steps 2 and 4: the cursor ─────────────────────────────
+        // The two axes are symmetric: `grid-auto-flow: column` is this
+        // algorithm with the roles swapped, so it is written once against
+        // a major/minor pair rather than twice.
+        //
+        // Two passes, and the order is load-bearing. § 8.5 settles every
+        // item locked to a major-axis line before it settles any item
+        // that is free on both, or a fully automatic item can take the
+        // cell a later item's `grid-row: 3` had already claimed — and the
+        // collision is silent. `isFree` reads every PLACED item rather
+        // than only the ones earlier in document order, for the same
+        // reason.
+        var cursorMajor = 0
+        var cursorMinor = 0
+        let minorLimit = rowFlow ? columns : rows
+        var pass = 0
+        while pass < 2 {
+            // § 8.5 step 4 opens by RESETTING the cursor, so the two
+            // passes do not share one. "Reset the auto-placement cursor
+            // to the start-most row and column line in the implicit
+            // grid" is the step's first sentence, and it is there because
+            // step 2 has just walked every major-locked item — including
+            // ones far down the grid — and the fully automatic items are
+            // not meant to start from wherever that walk finished.
+            cursorMajor = 0
+            cursorMinor = 0
+            i = 0
+            while i < count {
+                let item = scratch.items[itemsAt + i]
+                let selfAt = i
+                i += 1
+                let majorStart = item.startOn(!rowFlow)
+                let minorStart = item.startOn(rowFlow)
+                let majorSpan = item.spanOn(!rowFlow)
+                let minorSpan = item.spanOn(rowFlow)
+                if majorStart != GridItem.unplaced && minorStart != GridItem.unplaced {
+                    continue
+                }
+                let lockedToMajor = majorStart != GridItem.unplaced
+                // Pass 0 takes the items locked to a major line; pass 1
+                // takes everything else.
+                if (pass == 0) != lockedToMajor {
+                    continue
+                }
+                var major = 0
+                var minor = 0
+                if lockedToMajor {
+                    // The sparse cursor only carries its minor position
+                    // forward while it is still on the same major line; a
+                    // locked item on a later line restarts from the
+                    // first.
+                    let from = dense || majorStart != cursorMajor ? 0 : cursorMinor
+                    major = majorStart
+                    minor = findFreeMinor(itemsAt, count, selfAt, rowFlow, majorStart, majorSpan, minorSpan, from)
+                } else if minorStart != GridItem.unplaced {
+                    major = findFreeMajor(
+                        itemsAt,
+                        count,
+                        selfAt,
+                        rowFlow,
+                        minorStart,
+                        minorSpan,
+                        majorSpan,
+                        dense ? 0 : cursorMajor
+                    )
+                    minor = minorStart
+                } else {
+                    let cell = findFreeCell(
+                        itemsAt,
+                        count,
+                        selfAt,
+                        rowFlow,
+                        majorSpan,
+                        minorSpan,
+                        dense ? 0 : cursorMajor,
+                        dense ? 0 : cursorMinor,
+                        minorLimit
+                    )
+                    major = cell.major
+                    minor = cell.minor
+                }
+                if rowFlow {
+                    scratch.items[itemsAt + selfAt].rowStart = major
+                    scratch.items[itemsAt + selfAt].columnStart = minor
+                } else {
+                    scratch.items[itemsAt + selfAt].columnStart = major
+                    scratch.items[itemsAt + selfAt].rowStart = minor
+                }
+                if !dense {
+                    cursorMajor = major
+                    cursorMinor = minor + minorSpan
+                }
+                columns = columns.max(other: scratch.items[itemsAt + selfAt].columnEnd)
+                rows = rows.max(other: scratch.items[itemsAt + selfAt].rowEnd)
+            }
+            pass += 1
+        }
+
+        // ── The grid is clamped, so the items are clamped to the same one ─
+        // Clamping the extents without clamping the items is a read past
+        // the end of the track array, not a wrong number. The suites
+        // write `grid-column-start: 32767` and `span 20000`, so the
+        // extents genuinely exceed what this module will allocate;
+        // capping the track count alone leaves items pointing past the
+        // last track. Chrome's own answer to these fixtures is a clamped
+        // grid, so pulling the item into it is also the closer behaviour.
+        columns = columns.max(other: 0).min(other: GridTrackList.maximumTracks)
+        rows = rows.max(other: 0).min(other: GridTrackList.maximumTracks)
+        if count > 0 {
+            columns = columns.max(other: 1)
+            rows = rows.max(other: 1)
+        }
+        i = 0
+        while i < count {
+            let columnStart = scratch.items[itemsAt + i].columnStart.max(other: 0).min(other: (columns - 1).max(other: 0))
+            let rowStart = scratch.items[itemsAt + i].rowStart.max(other: 0).min(other: (rows - 1).max(other: 0))
+            scratch.items[itemsAt + i].columnStart = columnStart
+            scratch.items[itemsAt + i].rowStart = rowStart
+            scratch.items[itemsAt + i].columnSpan = scratch.items[itemsAt + i]
+                .columnSpan
+                .max(other: 1)
+                .min(other: (columns - columnStart).max(other: 1))
+            scratch.items[itemsAt + i].rowSpan = scratch.items[itemsAt + i]
+                .rowSpan
+                .max(other: 1)
+                .min(other: (rows - rowStart).max(other: 1))
+            i += 1
+        }
+        var result = GridPlacementResult()
+        result.itemsAt = itemsAt
+        result.itemCount = count
+        result.columns = columns
+        result.rows = rows
+        result.columnOffset = columnOffset
+        result.rowOffset = rowOffset
+        return result
+    }
+
+    // ── Compacting an over-large axis ───────────────────────────────────
+
+    // Collapses each maximal run of empty tracks on one axis to a single
+    // track, and renumbers every definitely placed item through the same
+    // map.
+    //
+    // What this preserves is what a grid MEANS; what it discards is only
+    // how much nothing there is between two items. The explicit region
+    // keeps its own length and its own coordinates — explicit-relative
+    // zero may not move, because the tracks are read as the ones at the
+    // leading offset and after — and every occupied run keeps its own
+    // length. An empty run becomes one empty track, which sizes to zero
+    // exactly as the run it replaced did.
+    //
+    // The one thing it does not preserve is the GUTTERS inside a
+    // collapsed run. A grid with `column-gap: 10px` and thirty thousand
+    // empty tracks between two items is 300,000 points of gutter in a
+    // browser and one gutter here. That is a document nothing can lay
+    // out, and what this replaces is the two items sharing a cell.
+    //
+    // Runs are found by sorting the occupied intervals, which is an
+    // insertion sort and so quadratic in the definite items. It is
+    // reached only by an axis whose authored lines already exceed the
+    // ceiling, so the ordinary path pays nothing — and the working
+    // storage is the scratch's integer arena, which is what keeps a
+    // laid-out frame allocation-free.
+    private fn collapseEmptyRuns(
+        _ itemsAt: Int,
+        _ count: Int,
+        _ inline: Bool,
+        _ explicitCount: Int
+    ) -> (min: Int, max: Int) {
+        let mark = scratch.mark()
+        // Three parallel runs: an interval's start, its end, and — once
+        // the map is built — how far the whole interval moves. Allocated
+        // before any of them is read.
+        let starts = scratch.allocateSpans(count + 1)
+        let ends = scratch.allocateSpans(count + 1)
+        let shifts = scratch.allocateSpans(count + 1)
+
+        // The explicit region goes in FIRST and unconditionally, even
+        // when it is empty. It is the anchor: explicit-relative zero is
+        // the one coordinate that may not move, and a grid with no
+        // template still has a line 1 its items were placed against.
+        scratch.spans[starts] = 0
+        scratch.spans[ends] = explicitCount
+        var intervals = 1
+        var at = 0
+        while at < count {
+            let item = scratch.items[itemsAt + at]
+            at += 1
+            if !item.isPlaced(on: inline) {
+                continue
+            }
+            scratch.spans[starts + intervals] = item.startOn(inline)
+            scratch.spans[ends + intervals] = item.startOn(inline) + item.spanOn(inline)
+            intervals += 1
+        }
+        var i = 1
+        while i < intervals {
+            let start = scratch.spans[starts + i]
+            let end = scratch.spans[ends + i]
+            var j = i - 1
+            while j >= 0 && scratch.spans[starts + j] > start {
+                scratch.spans[starts + j + 1] = scratch.spans[starts + j]
+                scratch.spans[ends + j + 1] = scratch.spans[ends + j]
+                j -= 1
+            }
+            scratch.spans[starts + j + 1] = start
+            scratch.spans[ends + j + 1] = end
+            i += 1
+        }
+        // Overlapping or touching intervals are one run: there is no
+        // empty track between them to collapse, and treating them as two
+        // would insert one.
+        var runs = 1
+        i = 1
+        while i < intervals {
+            if scratch.spans[starts + i] <= scratch.spans[ends + runs - 1] {
+                scratch.spans[ends + runs - 1] = scratch.spans[ends + runs - 1]
+                    .max(other: scratch.spans[ends + i])
+                i += 1
+                continue
+            }
+            scratch.spans[starts + runs] = scratch.spans[starts + i]
+            scratch.spans[ends + runs] = scratch.spans[ends + i]
+            runs += 1
+            i += 1
+        }
+        // The run holding explicit-relative zero stays where it is, and
+        // the others are laid end to end around it with exactly one track
+        // of nothing in between.
+        var anchor = 0
+        i = 0
+        while i < runs {
+            if scratch.spans[starts + i] <= 0 && 0 <= scratch.spans[ends + i] {
+                anchor = i
+                break
+            }
+            i += 1
+        }
+        scratch.spans[shifts + anchor] = 0
+        var cursor = scratch.spans[ends + anchor]
+        i = anchor + 1
+        while i < runs {
+            let placed = cursor + 1
+            scratch.spans[shifts + i] = (placed - scratch.spans[starts + i])
+                .max(other: -GridPlacementPass.maximumAuthoredLine)
+                .min(other: GridPlacementPass.maximumAuthoredLine)
+            cursor = placed + (scratch.spans[ends + i] - scratch.spans[starts + i])
+            i += 1
+        }
+        cursor = scratch.spans[starts + anchor]
+        i = anchor - 1
+        while i >= 0 {
+            let placed = cursor - 1 - (scratch.spans[ends + i] - scratch.spans[starts + i])
+            scratch.spans[shifts + i] = (placed - scratch.spans[starts + i])
+                .max(other: -GridPlacementPass.maximumAuthoredLine)
+                .min(other: GridPlacementPass.maximumAuthoredLine)
+            cursor = placed
+            i -= 1
+        }
+        at = 0
+        while at < count {
+            let item = scratch.items[itemsAt + at]
+            let slot = itemsAt + at
+            at += 1
+            if !item.isPlaced(on: inline) {
+                continue
+            }
+            let start = item.startOn(inline)
+            let moved = start + scratch.spans[shifts + runHolding(starts, runs, start)]
+            if inline {
+                scratch.items[slot].columnStart = moved
+            } else {
+                scratch.items[slot].rowStart = moved
+            }
+        }
+        let compactedMin = (scratch.spans[starts] + scratch.spans[shifts]).min(other: 0)
+        let compactedMax = (scratch.spans[ends + runs - 1] + scratch.spans[shifts + runs - 1])
+            .max(other: explicitCount)
+        scratch.restore(mark)
+        return (min: compactedMin, max: compactedMax)
+    }
+
+    // Which run a track belongs to, by binary search over the sorted,
+    // merged runs. Every definite item contributed its own interval, so
+    // the track being asked about is inside one of them and the search
+    // cannot miss.
+    private fn runHolding(_ starts: Int, _ runs: Int, _ track: Int) -> Int {
+        var low = 0
+        var high = runs - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if scratch.spans[starts + middle] <= track {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+        return low
+    }
+
+    // ── Finding a free cell ─────────────────────────────────────────────
+
+    // The first free minor-axis position in a fixed major-axis band.
+    //
+    // The search has no upper bound, and that is § 8.5's behaviour rather
+    // than an oversight: an item locked to a row is never moved to
+    // another row, so the implicit grid grows along the minor axis until
+    // the item fits. The loop ends because every step past the last
+    // placed item is free.
+    private fn findFreeMinor(
+        _ itemsAt: Int,
+        _ count: Int,
+        _ selfAt: Int,
+        _ rowFlow: Bool,
+        _ major: Int,
+        _ majorSpan: Int,
+        _ minorSpan: Int,
+        _ from: Int
+    ) -> Int {
+        var at = from.max(other: 0)
+        while !isFree(itemsAt, count, selfAt, rowFlow, major, majorSpan, at, minorSpan) {
+            at += 1
+        }
+        return at
+    }
+
+    // The first free major-axis position in a fixed minor-axis band.
+    private fn findFreeMajor(
+        _ itemsAt: Int,
+        _ count: Int,
+        _ selfAt: Int,
+        _ rowFlow: Bool,
+        _ minor: Int,
+        _ minorSpan: Int,
+        _ majorSpan: Int,
+        _ from: Int
+    ) -> Int {
+        var at = from.max(other: 0)
+        while !isFree(itemsAt, count, selfAt, rowFlow, at, majorSpan, minor, minorSpan) {
+            at += 1
+        }
+        return at
+    }
+
+    // The first free cell at or after the cursor, scanning the minor axis
+    // inside the major one.
+    private fn findFreeCell(
+        _ itemsAt: Int,
+        _ count: Int,
+        _ selfAt: Int,
+        _ rowFlow: Bool,
+        _ majorSpan: Int,
+        _ minorSpan: Int,
+        _ fromMajor: Int,
+        _ fromMinor: Int,
+        _ minorLimit: Int
+    ) -> (major: Int, minor: Int) {
+        var major = fromMajor.max(other: 0)
+        var minor = fromMinor.max(other: 0)
+        while true {
+            // An item wider than the whole grid does not wrap for ever.
+            // § 8.5 starts an item whose span exceeds the minor-axis size
+            // at the first line and grows the implicit grid to hold it;
+            // without this the loop below never finds a position.
+            if minorSpan >= minorLimit {
+                return (
+                    major: findFreeMajor(itemsAt, count, selfAt, rowFlow, 0, minorSpan, majorSpan, major),
+                    minor: 0
+                )
+            }
+            if minor + minorSpan > minorLimit {
+                major += 1
+                minor = 0
+                continue
+            }
+            if isFree(itemsAt, count, selfAt, rowFlow, major, majorSpan, minor, minorSpan) {
+                return (major: major, minor: minor)
+            }
+            minor += 1
+        }
+    }
+
+    // Whether a rectangle collides with anything already placed.
+    //
+    // A linear scan over the placed items rather than an occupancy
+    // bitmap, because a bitmap's size is the product of the two axes and
+    // this module admits ten thousand tracks on each. A grid whose
+    // template is `repeat(10000, 0px)` — which the suites contain — would
+    // want a hundred million cells to answer a question about the two
+    // items actually in it. The scan is O(placed) per probe, which is the
+    // wrong complexity for a grid with thousands of auto-placed items and
+    // the right one for every grid that fits on a screen.
+    private fn isFree(
+        _ itemsAt: Int,
+        _ count: Int,
+        _ selfAt: Int,
+        _ rowFlow: Bool,
+        _ major: Int,
+        _ majorSpan: Int,
+        _ minor: Int,
+        _ minorSpan: Int
+    ) -> Bool {
+        let rowStart = rowFlow ? major : minor
+        let rowSpan = rowFlow ? majorSpan : minorSpan
+        let columnStart = rowFlow ? minor : major
+        let columnSpan = rowFlow ? minorSpan : majorSpan
+        // Every placed item, not only the ones before this one in
+        // document order. A definitely positioned item occupies its area
+        // from the moment § 8.3 resolved it, whatever its document
+        // position — which is the whole reason § 8.5 does the definite
+        // ones in a pass of their own.
+        var at = 0
+        while at < count {
+            let other = scratch.items[itemsAt + at]
+            at += 1
+            if at - 1 == selfAt {
+                continue
+            }
+            if other.rowStart == GridItem.unplaced || other.columnStart == GridItem.unplaced {
+                continue
+            }
+            if rowStart < other.rowEnd
+                && other.rowStart < rowStart + rowSpan
+                && columnStart < other.columnEnd
+                && other.columnStart < columnStart + columnSpan {
+                return false
+            }
+        }
+        return true
+    }
+}

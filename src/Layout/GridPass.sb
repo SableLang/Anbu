@@ -1,0 +1,1996 @@
+module Anbu.Layout
+
+// The grid pass: CSS Grid 1 over the same store the flexbox and block
+// passes run on. Ported from Vixen's grid files.
+//
+// This is the store's THIRD algorithm, and what a third algorithm cost is
+// in four places: four `GridTrackList` fields and five placement ones on
+// `LayoutStyle`, a grid area per out-of-flow child on `LayoutResult`, one
+// scratch pool on the tree, and the same single dispatch in
+// `FlexPass.layoutImpl` that block layout added. Nothing about the child
+// arena, the dirty flags, the measure cache or the rounding walk had to
+// change — which is what #31 chose the `Display` shape for.
+//
+// The order is the specification's, and it is not negotiable: § 8 places
+// the items and settles how many tracks there are, § 12 sizes the columns,
+// each item's inline size falls out of that, § 11.8's baseline shims are
+// resolved against those inline sizes, § 12 then sizes the rows, and only
+// then does § 10.3 place the tracks and § 11 the items inside them. The
+// block axis is a function of the inline one — an item's height is the
+// height its contents take at the width its columns gave it — so the two
+// axes cannot be swapped or merged.
+//
+// An item is aligned in its area on both axes: `justify-self` (or the
+// grid's `justify-items`) across and `align-self` (or `align-items`) down,
+// each resolved through `AlignmentAxis` in writing order, the frame the
+// single right-to-left mirror in `placeGridItemBoxes` expects. An
+// out-of-flow child takes the same two keywords in its area, or in the
+// grid's content box where the grid is not its containing block
+// (`AbsolutePass`).
+//
+// What is NOT here. § 12.1 steps 3 and 4, re-resolving the columns once
+// the rows are known, which an item whose width follows from a percentage
+// height needs (#68). Named lines in a track list (`[main-start] 1fr`) are
+// #62 and `grid-template-areas` is #63; both are refused by
+// `GridTrackList.parse` and `GridPlacement.parse` rather than half-read.
+struct GridPass {
+    let pass: FlexPass
+    let tree: LayoutTree
+    let scratch: GridScratch
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        tree = pass.tree
+        scratch = pass.tree.gridWorkspace()
+    }
+
+    // ── The entry ───────────────────────────────────────────────────────
+
+    // Lays a grid container out.
+    fn layout(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        // The watermark comes back however this leaves, because a scratch
+        // stack that only ever grows is a second failure nobody can read.
+        let mark = scratch.mark()
+        layOutGrid(
+            index,
+            availableWidth,
+            availableHeight,
+            direction,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            performLayout,
+            currentDepth,
+            marginAxisRow,
+            marginAxisColumn
+        )
+        scratch.restore(mark)
+    }
+
+    private fn layOutGrid(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let style = tree.styles[index]
+        // Off the style until Rikarin/Sable#408 (`GridStyle`).
+        let gridStyle = tree.gridStyleAt(index)
+        let insetLeft = tree.results[index].padding[Edge.Left.slot]
+            + tree.results[index].border[Edge.Left.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Left, direction)
+        let insetRight = tree.results[index].padding[Edge.Right.slot]
+            + tree.results[index].border[Edge.Right.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Right, direction)
+        let insetTop = tree.results[index].padding[Edge.Top.slot]
+            + tree.results[index].border[Edge.Top.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Top, direction)
+        let insetBottom = tree.results[index].padding[Edge.Bottom.slot]
+            + tree.results[index].border[Edge.Bottom.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Bottom, direction)
+        let insetRow = insetLeft + insetRight
+        let insetColumn = insetTop + insetBottom
+
+        // The floors below are padding and border WITHOUT the scrollbar
+        // gutter, and the difference is a fixture rather than a nicety:
+        // `*_overflow_scrollbars_overridden_by_max_size` puts a 15-point
+        // bar under a `max-height: 4px` and Chrome answers 4. A box may
+        // be laid out smaller than its own scrollbar — the bar simply
+        // covers everything — but never smaller than its own edges.
+        let paddingBorderRow = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, ownerWidth)
+        let paddingBorderColumn = StyleResolution.paddingAndBorderForAxis(style, .Column, direction, ownerWidth)
+
+        var columnGap = StyleResolution.gapForAxis(style, .Row, ownerWidth)
+        let rowGap = StyleResolution.gapForAxis(style, .Column, ownerWidth)
+
+        // What the container knows about its own size before it looks at
+        // anything.
+        let definiteWidth = widthSizingMode == .StretchFit
+            ? pass.boundAxis(index, .Row, direction, availableWidth - marginAxisRow, ownerWidth, ownerWidth)
+            : resolvedBoundedDimension(index, .Width, direction, ownerWidth, ownerHeight)
+        let definiteHeight = heightSizingMode == .StretchFit
+            ? pass.boundAxis(index, .Column, direction, availableHeight - marginAxisColumn, ownerHeight, ownerWidth)
+            : resolvedBoundedDimension(index, .Height, direction, ownerWidth, ownerHeight)
+        var innerWidth = definiteWidth.isNaN ? F32.nan : LayoutMath.larger(0, definiteWidth - insetRow)
+        var innerHeight = definiteHeight.isNaN ? F32.nan : LayoutMath.larger(0, definiteHeight - insetColumn)
+
+        // A grid that already knows its own inline size resolves its
+        // percentage column gutter against THAT, and not against its
+        // owner. CSS Box Alignment 3 § 8 measures the gutter against the
+        // content box of the element the gutter belongs to, so a
+        // `column-gap: 20%` on a 100-point grid is 20 whatever the owner
+        // happens to be — and reading the owner's size makes the same
+        // declaration mean different things in the same box. The owner is
+        // still the basis while this grid's size is unknown, because at
+        // that point there is nothing better; the second pass below
+        // revisits it once the max-content pass has produced a number.
+        if !innerWidth.isNaN {
+            columnGap = StyleResolution.gapForAxis(style, .Row, innerWidth)
+        }
+
+        // § 7.1: the explicit grid is as large as the track lists size.
+        // (`grid-template-areas` would widen it, and is #63.)
+        let templateColumns = explicitTrackCount(gridStyle.templateColumns, innerWidth, columnGap)
+        let templateRows = explicitTrackCount(gridStyle.templateRows, innerHeight, rowGap)
+        let placement = GridPlacementPass(tree, scratch).place(index, templateColumns, templateRows)
+
+        let columnsAt = buildGridTracks(
+            gridStyle.templateColumns,
+            gridStyle.autoColumns,
+            placement.columns,
+            placement.columnOffset,
+            templateColumns
+        )
+        collapseAutoFitTracks(gridStyle.templateColumns, placement, columnsAt, templateColumns, true)
+
+        // The one shape whose cross-axis size is known before the inline
+        // pass runs: a grid with a definite content-box height and
+        // exactly one row that `align-content` stretches ends up with
+        // that row exactly `innerHeight` tall, so a percentage inside an
+        // item has something real to resolve against.
+        let definiteRowSpace = placement.rows == 1
+            && !innerHeight.isNaN
+            && GridPass.stretchesTracks(style.alignContent)
+            ? innerHeight
+            : F32.nan
+
+        // ── The inline axis ─────────────────────────────────────────────
+        var columnAxis = GridAxis()
+        columnAxis.inline = true
+        columnAxis.tracksAt = columnsAt
+        columnAxis.trackCount = placement.columns
+        columnAxis.itemsAt = placement.itemsAt
+        columnAxis.itemCount = placement.itemCount
+        columnAxis.availableSpace = innerWidth
+        columnAxis.gap = columnGap
+        columnAxis.constraint = GridPass.constraintFor(widthSizingMode, innerWidth)
+        columnAxis.stretchAuto = GridPass.stretchesTracks(style.justifyContent)
+        columnAxis.definiteCrossSpace = definiteRowSpace
+
+        let sizing = GridTrackSizing(self)
+        sizing.run(columnAxis, direction, ownerWidth, ownerHeight, currentDepth)
+        let contentWidth = sizing.usedTrackSpace(columnAxis)
+
+        var outerWidth = F32.nan
+        // The same width with the grid's own minimum and maximum left
+        // off, because CSS Flexbox 1 § 9.2's flex base size is the
+        // measurement BEFORE that clamp. It follows every step below
+        // except the clamp: a fit-content ceiling and a definite width
+        // are how the size is decided rather than bounds laid over the
+        // decision, so both apply to this figure too.
+        var unboundedWidth = F32.nan
+        if widthSizingMode == .StretchFit {
+            outerWidth = definiteWidth
+            unboundedWidth = definiteWidth
+        } else {
+            outerWidth = pass.boundAxis(index, .Row, direction, contentWidth + insetRow, ownerWidth, ownerWidth)
+            unboundedWidth = LayoutMath.larger(contentWidth + insetRow, paddingBorderRow)
+            // A fit-content container that did not fit re-sizes its
+            // tracks, and one that did must not. CSS Sizing 3 § 5.1 makes
+            // fit-content the max-content size clamped to the available
+            // space, so the first pass has to be a max-content one — but
+            // once the clamp bites, the tracks were sized against a width
+            // the container does not have, and an `1fr` column would keep
+            // the width it wanted rather than shrinking.
+            let fitCeiling = widthSizingMode == .FitContent && !availableWidth.isNaN
+                ? LayoutMath.larger(availableWidth - marginAxisRow, paddingBorderRow)
+                : F32.infinity
+            let clamped = LayoutMath.smaller(outerWidth, fitCeiling)
+            // A container sized under an INTRINSIC constraint re-sizes
+            // its tracks too, and for a reason the clamp never reaches:
+            // the constraint itself is an input to § 12.5. Step 3.3 opens
+            // "if the grid container is being sized under a max-content
+            // constraint", and under that constraint an `auto` track
+            // absorbs a spanning item's max-content contribution
+            // alongside the `max-content` ones. That is the right answer
+            // to the question the first pass asks — "how wide would this
+            // grid like to be" — and the wrong answer to the question the
+            // boxes are drawn from, "how wide is it". By the time the
+            // width falls out of the first pass, the second question has
+            // a definite answer: `max-content auto` spanned by one item
+            // wants 60 + 20 once the 80 is known, and reports 40 + 40 if
+            // the max-content pass is left standing. So the intrinsic
+            // pass measures and a definite pass lays out.
+            let measuredIntrinsically = columnAxis.constraint != .Definite
+            if clamped < outerWidth - 0.0001 || !definiteWidth.isNaN || measuredIntrinsically {
+                outerWidth = definiteWidth.isNaN ? clamped : definiteWidth
+                unboundedWidth = definiteWidth.isNaN
+                    ? LayoutMath.smaller(unboundedWidth, fitCeiling)
+                    : definiteWidth
+                innerWidth = LayoutMath.larger(0, outerWidth - insetRow)
+                resetTracks(columnsAt, placement.columns)
+                // The percentage gutter resolves for real here, holding
+                // the answer the first pass did not have. The container
+                // does NOT then re-measure: its width was settled by the
+                // max-content pass, and a gutter that widens the tracks
+                // past it overflows rather than growing the box — which
+                // is what Chrome draws. Feeding the new content width
+                // back would make the percentage chase itself.
+                columnAxis.availableSpace = innerWidth
+                columnAxis.gap = StyleResolution.gapForAxis(style, .Row, innerWidth)
+                columnAxis.constraint = .Definite
+                sizing.run(columnAxis, direction, ownerWidth, ownerHeight, currentDepth)
+            }
+        }
+        innerWidth = LayoutMath.larger(0, outerWidth - insetRow)
+        columnAxis.availableSpace = innerWidth
+
+        // Each item's inline size, which the row pass measures against.
+        var at = 0
+        while at < placement.itemCount {
+            let slot = placement.itemsAt + at
+            at += 1
+            scratch.items[slot].resolvedInlineSize = areaSize(
+                columnAxis,
+                scratch.items[slot].columnStart,
+                scratch.items[slot].columnSpan
+            )
+        }
+
+        // § 11.8, and it has to happen here: the shim is an input to § 12
+        // rather than an output of it, so it is resolved after the
+        // columns — an item's baseline depends on the inline size it was
+        // given — and before the rows.
+        resolveBaselineShims(
+            index,
+            placement.itemsAt,
+            placement.itemCount,
+            direction,
+            ownerWidth,
+            ownerHeight,
+            currentDepth
+        )
+
+        // ── The block axis ──────────────────────────────────────────────
+        let rowsAt = buildGridTracks(
+            gridStyle.templateRows,
+            gridStyle.autoRows,
+            placement.rows,
+            placement.rowOffset,
+            templateRows
+        )
+        collapseAutoFitTracks(gridStyle.templateRows, placement, rowsAt, templateRows, false)
+
+        var rowAxis = GridAxis()
+        rowAxis.inline = false
+        rowAxis.tracksAt = rowsAt
+        rowAxis.trackCount = placement.rows
+        rowAxis.itemsAt = placement.itemsAt
+        rowAxis.itemCount = placement.itemCount
+        rowAxis.availableSpace = innerHeight
+        rowAxis.gap = rowGap
+        rowAxis.constraint = GridPass.constraintFor(heightSizingMode, innerHeight)
+        rowAxis.stretchAuto = GridPass.stretchesTracks(style.alignContent)
+        rowAxis.definiteCrossSpace = F32.nan
+
+        sizing.run(rowAxis, direction, ownerWidth, ownerHeight, currentDepth)
+        let contentHeight = sizing.usedTrackSpace(rowAxis)
+
+        let outerHeight = heightSizingMode == .StretchFit
+            ? definiteHeight
+            : pass.boundAxis(index, .Column, direction, contentHeight + insetColumn, ownerHeight, ownerWidth)
+        let unboundedHeight = heightSizingMode == .StretchFit
+            ? definiteHeight
+            : LayoutMath.larger(contentHeight + insetColumn, paddingBorderColumn)
+        innerHeight = LayoutMath.larger(0, outerHeight - insetColumn)
+
+        // The block axis takes the same definite second pass the inline
+        // axis takes, and for the same reason — but the input that makes
+        // it necessary is different. Above, the first pass is intrinsic
+        // because the container's width is unknown; here it is intrinsic
+        // because its height is, and `boundAxis` has just resolved that
+        // height against the node's own `min-height`. A grid with
+        // `min-height: 100px` and one empty `auto` row measures its
+        // content at zero, grows its border box to 100 because of the
+        // minimum, and then has content box the row was never told about.
+        // § 12.8 stretches `auto` tracks into "remaining positive,
+        // definite free space", and until this pass runs there is no
+        // definite free space to stretch into — which is § 12.8's second
+        // sentence, "if the free space is indefinite, but the grid
+        // container has a definite min-width/height, use that size", read
+        // as a whole second pass rather than as a special case inside one
+        // step. That reading is also what makes `grid-template-rows: 1fr`
+        // come out right: § 12.7's indefinite branch sizes an `fr` track
+        // from its own base size, which is zero, and only a definite
+        // available space gives the flexible track a fraction to be.
+        if rowAxis.constraint != .Definite {
+            resetTracks(rowsAt, placement.rows)
+            rowAxis.availableSpace = innerHeight
+            rowAxis.constraint = .Definite
+            sizing.run(rowAxis, direction, ownerWidth, ownerHeight, currentDepth)
+        }
+        rowAxis.availableSpace = innerHeight
+
+        pass.writeMeasuredDimension(index, .Width, outerWidth, unboundedWidth)
+        pass.writeMeasuredDimension(index, .Height, outerHeight, unboundedHeight)
+
+        if !performLayout {
+            return
+        }
+
+        // ── § 10.3 and § 11 ────────────────────────────────────────────
+        // Both axes are positioned in CONTENT-BOX coordinates and the
+        // physical inset is added as each box is placed. That is what
+        // lets the one right-to-left line below be a mirror of a single
+        // number rather than an inset-aware rearrangement of the pass.
+        positionTracks(columnAxis, GridPass.inWritingOrder(style.justifyContent), style.justifyContentOverflow, sizing)
+        positionTracks(rowAxis, GridPass.justifyOf(style.alignContent), style.alignContentOverflow, sizing)
+
+        // THE ORIGIN IS CLAMPED INTO THE BOX, and only a scrollbar gutter
+        // can push it out of one. `insetLeft` and `insetTop` are the
+        // content box's origin, and every other contributor to them is
+        // inside the border box by construction — a box is never laid out
+        // narrower than its own padding and border. The gutter is the
+        // exception: `overflow: scroll` reserves 15 points inside a
+        // `width: 2px` box, and CSS truncates the bar at the box rather
+        // than growing the box to fit it. `innerWidth` has already
+        // bottomed out at zero, so without this the mirror below would
+        // start from 15 and put the item outside its own container.
+        let originLeft = LayoutMath.smaller(insetLeft, LayoutMath.larger(0, outerWidth - insetRight))
+        let originTop = LayoutMath.smaller(insetTop, LayoutMath.larger(0, outerHeight - insetBottom))
+
+        placeGridItemBoxes(
+            index,
+            columnAxis,
+            rowAxis,
+            direction,
+            innerWidth,
+            innerHeight,
+            originLeft,
+            originTop,
+            currentDepth
+        )
+        recordAbsoluteGridAreas(
+            index,
+            placement,
+            columnAxis,
+            rowAxis,
+            direction,
+            templateColumns,
+            templateRows,
+            innerWidth,
+            originLeft,
+            originTop
+        )
+        if tree.styles[index].positionType != .Static || currentDepth == 1 {
+            _ = AbsolutePass(pass).layoutDescendants(
+                index,
+                index,
+                widthSizingMode,
+                direction,
+                currentDepth,
+                0,
+                0
+            )
+        }
+    }
+
+    // ── What a grid container reports as its own intrinsic size ─────────
+
+    // A grid container's min-content size on one axis, for CSS Flexbox 1
+    // § 4.5's probe.
+    //
+    // A grid container's intrinsic size is its TRACKS' and not its items',
+    // which is what makes this its own method rather than a branch in the
+    // flex walk. That walk sums every in-flow child along one axis and
+    // takes the largest across the other, which is a flex line — so a 2×2
+    // grid of 20-point boxes reports 80 where the answer is two columns of
+    // 20.
+    //
+    // The available space is indefinite on both axes on purpose: the probe
+    // is being asked how small the container may be, so it has no content
+    // box for a percentage track or a percentage gutter to be a fraction
+    // of. That is the same CSS Sizing 3 § 5.2.1 reading the flex probe
+    // applies one level down. It is also the only caller that reaches
+    // `GridSizingConstraint.MinContent`: a grid being laid out is either
+    // given a size or asked how large it would like to be, never how small
+    // it can be.
+    fn minContentSize(
+        _ index: Int,
+        _ wantRow: Bool,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let mark = scratch.mark()
+        let answer = gridMinContentSize(index, wantRow, direction, ownerWidth, ownerHeight, currentDepth)
+        scratch.restore(mark)
+        return answer
+    }
+
+    private fn gridMinContentSize(
+        _ index: Int,
+        _ wantRow: Bool,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let style = tree.styles[index]
+        // Off the style until Rikarin/Sable#408 (`GridStyle`).
+        let gridStyle = tree.gridStyleAt(index)
+        let columnGap = StyleResolution.gapForAxis(style, .Row, ownerWidth)
+        let rowGap = StyleResolution.gapForAxis(style, .Column, ownerWidth)
+        let templateColumns = explicitTrackCount(gridStyle.templateColumns, F32.nan, columnGap)
+        let templateRows = explicitTrackCount(gridStyle.templateRows, F32.nan, rowGap)
+        let placement = GridPlacementPass(tree, scratch).place(index, templateColumns, templateRows)
+        let columnsAt = buildGridTracks(
+            gridStyle.templateColumns,
+            gridStyle.autoColumns,
+            placement.columns,
+            placement.columnOffset,
+            templateColumns
+        )
+        collapseAutoFitTracks(gridStyle.templateColumns, placement, columnsAt, templateColumns, true)
+        var columnAxis = GridAxis()
+        columnAxis.inline = true
+        columnAxis.tracksAt = columnsAt
+        columnAxis.trackCount = placement.columns
+        columnAxis.itemsAt = placement.itemsAt
+        columnAxis.itemCount = placement.itemCount
+        columnAxis.availableSpace = F32.nan
+        columnAxis.gap = columnGap
+        columnAxis.constraint = .MinContent
+        // Nothing to stretch into: an intrinsic pass has no free space by
+        // definition, and nothing definite on the other axis either.
+        columnAxis.stretchAuto = false
+        columnAxis.definiteCrossSpace = F32.nan
+        let sizing = GridTrackSizing(self)
+        sizing.run(columnAxis, direction, ownerWidth, ownerHeight, currentDepth)
+        if wantRow {
+            return sizing.usedTrackSpace(columnAxis)
+                + StyleResolution.flexStartContentInset(style, .Row, direction, ownerWidth)
+                + StyleResolution.flexEndContentInset(style, .Row, direction, ownerWidth)
+        }
+        // The block axis is a function of the inline one here exactly as
+        // it is in the layout path.
+        var at = 0
+        while at < placement.itemCount {
+            let slot = placement.itemsAt + at
+            at += 1
+            scratch.items[slot].resolvedInlineSize = areaSize(
+                columnAxis,
+                scratch.items[slot].columnStart,
+                scratch.items[slot].columnSpan
+            )
+        }
+        resolveBaselineShims(
+            index,
+            placement.itemsAt,
+            placement.itemCount,
+            direction,
+            ownerWidth,
+            ownerHeight,
+            currentDepth
+        )
+        let rowsAt = buildGridTracks(
+            gridStyle.templateRows,
+            gridStyle.autoRows,
+            placement.rows,
+            placement.rowOffset,
+            templateRows
+        )
+        collapseAutoFitTracks(gridStyle.templateRows, placement, rowsAt, templateRows, false)
+        var rowAxis = GridAxis()
+        rowAxis.inline = false
+        rowAxis.tracksAt = rowsAt
+        rowAxis.trackCount = placement.rows
+        rowAxis.itemsAt = placement.itemsAt
+        rowAxis.itemCount = placement.itemCount
+        rowAxis.availableSpace = F32.nan
+        rowAxis.gap = rowGap
+        rowAxis.constraint = .MinContent
+        rowAxis.stretchAuto = false
+        rowAxis.definiteCrossSpace = F32.nan
+        sizing.run(rowAxis, direction, ownerWidth, ownerHeight, currentDepth)
+        return sizing.usedTrackSpace(rowAxis)
+            + StyleResolution.flexStartContentInset(style, .Column, direction, ownerWidth)
+            + StyleResolution.flexEndContentInset(style, .Column, direction, ownerWidth)
+    }
+
+    // ── The tracks a template comes to ──────────────────────────────────
+
+    // How many explicit tracks the template comes to once its automatic
+    // repetition is counted.
+    fn explicitTrackCount(_ template: GridTrackList, _ availableSpace: F32, _ gap: F32) -> Int {
+        if !template.isDefined {
+            return 0
+        }
+        if !template.hasAutomaticRepeat {
+            return template.count
+        }
+        let stated = template.count - template.automaticRepeatLength
+        var fixedSize: F32 = 0
+        var at = 0
+        while at < template.count {
+            let inRepetition = at >= template.automaticRepeatIndex
+                && at < template.automaticRepeatIndex + template.automaticRepeatLength
+            if inRepetition {
+                at += 1
+                continue
+            }
+            let track = template.track(at: at)
+            at += 1
+            let size = track.max.isFixed(against: availableSpace)
+                ? track.max.resolve(against: availableSpace)
+                : track.min.resolve(against: availableSpace)
+            fixedSize += size.isNaN ? 0 : LayoutMath.larger(0, size)
+        }
+        let repetitions = automaticRepetitions(template, availableSpace, gap, stated, fixedSize)
+        return (stated + repetitions * template.automaticRepeatLength).min(other: GridTrackList.maximumTracks)
+    }
+
+    // How many times an automatic repetition fits, per § 7.2.3.2.
+    //
+    // An indefinite container gets exactly ONE repetition, not as many as
+    // it likes: § 7.2.3.2 computes `auto-fill` to 1 where the container
+    // has no definite size on this axis. Treating an indefinite size as
+    // "infinite room" is how an `auto-fill` grid inside a shrink-to-fit
+    // parent generates tracks until it runs out of memory.
+    //
+    // Every track in the repetition needs a definite maximum for this to
+    // mean anything, and the specification requires it — a repetition
+    // holding an `auto` or intrinsic track has no fixed width to divide
+    // into, so the count is 1. `repeat(auto-fill, minmax(150px, 1fr))`
+    // works because § 7.2.3.2 says to use the MINIMUM where the maximum
+    // is flexible.
+    private fn automaticRepetitions(
+        _ template: GridTrackList,
+        _ availableSpace: F32,
+        _ gap: F32,
+        _ fixedTrackCount: Int,
+        _ fixedTrackSize: F32
+    ) -> Int {
+        if !template.hasAutomaticRepeat {
+            return 0
+        }
+        if availableSpace.isNaN {
+            return 1
+        }
+        var repetition: F32 = 0
+        var at = 0
+        while at < template.automaticRepeatLength {
+            let track = template.track(at: template.automaticRepeatIndex + at)
+            at += 1
+            let size = track.max.isFixed(against: availableSpace)
+                ? track.max.resolve(against: availableSpace)
+                : track.min.resolve(against: availableSpace)
+            if size.isNaN {
+                return 1
+            }
+            repetition += LayoutMath.larger(0, size)
+        }
+        let perRepetition = repetition + gap * (template.automaticRepeatLength as F32)
+        if perRepetition <= 0 {
+            return 1
+        }
+        let room = availableSpace - fixedTrackSize - gap * (fixedTrackCount as F32)
+        if room <= 0 {
+            return 1
+        }
+        let fits = ((room + gap) / perRepetition).rounded(.Down) as Int
+        return fits.max(other: 1).min(other: GridTrackList.maximumTracks)
+    }
+
+    // Fills in every track's sizing function, explicit and implicit.
+    fn buildGridTracks(
+        _ template: GridTrackList,
+        _ automatic: GridTrackList,
+        _ trackCount: Int,
+        _ leading: Int,
+        _ templateCount: Int
+    ) -> Int {
+        let tracksAt = scratch.allocateTracks(trackCount)
+        var at = 0
+        while at < trackCount {
+            let explicitOrdinal = at - leading
+            var size = GridTrackSize.auto
+            if explicitOrdinal >= 0 && explicitOrdinal < templateCount {
+                size = templateTrack(template, explicitOrdinal, templateCount)
+            } else {
+                // The cycle runs OUTWARDS from the explicit grid in both
+                // directions, and the two directions do not share a
+                // phase. § 7.5: "the first implicit grid track after the
+                // explicit grid receives the first specified size, and so
+                // on forwards; and the last implicit grid track before
+                // the explicit grid receives the last specified size, and
+                // so on backwards." So a leading track is numbered −1,
+                // −2, … from the explicit grid's start edge and reads the
+                // list from its END — `grid-auto-rows: 10px 20px 30px`
+                // gives the row immediately before the explicit grid 30,
+                // not 10 — which is the one place a negative ordinal
+                // reaches the flooring modulo written for it. Numbering
+                // the leading tracks 0, 1, 2 … from the start of the
+                // IMPLICIT grid puts the whole cycle out of phase, by an
+                // amount that depends on how many implicit tracks a
+                // negative line happened to create.
+                let ordinal = explicitOrdinal < 0 ? explicitOrdinal : explicitOrdinal - templateCount
+                size = GridPass.implicitTrackSize(automatic, ordinal)
+            }
+            scratch.tracks[tracksAt + at].size = size
+            at += 1
+        }
+        return tracksAt
+    }
+
+    // One explicit track's sizing function, counting through the stored
+    // repetition as many times as § 7.2.3.2 said it repeats.
+    private fn templateTrack(_ template: GridTrackList, _ ordinal: Int, _ templateCount: Int) -> GridTrackSize {
+        if !template.isDefined {
+            return GridTrackSize.auto
+        }
+        if !template.hasAutomaticRepeat {
+            return ordinal < template.count ? template.track(at: ordinal) : GridTrackSize.auto
+        }
+        let repeatIndex = template.automaticRepeatIndex
+        let repeatLength = template.automaticRepeatLength
+        if ordinal < repeatIndex {
+            return template.track(at: ordinal)
+        }
+        let written = template.count - repeatLength
+        let repeatedTracks = templateCount - written
+        if ordinal < repeatIndex + repeatedTracks {
+            // Inside the repetition: the stored repetition, cycled.
+            let inside = (ordinal - repeatIndex) % repeatLength
+            return template.track(at: repeatIndex + inside)
+        }
+        // After it: the tracks written after the repetition, which sit
+        // after the one stored copy in the list.
+        let after = ordinal - repeatedTracks + repeatLength
+        return after < template.count ? template.track(at: after) : GridTrackSize.auto
+    }
+
+    // The sizing function an implicit track takes from
+    // `grid-auto-rows`/`-columns`.
+    //
+    // `grid-auto-rows` is a LIST and it cycles. § 7.5: the implicit tracks
+    // take their sizes from the list in order and start over when it runs
+    // out, so `grid-auto-rows: 10px 20px 30px` makes every fourth implicit
+    // row 10 points again. Reading only the first entry is right for the
+    // overwhelmingly common one-value case and silently wrong for the
+    // suites' three-value families.
+    static fn implicitTrackSize(_ automatic: GridTrackList, _ ordinal: Int) -> GridTrackSize {
+        if !automatic.isDefined {
+            return GridTrackSize.auto
+        }
+        let count = automatic.count
+        let cycled = ((ordinal % count) + count) % count
+        return automatic.track(at: cycled)
+    }
+
+    // § 7.2.3.2: `auto-fit` drops the generated tracks that no item
+    // landed in.
+    //
+    // Only the tracks the repetition generated, and only the empty ones.
+    // An explicit track the author wrote out by hand is never collapsed
+    // however empty it is, and neither is an implicit one — so this walks
+    // the repetition's own range rather than every track. A collapsed
+    // track is zero wide and shares a single line with its neighbour,
+    // which is why `usedTrackSpace` counts surviving tracks when it adds
+    // the gutters up.
+    fn collapseAutoFitTracks(
+        _ template: GridTrackList,
+        _ placement: GridPlacementResult,
+        _ tracksAt: Int,
+        _ templateCount: Int,
+        _ inline: Bool
+    ) {
+        if template.automaticRepeat != .AutoFit || !template.hasAutomaticRepeat {
+            return
+        }
+        let leading = placement.offset(on: inline)
+        let from = leading + template.automaticRepeatIndex
+        let repeated = templateCount - (template.count - template.automaticRepeatLength)
+        let to = from + repeated
+        var track = from
+        while track < to {
+            if track < 0 || track >= placement.trackCount(on: inline) {
+                track += 1
+                continue
+            }
+            var occupied = false
+            var at = 0
+            while at < placement.itemCount && !occupied {
+                let item = scratch.items[placement.itemsAt + at]
+                at += 1
+                occupied = item.startOn(inline) <= track && track < item.startOn(inline) + item.spanOn(inline)
+            }
+            if !occupied {
+                scratch.tracks[tracksAt + track].isCollapsed = true
+            }
+            track += 1
+        }
+    }
+
+    // Puts every track back to its unsized state, for the one case that
+    // sizes twice.
+    fn resetTracks(_ tracksAt: Int, _ count: Int) {
+        var at = 0
+        while at < count {
+            scratch.tracks[tracksAt + at].baseSize = 0
+            scratch.tracks[tracksAt + at].growthLimit = 0
+            scratch.tracks[tracksAt + at].plannedIncrease = 0
+            scratch.tracks[tracksAt + at].itemIncurredIncrease = 0
+            scratch.tracks[tracksAt + at].isMarked = false
+            at += 1
+        }
+    }
+
+    // The size of a grid area: the tracks it spans, plus the gutters
+    // between the ones that survived.
+    fn areaSize(_ axis: GridAxis, _ start: Int, _ span: Int) -> F32 {
+        var total: F32 = 0
+        var alive = 0
+        var at = start
+        while at < start + span && at < axis.trackCount {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            if track.isCollapsed {
+                continue
+            }
+            total += track.baseSize
+            alive += 1
+        }
+        return total + axis.gap * ((alive - 1).max(other: 0) as F32)
+    }
+
+    // ── § 10.3: where the tracks sit ────────────────────────────────────
+
+    // Distributes the container's leftover space between the tracks.
+    fn positionTracks(
+        _ axis: GridAxis,
+        _ declared: Justify,
+        _ overflow: OverflowAlignment,
+        _ sizing: GridTrackSizing
+    ) {
+        var alive = 0
+        var at = 0
+        while at < axis.trackCount {
+            if !scratch.tracks[axis.trackAt(at)].isCollapsed {
+                alive += 1
+            }
+            at += 1
+        }
+        let free = axis.availableSpace.isNaN ? 0 : axis.availableSpace - sizing.usedTrackSpace(axis)
+
+        // Negative free space is honoured, and only the distributed
+        // alignments step aside for it. CSS Box Alignment 3 § 4.4 gives
+        // every alignment an overflow behaviour and the default one is
+        // `unsafe`: `center` and `end` overflow in the direction they
+        // align rather than falling back to the start.
+        //
+        // What negative free space does change is § 4.2's distributed
+        // alignments, each of which names its own fallback when there is
+        // nothing to distribute: `space-between` becomes `start`, and
+        // `space-around` and `space-evenly` become SAFE `center`. The
+        // `safe` in that fallback is the whole point of it — a bare
+        // `center` would overflow by half, and `safe` is exactly the
+        // keyword that says to fall back to the start instead. So all
+        // three arrive at the start and negative free space is spent on
+        // none of them; mapping the last two to a plain `Center` puts
+        // every track half the overflow to the left.
+        var distribution = declared
+        if free < 0 {
+            if distribution.distributesRoom {
+                distribution = .FlexStart
+            } else if !overflow.keepsAlignment(whenFreeSpaceIs: free) {
+                distribution = .FlexStart
+            }
+        }
+        var leading: F32 = 0
+        var between: F32 = 0
+        if distribution == .Center {
+            leading = free / 2
+        } else if distribution == .FlexEnd {
+            leading = free
+        } else if distribution == .SpaceBetween && alive > 1 {
+            between = free / ((alive - 1) as F32)
+        } else if distribution == .SpaceAround && alive > 0 {
+            between = free / (alive as F32)
+            leading = between / 2
+        } else if distribution == .SpaceEvenly && alive > 0 {
+            between = free / ((alive + 1) as F32)
+            leading = between
+        }
+        var cursor = leading
+        at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            scratch.tracks[slot].offset = cursor
+            if scratch.tracks[slot].isCollapsed {
+                continue
+            }
+            cursor += scratch.tracks[slot].baseSize + axis.gap + between
+        }
+    }
+
+    // Where a grid line sits, measured from the container's content box.
+    fn gridLinePosition(_ axis: GridAxis, _ line: Int) -> F32 {
+        if axis.trackCount == 0 {
+            return 0
+        }
+        if line >= axis.trackCount {
+            let last = scratch.tracks[axis.trackAt(axis.trackCount - 1)]
+            return last.offset + (last.isCollapsed ? 0 : last.baseSize)
+        }
+        return scratch.tracks[axis.trackAt(line.max(other: 0))].offset
+    }
+
+    // ── § 11: where the items sit inside their areas ────────────────────
+
+    // Lays each item out inside the area it was placed in, and aligns it
+    // there.
+    fn placeGridItemBoxes(
+        _ index: Int,
+        _ columnAxis: GridAxis,
+        _ rowAxis: GridAxis,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeight: F32,
+        _ insetLeft: F32,
+        _ insetTop: F32,
+        _ currentDepth: Int
+    ) {
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if tree.styles[child].display == .None {
+                pass.zeroOutLayoutRecursively(child)
+            }
+        }
+        var at = 0
+        while at < columnAxis.itemCount {
+            // Read out, not held: laying the item out below may grow the
+            // item store, and an index into the array it replaced would
+            // be stale. See `GridScratch`.
+            let item = scratch.items[columnAxis.itemsAt + at]
+            at += 1
+            let child = item.node
+            let childStyle = tree.styles[child]
+            let areaX = scratch.tracks[columnAxis.trackAt(item.columnStart)].offset
+            let areaY = scratch.tracks[rowAxis.trackAt(item.rowStart)].offset
+            let areaWidth = areaSize(columnAxis, item.columnStart, item.columnSpan)
+            let areaHeight = areaSize(rowAxis, item.rowStart, item.rowSpan)
+
+            // A grid item's percentage margins are a fraction of its GRID
+            // AREA, not of the grid container. CSS Box Model § 8 resolves
+            // a percentage margin against the containing block's inline
+            // size, and § 9 makes an item's containing block its grid
+            // area rather than the container's content box — all four of
+            // them, the vertical pair included.
+            let marginStart = StyleResolution.inlineStartMargin(childStyle, .Row, direction, areaWidth)
+            let marginEnd = StyleResolution.inlineEndMargin(childStyle, .Row, direction, areaWidth)
+            let marginTop = StyleResolution.inlineStartMargin(childStyle, .Column, direction, areaWidth)
+            let marginBottom = StyleResolution.inlineEndMargin(childStyle, .Column, direction, areaWidth)
+            let startIsAuto = StyleResolution.inlineStartMarginIsAuto(childStyle, .Row, direction)
+            let endIsAuto = StyleResolution.inlineEndMarginIsAuto(childStyle, .Row, direction)
+            let topIsAuto = StyleResolution.inlineStartMarginIsAuto(childStyle, .Column, direction)
+            let bottomIsAuto = StyleResolution.inlineEndMarginIsAuto(childStyle, .Column, direction)
+
+            // `justify-self` (or the container's `justify-items`) on the
+            // inline axis and `align-self`/`align-items` on the block axis,
+            // each resolved to `FlexStart`/`FlexEnd` in WRITING order: the
+            // arithmetic below lays the area out from its start and the
+            // single right-to-left mirror further down turns it round, so
+            // `start` must come back as "where the text begins", which is
+            // the frame block layout asks `FlexPass` for too.
+            let justify = pass.resolveChildJustification(index, child, direction)
+            let justifyOverflow = pass.resolveChildJustificationOverflow(index, child)
+            let declaredAlign = gridItemAlign(index, child)
+            let align = declaredAlign.isWritingRelative
+                ? AlignmentAxis(
+                    .Column,
+                    container: direction,
+                    subject: childStyle.writingDirection.resolved(against: direction)
+                )
+                .resolve(declaredAlign)
+                : declaredAlign
+            // The prefix travels with the position it modifies: an item
+            // that defers to the container's `align-items` inherits its
+            // `safe` too.
+            let alignOverflow = childStyle.alignSelf == .Auto
+                ? tree.styles[index].alignItemsOverflow
+                : childStyle.alignSelfOverflow
+
+            // The size handed down is the OUTER one — the area, margins
+            // included — because `layoutInternal` subtracts the margins
+            // itself on the way in. Passing the border-box size instead
+            // makes every margined item overflow its own cell by exactly
+            // its margins, which reads as an off-by-a-margin in the
+            // alignment rather than here.
+            let inline = itemSizeOn(
+                child,
+                .Width,
+                direction,
+                areaWidth,
+                LayoutMath.orZero(marginStart) + LayoutMath.orZero(marginEnd),
+                justify,
+                startIsAuto || endIsAuto,
+                areaWidth,
+                areaHeight
+            )
+            var block = itemSizeOn(
+                child,
+                .Height,
+                direction,
+                areaHeight,
+                LayoutMath.orZero(marginTop) + LayoutMath.orZero(marginBottom),
+                align,
+                topIsAuto || bottomIsAuto,
+                areaWidth,
+                areaHeight
+            )
+            var width = inline.size
+            var widthMode = inline.mode
+
+            // AN ITEM WITH AN ASPECT RATIO IS NOT STRETCHED DOWN THE
+            // BLOCK AXIS; the ratio sizes it. CSS Box Alignment 3 § 6.2's
+            // `normal` fills the area only where the item has nothing
+            // else to say, and CSS Sizing 4 § 4.1 gives a box with a
+            // preferred aspect ratio and a definite inline size a
+            // definite block size — which is something else to say.
+            // `itemSizeOn` cannot know this on its own, because the
+            // answer is the OTHER axis's size, decided just above.
+            if !childStyle.aspectRatio.isNaN && childStyle.aspectRatio > 0 {
+                let bounds = pass.resolveAspectBounds(child, direction, areaWidth, areaHeight)
+                let marginRowSum = LayoutMath.orZero(marginStart) + LayoutMath.orZero(marginEnd)
+                let borderBoxWidth = LayoutMath.clamped(
+                    width - marginRowSum,
+                    minimum: bounds.minWidth,
+                    maximum: bounds.maxWidth
+                )
+                width = borderBoxWidth + marginRowSum
+                widthMode = .StretchFit
+                // A stated height was never the ratio's to decide, and
+                // neither is one the item's own `align-self` asked to be
+                // content-sized rather than stretched.
+                let statedHeight = pass.resolvedDimension(child, .Height, areaHeight, areaWidth, direction)
+                if statedHeight.isNaN && block.mode == .StretchFit {
+                    block.size = LayoutMath.clamped(
+                        pass.heightAcrossRatio(child, direction, borderBoxWidth, areaWidth),
+                        minimum: bounds.minHeight,
+                        maximum: bounds.maxHeight
+                    )
+                        + LayoutMath.orZero(marginTop)
+                        + LayoutMath.orZero(marginBottom)
+                }
+            }
+
+            // The owner size is the grid AREA, which is what § 9 makes
+            // the item's containing block. Handing the container's
+            // content box down instead resolves every percentage inside
+            // the item against the whole grid rather than against its own
+            // cell.
+            _ = pass.layoutInternal(
+                child,
+                width,
+                block.size,
+                direction,
+                widthMode,
+                block.mode,
+                areaWidth,
+                areaHeight,
+                true,
+                currentDepth
+            )
+            let usedWidth = tree.results[child].measuredDimensions[Dimension.Width.slot]
+            let usedHeight = tree.results[child].measuredDimensions[Dimension.Height.slot]
+            let across = GridPass.alignInArea(
+                areaWidth,
+                usedWidth,
+                marginStart,
+                marginEnd,
+                startIsAuto,
+                endIsAuto,
+                justify,
+                justifyOverflow
+            )
+            let down = GridPass.alignInArea(
+                areaHeight,
+                usedHeight,
+                marginTop,
+                marginBottom,
+                topIsAuto,
+                bottomIsAuto,
+                align,
+                alignOverflow
+            )
+            // § 11.8: a baseline-aligned item starts where its group's
+            // baseline puts it. `alignInArea` has already placed it at
+            // the area's start — the shim is the rest of the answer, and
+            // the row was sized to hold it.
+            let offsetY = down.offset + item.baselineShim
+
+            // THE INLINE AXIS IS MIRRORED FOR RIGHT-TO-LEFT HERE AND
+            // NOWHERE ELSE. § 12 has no opinion about direction — it lays
+            // tracks out from the content box's start at offset zero —
+            // and CSS Writing Modes makes that start the RIGHT edge under
+            // `rtl`. Mirroring the finished box against the content box
+            // keeps one arithmetic path and puts the single
+            // direction-dependent line where it can be read. `insetLeft`
+            // is physical: the padding and border on the left stay on the
+            // left in both directions.
+            let x = direction == .Ltr
+                ? insetLeft + areaX + across.offset
+                : insetLeft + innerWidth - areaX - across.offset - usedWidth
+            let relativeX = direction == .Ltr
+                ? pass.relativePosition(child, .Row, direction, innerWidth)
+                : -pass.relativePosition(child, .Row, direction, innerWidth)
+            tree.results[child].position[Edge.Left.slot] = x + relativeX
+            tree.results[child].position[Edge.Top.slot] = insetTop
+                + areaY
+                + offsetY
+                + pass.relativePosition(child, .Column, direction, innerHeight)
+            let startEdge = direction == .Ltr ? Edge.Left : Edge.Right
+            let endEdge = direction == .Ltr ? Edge.Right : Edge.Left
+            tree.results[child].margin[startEdge.slot] = across.usedStart
+            tree.results[child].margin[endEdge.slot] = across.usedEnd
+            tree.results[child].margin[Edge.Top.slot] = down.usedStart
+            tree.results[child].margin[Edge.Bottom.slot] = down.usedEnd
+        }
+    }
+
+    // The block-axis alignment one grid item ends up with.
+    //
+    // Not `FlexPass.resolveChildAlignment`: that one degrades `baseline`
+    // to `flex-start` whenever the container's `flex-direction` is a
+    // column, which is a flex rule reached through a property a grid
+    // container does not use. This module's default `flexDirection` is
+    // `Column`, so borrowing it would turn baseline alignment off for
+    // every grid that did not happen to say `flex-direction: row`.
+    fn gridItemAlign(_ index: Int, _ child: Int) -> Align =>
+        tree.styles[child].alignSelf == .Auto ? tree.styles[index].alignItems : tree.styles[child].alignSelf
+
+    // What size to ask an item for, given the area it sits in and how it
+    // is aligned there.
+    //
+    // Only a STRETCHED item is given its area's size; every other
+    // alignment asks for the item's own. CSS Box Alignment 3 § 6.2 makes
+    // `stretch` the default precisely so that a card with no width fills
+    // its cell — but `align-self: center` on the same card means "be as
+    // tall as you want, then centre", and handing it the area's height
+    // instead produces a centred box that is already the full height and
+    // therefore is not centred at all. An item with a definite size of
+    // its own is never stretched either, and neither is one with an auto
+    // margin, which § 10.2 gives precedence over alignment.
+    fn itemSizeOn(
+        _ child: Int,
+        _ dimension: Dimension,
+        _ direction: WritingDirection,
+        _ areaSizeOnAxis: F32,
+        _ marginSum: F32,
+        _ alignment: Align,
+        _ hasAutoMargin: Bool,
+        _ areaWidth: F32,
+        _ areaHeight: F32
+    ) -> (size: F32, mode: SizingMode) {
+        let reference = dimension == .Width ? areaWidth : areaHeight
+        let stated = pass.resolvedDimension(child, dimension, reference, areaWidth, direction)
+        if !stated.isNaN {
+            return (size: stated + marginSum, mode: SizingMode.StretchFit)
+        }
+        if (alignment == .Stretch || alignment == .Auto) && !hasAutoMargin {
+            return (size: LayoutMath.larger(0, areaSizeOnAxis), mode: SizingMode.StretchFit)
+        }
+        // Not stretched: the item is sized to its content, but never
+        // larger than its area — and the area is narrowed by the item's
+        // own maximum FIRST, because the other axis is measured at
+        // whatever size this returns. Clamping afterwards gives the right
+        // width and the wrong height: a `max-width: 30px` item in a
+        // 40-point column measured at 40 wraps its text into fewer lines
+        // than 30 needs, which reads as a line-breaking bug and is a
+        // sequencing one. The used inline size is unchanged by moving the
+        // clamp — fit-content is monotonic in the available space — which
+        // is why only the other axis moves.
+        let axis = dimension == .Width ? FlexDirection.Row : FlexDirection.Column
+        let borderBox = LayoutMath.larger(0, areaSizeOnAxis - marginSum)
+        let bounded = pass.boundAxisWithinMinAndMax(child, direction, axis, borderBox, reference, areaWidth)
+        return (size: LayoutMath.larger(0, bounded + marginSum), mode: SizingMode.FitContent)
+    }
+
+    // Where an item sits inside its area, once auto margins have had
+    // their say.
+    //
+    // Auto margins beat alignment, and they beat it silently. CSS Box
+    // Alignment 3 § 10.2: if either margin on the axis is `auto`, the
+    // free space goes to the margins and the alignment property is
+    // ignored entirely — so `margin-left: auto` with an alignment of
+    // `start` pushes the item to the END.
+    //
+    // An item bigger than its area overflows in the direction it aligns
+    // and is not sent back to the start: § 4.4's `safe` keyword is the one
+    // that falls back on overflow, and the default is `unsafe`. So
+    // `align-self: end` on a 60-point item in a 40-point row puts it 20
+    // points ABOVE the row — a negative offset a clamp here would round
+    // to zero, which reads as an item that simply ignores its alignment.
+    static fn alignInArea(
+        _ areaSizeOnAxis: F32,
+        _ itemSize: F32,
+        _ startMargin: F32,
+        _ endMargin: F32,
+        _ startIsAuto: Bool,
+        _ endIsAuto: Bool,
+        _ alignment: Align,
+        _ overflow: OverflowAlignment
+    ) -> (offset: F32, usedStart: F32, usedEnd: F32) {
+        let free = areaSizeOnAxis - itemSize - LayoutMath.orZero(startMargin) - LayoutMath.orZero(endMargin)
+        if startIsAuto || endIsAuto {
+            let count = (startIsAuto ? 1 : 0) + (endIsAuto ? 1 : 0)
+            let share = LayoutMath.larger(0, free) / (count as F32)
+            let usedStart = startIsAuto ? share : LayoutMath.orZero(startMargin)
+            let usedEnd = endIsAuto ? share : LayoutMath.orZero(endMargin)
+            return (offset: usedStart, usedStart: usedStart, usedEnd: usedEnd)
+        }
+        let usedStart = LayoutMath.orZero(startMargin)
+        let usedEnd = LayoutMath.orZero(endMargin)
+        let keyword = overflow.keepsAlignment(whenFreeSpaceIs: free) ? alignment : Align.FlexStart
+        var offset = usedStart
+        if keyword == .Center {
+            offset += free / 2
+        } else if keyword == .FlexEnd {
+            offset += free
+        }
+        return (offset: offset, usedStart: usedStart, usedEnd: usedEnd)
+    }
+
+    // ── § 11.8: the baseline shims ──────────────────────────────────────
+
+    // How far each baseline-aligned item drops to meet its row's baseline.
+    //
+    // A baseline-sharing group is a row, and the shim is a CONTRIBUTION
+    // rather than an offset. § 12.5 step 1 folds the distance from an
+    // item's own baseline to its group's into the size it contributes to
+    // its track, so a 20-point item whose baseline is 10 points down,
+    // sharing a row with a 50-point item whose baseline is at its bottom
+    // edge, asks its row for 40 + 20 rather than for 20. Sizing the rows
+    // first and shifting the items afterwards gets the second number
+    // right and the first one wrong, which is a row too short by exactly
+    // the shim.
+    //
+    // The probe lays the item out for real, and it has to: an item's
+    // baseline is either its own bottom edge or a descendant's, and the
+    // descent reads the descendant's position, which a measurement pass
+    // never writes. So this is the one place in grid sizing that asks for
+    // a real layout. It costs a layout of each baseline-aligned item,
+    // which is why the whole pass is skipped unless one exists.
+    //
+    // Only items with a row span of exactly 1 join a group. § 11.8 says
+    // so, and the reason is the circularity § 6.6 avoids: an item
+    // spanning two rows has no single row to push against, and letting it
+    // set a shared baseline would make a row's size depend on a row that
+    // depends on it.
+    fn resolveBaselineShims(
+        _ index: Int,
+        _ itemsAt: Int,
+        _ itemCount: Int,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) {
+        var participants = 0
+        var at = 0
+        while at < itemCount {
+            let itemAt = itemsAt + at
+            at += 1
+            scratch.items[itemAt].baselineShim = 0
+            scratch.items[itemAt].ownBaseline = F32.nan
+            let child = scratch.items[itemAt].node
+            if scratch.items[itemAt].rowSpan != 1 || gridItemAlign(index, child) != .Baseline {
+                continue
+            }
+            // An item with an `auto` margin on the block axis takes no
+            // shim: CSS Box Alignment 3 § 10.2 gives the margin the free
+            // space, so there is nothing left for a baseline to place.
+            // Shimming it anyway sizes the row by its baseline and THEN
+            // lets the margin push it down, which is a row too tall by
+            // the shim (`grid_align_items_baseline_child_auto_margin`: 50
+            // where Chrome says 30, and the item at 50 where it says 5).
+            // What such an item contributes to its CONTAINER's baseline
+            // is a separate question and still open (#68).
+            if StyleResolution.inlineStartMarginIsAuto(tree.styles[child], .Column, direction)
+                || StyleResolution.inlineEndMarginIsAuto(tree.styles[child], .Column, direction) {
+                continue
+            }
+            let inlineSize = scratch.items[itemAt].resolvedInlineSize
+            let childStyle = tree.styles[child]
+            let marginRow = StyleResolution.marginForAxis(childStyle, .Row, ownerWidth)
+            let marginColumn = StyleResolution.marginForAxis(childStyle, .Column, ownerWidth)
+            // The stated height is resolved here for the reason the
+            // measurement path resolves it: a childless box answers a
+            // max-content block request with its padding and border and
+            // nothing else, so an empty `height: 20px` item measures zero
+            // tall — and a synthesised baseline IS the bottom edge, so
+            // every plain item in the group would report a baseline of
+            // zero and the shims would come out inverted.
+            var statedHeight = StyleResolution.processedDimension(childStyle, .Height).unit == .Point
+                ? pass.resolvedDimension(child, .Height, ownerHeight, ownerWidth, direction)
+                : F32.nan
+            if !statedHeight.isNaN {
+                statedHeight = pass.boundAxisWithinMinAndMax(
+                    child,
+                    direction,
+                    .Column,
+                    statedHeight,
+                    ownerHeight,
+                    ownerWidth
+                )
+            }
+            _ = pass.layoutInternal(
+                child,
+                inlineSize,
+                statedHeight.isNaN ? F32.nan : statedHeight + marginColumn,
+                direction,
+                inlineSize.isNaN ? SizingMode.MaxContent : SizingMode.StretchFit,
+                statedHeight.isNaN ? SizingMode.MaxContent : SizingMode.StretchFit,
+                inlineSize.isNaN ? ownerWidth : LayoutMath.larger(0, inlineSize - marginRow),
+                ownerHeight,
+                true,
+                currentDepth
+            )
+            // The baseline of the item's OUTER box, because the shim
+            // shifts the outer box and the row is sized in outer sizes.
+            let marginTop = StyleResolution.inlineStartMargin(childStyle, .Column, direction, ownerWidth)
+            // A BOX THAT CLIPS HAS NO BASELINE TO LEND, so it is
+            // synthesised from its own bottom edge. CSS 2.1 § 10.8.1 puts
+            // the baseline of a box whose `overflow` is not `visible` on
+            // its bottom margin edge, and CSS Box Alignment 3 § 9.3 is
+            // what synthesises one — the content inside it has scrolled
+            // out of the question. Borrowing a descendant's instead makes
+            // the clipped item the SHALLOWEST of its group and sends the
+            // shim to the wrong item, which is a pair of items swapped
+            // rather than a number out by a little:
+            // `grid_align_items_baseline_overflow_scroll` is two such
+            // items and Chrome drops the other one.
+            let clips = pass.overflowOn(child, .Width) != .Visible || pass.overflowOn(child, .Height) != .Visible
+            let own = clips
+                ? tree.results[child].measuredDimensions[Dimension.Height.slot]
+                : pass.calculateBaseline(child)
+            scratch.items[itemAt].ownBaseline = LayoutMath.orZero(marginTop) + own
+            participants += 1
+        }
+        if participants == 0 {
+            return
+        }
+        // Each group's deepest baseline is the one the others drop to.
+        // Quadratic over the items of one container, which is what the
+        // alternative — a per-row array out of the scratch — would cost
+        // to allocate for the handful of items a grid holds.
+        at = 0
+        while at < itemCount {
+            let own = scratch.items[itemsAt + at].ownBaseline
+            let row = scratch.items[itemsAt + at].rowStart
+            let itemAt = itemsAt + at
+            at += 1
+            if own.isNaN {
+                continue
+            }
+            var deepest = own
+            var other = 0
+            while other < itemCount {
+                let candidate = scratch.items[itemsAt + other].ownBaseline
+                let sameRow = scratch.items[itemsAt + other].rowStart == row
+                other += 1
+                if !candidate.isNaN && sameRow {
+                    deepest = deepest.max(other: candidate)
+                }
+            }
+            scratch.items[itemAt].baselineShim = deepest - own
+        }
+    }
+
+    // ── § 9.2: the grid area of an out-of-flow child ────────────────────
+
+    // Cuts each out-of-flow child's grid area out of the finished tracks,
+    // for the absolute walk to use as that child's containing block.
+    //
+    // An `auto` line is the container's PADDING EDGE, not a one-track
+    // span, and that single sentence is most of this method. § 9.2
+    // resolves an out-of-flow child's four placement properties against
+    // the implicit grid and puts the padding edge wherever one of them
+    // says `auto` — so `grid-column-start: 1` alone gives an area running
+    // from the first line all the way to the right padding edge, not a
+    // 40-point column. Reading the placement with § 8's in-flow rule
+    // instead gives a one-track area and the wrong width for every
+    // `grid_absolute_*` fixture.
+    //
+    // A `span` is `auto` here too, and so is a line outside the grid: an
+    // out-of-flow child creates no implicit tracks — § 8's walk has
+    // already skipped it — so `grid-row-start: 5` against a two-row grid
+    // names a line that does not exist and falls back to the padding
+    // edge rather than growing the grid to reach it.
+    fn recordAbsoluteGridAreas(
+        _ index: Int,
+        _ placement: GridPlacementResult,
+        _ columnAxis: GridAxis,
+        _ rowAxis: GridAxis,
+        _ direction: WritingDirection,
+        _ explicitColumns: Int,
+        _ explicitRows: Int,
+        _ innerWidth: F32,
+        _ insetLeft: F32,
+        _ insetTop: F32
+    ) {
+        let style = tree.styles[index]
+        // The scrollbar gutter is inside this rectangle, exactly as it is
+        // in the padding box the absolute pass otherwise uses: an `auto`
+        // grid line for an out-of-flow child resolves to the container's
+        // padding edge, and CSS Overflow puts the bar inside that edge.
+        let borderLeft = tree.results[index].border[Edge.Left.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Left, direction)
+        let borderTop = tree.results[index].border[Edge.Top.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Top, direction)
+        let paddingBoxRight = tree.results[index].measuredDimensions[Dimension.Width.slot]
+            - tree.results[index].border[Edge.Right.slot]
+            - StyleResolution.scrollbarGutterAtEdge(style, .Row, .Right, direction)
+        let paddingBoxBottom = tree.results[index].measuredDimensions[Dimension.Height.slot]
+            - tree.results[index].border[Edge.Bottom.slot]
+            - StyleResolution.scrollbarGutterAtEdge(style, .Column, .Bottom, direction)
+        recordAreasUnder(
+            index,
+            index,
+            placement,
+            columnAxis,
+            rowAxis,
+            direction,
+            explicitColumns,
+            explicitRows,
+            innerWidth,
+            insetLeft,
+            insetTop,
+            borderLeft,
+            borderTop,
+            paddingBoxRight,
+            paddingBoxBottom
+        )
+    }
+
+    // The same, for every out-of-flow box this container is the
+    // containing block of — which is not only its own children.
+    //
+    // The absolute walk descends through descendants that establish no
+    // containing block of their own and places them against the box that
+    // does, so a `position: absolute` box two levels down inside a
+    // `position: static` one belongs to this grid. It reads the same four
+    // placement properties as an out-of-flow child, and § 9.2 gives it an
+    // area for them — so the walk that cuts the areas has to reach as far
+    // as the walk that uses them, or a hoisted box falls back to the
+    // padding box while its sibling one level up lands in its area.
+    private fn recordAreasUnder(
+        _ index: Int,
+        _ currentNode: Int,
+        _ placement: GridPlacementResult,
+        _ columnAxis: GridAxis,
+        _ rowAxis: GridAxis,
+        _ direction: WritingDirection,
+        _ explicitColumns: Int,
+        _ explicitRows: Int,
+        _ innerWidth: F32,
+        _ insetLeft: F32,
+        _ insetTop: F32,
+        _ borderLeft: F32,
+        _ borderTop: F32,
+        _ paddingBoxRight: F32,
+        _ paddingBoxBottom: F32
+    ) {
+        let childCount = tree.layoutChildCount(currentNode)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(currentNode, i)
+            i += 1
+            if tree.styles[child].display == .None {
+                continue
+            }
+            if tree.styles[child].positionType == .Static {
+                // A static box establishes no containing block, so its
+                // own out-of-flow descendants belong to this grid too.
+                recordAreasUnder(
+                    index,
+                    child,
+                    placement,
+                    columnAxis,
+                    rowAxis,
+                    direction,
+                    explicitColumns,
+                    explicitRows,
+                    innerWidth,
+                    insetLeft,
+                    insetTop,
+                    borderLeft,
+                    borderTop,
+                    paddingBoxRight,
+                    paddingBoxBottom
+                )
+                continue
+            }
+            if tree.styles[child].positionType != .Absolute {
+                continue
+            }
+            // Off the style until Rikarin/Sable#408 (`GridStyle`).
+            let lines = tree.gridPlacementAt(child)
+            var columnStart = GridPass.absoluteLine(
+                lines.columnStart,
+                explicitColumns,
+                placement.columnOffset,
+                columnAxis.trackCount
+            )
+            var columnEnd = GridPass.absoluteLine(
+                lines.columnEnd,
+                explicitColumns,
+                placement.columnOffset,
+                columnAxis.trackCount
+            )
+            var rowStart = GridPass.absoluteLine(
+                lines.rowStart,
+                explicitRows,
+                placement.rowOffset,
+                rowAxis.trackCount
+            )
+            var rowEnd = GridPass.absoluteLine(
+                lines.rowEnd,
+                explicitRows,
+                placement.rowOffset,
+                rowAxis.trackCount
+            )
+            // Two definite lines the wrong way round name the same area
+            // as the right way round.
+            if columnStart >= 0 && columnEnd >= 0 && columnEnd < columnStart {
+                let swapped = columnStart
+                columnStart = columnEnd
+                columnEnd = swapped
+            }
+            if rowStart >= 0 && rowEnd >= 0 && rowEnd < rowStart {
+                let swapped = rowStart
+                rowStart = rowEnd
+                rowEnd = swapped
+            }
+            var left: F32 = 0
+            var right: F32 = 0
+            if direction == .Ltr {
+                left = columnStart < 0 ? borderLeft : insetLeft + gridLinePosition(columnAxis, columnStart)
+                right = columnEnd < 0 ? paddingBoxRight : insetLeft + gridLinePosition(columnAxis, columnEnd)
+            } else {
+                right = columnStart < 0
+                    ? paddingBoxRight
+                    : insetLeft + innerWidth - gridLinePosition(columnAxis, columnStart)
+                left = columnEnd < 0
+                    ? borderLeft
+                    : insetLeft + innerWidth - gridLinePosition(columnAxis, columnEnd)
+            }
+            let top = rowStart < 0 ? borderTop : insetTop + gridLinePosition(rowAxis, rowStart)
+            let bottom = rowEnd < 0 ? paddingBoxBottom : insetTop + gridLinePosition(rowAxis, rowEnd)
+            tree.results[child].gridAreaLeft = LayoutMath.smaller(left, right)
+            tree.results[child].gridAreaTop = LayoutMath.smaller(top, bottom)
+            tree.results[child].gridAreaWidth = (right - left).abs()
+            tree.results[child].gridAreaHeight = (bottom - top).abs()
+        }
+    }
+
+    // One placement property as a track index, or −1 for "the padding
+    // edge".
+    static fn absoluteLine(_ placement: GridPlacement, _ explicitCount: Int, _ offset: Int, _ trackCount: Int) -> Int {
+        if placement.kind != .Line {
+            return -1
+        }
+        let line = GridPlacementPass.resolveLine(placement.value, explicitCount) + offset
+        return line < 0 || line > trackCount ? -1 : line
+    }
+
+    // ── What § 12 asks of one item ──────────────────────────────────────
+
+    // The three numbers § 12 asks of one item on one axis.
+    //
+    // The two axes answer differently, and the block axis is the easy one.
+    // On the inline axis an item has a genuine min-content size and a
+    // genuine max-content size and they differ — a paragraph's longest
+    // word against the whole paragraph on one line. On the block axis,
+    // once the inline size is fixed, there is only one answer: the height
+    // that content takes at that width. So the row pass measures once and
+    // reports the same number three times, which is not a simplification
+    // but what the definitions come to.
+    //
+    // The MINIMUM contribution is not the min-content one. CSS Sizing: an
+    // item whose preferred size behaves as `auto` contributes its USED
+    // MINIMUM SIZE, so a box with `min-width: 20px` and a 50-point
+    // min-content size contributes 20 to an `auto` track's floor and 50 to
+    // a `min-content` one. Reading both as the min-content contribution
+    // makes every `auto` track as wide as its content, which is right
+    // often enough to look correct and wrong wherever a stated minimum is
+    // smaller.
+    fn measureGridItem(
+        _ axis: GridAxis,
+        _ item: GridItem,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> GridContribution {
+        let child = item.node
+        let childStyle = tree.styles[child]
+        if !axis.inline {
+            // A percentage margin on the item is a fraction of its GRID
+            // AREA, and by the row pass the area's inline size is known.
+            // § 9 makes the area the item's containing block, which is
+            // the rule the positioning path states for the margins it
+            // places with. The inline pass deliberately does NOT do this:
+            // there the area's size is the thing being computed, and CSS
+            // Sizing 3 § 5.2.1 makes a percentage against an unknown
+            // containing block behave as `auto` while an intrinsic
+            // contribution is calculated.
+            let marginReference = item.resolvedInlineSize.isNaN ? ownerWidth : item.resolvedInlineSize
+            let marginColumn = StyleResolution.marginForAxis(childStyle, .Column, marginReference)
+            let marginRow = StyleResolution.marginForAxis(childStyle, .Row, marginReference)
+            // An item with a stated width is measured at THAT width, not
+            // at its area's. The used width and the containing block are
+            // two different numbers and both are needed: `outerInline` is
+            // how much room the item gets, while the grid area is what
+            // the item's own percentages are a fraction of.
+            let areaInline = LayoutMath.larger(0, item.resolvedInlineSize - marginRow)
+            let statedInline = item.resolvedInlineSize.isNaN
+                ? F32.nan
+                : pass.resolvedDimension(child, .Width, item.resolvedInlineSize, item.resolvedInlineSize, direction)
+            let borderBoxInline = statedInline.isNaN ? areaInline : LayoutMath.larger(0, statedInline)
+            let outerInline = statedInline.isNaN ? item.resolvedInlineSize : borderBoxInline + marginRow
+
+            // An item's own stated height has to be resolved here,
+            // because the callee will not do it: a childless node answers
+            // a max-content request with its padding and border and
+            // nothing else. Every other algorithm in this module resolves
+            // a child's specified size BEFORE calling down, so the
+            // childless branch never has to. Skipping it reports a
+            // `height: 100px` box as zero tall — and because a `0fr`
+            // track's whole size comes from this number, the track
+            // collapses and every stretched sibling in it collapses with
+            // it.
+            var statedHeight = StyleResolution.processedDimension(childStyle, .Height).unit == .Point
+                ? pass.resolvedDimension(child, .Height, ownerHeight, ownerWidth, direction)
+                : F32.nan
+            // …and a ratio is the other way the block axis can be
+            // definite without being stated. CSS Sizing 4 § 4.1: a box
+            // with a preferred aspect ratio and a definite inline size
+            // has a definite block size, and the inline size here came
+            // from the column pass.
+            if statedHeight.isNaN
+                && !childStyle.aspectRatio.isNaN
+                && childStyle.aspectRatio > 0
+                && !borderBoxInline.isNaN {
+                statedHeight = pass.heightAcrossRatio(child, direction, borderBoxInline, item.resolvedInlineSize)
+            }
+            let automaticMinimumIsZero = self.automaticMinimumIsZero(axis, item, child, .Height)
+            var measured: F32 = 0
+            if !statedHeight.isNaN {
+                // `boundAxis` and not `boundAxisWithinMinAndMax`: the two
+                // differ by exactly the padding-and-border floor, and
+                // that floor is what makes a `height: 12px` box with 14
+                // points of vertical padding and border a 14-point box
+                // (CSS Box Model). The inline axis is never short of this
+                // — its contributions come back through `layoutInternal`,
+                // which floors on the way out — so without it one axis
+                // measures the box and the other measures the
+                // declaration.
+                measured = pass.boundAxis(child, .Column, direction, statedHeight, ownerHeight, ownerWidth)
+            } else {
+                _ = pass.layoutInternal(
+                    child,
+                    outerInline,
+                    F32.nan,
+                    direction,
+                    item.resolvedInlineSize.isNaN ? SizingMode.MaxContent : SizingMode.StretchFit,
+                    SizingMode.MaxContent,
+                    item.resolvedInlineSize.isNaN ? ownerWidth : item.resolvedInlineSize,
+                    ownerHeight,
+                    false,
+                    currentDepth
+                )
+                measured = tree.results[child].measuredDimensions[Dimension.Height.slot]
+            }
+            // § 12.5 step 1: a baseline-aligned item contributes the shim
+            // that carries it down to its group's baseline as well as its
+            // own outer size.
+            let height = LayoutMath.larger(0, measured) + marginColumn + item.baselineShim
+            // § 6.6 applies to the block axis too: an item spanning
+            // several tracks, one of which is flexible, has an automatic
+            // minimum of zero however tall its contents are. That zeroing
+            // is of the CONTENT-BASED minimum, which is the only part of
+            // the answer § 6.6 is about — a stated height is not
+            // automatic and survives it.
+            let contentBasedBlockMinimum = automaticMinimumIsZero && statedHeight.isNaN
+                ? 0
+                : LayoutMath.larger(0, measured)
+            // A stated `min-height` IS the minimum contribution: where
+            // the preferred size behaves as `auto`, an item contributes
+            // its used minimum size, so a 100-point-tall box with
+            // `min-height: 50px` floors its row at 50 and not at 100.
+            var blockMinimum = minimumContribution(
+                child,
+                .Height,
+                direction,
+                contentBasedBlockMinimum,
+                ownerWidth,
+                ownerHeight
+            )
+                + item.baselineShim
+
+            // § 6.6's ceiling bounds the whole contribution, the SHIM
+            // INCLUDED, and not the measured size alone. § 12.5 step 1
+            // makes the shim part of what a baseline-aligned item
+            // contributes to its track, so a `minmax(auto, 60px)` row
+            // holding a 50-point item that drops 25 points to meet its
+            // group's baseline is 60 and not 75 — the row the author
+            // capped is the row the shim has to fit inside.
+            // `grid_minimum_contribution_baseline_shim_clamp` is that
+            // row, and clamping before the shim is added leaves it 15
+            // points past the cap.
+            //
+            // The floor is the item's own padding and border, for the
+            // reason the inline axis floors there too: § 6.6's ceiling
+            // may refuse growth and may not take a box below its own
+            // edges.
+            let paddingBorderColumn = StyleResolution.paddingAndBorderForAxis(
+                childStyle,
+                .Column,
+                direction,
+                marginReference
+            )
+            let blockCeiling = fixedMaximumAcross(axis, item)
+            if !blockCeiling.isNaN {
+                // The ceiling may refuse GROWTH and may not shrink the
+                // item below its own content. § 6.6 clamps the content
+                // size *suggestion* to the stretch fit into the area's
+                // maximum, and a suggestion already larger than that
+                // maximum got there from the item's own box rather than
+                // from the shim — so the floor here is the measured
+                // content, exactly as a `fit-content()` argument a track
+                // has already outgrown does not claw anything back.
+                //
+                // The two readings are one fixture apart in each
+                // direction. `…baseline_shim_clamp` is a 50-point item
+                // that drops 25 points into a `minmax(auto, 60px)` row,
+                // where the cap bites and the row is 60;
+                // `…baseline_shim_clamp_floor` is the same item in a
+                // `minmax(auto, 30px)` row, where the cap is below the
+                // item's own 50 and Chrome answers 50. A clamp without
+                // this floor makes the second row 30.
+                blockMinimum = LayoutMath.smaller(
+                    blockMinimum,
+                    LayoutMath
+                    .larger(paddingBorderColumn, blockCeiling - marginColumn)
+                    .max(other: LayoutMath.larger(0, measured))
+                )
+            }
+            blockMinimum = LayoutMath.larger(blockMinimum, paddingBorderColumn) + marginColumn
+            var contribution = GridContribution()
+            contribution.minimum = blockMinimum
+            contribution.minContent = height
+            contribution.maxContent = height
+            return contribution
+        }
+
+        // A PERCENTAGE margin contributes NOTHING here: the item's
+        // containing block is its grid area, and the area's inline size
+        // is what this measurement is being taken in order to decide, so
+        // a percentage against it behaves as `auto` (CSS Sizing 3
+        // § 5.2.1). The block pass's remark above says the inline pass
+        // "deliberately does not do this"; the zero is what makes that
+        // sentence true.
+        let margin = StyleResolution.marginForAxis(childStyle, .Row, 0)
+        // The probe width is the owner width for the reason the block
+        // path uses it: a grid item's inline size is the track's, which
+        // is what this measurement is being taken to decide, so the
+        // containing block's inline size is the nearest honest bound. The
+        // block basis is the grid's own where the grid HAS one before the
+        // column pass runs — § 5.2.1's "not yet known" is a claim about
+        // the AREA, and for one shape the area's block size is known in
+        // advance.
+        let blockBasis = axis.definiteCrossSpace.isNaN ? ownerHeight : axis.definiteCrossSpace
+        let minContent = IntrinsicSizes(pass).minContentContribution(
+            child,
+            .Row,
+            direction,
+            ownerWidth,
+            blockBasis,
+            ownerWidth,
+            currentDepth
+        )
+            + margin
+        // The owner size handed to the max-content probe is NaN, and
+        // passing the real one is a bug that looks like a track-sizing
+        // bug: § 5.2.1 makes a percentage against a containing block
+        // whose size is not yet known behave as `auto`, and that is
+        // exactly the situation here, because the containing block is the
+        // grid area and the grid area is what this measurement is being
+        // taken in order to size.
+        _ = pass.layoutInternal(
+            child,
+            F32.nan,
+            F32.nan,
+            direction,
+            .MaxContent,
+            .MaxContent,
+            F32.nan,
+            axis.definiteCrossSpace,
+            false,
+            currentDepth
+        )
+        let maxContent = tree.results[child].measuredDimensions[Dimension.Width.slot] + margin
+        var contentBasedInlineMinimum = automaticMinimumIsZero(axis, item, child, .Width)
+            ? 0
+            : minContent - margin
+        let inlineCeiling = fixedMaximumAcross(axis, item)
+        if !inlineCeiling.isNaN {
+            contentBasedInlineMinimum = LayoutMath.smaller(
+                contentBasedInlineMinimum,
+                LayoutMath.larger(0, inlineCeiling - margin)
+            )
+        }
+        // The same floor as the block axis: a box is never laid out
+        // narrower than its own padding and border, so neither § 6.6's
+        // zeroing nor its ceiling may take the contribution below them.
+        // The basis for a percentage is zero here for the reason the
+        // margin's is: the containing block is the area this measurement
+        // is being taken in order to size.
+        contentBasedInlineMinimum = LayoutMath.larger(
+            contentBasedInlineMinimum,
+            StyleResolution.paddingAndBorderForAxis(childStyle, .Row, direction, 0)
+        )
+        var contribution = GridContribution()
+        contribution.minimum = minimumContribution(
+            child,
+            .Width,
+            direction,
+            contentBasedInlineMinimum,
+            ownerWidth,
+            ownerHeight
+        )
+            + margin
+        contribution.minContent = minContent
+        contribution.maxContent = LayoutMath.larger(maxContent, minContent)
+        return contribution
+    }
+
+    // Whether § 6.6 replaces this item's content-based automatic minimum
+    // with zero.
+    //
+    // A multi-track item over a flexible track has an automatic minimum
+    // of zero, and nothing about its contents changes that. § 6.6 grants
+    // the content-based minimum only where the item spans a track with an
+    // `auto` minimum AND, if it spans more than one, none of them is
+    // flexible. The reason is circularity: a flexible track's size is a
+    // share of the space left over, and letting a spanning item floor it
+    // would make the leftover depend on the share.
+    //
+    // A 100-point child inside an item spanning `0fr 0fr` in a 60-point
+    // grid is ZERO wide in Chrome, not 100 — and the same item spanning
+    // `0fr 1fr` is the whole content box, because § 12.7 gave all of it
+    // to the `1fr` track rather than because anything measured the child.
+    //
+    // A scroll container is excluded for the reason it is excluded from
+    // CSS Flexbox 1 § 4.5: being allowed to be smaller than its contents
+    // is what the property means.
+    fn automaticMinimumIsZero(_ axis: GridAxis, _ item: GridItem, _ child: Int, _ dimension: Dimension) -> Bool {
+        if pass.overflowOn(child, dimension) != .Visible {
+            return true
+        }
+        let start = item.startOn(axis.inline)
+        let span = item.spanOn(axis.inline)
+        var spansAutoMinimum = false
+        var spansFlexible = false
+        var at = start
+        while at < start + span {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            spansAutoMinimum = spansAutoMinimum || track.size.min.kind == .Auto
+            spansFlexible = spansFlexible || track.size.isFlexible
+        }
+        return !spansAutoMinimum || (span > 1 && spansFlexible)
+    }
+
+    // § 6.6's ceiling on a content-based automatic minimum: the space the
+    // item's own tracks can ever offer it, or NaN where they are not all
+    // fixed.
+    //
+    // § 6.6 has a second paragraph, and it is the one that stops a track
+    // from being dragged past a ceiling it stated. After granting a
+    // content-based minimum, the rule adds that if the item spans only
+    // tracks with a FIXED max track sizing function, its content size
+    // suggestion is further clamped to the stretch fit into the area's
+    // maximum size — the sum of those maxima plus any fixed gutters
+    // between them. Without it a `minmax(auto, 10px)` column holding 20
+    // points of text is 20 wide, because the automatic minimum floors the
+    // base size and § 7.2.2 then lifts the growth limit to meet it.
+    // Chrome makes it 10, which is what the author asked for.
+    //
+    // This clamps the CONTENT-based suggestion only. A stated `min-width`
+    // is not an automatic minimum and § 6.6 never reaches it, which is
+    // why the callers apply this to the value they hand the minimum
+    // contribution rather than to its answer.
+    //
+    // A resolve answering NaN IS the "not a fixed max track sizing
+    // function" test: a `fr`, an `auto`, a `max-content`, a
+    // `fit-content()` and a percentage against an indefinite container
+    // all answer NaN, and each of them is a maximum the track's content
+    // can still move.
+    fn fixedMaximumAcross(_ axis: GridAxis, _ item: GridItem) -> F32 {
+        let start = item.startOn(axis.inline)
+        let span = item.spanOn(axis.inline)
+        var total = axis.gap * ((span - 1) as F32)
+        var at = start
+        while at < start + span {
+            let resolved = scratch.tracks[axis.trackAt(at)].size.max.resolve(against: axis.availableSpace)
+            at += 1
+            if resolved.isNaN {
+                return F32.nan
+            }
+            total += resolved
+        }
+        return total
+    }
+
+    // CSS Sizing's minimum contribution: the smallest outer size an item
+    // can have.
+    fn minimumContribution(
+        _ child: Int,
+        _ dimension: Dimension,
+        _ direction: WritingDirection,
+        _ minContentSizeOnAxis: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> F32 {
+        let axis = dimension == .Width ? FlexDirection.Row : FlexDirection.Column
+        let reference = dimension == .Width ? ownerWidth : ownerHeight
+        let childStyle = tree.styles[child]
+        // A definite preferred size is the whole answer — the contents
+        // are never consulted.
+        if StyleResolution.processedDimension(childStyle, dimension).unit == .Point {
+            let preferred = pass.resolvedDimension(child, dimension, reference, ownerWidth, direction)
+            if !preferred.isNaN {
+                return LayoutMath.larger(
+                    0,
+                    pass.boundAxisWithinMinAndMax(child, direction, axis, preferred, reference, ownerWidth)
+                )
+            }
+        }
+        // A stated minimum is used as though it were the preferred size;
+        // only `min-*: auto` falls through to the content-based automatic
+        // minimum.
+        //
+        // And a stated minimum that cannot be RESOLVED contributes
+        // nothing, which is not the same as falling through. A
+        // `min-width: 100%` on a grid item is a percentage of the item's
+        // grid area, and the area's size is what this measurement is
+        // being taken in order to decide — so CSS Sizing 3 § 5.2.1 makes
+        // it behave as `auto`, and § 6.6 grants the content-based
+        // automatic minimum only where `min-width` IS `auto`. It is not;
+        // it is a percentage nobody can resolve yet. So the minimum is
+        // zero, and the track takes its size from somewhere else:
+        // `grid_minimum_contribution_cyclic_percent_min_size` is a
+        // 100-point box inside such an item in a 50-point grid, where
+        // Chrome makes the item 50 and lets the box overflow it. Reading
+        // the content instead makes the track 100 and the grid disagree
+        // with its own stated width.
+        let stated = StyleResolution.resolvedMinDimension(childStyle, dimension, reference, ownerWidth, direction)
+        let statedIsUnresolvable = stated.isNaN && childStyle.minimumSize(dimension).isDefined
+        let contribution = statedIsUnresolvable ? 0 : (stated.isNaN ? minContentSizeOnAxis : stated)
+        return LayoutMath.larger(
+            0,
+            pass.boundAxisWithinMinAndMax(child, direction, axis, contribution, reference, ownerWidth)
+        )
+    }
+
+    // ── Reading the container's own style ───────────────────────────────
+
+    // A node's own stated size on an axis, clamped, or NaN where it has
+    // none.
+    fn resolvedBoundedDimension(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> F32 {
+        let axis = dimension == .Width ? FlexDirection.Row : FlexDirection.Column
+        let reference = dimension == .Width ? ownerWidth : ownerHeight
+        let stated = pass.resolvedDimension(index, dimension, reference, ownerWidth, direction)
+        return stated.isNaN ? F32.nan : pass.boundAxis(index, axis, direction, stated, reference, ownerWidth)
+    }
+
+    // Which of § 12's three constraints a sizing mode is.
+    static fn constraintFor(_ mode: SizingMode, _ innerSize: F32) -> GridSizingConstraint {
+        if !innerSize.isNaN {
+            return .Definite
+        }
+        return mode == .StretchFit ? GridSizingConstraint.Definite : GridSizingConstraint.MaxContent
+    }
+
+    // Whether a content-distribution value leaves the leftover space to
+    // the tracks.
+    //
+    // CSS Box Alignment 3 § 6.2: only `normal` and `stretch` stretch.
+    // Every other keyword takes the free space for itself and distributes
+    // it BETWEEN the tracks, which is why § 12.8 must not run for them —
+    // a `space-between` grid whose auto tracks had already eaten the free
+    // space would have nothing left to space out.
+    //
+    // `FlexStart` is on the stretching side because it is where `normal`
+    // lands: this module has one keyword for the two, as its index file
+    // records, and `normal` is what nearly every grid says. The
+    // conflation costs the distinction between `normal` and an explicit
+    // `flex-start`, which no fixture in either suite writes on a grid
+    // container, and no other behaviour.
+    static fn stretchesTracks(_ justify: Justify) -> Bool => justify == .FlexStart
+
+    // The same question of a block-axis distribution.
+    static fn stretchesTracks(_ align: Align) -> Bool => align == .Stretch || align == .FlexStart
+
+    // Reads a block-axis content distribution as the same six keywords
+    // the inline one uses.
+    static fn justifyOf(_ align: Align) -> Justify {
+        return match align {
+            case .Center                                => Justify.Center
+            case .FlexEnd, .End, .SelfEnd               => Justify.FlexEnd
+            case .SpaceBetween                          => Justify.SpaceBetween
+            case .SpaceAround                           => Justify.SpaceAround
+            case .SpaceEvenly                           => Justify.SpaceEvenly
+            case .Auto, .FlexStart, .Stretch, .Baseline => Justify.FlexStart
+            case .Start, .SelfStart                     => Justify.FlexStart
+        }
+    }
+
+    // A content distribution in the writing order the track offsets are
+    // laid out in: `start` and `end` are the content box's start and end
+    // edges, which is what `flex-start` and `flex-end` mean on a container
+    // that is not a flex container (CSS Box Alignment 3 § 5.3).
+    static fn inWritingOrder(_ justify: Justify) -> Justify {
+        return match justify {
+            case .Start => Justify.FlexStart
+            case .End   => Justify.FlexEnd
+            case _      => justify
+        }
+    }
+}

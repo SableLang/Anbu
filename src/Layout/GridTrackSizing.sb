@@ -1,0 +1,983 @@
+module Anbu.Layout
+
+// CSS Grid 1 § 12: how large each track ends up, for one axis.
+//
+// § 12 never works a track's size out in one go. Every track carries a
+// base size and a growth limit, and the five numbered phases grow them
+// towards each other: § 12.4 starts them at whatever the declaration
+// fixes, § 12.5 lets the items decide the content-based ones, § 12.6
+// spends what is left over up to each ceiling, § 12.7 gives the `fr`
+// tracks their share, and § 12.8 stretches the `auto` ones where the
+// container asked for it. The used size only exists at the end.
+//
+// This is the half of grid with no geometry in it: it reads items and
+// writes track sizes, and knows where a box goes only through the
+// contributions `GridPass` measures for it.
+struct GridTrackSizing {
+    let grid: GridPass
+    let tree: LayoutTree
+    let scratch: GridScratch
+
+    // How much space may be left undistributed before a loop gives up.
+    // The distribution loops divide a remainder by a count, so an exact
+    // zero is not reachable in floating point.
+    static let epsilon: F32 = 0.000001
+
+    // § 12.5 step 3's six rounds, in the order the specification writes
+    // them, and step 4's first four — which are the base-size ones of the
+    // same list.
+    static let spanningRounds: GridDistribution[] = [
+        GridDistribution.IntrinsicMinimum,
+        GridDistribution.ContentBasedMinimum,
+        GridDistribution.LimitedMaxContentMinimum,
+        GridDistribution.MaxContentMinimum,
+        GridDistribution.IntrinsicMaximum,
+        GridDistribution.MaxContentMaximum,
+    ]
+
+    // Which of those rounds § 12.5 step 4 repeats for the items that
+    // cross a flexible track: the base-size ones, LESS step 3.3's
+    // conditional one.
+    //
+    // Step 4 says to "repeat the previous step … while distributing space
+    // only to flexible tracks", and the round left out is the one whose
+    // own opening sentence makes it conditional: "if the grid container
+    // is being sized under a max-content constraint, continue to increase
+    // the base size of tracks with a min track sizing function of `auto`
+    // or `max-content` … to account for these items' limited max-content
+    // contributions". A FLEXIBLE track's size is a share of the leftover,
+    // which § 12.7 works out afterwards — so lending it an item's
+    // max-content size while the container's own size is still unknown is
+    // exactly the loan § 12.7 then has to undo, and it does not: the loan
+    // is a base size and § 12.7 only ever raises one.
+    //
+    // `grid_fr_content_proportion_zero_fr_collapse` is the arithmetic: a
+    // `0fr` row holding an item whose `min-height` is 0 and whose child
+    // is 100 points tall is ZERO in Chrome, because the item's minimum is
+    // what floors the track and the child overflows. Repeating the
+    // conditional round hands the row the child's 100 instead, and § 12.7
+    // multiplies by a flex factor of nought and leaves it there.
+    static let flexibleRounds: GridDistribution[] = [
+        GridDistribution.IntrinsicMinimum,
+        GridDistribution.ContentBasedMinimum,
+        GridDistribution.MaxContentMinimum,
+    ]
+
+    init(_ grid: GridPass) {
+        self.grid = grid
+        tree = grid.tree
+        scratch = grid.scratch
+    }
+
+    // The whole of § 12, for one axis.
+    fn run(
+        _ axis: GridAxis,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) {
+        initializeTrackSizes(axis)
+        resolveIntrinsicTrackSizes(axis, direction, ownerWidth, ownerHeight, currentDepth)
+        maximizeTracks(axis)
+        expandFlexibleTracks(axis, direction, ownerWidth, ownerHeight, currentDepth)
+        if axis.stretchAuto {
+            stretchAutoTracks(axis)
+        }
+    }
+
+    // ── § 12.4 ──────────────────────────────────────────────────────────
+
+    // Every track starts at its fixed minimum and its fixed maximum.
+    //
+    // An infinite growth limit is the normal case, not an error case.
+    // Every intrinsic and every flexible maximum starts unbounded and is
+    // brought down by the phases that follow; § 12.5's last step is the
+    // one that finally replaces whatever is still infinite with the
+    // track's base size. Starting at zero instead makes every
+    // content-sized track collapse.
+    fn initializeTrackSizes(_ axis: GridAxis) {
+        var at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            if scratch.tracks[slot].isCollapsed {
+                scratch.tracks[slot].baseSize = 0
+                scratch.tracks[slot].growthLimit = 0
+                continue
+            }
+            let minimum = scratch.tracks[slot].size.min.resolve(against: axis.availableSpace)
+            let maximum = scratch.tracks[slot].size.max.resolve(against: axis.availableSpace)
+            scratch.tracks[slot].baseSize = minimum.isNaN ? 0 : minimum.max(other: 0)
+            scratch.tracks[slot].growthLimit = maximum.isNaN ? F32.infinity : maximum.max(other: 0)
+            // `minmax(40px, 10px)` is not invalid, it is a 40-point
+            // track. § 7.2.2: "if the max is less than the min, then the
+            // max will be floored by the min". The suites write this on
+            // purpose — `minmax(max-content, 10px)` appears throughout —
+            // so a solver clamping the other way round fails those and
+            // reads as an arithmetic slip.
+            if scratch.tracks[slot].growthLimit < scratch.tracks[slot].baseSize {
+                scratch.tracks[slot].growthLimit = scratch.tracks[slot].baseSize
+            }
+        }
+    }
+
+    // ── § 12.5 ──────────────────────────────────────────────────────────
+
+    // Lets the items decide how large the content-sized tracks are.
+    fn resolveIntrinsicTrackSizes(
+        _ axis: GridAxis,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) {
+        var anyIntrinsic = false
+        var at = 0
+        while at < axis.trackCount && !anyIntrinsic {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            anyIntrinsic = track.size.min.isIntrinsic(against: axis.availableSpace)
+                || track.size.max.isIntrinsic(against: axis.availableSpace)
+        }
+        // Nothing here can move a track whose both ends are fixed, and
+        // the measurement it would take to find that out is the expensive
+        // part of a layout pass.
+        if !anyIntrinsic {
+            finalizeInfiniteGrowthLimits(axis)
+            return
+        }
+
+        var widestSpan = 1
+        at = 0
+        while at < axis.itemCount {
+            widestSpan = widestSpan.max(other: scratch.items[axis.itemAt(at)].spanOn(axis.inline))
+            at += 1
+        }
+
+        // Ascending span order, and § 12.5 spends a paragraph on why: a
+        // two-track item's demand is distributed over tracks whose
+        // one-track demands are already settled, so the space it adds is
+        // only what its own content needs BEYOND them. Taking a
+        // three-track item first hands it space a one-track item was
+        // about to claim anyway, and the total comes out larger than any
+        // browser's.
+        var span = 1
+        while span <= widestSpan {
+            if span == 1 {
+                at = 0
+                while at < axis.itemCount {
+                    let item = scratch.items[axis.itemAt(at)]
+                    at += 1
+                    // § 12.5 step 4 takes the items over flexible tracks
+                    // separately, after everything else.
+                    if item.spanOn(axis.inline) != 1 || spansFlexibleTrack(axis, item) {
+                        continue
+                    }
+                    let contribution = grid.measureGridItem(
+                        axis,
+                        item,
+                        direction,
+                        ownerWidth,
+                        ownerHeight,
+                        currentDepth
+                    )
+                    applyNonSpanningContribution(axis, item, contribution)
+                }
+                span += 1
+                continue
+            }
+            // The round loop is OUTSIDE the item loop, and swapping them
+            // is a real bug. § 12.5 step 3 runs one round over EVERY item
+            // in the span group, accumulating a planned increase per
+            // track, and commits that increase once at the end of the
+            // round. Committing per item makes each item grow the tracks
+            // the previous item already grew — the planned increase is a
+            // maximum across the group, and a commit in between turns it
+            // into a sum, so two items each wanting ten extra points
+            // from one track take twenty.
+            var markedInfinitelyGrowable = false
+            var round = 0
+            while round < GridTrackSizing.spanningRounds.count {
+                let distribution = GridTrackSizing.spanningRounds[round]
+                var touched = false
+                at = 0
+                while at < axis.itemCount {
+                    let item = scratch.items[axis.itemAt(at)]
+                    at += 1
+                    if item.spanOn(axis.inline) != span || spansFlexibleTrack(axis, item) {
+                        continue
+                    }
+                    let contribution = grid.measureGridItem(
+                        axis,
+                        item,
+                        direction,
+                        ownerWidth,
+                        ownerHeight,
+                        currentDepth
+                    )
+                    let gapsInside = axis.gap * ((span - 1) as F32)
+                    var wanted = distribution.wanted(from: contribution) - gapsInside
+                    if distribution == .LimitedMaxContentMinimum {
+                        wanted = limitedMaxContent(axis, item, wanted)
+                    }
+                    distributeExtraSpace(axis, item, wanted, distribution)
+                    touched = true
+                }
+                if touched {
+                    let marks = distribution == .IntrinsicMaximum
+                    if commitRound(axis, distribution.growsBase, marksInfinitelyGrowable: marks) {
+                        markedInfinitelyGrowable = true
+                    }
+                }
+                round += 1
+            }
+            // The flag belongs to one span group: the next group's tracks
+            // come into it with whatever growth limits this one left.
+            if markedInfinitelyGrowable {
+                var reset = 0
+                while reset < axis.trackCount {
+                    scratch.tracks[axis.trackAt(reset)].isInfinitelyGrowable = false
+                    reset += 1
+                }
+            }
+            span += 1
+        }
+
+        // § 12.5 step 4: an item crossing a flexible track gives its
+        // minimum to those tracks' bases. Together, not grouped by span:
+        // § 12.5 is explicit that this step considers every such item at
+        // once rather than in ascending span order, because the flexible
+        // tracks have no growth limit to run out of and the ordering that
+        // matters for the intrinsic rounds does not apply.
+        var anyFlexible = false
+        at = 0
+        while at < axis.itemCount && !anyFlexible {
+            anyFlexible = spansFlexibleTrack(axis, scratch.items[axis.itemAt(at)])
+            at += 1
+        }
+        if anyFlexible {
+            // The same base-size rounds as step 3, intersected with "is
+            // flexible". § 12.5 step 4 says to REPEAT THE PREVIOUS STEP
+            // while distributing space only to flexible tracks — so the
+            // round's own filter still applies on top. That intersection
+            // is the whole difference between `0fr 1fr` and
+            // `0fr minmax(0px, 0fr)`: both pairs are flexible, but only
+            // the first pair's second track has an intrinsic minimum, so
+            // the first splits its item's 100 points 0/100 by flex factor
+            // and the second gives all 100 to the one track the round is
+            // allowed to touch. Dropping the intersection makes the
+            // second pair 50/50.
+            var round = 0
+            while round < GridTrackSizing.flexibleRounds.count {
+                let distribution = GridTrackSizing.flexibleRounds[round]
+                at = 0
+                while at < axis.itemCount {
+                    let item = scratch.items[axis.itemAt(at)]
+                    at += 1
+                    if !spansFlexibleTrack(axis, item) {
+                        continue
+                    }
+                    let contribution = grid.measureGridItem(
+                        axis,
+                        item,
+                        direction,
+                        ownerWidth,
+                        ownerHeight,
+                        currentDepth
+                    )
+                    distributeToFlexibleTracks(axis, item, distribution.wanted(from: contribution), distribution)
+                }
+                _ = commitRound(axis, true)
+                round += 1
+            }
+        }
+        finalizeInfiniteGrowthLimits(axis)
+    }
+
+    // § 12.5's last step: an unbounded track is bounded by whatever it
+    // grew to.
+    fn finalizeInfiniteGrowthLimits(_ axis: GridAxis) {
+        var at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            if scratch.tracks[slot].growthLimit.isInfinite {
+                scratch.tracks[slot].growthLimit = scratch.tracks[slot].baseSize
+            }
+        }
+    }
+
+    // § 12.5 step 2: an item in exactly one track sizes that track
+    // directly.
+    fn applyNonSpanningContribution(_ axis: GridAxis, _ item: GridItem, _ contribution: GridContribution) {
+        let slot = axis.trackAt(item.startOn(axis.inline))
+        if scratch.tracks[slot].isCollapsed {
+            return
+        }
+        let minimum = scratch.tracks[slot].size.min
+        let maximum = scratch.tracks[slot].size.max
+        if minimum.isIntrinsic(against: axis.availableSpace) {
+            var wanted = contribution.minimum
+            if minimum.kind == .MinContent {
+                wanted = contribution.minContent
+            } else if minimum.kind == .MaxContent {
+                wanted = contribution.maxContent
+            }
+            scratch.tracks[slot].baseSize = scratch.tracks[slot].baseSize.max(other: wanted)
+        }
+        if maximum.isIntrinsic(against: axis.availableSpace) {
+            let wanted = maximum.kind == .MinContent ? contribution.minContent : contribution.maxContent
+            var limit = scratch.tracks[slot].growthLimit.isInfinite
+                ? wanted
+                : scratch.tracks[slot].growthLimit.max(other: wanted)
+            // `fit-content(x)` clamps the GROWTH LIMIT here. § 7.2.2
+            // makes it a max-content ceiling limited by its argument, so
+            // the growth limit is the smaller of the two — and a
+            // percentage argument against an indefinite container has no
+            // value, in which case the clamp does not apply. A base size
+            // grown past the argument by a spanning item is a separate
+            // question, which § 12.5 answers with the limited
+            // contribution rather than with a ceiling.
+            if maximum.kind == .FitContent {
+                let clamp = GridTrackSizing.fitContentLimit(maximum, axis.availableSpace)
+                if !clamp.isNaN {
+                    limit = limit.min(other: clamp.max(other: scratch.tracks[slot].baseSize))
+                }
+            }
+            scratch.tracks[slot].growthLimit = limit
+        }
+        if scratch.tracks[slot].growthLimit < scratch.tracks[slot].baseSize {
+            scratch.tracks[slot].growthLimit = scratch.tracks[slot].baseSize
+        }
+    }
+
+    // § 12.5 step 3.3's *limited* max-content contribution.
+    //
+    // A `fit-content()` track spanned under a max-content constraint is
+    // already limited, and the contribution is what carries the limit.
+    // The round this feeds is the one that lets an `auto` track absorb a
+    // spanning item's max-content size while the container's own width is
+    // still being asked for — right for an `auto` track, whose ceiling
+    // really is the content, and wrong for `fit-content(10px)`, whose
+    // ceiling is ten. § 7.2.2 says so and the growth limit says so, but
+    // this round grows BASE sizes and § 12.5.1's "distribute space beyond
+    // limits" then hands a frozen track the leftover anyway, so the
+    // growth limit alone does not hold the line.
+    //
+    // So the cap is applied to the contribution instead: the item may ask
+    // the span for no more than each `fit-content()` track's argument
+    // plus what the other tracks already hold. An argument a track has
+    // already outgrown does not shrink it — a base size that exceeded the
+    // argument got there through § 12.5's earlier rounds, which the
+    // argument does not govern — so the per-track allowance is floored at
+    // the base size and the cap can only ever refuse growth.
+    //
+    // An item spanning no `fit-content()` track has nothing to be limited
+    // by and keeps its plain max-content contribution: capping by the
+    // base sizes alone would leave every `auto` track in the span unable
+    // to grow at all, which is the round's whole purpose.
+    fn limitedMaxContent(_ axis: GridAxis, _ item: GridItem, _ maxContent: F32) -> F32 {
+        let start = item.startOn(axis.inline)
+        let span = item.spanOn(axis.inline)
+        var cap: F32 = 0
+        var limits = false
+        var at = start
+        while at < start + span {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            if track.isCollapsed {
+                continue
+            }
+            var allowance = track.baseSize
+            if track.size.max.kind == .FitContent {
+                let argument = GridTrackSizing.fitContentLimit(track.size.max, axis.availableSpace)
+                if !argument.isNaN {
+                    allowance = argument.max(other: track.baseSize)
+                    limits = true
+                }
+            }
+            cap += allowance
+        }
+        return limits ? maxContent.min(other: cap) : maxContent
+    }
+
+    // The number a `fit-content()` argument stands for, or NaN.
+    static fn fitContentLimit(_ maximum: GridSizingFunction, _ availableSpace: F32) -> F32 {
+        if !maximum.isFitContentPercent {
+            return maximum.value
+        }
+        return availableSpace.isNaN ? F32.nan : maximum.value * availableSpace * 0.01
+    }
+
+    // ── § 12.5.1 ────────────────────────────────────────────────────────
+
+    // Hands a contribution to the tracks an item spans, without
+    // over-paying.
+    fn distributeExtraSpace(
+        _ axis: GridAxis,
+        _ item: GridItem,
+        _ contribution: F32,
+        _ round: GridDistribution
+    ) {
+        if contribution.isNaN || contribution <= 0 {
+            return
+        }
+        let growsBase = round.growsBase
+        let start = item.startOn(axis.inline)
+        let span = item.spanOn(axis.inline)
+
+        // The space to distribute is what the item wants beyond what the
+        // tracks already have.
+        var occupied: F32 = 0
+        var affected = 0
+        var at = start
+        while at < start + span {
+            let slot = axis.trackAt(at)
+            at += 1
+            scratch.tracks[slot].itemIncurredIncrease = 0
+            scratch.tracks[slot].isMarked = false
+            if scratch.tracks[slot].isCollapsed {
+                continue
+            }
+            if growsBase {
+                occupied += scratch.tracks[slot].baseSize
+            } else {
+                occupied += scratch.tracks[slot].growthLimit.isInfinite
+                    ? scratch.tracks[slot].baseSize
+                    : scratch.tracks[slot].growthLimit
+            }
+            if !round.affects(scratch.tracks[slot], axis.availableSpace, axis.constraint) {
+                continue
+            }
+            scratch.tracks[slot].isMarked = true
+            affected += 1
+        }
+        if affected == 0 {
+            return
+        }
+        let space = contribution - occupied
+        if space <= 0 {
+            return
+        }
+
+        // Distribute equally, freezing each track as it reaches its own
+        // ceiling. The ceiling is the growth limit when growing a base
+        // size, and unbounded when growing a growth limit; using the
+        // growth limit in both makes the second half of § 12.5.1 do
+        // nothing, which is the shape of bug that leaves `min-content`
+        // columns too narrow only when something spans them.
+        var remaining = space
+        var growing = affected
+        while growing > 0 && remaining > GridTrackSizing.epsilon {
+            let share = remaining / (growing as F32)
+            var distributed: F32 = 0
+            var frozen = 0
+            at = start
+            while at < start + span {
+                let slot = axis.trackAt(at)
+                at += 1
+                if !scratch.tracks[slot].isMarked {
+                    continue
+                }
+                // For a growth limit, § 12.5.1 step 2's limit is the
+                // growth limit itself where it is finite and the track is
+                // not infinitely growable — so such a track takes nothing
+                // here and only the "beyond limits" clause below can grow
+                // it — and otherwise the `fit-content()` argument, or
+                // infinity. Treating every growth limit as unbounded lets
+                // a `fit-content(40px)` track a single item already sized
+                // at 20 take an equal share of a spanning item's
+                // max-content contribution, where Chrome gives it all to
+                // the neighbour that had no growth limit at all
+                // (`grid_fit_content_span_2_capped_by_non_growable_fit_content_track`).
+                var ceiling = F32.infinity
+                let growthLimit = scratch.tracks[slot].growthLimit
+                if growsBase {
+                    if !growthLimit.isInfinite {
+                        ceiling = growthLimit - scratch.tracks[slot].baseSize
+                    }
+                } else if !growthLimit.isInfinite && !scratch.tracks[slot].isInfinitelyGrowable {
+                    ceiling = 0
+                } else if scratch.tracks[slot].size.max.kind == .FitContent {
+                    let argument = GridTrackSizing.fitContentLimit(scratch.tracks[slot].size.max, axis.availableSpace)
+                    if !argument.isNaN {
+                        let affectedSize = growthLimit.isInfinite ? scratch.tracks[slot].baseSize : growthLimit
+                        ceiling = LayoutMath.larger(0, argument - affectedSize)
+                    }
+                }
+                let headroom = ceiling - scratch.tracks[slot].itemIncurredIncrease
+                if headroom <= share {
+                    if headroom > 0 {
+                        scratch.tracks[slot].itemIncurredIncrease += headroom
+                        distributed += headroom
+                    }
+                    scratch.tracks[slot].isMarked = false
+                    frozen += 1
+                } else {
+                    scratch.tracks[slot].itemIncurredIncrease += share
+                    distributed += share
+                }
+            }
+            remaining -= distributed
+            growing -= frozen
+            if frozen == 0 {
+                break
+            }
+        }
+
+        // § 12.5.1's "distribute space beyond limits": space nobody could
+        // take because every affected track hit its growth limit still
+        // has to go somewhere, and it goes to a NAMED subset of the
+        // affected tracks — or, failing that, back to all of them.
+        // Dropping the clause makes a spanning item overflow its own
+        // tracks.
+        if remaining > GridTrackSizing.epsilon {
+            var recipients = 0
+            at = start
+            while at < start + span {
+                let track = scratch.tracks[axis.trackAt(at)]
+                at += 1
+                if !track.isCollapsed
+                    && round.affects(track, axis.availableSpace, axis.constraint)
+                    && round.takesSpaceBeyondLimits(track, axis.availableSpace) {
+                    recipients += 1
+                }
+            }
+            let share = remaining / ((recipients > 0 ? recipients : affected) as F32)
+            at = start
+            while at < start + span {
+                let slot = axis.trackAt(at)
+                at += 1
+                if scratch.tracks[slot].isCollapsed
+                    || !round.affects(scratch.tracks[slot], axis.availableSpace, axis.constraint) {
+                    continue
+                }
+                if recipients == 0
+                    || round.takesSpaceBeyondLimits(scratch.tracks[slot], axis.availableSpace) {
+                    scratch.tracks[slot].itemIncurredIncrease += share
+                }
+            }
+        }
+
+        // The planned increase is a maximum across items, not a sum: two
+        // items each needing ten extra points from the same track need
+        // ten between them, not twenty.
+        at = start
+        while at < start + span {
+            let slot = axis.trackAt(at)
+            at += 1
+            if scratch.tracks[slot].itemIncurredIncrease > 0 {
+                scratch.tracks[slot].plannedIncrease = scratch.tracks[slot]
+                    .plannedIncrease
+                    .max(other: scratch.tracks[slot].itemIncurredIncrease)
+            }
+        }
+    }
+
+    // Folds one round's planned increases into the sizes they were
+    // planned against.
+    // Says whether it marked any track infinitely growable.
+    fn commitRound(_ axis: GridAxis, _ growsBase: Bool, marksInfinitelyGrowable: Bool = false) -> Bool {
+        var marked = false
+        var at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            if scratch.tracks[slot].plannedIncrease <= 0 {
+                continue
+            }
+            if growsBase {
+                scratch.tracks[slot].baseSize += scratch.tracks[slot].plannedIncrease
+                if scratch.tracks[slot].growthLimit < scratch.tracks[slot].baseSize {
+                    scratch.tracks[slot].growthLimit = scratch.tracks[slot].baseSize
+                }
+            } else {
+                if marksInfinitelyGrowable && scratch.tracks[slot].growthLimit.isInfinite {
+                    scratch.tracks[slot].isInfinitelyGrowable = true
+                    marked = true
+                }
+                var grown = scratch.tracks[slot].growthLimit.isInfinite
+                    ? scratch.tracks[slot].baseSize + scratch.tracks[slot].plannedIncrease
+                    : scratch.tracks[slot].growthLimit + scratch.tracks[slot].plannedIncrease
+                // `fit-content(x)`'s ceiling is x however the
+                // contribution arrived. § 7.2.2 makes the growth limit
+                // `min(max-content, x)`, and the non-spanning path above
+                // honours that — but an item SPANNING the track reaches
+                // the same growth limit through § 12.5.1 instead, and
+                // that path has no clamp of its own. Nothing looks wrong
+                // until § 12.6, which under a max-content constraint has
+                // infinite free space and raises every base size to its
+                // growth limit: the argument is then a ceiling on
+                // nothing.
+                if scratch.tracks[slot].size.max.kind == .FitContent {
+                    let argument = GridTrackSizing.fitContentLimit(
+                        scratch.tracks[slot].size.max,
+                        axis.availableSpace
+                    )
+                    if !argument.isNaN {
+                        grown = grown.min(other: argument.max(other: scratch.tracks[slot].baseSize))
+                    }
+                }
+                scratch.tracks[slot].growthLimit = grown
+            }
+            scratch.tracks[slot].plannedIncrease = 0
+            scratch.tracks[slot].itemIncurredIncrease = 0
+        }
+        return marked
+    }
+
+    // Whether an item crosses any track § 12.7 will grow.
+    fn spansFlexibleTrack(_ axis: GridAxis, _ item: GridItem) -> Bool {
+        let start = item.startOn(axis.inline)
+        var at = start
+        while at < start + item.spanOn(axis.inline) {
+            if scratch.tracks[axis.trackAt(at)].size.isFlexible {
+                return true
+            }
+            at += 1
+        }
+        return false
+    }
+
+    // § 12.5 step 4: an item over flexible tracks floors them, in
+    // proportion.
+    //
+    // Proportional to the flex factors, not equal — and the suites
+    // separate the two cleanly. A 100-point item spanning `0fr 1fr` makes
+    // the first track 0 and the second 100, because a `0fr` track asked
+    // for none of the space; an equal split gives 50 and 50 and fails
+    // hundreds of fixtures. § 12.5 step 4 says to distribute "only to
+    // flexible tracks", and § 12.7.1's proportionality is what
+    // "flexible" means.
+    //
+    // A total flex factor of zero falls back to an EQUAL split, and that
+    // is not the same as `max(sum, 1)`. Clamping the divisor to one —
+    // which is right in § 12.7.1, where the leftover space genuinely goes
+    // unclaimed — would give a lone `0fr` track a share of zero and
+    // collapse it. Chrome gives it the whole contribution. The two rules
+    // look alike and disagree exactly where every `0fr` fixture lives.
+    fn distributeToFlexibleTracks(
+        _ axis: GridAxis,
+        _ item: GridItem,
+        _ contribution: F32,
+        _ round: GridDistribution
+    ) {
+        if contribution.isNaN || contribution <= 0 {
+            return
+        }
+        let start = item.startOn(axis.inline)
+        let span = item.spanOn(axis.inline)
+        var flexSum: F32 = 0
+        var affected = 0
+        var occupied = axis.gap * ((span - 1) as F32)
+        var at = start
+        while at < start + span {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            if track.isCollapsed {
+                continue
+            }
+            // Whatever this round may not grow keeps what it has, and
+            // that comes off the space.
+            if track.size.isFlexible && round.affects(track, axis.availableSpace, axis.constraint) {
+                flexSum += track.size.max.value
+                affected += 1
+            } else {
+                occupied += track.baseSize
+            }
+        }
+        let space = contribution - occupied
+        if space <= 0 || affected == 0 {
+            return
+        }
+        at = start
+        while at < start + span {
+            let slot = axis.trackAt(at)
+            at += 1
+            let track = scratch.tracks[slot]
+            if track.isCollapsed
+                || !track.size.isFlexible
+                || !round.affects(track, axis.availableSpace, axis.constraint) {
+                continue
+            }
+            let share = flexSum > 0 ? space * (track.size.max.value / flexSum) : space / (affected as F32)
+            // A planned increase, so that two items wanting the same
+            // track take the larger of the two rather than the sum — the
+            // same rule as every other round.
+            scratch.tracks[slot].plannedIncrease = scratch.tracks[slot]
+                .plannedIncrease
+                .max(other: (share - track.baseSize).max(other: 0))
+        }
+    }
+
+    // ── § 12.6 ──────────────────────────────────────────────────────────
+
+    // Spends whatever is left over, up to each track's growth limit.
+    //
+    // Under a max-content constraint the free space is INFINITE, which is
+    // not the same as "there is a lot": every track goes straight to its
+    // growth limit and none of them shares anything. Under a min-content
+    // constraint it is zero. Only a definite container size produces a
+    // number to divide.
+    fn maximizeTracks(_ axis: GridAxis) {
+        if axis.constraint == .MinContent {
+            return
+        }
+        if axis.constraint == .MaxContent {
+            var at = 0
+            while at < axis.trackCount {
+                let slot = axis.trackAt(at)
+                at += 1
+                if !scratch.tracks[slot].growthLimit.isInfinite {
+                    scratch.tracks[slot].baseSize = scratch.tracks[slot]
+                        .baseSize
+                        .max(other: scratch.tracks[slot].growthLimit)
+                }
+            }
+            return
+        }
+        var free = axis.availableSpace - usedTrackSpace(axis)
+        if free <= 0 {
+            return
+        }
+        var growing = 0
+        var at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            let marked = !scratch.tracks[slot].isCollapsed
+                && scratch.tracks[slot].growthLimit > scratch.tracks[slot].baseSize
+            scratch.tracks[slot].isMarked = marked
+            if marked {
+                growing += 1
+            }
+        }
+        while growing > 0 && free > GridTrackSizing.epsilon {
+            let share = free / (growing as F32)
+            var spent: F32 = 0
+            var frozen = 0
+            at = 0
+            while at < axis.trackCount {
+                let slot = axis.trackAt(at)
+                at += 1
+                if !scratch.tracks[slot].isMarked {
+                    continue
+                }
+                let headroom = scratch.tracks[slot].growthLimit - scratch.tracks[slot].baseSize
+                if headroom <= share {
+                    scratch.tracks[slot].baseSize += headroom
+                    spent += headroom
+                    scratch.tracks[slot].isMarked = false
+                    frozen += 1
+                } else {
+                    scratch.tracks[slot].baseSize += share
+                    spent += share
+                }
+            }
+            free -= spent
+            growing -= frozen
+            if frozen == 0 {
+                break
+            }
+        }
+    }
+
+    // ── § 12.7 ──────────────────────────────────────────────────────────
+
+    // Gives the `fr` tracks their share of what is left.
+    fn expandFlexibleTracks(
+        _ axis: GridAxis,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) {
+        var anyFlexible = false
+        var at = 0
+        while at < axis.trackCount && !anyFlexible {
+            anyFlexible = scratch.tracks[axis.trackAt(at)].size.isFlexible
+            at += 1
+        }
+        if !anyFlexible {
+            return
+        }
+        var fraction: F32 = 0
+        if axis.constraint == .MinContent {
+            fraction = 0
+        } else if axis.constraint == .Definite {
+            fraction = findFlexFraction(
+                axis,
+                0,
+                axis.trackCount,
+                axis.availableSpace - axis.gap * ((axis.trackCount - 1).max(other: 0) as F32)
+            )
+        } else {
+            // The indefinite case is a maximum over two families, and
+            // leaving out the second is the classic `1fr` bug: a
+            // max-content-sized grid whose `1fr` column holds a
+            // 200-point item must be 200 wide, and only the per-item term
+            // says so. § 12.7's first term alone reports whatever the
+            // base sizes already were.
+            at = 0
+            while at < axis.trackCount {
+                let track = scratch.tracks[axis.trackAt(at)]
+                at += 1
+                if !track.size.isFlexible {
+                    continue
+                }
+                let factor = track.size.max.value
+                fraction = fraction.max(other: factor > 1 ? track.baseSize / factor : track.baseSize)
+            }
+            at = 0
+            while at < axis.itemCount {
+                let item = scratch.items[axis.itemAt(at)]
+                at += 1
+                if !spansFlexibleTrack(axis, item) {
+                    continue
+                }
+                let contribution = grid.measureGridItem(
+                    axis,
+                    item,
+                    direction,
+                    ownerWidth,
+                    ownerHeight,
+                    currentDepth
+                )
+                let span = item.spanOn(axis.inline)
+                let room = contribution.maxContent - axis.gap * ((span - 1) as F32)
+                fraction = fraction.max(other: findFlexFraction(axis, item.startOn(axis.inline), span, room))
+            }
+        }
+        if fraction <= 0 {
+            return
+        }
+        at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            if !scratch.tracks[slot].size.isFlexible {
+                continue
+            }
+            let wanted = fraction * scratch.tracks[slot].size.max.value
+            if wanted > scratch.tracks[slot].baseSize {
+                scratch.tracks[slot].baseSize = wanted
+            }
+        }
+    }
+
+    // § 12.7.1: how large one `fr` is, over a run of tracks and a space
+    // to fill.
+    //
+    // The restart loop is the whole subtlety. A flexible track whose base
+    // size already exceeds its share stops being flexible for the
+    // purposes of this calculation — its base size comes off the space
+    // and its factor out of the sum — and that changes the answer, which
+    // may disqualify another track. Computing the quotient once gives
+    // every `1fr` track the same width even when one of them holds
+    // something that does not fit, which is the difference between a grid
+    // that overflows and one that does not.
+    fn findFlexFraction(_ axis: GridAxis, _ start: Int, _ span: Int, _ spaceToFill: F32) -> F32 {
+        if spaceToFill.isNaN || spaceToFill <= 0 {
+            return 0
+        }
+        var at = start
+        while at < start + span {
+            let slot = axis.trackAt(at)
+            scratch.tracks[slot].isMarked = scratch.tracks[slot].size.isFlexible
+            at += 1
+        }
+        while true {
+            var leftover = spaceToFill
+            var flexSum: F32 = 0
+            at = start
+            while at < start + span {
+                let track = scratch.tracks[axis.trackAt(at)]
+                at += 1
+                if track.isMarked {
+                    flexSum += track.size.max.value
+                } else {
+                    leftover -= track.baseSize
+                }
+            }
+            if flexSum <= 0 {
+                return 0
+            }
+            // § 12.7.1: a total flex factor below one is treated as one,
+            // so `0.5fr` takes half the free space rather than all of it.
+            let hypothetical = leftover / flexSum.max(other: 1)
+            var disqualified = false
+            at = start
+            while at < start + span {
+                let slot = axis.trackAt(at)
+                at += 1
+                if scratch.tracks[slot].isMarked
+                    && scratch.tracks[slot].baseSize > hypothetical * scratch.tracks[slot].size.max.value {
+                    scratch.tracks[slot].isMarked = false
+                    disqualified = true
+                }
+            }
+            if !disqualified {
+                return hypothetical.max(other: 0)
+            }
+        }
+    }
+
+    // ── § 12.8 ──────────────────────────────────────────────────────────
+
+    // `align-content: normal` stretches the `auto` tracks, and not the
+    // others.
+    fn stretchAutoTracks(_ axis: GridAxis) {
+        if axis.constraint != .Definite {
+            return
+        }
+        let free = axis.availableSpace - usedTrackSpace(axis)
+        if free <= 0 {
+            return
+        }
+        var stretchable = 0
+        var at = 0
+        while at < axis.trackCount {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            if !track.isCollapsed && track.size.max.kind == .Auto {
+                stretchable += 1
+            }
+        }
+        if stretchable == 0 {
+            return
+        }
+        let share = free / (stretchable as F32)
+        at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            at += 1
+            if !scratch.tracks[slot].isCollapsed && scratch.tracks[slot].size.max.kind == .Auto {
+                scratch.tracks[slot].baseSize += share
+            }
+        }
+    }
+
+    // Every track's base size, plus the gutters between the ones that
+    // survived.
+    //
+    // A collapsed `auto-fit` track takes no gutter with it: § 7.2.3.2
+    // gives a collapsed track a single shared line, so the gap that would
+    // have sat beside it disappears too — which is why this counts
+    // surviving tracks rather than subtracting one from the total.
+    fn usedTrackSpace(_ axis: GridAxis) -> F32 {
+        var total: F32 = 0
+        var alive = 0
+        var at = 0
+        while at < axis.trackCount {
+            let track = scratch.tracks[axis.trackAt(at)]
+            at += 1
+            if track.isCollapsed {
+                continue
+            }
+            total += track.baseSize
+            alive += 1
+        }
+        return total + axis.gap * ((alive - 1).max(other: 0) as F32)
+    }
+}
