@@ -14,6 +14,10 @@
 #   test_valid_rule(r)     / test_invalid_rule(r)      -> rules.tsv
 #   test_valid_value(p, v) / test_invalid_value(p, v)  -> values.tsv
 #
+# and, for grid-template-areas alone, those two and grid-definition's
+# testGridTemplateAreas with the serialisation each asserts
+#                                                    -> grid-areas.tsv
+#
 # selectors.tsv and rules.tsv hold '<what><TAB>valid|invalid<TAB>case<TAB>source'
 # and are what this module answers for; values.tsv holds
 # '<what><TAB>valid|invalid<TAB>property<TAB>case<TAB>source' and is the
@@ -44,7 +48,7 @@ while [ $# -gt 0 ]; do
         --out) out=${2?--out needs a directory}; shift 2 ;;
         --revision) revision=${2?--revision needs a commit}; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "fetch.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
     esac
 done
@@ -64,6 +68,8 @@ css/mediaqueries
 css/css-values
 css/css-color
 css/css-properties-values-api
+css/css-grid/parsing
+css/css-grid/grid-definition
 "
 
 mkdir -p "$out"
@@ -208,6 +214,87 @@ collect "$out/rules.tsv" 0 rule
 collect "$out/values.tsv" 1 value
 rm -f "$out/.files"
 
+# grid-template-areas, for Anbu.Layout's GridAreaTemplate (#63): every
+# case of the two parsing files' test_valid_value / test_invalid_value and
+# of grid-support-grid-template-areas-001.html's
+# TestingUtils.testGridTemplateAreas(id, written, serialised), as
+# 'valid|invalid<TAB>written<TAB>serialised<TAB>source', escaped as above.
+# A testGridTemplateAreas case serialised as 'none' that was not written
+# 'none' is a refusal; a test_valid_value with no third literal serialises
+# as written. Read by awk, never run.
+areas() {
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\n") { out = out "\\n"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                if (c == "\r") { out = out "\\r"; continue }
+                out = out c
+            }
+            return out
+        }
+        # Reads the string literals of one call, from just past its "(",
+        # into args[1..n]; answers n, or -1 where one is not a plain literal.
+        function literals(s,   n, i, c, quote, body, depth) {
+            n = 0
+            i = 1
+            while (i <= length(s)) {
+                c = substr(s, i, 1)
+                if (c == ")") return n
+                if (c == " " || c == "\t" || c == ",") { i++; continue }
+                if (c != "\"" && c != "'"'"'") return -1
+                quote = c
+                body = ""
+                i++
+                while (i <= length(s)) {
+                    c = substr(s, i, 1)
+                    if (c == "\\") {
+                        c = substr(s, i + 1, 1)
+                        if (c == "n") body = body "\n"
+                        else if (c == "t") body = body "\t"
+                        else if (c == "u" || c == "x" || c == "0") return -1
+                        else body = body c
+                        i += 2
+                        continue
+                    }
+                    if (c == quote) break
+                    body = body c
+                    i++
+                }
+                if (i > length(s)) return -1
+                args[++n] = body
+                i++
+            }
+            return -1
+        }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            line = $0
+            if (match(line, "test_(valid|invalid)_value[ \t]*\\(")) {
+                validity = (index(substr(line, RSTART, RLENGTH), "_valid_") > 0) ? "valid" : "invalid"
+                n = literals(substr(line, RSTART + RLENGTH))
+                if (n < 2 || args[1] != "grid-template-areas") next
+                printf "%s\t%s\t%s\t%s\n", validity, encode(args[2]), encode(n >= 3 ? args[3] : (validity == "valid" ? args[2] : "")), source
+            } else if (match(line, "testGridTemplateAreas[ \t]*\\(")) {
+                n = literals(substr(line, RSTART + RLENGTH))
+                if (n != 3) next
+                validity = (args[3] == "none" && args[2] != "none") ? "invalid" : "valid"
+                printf "%s\t%s\t%s\t%s\n", validity, encode(args[2]), encode(validity == "valid" ? args[3] : ""), source
+            }
+        }
+    ' "$clone/css/css-grid/parsing/grid-template-areas-valid.html" \
+      "$clone/css/css-grid/parsing/grid-template-areas-invalid.html" \
+      "$clone/css/css-grid/grid-definition/grid-support-grid-template-areas-001.html" \
+      > "$out/grid-areas.tsv"
+    echo "fetch.sh: grid-areas.tsv — $(wc -l < "$out/grid-areas.tsv" | tr -d ' ') cases"
+}
+areas
+
 printf '%s\n' "$pinned" > "$out/REVISION"
 {
     echo "web-platform-tests"
@@ -226,4 +313,4 @@ if [ "$keep" -eq 0 ]; then
 fi
 
 echo "fetch.sh: web-platform-tests at $pinned ($when)"
-echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/MANIFEST"
+echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/MANIFEST"
