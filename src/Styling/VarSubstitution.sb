@@ -1,0 +1,229 @@
+module Anbu.Styling
+
+import Sable.Syntax
+
+/// Puts a custom property's value where a `var()` asked for it, over the
+/// component values rather than over text.
+///
+/// The parser hands a value on as component values and resolves nothing, so a
+/// substitution here is a **splice**: the `var()` function is taken out and
+/// the custom property's own component values are put in its place, nested as
+/// deep as they were written. Nothing is re-tokenized, and a value that needs
+/// no substitution is handed back untouched.
+///
+/// A substituted value can itself hold a `var()`, which is where a cycle
+/// shows up — as a depth that never comes back down. `maximumDepth` is what
+/// stops it, and a value that runs past it is invalid at computed-value time,
+/// which is a *different outcome* from an empty substitution:
+/// `var(--missing,)` is legally the empty token stream, and
+/// `var(--missing)` with nothing declared is the property behaving as though
+/// nothing had set it at all.
+///
+/// ```sable
+/// let properties = NameTable()
+/// let values = ValueTable()
+/// var custom: [Int: Int] = [:]
+/// custom[properties.intern("--accent")] = values.intern(text: "oklch(0.7 0.2 250)")
+/// let written = values.intern(text: "1px solid var(--accent)")
+/// assert(VarSubstitution.needsSubstitution(values, written))
+/// let resolved = VarSubstitution.substitute(values, written, custom: custom, properties: properties)!
+/// assert(values.text(of: resolved) == "1px solid oklch(0.7 0.2 250)")
+/// ```
+public struct VarSubstitution {
+    /// How deep a chain of substitutions may go before it is taken to be a
+    /// cycle. CSS Variables 1 § 3 leaves the number to the engine.
+    public static var maximumDepth: Int => 32
+
+    /// Whether a value mentions `var()` anywhere in it, at any depth.
+    ///
+    /// Asked of every declaration the cascade settles, so it is a walk of the
+    /// component values and never a text search: `myvar(x)` mentions the three
+    /// letters and is not one.
+    ///
+    /// ```sable
+    /// let values = ValueTable()
+    /// assert(VarSubstitution.needsSubstitution(values, values.intern(text: "var(--a)")))
+    /// assert(VarSubstitution.needsSubstitution(values, values.intern(text: "calc(2px + var(--a))")))
+    /// assert(!VarSubstitution.needsSubstitution(values, values.intern(text: "myvar(--a)")))
+    /// assert(!VarSubstitution.needsSubstitution(values, values.intern(text: "red")))
+    /// ```
+    public static fn needsSubstitution(_ values: ValueTable, _ value: Int) -> Bool {
+        var at = 0
+        while at < values.count(of: value) {
+            if VarSubstitution.mentionsVar(values.component(of: value, at: at).node.green) {
+                return true
+            }
+            at += 1
+        }
+        return false
+    }
+
+    /// The value with every `var()` in it replaced, interned; or none where it
+    /// is invalid at computed-value time.
+    ///
+    /// `custom` maps an interned custom-property name to the interned value it
+    /// won with — which is the cascade's own answer for this element, so a
+    /// `var()` sees what the element's own `--x` resolved to and not what any
+    /// sheet wrote.
+    ///
+    /// ```sable
+    /// let properties = NameTable()
+    /// let values = ValueTable()
+    /// var custom: [Int: Int] = [:]
+    /// custom[properties.intern("--pad")] = values.intern(text: "4px")
+    /// let fallback = values.intern(text: "var(--missing, 8px)")
+    /// let resolved = VarSubstitution.substitute(values, fallback, custom: custom, properties: properties)!
+    /// assert(values.text(of: resolved) == "8px")
+    /// // Nothing declared and no fallback: invalid at computed-value time.
+    /// assert(VarSubstitution.substitute(values, values.intern(text: "var(--missing)"), custom: custom, properties: properties) == none)
+    /// // An empty fallback is legally the empty token stream.
+    /// let empty = VarSubstitution.substitute(values, values.intern(text: "var(--missing,)"), custom: custom, properties: properties)!
+    /// assert(values.count(of: empty) == 0)
+    /// ```
+    public static fn substitute(
+        _ values: ValueTable,
+        _ value: Int,
+        custom: [Int: Int],
+        properties: NameTable
+    ) -> Int? {
+        if !VarSubstitution.needsSubstitution(values, value) {
+            return value
+        }
+        guard let spliced = VarSubstitution.run(values, values.greens(of: value), custom, properties, 0) else {
+            return none
+        }
+        return values.intern(greens: spliced)
+    }
+
+    static fn run(
+        _ values: ValueTable,
+        _ greens: GreenNode[:],
+        _ custom: [Int: Int],
+        _ properties: NameTable,
+        _ depth: Int
+    ) -> GreenNode[>..]? {
+        if depth > VarSubstitution.maximumDepth {
+            return none
+        }
+        var built: GreenNode[>..] = []
+        for green in greens {
+            if !VarSubstitution.mentionsVar(green) {
+                built.append(green)
+                continue
+            }
+            if VarSubstitution.isVar(green) {
+                guard let replacement = VarSubstitution.expand(values, green, custom, properties, depth) else {
+                    return none
+                }
+                // Spliced as they are, trivia and all: a value is its
+                // component values, and `ValueTable` names one by their own
+                // texts rather than by the source slice — which is what makes
+                // the whitespace the 'var()' carried nobody's business here.
+                for piece in replacement {
+                    built.append(piece)
+                }
+                continue
+            }
+            // A function or a block with a 'var()' somewhere inside it: the
+            // arguments are substituted and the node rebuilt around them.
+            guard let inner = VarSubstitution.run(values, VarSubstitution.argumentsOf(green), custom, properties, depth) else {
+                return none
+            }
+            built.append(green.replacing(slot: 1, with: GreenNode.list(inner)))
+        }
+        return built
+    }
+
+    static fn expand(
+        _ values: ValueTable,
+        _ green: GreenNode,
+        _ custom: [Int: Int],
+        _ properties: NameTable,
+        _ depth: Int
+    ) -> GreenNode[>..]? {
+        let arguments = VarSubstitution.argumentsOf(green)
+        var name = ""
+        var comma = -1
+        var at = 0
+        while at < arguments.count {
+            let kind = AcssKind.of(arguments[at].kind)
+            if kind == AcssKind.PreservedToken {
+                if let token = arguments[at].slot(0) {
+                    let tokenKind = AcssKind.of(token.kind)
+                    if tokenKind == AcssKind.CommaToken {
+                        comma = at
+                        break
+                    }
+                    if tokenKind == AcssKind.IdentToken && name.isEmpty {
+                        name = AcssText.unescape(token.text)
+                        at += 1
+                        continue
+                    }
+                }
+            }
+            // Anything but the name before the comma is not a 'var()'.
+            return none
+        }
+        if name.isEmpty || !InheritedProperties.isCustom(name) {
+            return none
+        }
+        if let declared = custom[properties.lookup(name)] {
+            // What was substituted in can itself hold a 'var()', and this is
+            // where a cycle becomes a depth that never comes back down.
+            return VarSubstitution.run(values, values.greens(of: declared), custom, properties, depth + 1)
+        }
+        if comma < 0 {
+            // No value and no fallback: invalid at computed-value time, which
+            // is not the same as an empty one.
+            return none
+        }
+        var fallback: GreenNode[>..] = []
+        at = comma + 1
+        while at < arguments.count {
+            fallback.append(arguments[at])
+            at += 1
+        }
+        return VarSubstitution.run(values, fallback, custom, properties, depth + 1)
+    }
+
+    static fn argumentsOf(_ green: GreenNode) -> GreenNode[>..] {
+        var found: GreenNode[>..] = []
+        guard let list = green.slot(1) else {
+            return found
+        }
+        var at = 0
+        while at < list.slotCount {
+            if let item = list.slot(at) {
+                found.append(item)
+            }
+            at += 1
+        }
+        return found
+    }
+
+    static fn isVar(_ green: GreenNode) -> Bool {
+        if AcssKind.of(green.kind) != AcssKind.FunctionValue {
+            return false
+        }
+        guard let name = green.slot(0) else {
+            return false
+        }
+        return AcssTokenizer.asciiEquals(SelectorParser.functionName(name.text), "var")
+    }
+
+    static fn mentionsVar(_ green: GreenNode) -> Bool {
+        if VarSubstitution.isVar(green) {
+            return true
+        }
+        let kind = AcssKind.of(green.kind)
+        if kind != AcssKind.FunctionValue && kind != AcssKind.SimpleBlock {
+            return false
+        }
+        for argument in VarSubstitution.argumentsOf(green) {
+            if VarSubstitution.mentionsVar(argument) {
+                return true
+            }
+        }
+        return false
+    }
+}

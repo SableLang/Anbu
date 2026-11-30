@@ -1,0 +1,387 @@
+module Anbu.Styling
+
+/// Everything the cascade needs, wired together: the tables, the element
+/// store, the sheets, the pass and the animator.
+///
+/// What a host holds one of. The element tree (#11) will hold one of these and
+/// one `StyleNodeId` per element; until then this is what a test, a benchmark
+/// and a tool style a tree with.
+///
+/// A sheet's text is kept so that it can be replaced or removed, which is what
+/// hot reload is (#15) — and replacing one rebuilds the rules rather than
+/// editing them, because a rule's index *is* its source order and taking one
+/// out of the middle would renumber everything after it. The name, property
+/// and value tables survive a reload, so every id anything else is holding
+/// stays valid.
+///
+/// ```sable
+/// let engine = StyleEngine()
+/// _ = engine.load("""
+///     @layer base, utilities;
+///     @layer base { .card { color: red; padding-left: 8px } }
+///     @layer utilities { .pl-0 { padding-left: 0 } }
+///     @media (min-width: 40rem) { .card { color: blue } }
+///     """)
+/// let card = engine.tree.createElement("panel", classes: ["card", "pl-0"])
+/// engine.updater.resolveAll()
+/// assert(engine.text(of: card, "padding-left") == "0")
+/// assert(engine.text(of: card, "color") == "blue")
+/// engine.setMedia(MediaContext(width: 320, height: 640))
+/// assert(engine.text(of: card, "color") == "red")
+/// ```
+///
+/// A document shown in two windows answers `@media` once per window (#47):
+///
+/// ```sable
+/// let engine = StyleEngine()
+/// _ = engine.load(".card { color: red } @media (min-width: 40rem) { .card { color: blue } }")
+/// let narrow = engine.addSurface(MediaContext(width: 320, height: 640))
+/// let wide = engine.tree.createElement("panel", classes: ["card"])
+/// let torn = engine.tree.createElement("panel", classes: ["card"])
+/// engine.tree.setSurface(torn, narrow)
+/// engine.updater.resolveAll()
+/// assert(engine.text(of: wide, "color") == "blue")
+/// assert(engine.text(of: torn, "color") == "red")
+/// ```
+public final class StyleEngine {
+    /// The table tags, ids, classes and attribute names are interned in.
+    public let names: NameTable
+
+    /// The table property names and value keywords are interned in.
+    public let properties: NameTable
+
+    /// The table declaration values are interned in.
+    public let values: ValueTable
+
+    /// The elements being styled.
+    public let tree: StyleTree
+
+    /// The declarations elements carry of their own.
+    public let inlineStyles: InlineStyleStore
+
+    /// Where a resolved style is interned.
+    public let interning: ComputedStyleCache
+
+    /// The rules. Replaced wholesale by a reload.
+    public var rules: StyleRuleSet
+
+    /// What loaded them, and what refused what.
+    public var loader: StyleSheetLoader
+
+    /// What reads a value far enough to compare or interpolate it.
+    public var parser: StyleValueParser
+
+    /// What runs one element's cascade.
+    public var resolver: StyleResolver
+
+    /// What runs the transitions and the animations.
+    public var animator: Animator
+
+    /// The style pass.
+    public var updater: StyleUpdater
+
+    var sheets: String[>..] = []
+    var containerTypes: [Int: ContainerType] = [:]
+    var enteredGeneration: Int = 0
+    var containerNames: [Int: String[>..]] = [:]
+    var origins: StyleOrigin[>..] = []
+    var removed: Bool[>..] = []
+
+    /// An engine with nothing loaded and an empty store.
+    public convenience init() {
+        self.init(names: NameTable())
+    }
+
+    /// An engine whose names are interned in a table somebody else owns,
+    /// which is how an element tree shares one.
+    public init(names: NameTable) {
+        self.names = names
+        properties = NameTable()
+        values = ValueTable()
+        tree = StyleTree(names: names)
+        inlineStyles = InlineStyleStore()
+        interning = ComputedStyleCache()
+        rules = StyleRuleSet(names: names, properties: properties, values: values)
+        loader = StyleSheetLoader(rules: rules)
+        parser = StyleValueParser(values: values, keywords: properties)
+        resolver = StyleResolver(rules: rules, inlineStyles: inlineStyles, interning: interning)
+        animator = Animator(rules: rules)
+        updater = StyleUpdater(tree: tree, rules: rules, resolver: resolver, animator: animator)
+        // The document's own surface, which is a plain desktop window until
+        // the host says what it is.
+        _ = rules.conditions.evaluate(in: MediaContext(width: 1280, height: 800), parser: parser)
+    }
+
+    /// How many surfaces the document is shown on, its own counted.
+    public var surfaceCount: Int => rules.conditions.surfaceCount
+
+    /// What a surface's `@media` groups are answered against: the document's
+    /// own unless another is named.
+    public fn media(on surface: Int = ConditionGroups.document) -> MediaContext {
+        precondition(surface >= 0 && surface < surfaceCount, "a surface of this engine")
+        return rules.conditions.contexts[surface]
+    }
+
+    /// Says what a surface is now: the document's own unless another is
+    /// named.
+    ///
+    /// It re-answers that surface's groups and, where any verdict moved,
+    /// resolves the tree again — and reparses nothing: a window dragged past
+    /// a breakpoint is one evaluation per group and one pass, and one dragged
+    /// past none is one evaluation per group and no pass.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// _ = engine.load("@media (max-width: 40rem) { .card { color: red } }")
+    /// let card = engine.tree.createElement("panel", classes: ["card"])
+    /// engine.updater.resolveAll()
+    /// assert(engine.text(of: card, "color") == none)
+    /// engine.setMedia(MediaContext(width: 320, height: 640))
+    /// assert(engine.text(of: card, "color") == "red")
+    /// assert(engine.media().width == 320)
+    /// ```
+    public fn setMedia(_ context: MediaContext, on surface: Int = ConditionGroups.document) {
+        if media(on: surface) == context {
+            return
+        }
+        if rules.conditions.evaluate(in: context, on: surface, parser: parser) {
+            updater.resolveAll()
+        }
+    }
+
+    /// Shows the document on one more surface — a second window, a torn-off
+    /// panel — and says which number it is; an element is put on it with
+    /// `StyleTree.setSurface`. Its `@media` groups are answered against
+    /// `context`, and the rules are the document's: one theme, one layer
+    /// order, one set of `@keyframes`.
+    public fn addSurface(_ context: MediaContext) -> Int {
+        let surface = surfaceCount
+        _ = rules.conditions.evaluate(in: context, on: surface, parser: parser)
+        return surface
+    }
+
+    /// The chains of query containers the document's elements are inside.
+    public var containers: ContainerScopes => rules.conditions.containers
+
+    /// Says which elements are query containers and how big each one is, and
+    /// restyles whatever that moves; how many elements are inside a different
+    /// chain of containers than before — zero once it has settled.
+    ///
+    /// ⚠ **The ordering against layout, which is the whole difficulty.** A
+    /// container query is a question about a measured box, so style decides
+    /// layout and layout decides style. The order is: resolve the styles, lay
+    /// out, call this with what layout measured, and lay out again while it
+    /// answers more than zero. Each call reads `container-type` and
+    /// `container-name` off the styles the last pass resolved, asks `boxes`
+    /// for each container's content box, enters the scopes parents first, and
+    /// restyles the elements whose scope moved. A container whose size does
+    /// not depend on what its queries chose — what size containment is for —
+    /// measures the same box the second time, interns the same scopes, and
+    /// the loop ends after one extra pass.
+    ///
+    /// A container unit needs no `@container` rule — `container-type` on a
+    /// panel and `width: 50cqi` on its child is a whole sheet — so the chains
+    /// are entered whether or not any group exists; only the restyle is
+    /// skipped where nothing could answer differently.
+    ///
+    /// ```sable
+    /// struct Panels: ContainerBoxes {
+    ///     var width: F32
+    ///     fn box(of node: StyleNodeId) -> ContainerBox? {
+    ///         return ContainerBox(width: width, height: 300)
+    ///     }
+    /// }
+    /// let engine = StyleEngine()
+    /// _ = engine.load("""
+    ///     .panel { container: panel / inline-size }
+    ///     @container panel (width >= 400px) { .title { color: red } }
+    ///     """)
+    /// let panel = engine.tree.createElement("panel", classes: ["panel"])
+    /// let title = engine.tree.createElement("title", parent: panel, classes: ["title"])
+    /// engine.updater.resolveAll()
+    /// assert(engine.contain(Panels(width: 600)) == 1)
+    /// assert(engine.text(of: title, "color") == "red")
+    /// assert(engine.contain(Panels(width: 600)) == 0)
+    /// assert(engine.contain(Panels(width: 300)) == 1)
+    /// assert(engine.text(of: title, "color") == none)
+    /// ```
+    public fn contain<Boxes: ContainerBoxes>(_ boxes: Boxes) -> Int {
+        updater.grow()
+        let typeId = properties.intern("container-type")
+        let nameId = properties.intern("container-name")
+        var moved: StyleNodeId[>..] = []
+        // After a reset every scope id an element holds is stale, even one
+        // that happens to be re-entered under the same number.
+        let forgotten = containers.generation != enteredGeneration
+        enteredGeneration = containers.generation
+        var at = 0
+        while at < tree.count {
+            let element = StyleNodeId(at)
+            at += 1
+            if !tree.isAlive(element) {
+                continue
+            }
+            let parent = tree.parent(of: element)
+            let asks = parent.isValid ? tree.providedScope(of: parent) : ContainerScopes.root
+            var provides = asks
+            let style = updater.cascadedStyle(of: element)
+            let type = containerType(style.value(of: typeId))
+            let names = containerName(style.value(of: nameId))
+            if type != ContainerType.Normal || !names.isEmpty {
+                if let box = boxes.box(of: element) {
+                    provides = containers.enter(asks, names: names, type: type, box: box)
+                }
+            }
+            if forgotten || asks != tree.containerScope(of: element) {
+                moved.append(element)
+            }
+            tree.setContainerScope(element, asks: asks, provides: provides)
+        }
+        rules.conditions.answerContainers(parser: parser)
+        if !moved.isEmpty && rules.conditions.hasContainerGroups {
+            _ = updater.containersMoved(moved)
+        }
+        return moved.count
+    }
+
+    /// How many pixels one of a container unit — `cqw`, `cqh`, `cqi`, `cqb`,
+    /// `cqmin`, `cqmax` — is worth on an element, or none for any other unit:
+    /// what the element tree's length bridge (#11) asks when it turns a
+    /// `StyleValue` into a layout length.
+    ///
+    /// Measured against the containers the element is *inside*, so `width:
+    /// 50cqw` on a container is half of whatever contains it; an axis with no
+    /// container takes the element's surface's viewport.
+    ///
+    /// ```sable
+    /// struct Fixed: ContainerBoxes {
+    ///     fn box(of node: StyleNodeId) -> ContainerBox? {
+    ///         return ContainerBox(width: 400, height: 300)
+    ///     }
+    /// }
+    /// let engine = StyleEngine()
+    /// _ = engine.load(".panel { container-type: inline-size }")
+    /// let panel = engine.tree.createElement("panel", classes: ["panel"])
+    /// let child = engine.tree.createElement("child", parent: panel)
+    /// engine.updater.resolveAll()
+    /// _ = engine.contain(Fixed())
+    /// assert(engine.containerUnit(.ContainerInline, of: child) == 4)
+    /// // The panel itself is inside no container: the viewport, 1280 by 800.
+    /// assert(engine.containerUnit(.ContainerInline, of: panel) == 12.8)
+    /// assert(engine.containerUnit(.ContainerBlock, of: child) == 8)
+    /// ```
+    public fn containerUnit(_ unit: StyleUnit, of element: StyleNodeId) -> F32? {
+        return containers.pixels(
+            per: unit,
+            in: tree.containerScope(of: element),
+            viewport: media(on: tree.surface(of: element))
+        )
+    }
+
+    fn containerType(_ value: Int?) -> ContainerType {
+        guard let id = value else {
+            return .Normal
+        }
+        if let held = containerTypes[id] {
+            return held
+        }
+        var read = ContainerType.Normal
+        if let parsed = ContainerType.read(values.components(of: id)) {
+            read = parsed
+        }
+        containerTypes[id] = read
+        return read
+    }
+
+    fn containerName(_ value: Int?) -> String[>..] {
+        guard let id = value else {
+            return []
+        }
+        if let held = containerNames[id] {
+            return held
+        }
+        var read: String[>..] = []
+        if let parsed = ContainerQuery.names(values.components(of: id)) {
+            read = parsed
+        }
+        containerNames[id] = read
+        return read
+    }
+
+    /// How many sheets have been loaded, the removed ones counted.
+    public var sheetCount: Int => sheets.count
+
+    /// What the sheets asked for that this engine would not do.
+    public var diagnostics: StyleDiagnostic[>..] => loader.diagnostics
+
+    /// Loads a sheet; its handle, for replacing or removing it later.
+    ///
+    /// It does not resolve anything: a host loads its sheets and then runs the
+    /// pass once.
+    public fn load(_ text: String, origin: StyleOrigin = .Author) -> Int {
+        sheets.append(text)
+        origins.append(origin)
+        removed.append(false)
+        _ = loader.load(text, origin: origin)
+        rules.conditions.refresh(parser: parser)
+        return sheets.count - 1
+    }
+
+    /// Replaces a sheet's text and reloads everything.
+    public fn replace(_ sheet: Int, _ text: String) {
+        precondition(sheet >= 0 && sheet < sheets.count, "a sheet this engine loaded")
+        sheets[sheet] = text
+        removed[sheet] = false
+        reload()
+    }
+
+    /// Takes a sheet out and reloads everything.
+    public fn remove(_ sheet: Int) {
+        precondition(sheet >= 0 && sheet < sheets.count, "a sheet this engine loaded")
+        removed[sheet] = true
+        reload()
+    }
+
+    /// Reloads every sheet into fresh rules, and resolves the tree again.
+    ///
+    /// ⚠ The rules, the index, the compiled selectors, the layers, the
+    /// conditional groups, the resolver, the animator and the pass are all
+    /// replaced; the name, property and value tables are not. So an id
+    /// anything else is holding stays valid and a `StyleNodeId` still names
+    /// the same element, which is what lets a host reload a sheet without
+    /// rebuilding its tree.
+    public fn reload() {
+        // The surfaces outlive the rules: their contexts are answered again
+        // against the groups the sheets declare this time.
+        let surfaces = rules.conditions.contexts
+        // So do the container chains, which the elements' scopes name.
+        let scopes = rules.conditions.scopes
+        rules = StyleRuleSet(names: names, properties: properties, values: values)
+        if let kept = scopes {
+            rules.conditions.containers = kept
+        }
+        loader = StyleSheetLoader(rules: rules)
+        parser = StyleValueParser(values: values, keywords: properties)
+        resolver = StyleResolver(rules: rules, inlineStyles: inlineStyles, interning: interning)
+        animator = Animator(rules: rules)
+        let was = updater.now
+        updater = StyleUpdater(tree: tree, rules: rules, resolver: resolver, animator: animator)
+        updater.now = was
+        var at = 0
+        while at < sheets.count {
+            if !removed[at] {
+                _ = loader.load(sheets[at], origin: origins[at])
+            }
+            at += 1
+        }
+        at = 0
+        while at < surfaces.count {
+            _ = rules.conditions.evaluate(in: surfaces[at], on: at, parser: parser)
+            at += 1
+        }
+        updater.resolveAll()
+    }
+
+    /// The text a property resolved to on an element, or none.
+    public fn text(of element: StyleNodeId, _ property: String) -> String? => updater.text(of: element, property)
+}

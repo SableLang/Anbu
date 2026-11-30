@@ -13,6 +13,7 @@ read, never executed.
 | `shaping/` | HarfBuzz's shaping cases | harfbuzz/harfbuzz |
 | `styling/` | every stylesheet of Vixen's editor and tests | ~/Projects/Vixen |
 | `markup/` | every markup document of Vixen's editor, samples and tests | ~/Projects/Vixen |
+| `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
 
 A small set of passing cases, and the fonts they need, may live under
 `tests/` where the licence allows it and the size is measured in kilobytes.
@@ -24,19 +25,53 @@ in the unit-test job: the suites run nightly, or when their paths change
 the reason when its data is absent, so `sable test` on a fresh checkout is
 green and says which script to run.
 
-## The four that exist
+## The five that exist
 
 | Script | What it does |
 |---|---|
 | `layout/fetch.py` | downloads Yoga and Taffy at pinned revisions and converts their committed generated tests — Yoga's `tests/generated/*.cpp`, Taffy's `tests/xml/**/*.xml` — into one JSON file per case, plus an `index.json` a runner filters on. Python 3's standard library alone; run it as `python3 -I tools/conformance/layout/fetch.py` |
-| `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, and `test_valid_value` / `test_invalid_value` into `values.tsv` |
+| `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, `test_valid_value` / `test_invalid_value` into `values.tsv`, and, from `css/css-grid`, every `grid-template-areas` case with the serialisation it asserts into `grid-areas.tsv` (read by `GridAreaTemplateTests`, #63) |
 | `styling/collect.sh` | copies every `.vcss` Vixen tracks (as `.acss`: the extension is renamed) and `CombinatorPairs.txt`, the census ExCSS gave Vixen of them |
 | `markup/collect.sh` | copies every `.vxml` Vixen tracks (as `.axml`: the extension is renamed) and writes `CENSUS`, the count of each header directive of each document, read from the text with grep |
+| `utilities/collect.sh` | replays Vixen's utility build step over the editor's seven participating assemblies: copies the `.cs`, `.vxml` and `.vcss` each scans and the editor's `@theme`, then builds Vixen's `Vixen.Ui.Styling.Utilities` from the checkout and runs its generator (`VixenUtilities.cs`) on every candidate one at a time (`CANDIDATES`, `RULES`), and on a probe of every family and variant under the default theme (`SURFACE`) |
 
-`css/fetch.sh` and `layout/fetch.py` run in CI; `styling/collect.sh` and
-`markup/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
+`css/fetch.sh` and `layout/fetch.py` run in CI; `styling/collect.sh`,
+`markup/collect.sh` and `utilities/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
+
+## Which revision each suite is at
+
+The script is the source of truth; this table is what it said on 2026-11-29.
+
+| Suite | Pinned where | At |
+|---|---|---|
+| `layout/` Yoga | `YOGA_REVISION` in `layout/fetch.py` | `3a201ff472877df6558e05a1719edd273c2373e7`, 1,086 cases |
+| `layout/` Taffy | `TAFFY_REVISION` in `layout/fetch.py` | `497de49c200daee81a18ce627bec98d5340ae57a`, 6,696 cases |
+| `css/` | **nothing**: see below | the tip of `master` the last run saw, written to `data/css/REVISION` |
+| `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
+| `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |
+| `utilities/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/utilities/REVISION` |
+| `text/`, `shaping/` | — | no script yet: they wait on a Sable release carrying the OpenType shaper (#5, #16) |
+
+The goldens of the image comparisons are not a revision of anything: the nine
+PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
+(`SABLE_UPDATE_SNAPSHOTS=1`) is what moves them. A comparison that fails
+writes what it drew, the golden and a map of where they differ to
+`target/golden-failures/`, which the `images` job of
+`.github/workflows/conformance.yml` and the test job of `ci.yml` upload as
+artefacts — a log line about a pixel at (5, 7) is not a thing anyone can read.
+
+⚠ **The CSS suite is the one that pins nothing.** `css/fetch.sh` clones the
+tip of web-platform-tests' `master` unless `--revision <sha>` says otherwise,
+and records what it got in `data/css/REVISION` and `data/css/MANIFEST`. That
+is deliberate — a case WPT adds should arrive as a failure for somebody to
+read, which is what `tests/WptSelectorDifferences.txt` says of itself — but it
+means a run is only reproducible by passing the revision the failing run
+recorded, and that a pull request can fail for something upstream did
+overnight. The nightly job uploads the manifest on a failure so the revision
+is at least known afterwards. Whether to pin it and raise the pin on purpose,
+as the layout suites do, is not settled.
 
 ⚠ **Both layout suites' expected numbers come from Chrome**, which is what
 makes them worth passing — and Chrome's own geometry is fixed-point in

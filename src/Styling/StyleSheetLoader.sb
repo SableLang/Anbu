@@ -1,0 +1,483 @@
+module Anbu.Styling
+
+import Sable.Syntax
+
+/// Walks a parsed sheet into a `StyleRuleSet`: selectors compiled, nesting
+/// flattened, layers declared in order, conditional groups recorded, and
+/// declarations interned.
+///
+/// What it does *not* do is decide anything the cascade decides. A rule inside
+/// an `@media` is loaded whether or not the query holds — it carries the
+/// group's index and the group is answered per pass — because a loader that
+/// filtered would put the answer in the sheet, where resizing a window cannot
+/// reach it.
+///
+/// ```sable
+/// let rules = StyleRuleSet(names: NameTable(), properties: NameTable(), values: ValueTable())
+/// let loader = StyleSheetLoader(rules: rules)
+/// let added = loader.load("""
+///     @layer base, utilities;
+///     @layer base { .card { color: red; .title { font-weight: 700 } } }
+///     @layer utilities { .text-red { color: red } }
+///     """)
+/// assert(added == 3)
+/// assert(rules.layers.count == 2)
+/// // The nested rule is '.card .title', with the parent's class counted.
+/// assert(rules.rule(at: 1).selector.specificity == Specificity(ids: 0, classes: 2, types: 0))
+/// assert(loader.diagnostics.isEmpty)
+/// ```
+public final class StyleSheetLoader {
+    /// Where the rules go.
+    public let rules: StyleRuleSet
+
+    /// What was refused or left out, in the order it happened. The selector
+    /// compiler's own refusals are here too, so that one list says everything
+    /// a sheet was not given.
+    public var diagnostics: StyleDiagnostic[>..] = []
+
+    var anonymousLayers: Int = 0
+
+    /// A loader writing into a rule set.
+    public init(rules: StyleRuleSet) {
+        self.rules = rules
+    }
+
+    /// Loads sheet text; how many rules it added.
+    public fn load(_ text: String, origin: StyleOrigin = .Author) -> Int {
+        return load(AcssParser.parse(text), origin: origin)
+    }
+
+    /// Loads a parsed sheet; how many rules it added.
+    ///
+    /// The tree is not kept: what a value needs of it is interned into the
+    /// value table, and what a condition needs is the one node the group
+    /// holds.
+    public fn load(_ tree: SyntaxTree, origin: StyleOrigin = .Author) -> Int {
+        guard let sheet = StylesheetSyntax.cast(tree.root) else {
+            refuse(tree.root.text, "is not a stylesheet")
+            return 0
+        }
+        let before = rules.count
+        var state = LoadState(
+            origin: origin,
+            layer: CascadeLayers.unlayered,
+            under: "",
+            conditions: ConditionGroups.unconditional
+        )
+        for rule in sheet.rules {
+            top(rule, &state)
+        }
+        return rules.count - before
+    }
+
+    fn top(_ rule: RuleSyntax, _ state: inout LoadState) {
+        if let style = rule.asStyleRule {
+            styleRule(style, state, parent: [])
+            return
+        }
+        if let at = AtRuleSyntax.cast(rule.node) {
+            atRule(at, &state, parent: [])
+            return
+        }
+        // Tokens the parser's error recovery skipped: it has already put a
+        // diagnostic on them, and repeating it here would say the same thing
+        // twice about the same bytes.
+    }
+
+    fn item(_ item: BlockItemSyntax, _ state: inout LoadState, parent: CompiledSelector[:]) {
+        if let style = item.asStyleRule {
+            styleRule(style, state, parent: parent)
+            return
+        }
+        if let at = AtRuleSyntax.cast(item.node) {
+            atRule(at, &state, parent: parent)
+        }
+    }
+
+    // ---- Style rules ------------------------------------------------------
+
+    fn styleRule(_ rule: StyleRuleSyntax, _ state: LoadState, parent: CompiledSelector[:]) {
+        let before = rules.compiler.diagnostics.count
+        // Directly inside an '@scope', a selector is relative to the scope's
+        // root; nested in a rule, it is relative to that rule, as anywhere.
+        let compiled = state.scoped && parent.isEmpty
+            ? rules.compiler.compileScoped(rule.selectors)
+            : rules.compiler.compile(rule.selectors, parent: parent)
+        carryCompilerDiagnostics(before)
+        if compiled.isEmpty {
+            return
+        }
+
+        // The block's own declarations are one rule, whatever order they are
+        // written in among the nested rules: css-nesting-1 § 3.1 treats them
+        // as a single rule at the position of the parent.
+        var declarations: Declaration[>..] = []
+        for item in rule.block.items {
+            if let declared = item.asDeclaration {
+                read(declared, into: &declarations)
+            }
+        }
+        if !declarations.isEmpty {
+            for selector in compiled {
+                _ = rules.add(
+                    selector: selector,
+                    declarations: declarations,
+                    origin: state.origin,
+                    layer: state.layer,
+                    conditions: state.conditions
+                )
+            }
+        }
+
+        // Then the nested rules, in source order, with this rule's selectors
+        // as what '&' stands for.
+        var nested = state
+        for item in rule.block.items {
+            if item.asDeclaration != none {
+                continue
+            }
+            self.item(item, &nested, parent: compiled)
+        }
+    }
+
+    // A declaration as the cascade sees it: itself, or — for a shorthand — its
+    // longhands, at its place and with its importance, so that a longhand
+    // written before or after it orders against each of them (#57).
+    fn read(_ declared: DeclarationSyntax, into declarations: inout Declaration[>..]) {
+        guard let one = declaration(declared) else {
+            return
+        }
+        if !rules.shorthands.isShorthand(one.property) {
+            declarations.append(one)
+            return
+        }
+        if !rules.shorthands.expand(one, into: &declarations) {
+            refuse(
+                declared.node.text,
+                "is not a value the '\(rules.properties.nameOf(one.property))' shorthand takes, so it is dropped"
+            )
+        }
+    }
+
+    fn declaration(_ declared: DeclarationSyntax) -> Declaration? {
+        let written = AcssText.unescape(declared.name.text)
+        if written.isEmpty {
+            return none
+        }
+        // A property name is ASCII case-insensitive and a custom property is
+        // not: '--Accent' and '--accent' are two properties, and 'COLOR' and
+        // 'color' are one.
+        let name = InheritedProperties.isCustom(written) ? written : AcssText.fold(written)
+        if declared.value.isEmpty {
+            // A declaration with no value is invalid; the parser keeps it so
+            // that the text round-trips, and the cascade has nothing to do
+            // with it.
+            return none
+        }
+        return Declaration(
+            property: rules.properties.intern(name),
+            value: rules.values.intern(declared.value),
+            isImportant: declared.important != none
+        )
+    }
+
+    // ---- At-rules ---------------------------------------------------------
+
+    fn atRule(_ at: AtRuleSyntax, _ state: inout LoadState, parent: CompiledSelector[:]) {
+        if let media = at.asMediaRule {
+            var inner = state
+            inner.conditions = rules.conditions.declare(media: media.queries, inside: state.conditions)
+            block(media.block, &inner, parent: parent)
+            return
+        }
+        if let supports = at.asSupportsRule {
+            var inner = state
+            inner.conditions = rules.conditions.declare(supports: supports.condition, inside: state.conditions)
+            block(supports.block, &inner, parent: parent)
+            return
+        }
+        if let statement = at.asLayerStatementRule {
+            // '@layer base, utilities;' — the line that fixes the order, which
+            // is the entire reason the statement form exists.
+            for name in statement.names {
+                _ = rules.layers.declare(state.under + StyleSheetLoader.layerName(name))
+            }
+            return
+        }
+        if let layer = at.asLayerBlockRule {
+            var inner = state
+            var name = ""
+            if let written = layer.name {
+                name = state.under + StyleSheetLoader.layerName(written)
+            } else {
+                // An anonymous layer is its own layer and can never be added
+                // to again, so it is given a name no identifier can be.
+                anonymousLayers += 1
+                name = state.under + "(anonymous \(anonymousLayers))"
+            }
+            inner.layer = rules.layers.declare(name)
+            inner.under = name + "."
+            block(layer.block, &inner, parent: parent)
+            return
+        }
+        if let container = at.asContainerRule {
+            // A question about a box: loaded whatever any container measures,
+            // and answered per chain of containers (#49), after layout.
+            var inner = state
+            inner.conditions = rules.conditions.declare(container: container, inside: state.conditions)
+            block(container.block, &inner, parent: parent)
+            return
+        }
+        if let scope = at.asScopeRule {
+            // Not a condition: a pair of selectors that decide per element,
+            // and a tie-break of their own in the cascade (#50). The start is
+            // matched as written, with ':scope' the enclosing scope's root and
+            // '&' the enclosing rule; the end is relative to the root.
+            var start: CompiledSelector[>..]? = none
+            let before = rules.compiler.diagnostics.count
+            if let written = scope.start {
+                let compiled = state.scoped && parent.isEmpty
+                    ? rules.compiler.compileScopeStart(written.selectors)
+                    : rules.compiler.compile(written.selectors, parent: parent)
+                if compiled.isEmpty || StyleSheetLoader.namesAPseudoElement(compiled) {
+                    carryCompilerDiagnostics(before)
+                    refuse(scope.atKeyword.text + " " + written.node.text, "has a start no element can match, so its rules are left out")
+                    return
+                }
+                start = compiled
+            }
+            var end: CompiledSelector[>..] = []
+            if let written = scope.end {
+                end = rules.compiler.compileScoped(written.selectors)
+                if end.isEmpty || StyleSheetLoader.namesAPseudoElement(end) {
+                    carryCompilerDiagnostics(before)
+                    refuse(scope.atKeyword.text + " to " + written.node.text, "has an end no element can match, so its rules are left out")
+                    return
+                }
+            }
+            carryCompilerDiagnostics(before)
+            var inner = state
+            inner.conditions = rules.conditions.declare(scope: start, end: end, inside: state.conditions)
+            inner.scoped = true
+            block(scope.block, &inner, parent: [])
+            return
+        }
+        if let property = at.asPropertyRule {
+            register(property)
+            return
+        }
+        if let imported = at.asImportRule {
+            var written = ""
+            for value in imported.prelude {
+                written += value.node.text
+            }
+            refuse("@import " + written, "has to be fetched, which is the host's to do and nothing here does")
+            return
+        }
+        if let unknown = at.asUnknownAtRule {
+            unknownAtRule(unknown, &state, parent: parent)
+        }
+    }
+
+    // An '@property' (#51): 'syntax' and 'inherits' are required, and
+    // 'initial-value' too unless the syntax is '*'; the initial value has to
+    // be of the syntax and computationally independent — no 'var()', no unit
+    // that needs an element to resolve. A rule that is not valid is ignored
+    // whole (CSS Properties and Values API 1 § 3.1), and says why.
+    fn register(_ rule: PropertyRuleSyntax) {
+        let label = rule.atKeyword.text + " " + rule.name.text
+        var syntax: PropertySyntax? = none
+        var inherits: Bool? = none
+        var initial: Int? = none
+        for item in rule.block.items {
+            guard let declared = item.asDeclaration else {
+                continue
+            }
+            let name = AcssText.fold(AcssText.unescape(declared.name.text))
+            var components: ComponentValueSyntax[>..] = []
+            for value in declared.value {
+                components.append(value)
+            }
+            if name == "syntax" {
+                syntax = none
+                if components.count == 1 {
+                    if let preserved = components[0].asPreservedToken {
+                        if AcssKind.of(preserved.token.kind) == AcssKind.StringToken {
+                            syntax = PropertySyntax.read(AcssText.unquote(preserved.token.text))
+                        }
+                    }
+                }
+                if syntax == none {
+                    refuse(label, "has a 'syntax' that is not one, so it is ignored")
+                    return
+                }
+            } else if name == "inherits" {
+                let word = components.count == 1 ? AcssText.fold(components[0].node.text.trimmed()) : ""
+                if word != "true" && word != "false" {
+                    refuse(label, "has an 'inherits' that is neither true nor false, so it is ignored")
+                    return
+                }
+                inherits = word == "true"
+            } else if name == "initial-value" {
+                initial = components.isEmpty ? none : rules.values.intern(declared.value)
+            }
+        }
+        guard let written = syntax else {
+            refuse(label, "has no 'syntax', so it is ignored")
+            return
+        }
+        guard let inheriting = inherits else {
+            refuse(label, "has no 'inherits', so it is ignored")
+            return
+        }
+        if let value = initial {
+            let parser = StyleValueParser(values: rules.values, keywords: rules.properties)
+            if !written.takesInitialValue(value, values: rules.values, parser: parser) {
+                refuse(label, "has an 'initial-value' that is not of its 'syntax' or needs an element to compute, so it is ignored")
+                return
+            }
+        } else if !written.isUniversal {
+            refuse(label, "has no 'initial-value', which a 'syntax' other than '*' requires, so it is ignored")
+            return
+        }
+        let property = rules.properties.intern(AcssText.unescape(rule.name.text))
+        rules.registry.register(PropertyRegistration(property: property, syntax: written, inherits: inheriting, initialValue: initial))
+    }
+
+    // A scope's root and its limits are elements: a boundary naming a
+    // generated box can match nothing (CSS Cascading 6 § 2.5).
+    static fn namesAPseudoElement(_ selectors: CompiledSelector[:]) -> Bool {
+        for selector in selectors {
+            if selector.pseudoElement != PseudoElement.None {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn unknownAtRule(_ unknown: UnknownAtRuleSyntax, _ state: inout LoadState, parent: CompiledSelector[:]) {
+        let name = AcssText.fold(AcssParser.atName(unknown.atKeyword.text))
+        if name == "keyframes" {
+            keyframes(unknown)
+            return
+        }
+        // Anything else — '@font-face', '@page', '@charset', one nobody has
+        // heard of. Its block is **not** walked: a rule inside an at-rule this
+        // engine does not know is a rule whose meaning it does not know
+        // either, and loading the contents as though the at-rule were not
+        // there is how a '@page' margin box ends up styling the document.
+        _ = state
+        _ = parent
+        refuse(unknown.atKeyword.text, "is an at-rule this engine has no reading of, so its contents are left out")
+    }
+
+    /// Reads an `@keyframes` into the table, stop by stop.
+    ///
+    /// ⚠ The stops are read off the **text** of each block item's prelude
+    /// rather than off a compiled selector, because a keyframe selector is not
+    /// a selector: `50%` is a percentage token, and `from` only looks like a
+    /// type selector. The parser hands the block on as it hands any block on,
+    /// which is what makes this possible at all.
+    fn keyframes(_ rule: UnknownAtRuleSyntax) {
+        var name = ""
+        for value in rule.prelude {
+            name += value.node.text
+        }
+        name = name.trimmed()
+        if name.isEmpty {
+            refuse(rule.atKeyword.text, "names no animation")
+            return
+        }
+        guard let block = rule.block else {
+            refuse(rule.atKeyword.text + " " + name, "has no block")
+            return
+        }
+        // A second '@keyframes' of one name replaces the first, whole: CSS
+        // Animations 1 § 4.2, and what makes a theme able to redefine one.
+        rules.keyframes.remove(name)
+        for item in block.items {
+            guard let stop = item.asStyleRule else {
+                continue
+            }
+            var declarations: Declaration[>..] = []
+            for inner in stop.block.items {
+                if let declared = inner.asDeclaration {
+                    read(declared, into: &declarations)
+                }
+            }
+            if declarations.isEmpty {
+                continue
+            }
+            for written in stop.selectors.node.text.split(separator: ',') {
+                guard let offset = Keyframe.offset(of: written) else {
+                    refuse(written.trimmed(), "is not a keyframe selector")
+                    continue
+                }
+                rules.keyframes.add(name, offset: offset, declarations)
+            }
+        }
+    }
+
+    fn block(_ block: BlockSyntax, _ state: inout LoadState, parent: CompiledSelector[:]) {
+        for item in block.items {
+            if let declared = item.asDeclaration {
+                // A declaration directly inside a conditional at-rule at the
+                // top level belongs to no rule. css-nesting-1 allows one
+                // inside a *style* rule's block, which `styleRule` reads.
+                if parent.isEmpty {
+                    refuse(declared.node.text, "is a declaration outside any rule")
+                    continue
+                }
+                // Inside a nested conditional group it belongs to the rule the
+                // group is in, which is what '&' stands for here.
+                var declarations: Declaration[>..] = []
+                read(declared, into: &declarations)
+                if !declarations.isEmpty {
+                    for selector in parent {
+                        _ = rules.add(
+                            selector: selector,
+                            declarations: declarations,
+                            origin: state.origin,
+                            layer: state.layer,
+                            conditions: state.conditions
+                        )
+                    }
+                }
+                continue
+            }
+            self.item(item, &state, parent: parent)
+        }
+    }
+
+    static fn layerName(_ name: LayerNameSyntax) -> String {
+        var written = ""
+        for token in name.tokens {
+            written += token.text
+        }
+        return written
+    }
+
+    fn carryCompilerDiagnostics(_ from: Int) {
+        var at = from
+        while at < rules.compiler.diagnostics.count {
+            diagnostics.append(rules.compiler.diagnostics[at])
+            at += 1
+        }
+    }
+
+    fn refuse(_ source: String, _ message: String) {
+        diagnostics.append(StyleDiagnostic(message: "'\(source.trimmed())' \(message)", source: source.trimmed()))
+    }
+
+    // What a walk carries down: who the rules belong to, which layer they are
+    // in, what a nested '@layer' would prefix its name with, and which
+    // conditional group they are inside.
+    struct LoadState {
+        var origin: StyleOrigin
+        var layer: Int
+        var under: String
+        var conditions: Int
+        // Inside an '@scope', where a rule's selector is relative to its root.
+        var scoped: Bool = false
+    }
+}

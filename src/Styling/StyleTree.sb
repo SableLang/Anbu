@@ -1,0 +1,635 @@
+module Anbu.Styling
+
+/// A dense store of everything a selector can ask about an element, keyed by
+/// an index: the `StyleNodes` this module owns.
+///
+/// Not the element tree — that is `Anbu`'s (#11) and does not exist yet. This
+/// is the arrangement `Anbu.Layout` already uses: the subsystem owns a store
+/// keyed by an integer, and the element that arrives later holds one id per
+/// store. It is what lets the matcher and the cascade be built and judged on
+/// their own.
+///
+/// Elements are made parents before children and a removed slot is
+/// tombstoned, never handed out again. That is one invariant with three
+/// readers: a parent's index is below its children's, so the resolve pass can
+/// walk slots in order and have inheritance work, and `addClass` can reach a
+/// subtree with one ascending sweep. Filling a hole with a new child of a
+/// later parent would break all three — quietly, as a descendant selector
+/// that stops matching. Nothing reclaims the holes yet; compaction comes with
+/// the element tree, which is what owns the mapping every outside id would
+/// have to be rewritten by (#11).
+///
+/// ```sable
+/// let tree = StyleTree()
+/// let panel = tree.createElement("panel", id: "main", classes: ["card"])
+/// let row = tree.createElement("row", parent: panel)
+/// assert(tree.childCount(of: panel) == 1 && tree.parent(of: row) == panel)
+/// assert(tree.id(of: panel) == tree.names.lookup("main"))
+/// assert(tree.ancestorNames(of: row).mightContain(tree.names.lookup("card")))
+/// ```
+public final class StyleTree: StyleNodes {
+    /// The table this store's names are interned in.
+    public let names: NameTable
+
+    /// The language in force where no element declares one.
+    public var language: String = ""
+
+    var tags: Int[>..] = []
+    var identifiers: Int[>..] = []
+    var states: ElementState[>..] = []
+    var classStart: Int[>..] = []
+    var classLength: Int[>..] = []
+    var attributeStart: Int[>..] = []
+    var attributeLength: Int[>..] = []
+    var parents: Int[>..] = []
+    var childOffset: Int[>..] = []
+    var childLength: Int[>..] = []
+    var childCapacity: Int[>..] = []
+    var positions: Int[>..] = []
+    var blooms: AncestorBloom[>..] = []
+    var texts: Bool[>..] = []
+    var inlines: Int[>..] = []
+    var living: Bool[>..] = []
+    var surfaces: Int[>..] = []
+    // The container scope each element asks and the one it provides its
+    // children, by slot, and only where either is not the root: a document
+    // with no query container pays for neither.
+    var asked: [Int: Int] = [:]
+    var provided: [Int: Int] = [:]
+
+    var classArena: Int[>..] = []
+    var attributeNames: Int[>..] = []
+    var attributeValues: Int[>..] = []
+    var childArena: Int[>..] = []
+    var dead: Int = 0
+
+    /// A store whose names are interned in a table of its own.
+    public convenience init() {
+        self.init(names: NameTable())
+    }
+
+    /// A store sharing a table with the sheets that will be matched against
+    /// it. A selector compiled against another table can never match.
+    public init(names: NameTable) {
+        self.names = names
+    }
+
+    /// How many slots have ever been used, the removed ones counted. The
+    /// bound for anything walking the store by index.
+    public var count: Int => tags.count
+
+    /// How many elements are still in the tree.
+    public var livingCount: Int => tags.count - dead
+
+    /// How many slots removal has left behind.
+    public var deadCount: Int => dead
+
+    /// Whether an element is still in the tree.
+    public fn isAlive(_ node: StyleNodeId) -> Bool {
+        return node.index >= 0 && node.index < living.count && living[node.index]
+    }
+
+    /// Adds an element, as a root or under a parent.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let root = tree.createElement("root")
+    /// let a = tree.createElement("item", parent: root, classes: ["one"])
+    /// let b = tree.createElement("item", parent: root)
+    /// assert(tree.indexInParent(of: b) == 1 && tree.typeIndex(of: b) == 2)
+    /// assert(tree.classCount(of: a) == 1)
+    /// ```
+    public fn createElement(
+        _ tag: String,
+        parent: StyleNodeId = StyleNodeId.invalid,
+        id: String = "",
+        classes: String[:] = []
+    ) -> StyleNodeId {
+        let index = tags.count
+        tags.append(names.intern(tag))
+        identifiers.append(id.isEmpty ? NameTable.missing : names.intern(id))
+        states.append(.None)
+        attributeStart.append(0)
+        attributeLength.append(0)
+        texts.append(false)
+        inlines.append(-1)
+        living.append(true)
+
+        classStart.append(classArena.count)
+        classLength.append(classes.count)
+        for name in classes {
+            classArena.append(names.intern(name))
+        }
+
+        let owner = parent.isValid ? parent.index : -1
+        precondition(owner < index, "a parent is made before its children")
+        parents.append(owner)
+        childOffset.append(-1)
+        childLength.append(0)
+        childCapacity.append(0)
+        positions.append(owner >= 0 ? childLength[owner] : 0)
+        blooms.append(AncestorBloom())
+        // Shown wherever its parent is.
+        surfaces.append(owner >= 0 ? surfaces[owner] : ConditionGroups.document)
+        // Inside whatever its parent provides, until the next
+        // 'StyleEngine.contain(_:)' says otherwise.
+        if owner >= 0 && !provided.isEmpty {
+            if let scope = provided[owner] {
+                asked[index] = scope
+                provided[index] = scope
+            }
+        }
+
+        if owner >= 0 {
+            appendChild(owner, index)
+            blooms[index] = buildBloom(owner)
+        }
+        return StyleNodeId(index)
+    }
+
+    /// Removes an element and everything under it. The slots are tombstoned
+    /// and never reused — see the type's own remarks for why.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let root = tree.createElement("root")
+    /// let gone = tree.createElement("child", parent: root)
+    /// _ = tree.createElement("grandchild", parent: gone)
+    /// tree.remove(gone)
+    /// assert(!tree.isAlive(gone) && tree.deadCount == 2)
+    /// assert(tree.childCount(of: root) == 0)
+    /// ```
+    public fn remove(_ node: StyleNodeId) {
+        precondition(isAlive(node), "an element that is still in the tree")
+        detach(node.index)
+        kill(node.index)
+    }
+
+    /// Moves an element to another position among its siblings.
+    ///
+    /// Only within one parent, deliberately: reparenting would move a slot
+    /// relative to its new parent's, which is the invariant the whole store
+    /// rests on. A reconciler reorders siblings, which is the case that has
+    /// to be fast and the case that is safe.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let root = tree.createElement("root")
+    /// let first = tree.createElement("a", parent: root)
+    /// let second = tree.createElement("b", parent: root)
+    /// tree.move(second, to: 0)
+    /// assert(tree.indexInParent(of: second) == 0 && tree.indexInParent(of: first) == 1)
+    /// ```
+    public fn move(_ node: StyleNodeId, to index: Int) {
+        precondition(isAlive(node), "an element that is still in the tree")
+        let owner = parents[node.index]
+        precondition(owner >= 0, "an element with siblings to move among")
+        precondition(index >= 0 && index < childLength[owner], "a position among the parent's children")
+
+        let from = positions[node.index]
+        if from == index {
+            return
+        }
+        let offset = childOffset[owner]
+        let step = from < index ? 1 : -1
+        var at = from
+        while at != index {
+            let moved = childArena[offset + at + step]
+            childArena[offset + at] = moved
+            positions[moved] = at
+            at += step
+        }
+        childArena[offset + index] = node.index
+        positions[node.index] = index
+    }
+
+    /// Sets the transient state a selector can ask about.
+    public fn setState(_ node: StyleNodeId, _ state: ElementState) {
+        states[slot(node)] = state
+    }
+
+    /// Shows an element, and everything under it, on a surface: the number a
+    /// `StyleEngine.addSurface` or `ConditionGroups.evaluate(in:on:parser:)`
+    /// gave it. An element created under it later is shown there too.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let window = tree.createElement("window")
+    /// let panel = tree.createElement("panel", parent: window)
+    /// assert(tree.surface(of: panel) == ConditionGroups.document)
+    /// tree.setSurface(window, 1)
+    /// assert(tree.surface(of: panel) == 1)
+    /// assert(tree.surface(of: tree.createElement("row", parent: panel)) == 1)
+    /// ```
+    public fn setSurface(_ node: StyleNodeId, _ surface: Int) {
+        precondition(isAlive(node), "an element that is still in the tree")
+        precondition(surface >= 0, "a surface")
+        show(node.index, surface)
+    }
+
+    /// Puts an element inside a container scope and says which scope it
+    /// provides its children: `provides` differs from `asks` exactly where
+    /// the element is itself a query container (`ContainerScopes.enter`).
+    ///
+    /// ⚠ Two numbers and not one, because a container is not inside itself:
+    /// an element with `container-type` still answers `@container` against
+    /// whatever is above it. `StyleEngine.contain(_:)` assigns both, parents
+    /// first; an element created later starts inside its parent's.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let scopes = ContainerScopes()
+    /// let panel = tree.createElement("panel")
+    /// let inside = scopes.enter(ContainerScopes.root, names: [], type: .Size, box: ContainerBox(width: 10, height: 10))
+    /// tree.setContainerScope(panel, asks: ContainerScopes.root, provides: inside)
+    /// assert(tree.containerScope(of: panel) == ContainerScopes.root)
+    /// assert(tree.containerScope(of: tree.createElement("row", parent: panel)) == inside)
+    /// ```
+    public fn setContainerScope(_ node: StyleNodeId, asks: Int, provides: Int) {
+        let index = slot(node)
+        if asks == ContainerScopes.root {
+            _ = asked.remove(index)
+        } else {
+            asked[index] = asks
+        }
+        if provides == ContainerScopes.root {
+            _ = provided.remove(index)
+        } else {
+            provided[index] = provides
+        }
+    }
+
+    /// Says whether an element draws text, which is half of what `:empty`
+    /// asks. Not a state flag: an `ElementState` is replaced wholesale by
+    /// whoever writes one, so a hover would quietly erase it.
+    public fn setHasText(_ node: StyleNodeId, _ hasText: Bool) {
+        texts[slot(node)] = hasText
+    }
+
+    /// Sets an attribute, or replaces the value it already had.
+    ///
+    /// The run is re-pointed to the end of the arena rather than grown in
+    /// place, which leaks the old run. Attribute selectors are rare and the
+    /// arena is rebuilt when the tree is; a free list here is complexity no
+    /// measurement has asked for.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let node = tree.createElement("field")
+    /// tree.setAttribute(node, "data-kind", "danger")
+    /// assert(tree.attribute(of: node, tree.names.lookup("data-kind")) != none)
+    /// ```
+    public fn setAttribute(_ node: StyleNodeId, _ name: String, _ value: String) {
+        let index = slot(node)
+        let nameId = names.intern(name)
+        let valueId = names.intern(value)
+        let start = attributeStart[index]
+        let length = attributeLength[index]
+
+        var at = 0
+        while at < length {
+            if attributeNames[start + at] == nameId {
+                attributeValues[start + at] = valueId
+                return
+            }
+            at += 1
+        }
+
+        let moved = attributeNames.count
+        at = 0
+        while at < length {
+            attributeNames.append(attributeNames[start + at])
+            attributeValues.append(attributeValues[start + at])
+            at += 1
+        }
+        attributeNames.append(nameId)
+        attributeValues.append(valueId)
+        attributeStart[index] = moved
+        attributeLength[index] = length + 1
+    }
+
+    /// Adds a class; whether it was not already there.
+    ///
+    /// The expensive half is the bloom. Every descendant carries a summary of
+    /// its *ancestors'* names, so a class appearing on an ancestor has to
+    /// appear in all of them or a descendant combinator gets a false
+    /// negative — which is a rule that silently stops matching. It is an OR
+    /// per descendant rather than a rebuild.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let root = tree.createElement("root")
+    /// let child = tree.createElement("child", parent: root)
+    /// assert(tree.addClass(root, "selected") && !tree.addClass(root, "selected"))
+    /// assert(tree.ancestorNames(of: child).mightContain(tree.names.lookup("selected")))
+    /// ```
+    public fn addClass(_ node: StyleNodeId, _ className: String) -> Bool {
+        let index = slot(node)
+        let classId = names.intern(className)
+        if hasClass(node, classId) {
+            return false
+        }
+
+        let start = classStart[index]
+        let length = classLength[index]
+        let moved = classArena.count
+        var at = 0
+        while at < length {
+            classArena.append(classArena[start + at])
+            at += 1
+        }
+        classArena.append(classId)
+        classStart[index] = moved
+        classLength[index] = length + 1
+
+        addToDescendantBlooms(index, classId)
+        return true
+    }
+
+    /// Removes a class; whether it was there.
+    ///
+    /// Descendants' blooms are deliberately not touched, and not because a
+    /// bloom cannot unset a bit. A stale bit makes the filter say "an
+    /// ancestor might be called this" when none is, which costs the walk that
+    /// would have happened anyway and cannot change an answer. The filter is
+    /// allowed to be conservative; it is never allowed to be wrong.
+    public fn removeClass(_ node: StyleNodeId, _ className: String) -> Bool {
+        let index = slot(node)
+        let classId = names.lookup(className)
+        if classId == NameTable.missing || !hasClass(node, classId) {
+            return false
+        }
+
+        let start = classStart[index]
+        let length = classLength[index]
+        let moved = classArena.count
+        var at = 0
+        while at < length {
+            if classArena[start + at] != classId {
+                classArena.append(classArena[start + at])
+            }
+            at += 1
+        }
+        classStart[index] = moved
+        classLength[index] = length - 1
+        return true
+    }
+
+    /// Gives an element declarations of its own, or takes them away.
+    public fn setInlineStyle(_ node: StyleNodeId, _ style: InlineStyleId?) {
+        inlines[slot(node)] = style == none ? -1 : style!.index
+    }
+
+    /// An element's own declarations, if it has any.
+    public fn inlineStyle(of node: StyleNodeId) -> InlineStyleId? {
+        let held = inlines[slot(node)]
+        return held < 0 ? none : InlineStyleId(held)
+    }
+
+    /// An element's classes, in the order they were added. Allocates, and is
+    /// meant to: matching compares interned ids and never asks.
+    public fn classNames(of node: StyleNodeId) -> String[>..] {
+        let index = slot(node)
+        var found: String[>..] = []
+        var at = 0
+        while at < classLength[index] {
+            found.append(names.nameOf(classArena[classStart[index] + at]))
+            at += 1
+        }
+        return found
+    }
+
+    // ---- StyleNodes -------------------------------------------------------
+
+    /// An element's tag name, interned.
+    public fn tag(of node: StyleNodeId) -> Int => tags[slot(node)]
+
+    /// An element's id attribute, interned, or `NameTable.missing`.
+    public fn id(of node: StyleNodeId) -> Int => identifiers[slot(node)]
+
+    /// How many classes an element carries.
+    public fn classCount(of node: StyleNodeId) -> Int => classLength[slot(node)]
+
+    /// One of an element's classes, interned.
+    public fn classId(of node: StyleNodeId, at index: Int) -> Int {
+        return classArena[classStart[slot(node)] + index]
+    }
+
+    /// An attribute's value, interned, or none.
+    ///
+    /// ⚠ A name nothing has ever interned cannot be on any element, so an
+    /// unknown name is answered without touching the arena.
+    public fn attribute(of node: StyleNodeId, _ nameId: Int) -> Int? {
+        if nameId == NameTable.missing {
+            return none
+        }
+        let index = slot(node)
+        let start = attributeStart[index]
+        var at = 0
+        while at < attributeLength[index] {
+            if attributeNames[start + at] == nameId {
+                return attributeValues[start + at]
+            }
+            at += 1
+        }
+        return none
+    }
+
+    /// The transient conditions that hold of an element.
+    public fn state(of node: StyleNodeId) -> ElementState => states[slot(node)]
+
+    /// An element's parent, or `StyleNodeId.invalid`.
+    public fn parent(of node: StyleNodeId) -> StyleNodeId => StyleNodeId(parents[slot(node)])
+
+    /// How many children an element has.
+    public fn childCount(of node: StyleNodeId) -> Int => childLength[slot(node)]
+
+    /// One child of an element.
+    public fn child(of node: StyleNodeId, at index: Int) -> StyleNodeId {
+        let owner = slot(node)
+        precondition(index >= 0 && index < childLength[owner], "a position among this element's children")
+        return StyleNodeId(childArena[childOffset[owner] + index])
+    }
+
+    /// Where an element sits among its parent's children, from zero.
+    public fn indexInParent(of node: StyleNodeId) -> Int => positions[slot(node)]
+
+    /// Whether an element draws text of its own.
+    public fn hasText(of node: StyleNodeId) -> Bool => texts[slot(node)]
+
+    /// The surface an element is shown on.
+    public fn surface(of node: StyleNodeId) -> Int => surfaces[slot(node)]
+
+    /// The container scope an element is inside.
+    public fn containerScope(of node: StyleNodeId) -> Int {
+        guard let scope = asked[slot(node)] else {
+            return ContainerScopes.root
+        }
+        return scope
+    }
+
+    /// The container scope an element provides its children: its own where
+    /// it is a query container, otherwise the one it is inside.
+    public fn providedScope(of node: StyleNodeId) -> Int {
+        guard let scope = provided[slot(node)] else {
+            return ContainerScopes.root
+        }
+        return scope
+    }
+
+    /// What this element's ancestors are called, as a filter.
+    public fn ancestorNames(of node: StyleNodeId) -> AncestorBloom => blooms[slot(node)]
+
+    // ---- Inside -----------------------------------------------------------
+
+    fn slot(_ node: StyleNodeId) -> Int {
+        precondition(node.index >= 0 && node.index < tags.count, "an element of this tree")
+        return node.index
+    }
+
+    fn detach(_ index: Int) {
+        let owner = parents[index]
+        if owner < 0 {
+            return
+        }
+        // The later siblings come down with it: that field is what
+        // ':nth-child' and the sibling combinators read, so a stale one
+        // leaves the third item of a list believing it is the fourth.
+        var at = positions[index]
+        while at < childLength[owner] - 1 {
+            let moved = childArena[childOffset[owner] + at + 1]
+            childArena[childOffset[owner] + at] = moved
+            positions[moved] = at
+            at += 1
+        }
+        childLength[owner] -= 1
+        parents[index] = -1
+    }
+
+    fn kill(_ index: Int) {
+        if !living[index] {
+            return
+        }
+        living[index] = false
+        dead += 1
+        var at = 0
+        while at < childLength[index] {
+            kill(childArena[childOffset[index] + at])
+            at += 1
+        }
+        // The children go with it, so the run is emptied rather than left
+        // addressable: a dead element still listing its dead children is a
+        // shape every walk would have to remember to check.
+        childLength[index] = 0
+    }
+
+    fn show(_ index: Int, _ surface: Int) {
+        surfaces[index] = surface
+        var at = 0
+        while at < childLength[index] {
+            show(childArena[childOffset[index] + at], surface)
+            at += 1
+        }
+    }
+
+    fn buildBloom(_ owner: Int) -> AncestorBloom {
+        // The element's own names are not in its bloom: the filter answers
+        // "could an ancestor have been this", and a descendant combinator
+        // never matches the element itself.
+        var bloom = blooms[owner]
+        bloom.add(tags[owner])
+        if identifiers[owner] != NameTable.missing {
+            bloom.add(identifiers[owner])
+        }
+        var at = 0
+        while at < classLength[owner] {
+            bloom.add(classArena[classStart[owner] + at])
+            at += 1
+        }
+        return bloom
+    }
+
+    fn addToDescendantBlooms(_ index: Int, _ nameId: Int) {
+        // Elements are made parents before children, so a descendant always
+        // has a higher index than its ancestors: one ascending sweep does the
+        // whole subtree without a stack.
+        var at = index + 1
+        while at < tags.count {
+            if living[at] && isDescendant(at, of: index) {
+                blooms[at].add(nameId)
+            }
+            at += 1
+        }
+    }
+
+    fn isDescendant(_ candidate: Int, of ancestor: Int) -> Bool {
+        var walk = parents[candidate]
+        while walk >= 0 {
+            if walk == ancestor {
+                return true
+            }
+            if walk < ancestor {
+                // Parents always have lower indices, so a climb that passes
+                // the ancestor's index without hitting it never will.
+                return false
+            }
+            walk = parents[walk]
+        }
+        return false
+    }
+
+    // Four, because a control is a handful of parts — a switch is a track and
+    // a knob — so most parents never relocate, and a leaf wastes nothing
+    // because it never asks for a run. A run that has outgrown its space
+    // doubles, so the copies fall off geometrically and building a wide
+    // parent stays linear.
+    static var initialChildCapacity: Int => 4
+
+    fn appendChild(_ owner: Int, _ child: Int) {
+        if childOffset[owner] < 0 {
+            childOffset[owner] = childArena.count
+            childCapacity[owner] = StyleTree.initialChildCapacity
+            var at = 0
+            while at < StyleTree.initialChildCapacity {
+                childArena.append(0)
+                at += 1
+            }
+        } else if childLength[owner] == childCapacity[owner] {
+            if childOffset[owner] + childCapacity[owner] == childArena.count {
+                // The run is the last thing in the arena, so it grows where
+                // it stands — no copy, whatever its size.
+                var at = 0
+                while at < childCapacity[owner] {
+                    childArena.append(0)
+                    at += 1
+                }
+                childCapacity[owner] *= 2
+            } else {
+                let moved = childArena.count
+                var at = 0
+                while at < childLength[owner] {
+                    childArena.append(childArena[childOffset[owner] + at])
+                    at += 1
+                }
+                let capacity = childCapacity[owner] * 2
+                at = childLength[owner]
+                while at < capacity {
+                    childArena.append(0)
+                    at += 1
+                }
+                childOffset[owner] = moved
+                childCapacity[owner] = capacity
+            }
+        }
+        childArena[childOffset[owner] + childLength[owner]] = child
+        childLength[owner] += 1
+    }
+
+    /// How many entries the child arena holds, reserved space counted.
+    ///
+    /// For the test that measures the growth policy by counting slots rather
+    /// than by timing it: a copy appends a whole run again, so the number says
+    /// directly whether appending is amortised, and it does not fail on a
+    /// loaded machine the way a clock would.
+    public var childArenaLength: Int => childArena.count
+}

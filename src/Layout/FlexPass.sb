@@ -39,7 +39,34 @@ struct FlexPass {
         if tree.hasDisplayContents {
             settleDisplayContents(index)
         }
+        if tree.hasFloats {
+            tree.floatWorkspace().reset()
+            markFloatSharing(index)
+        }
         layoutResolvedTree(index, ownerWidth, ownerHeight, ownerDirection)
+    }
+
+    // Works out, for every live node, whether it shares its parent's block
+    // formatting context (`LayoutNodeState.SharesFloats`), once per pass
+    // over a tree with floats in it, and forgets the cached answers of
+    // the ones that do: see `BlockPass.forgetCachedAnswers`. The node the pass starts at opens a
+    // context of its own whatever its parent is, since nothing above it
+    // is laid out.
+    private fn markFloatSharing(_ passRoot: Int) {
+        let block = BlockPass(self)
+        var i = 0
+        while i < tree.flags.count {
+            if tree.flags[i].contains(.Live) {
+                if i != passRoot && !block.opensFloatContext(i) {
+                    tree.flags[i] = tree.flags[i] | .SharesFloats
+                    tree.results[i].nextCachedMeasurementsIndex = 0
+                    tree.results[i].cachedLayout = CachedMeasurement.unanswered()
+                } else {
+                    tree.flags[i] = tree.flags[i] & ~LayoutNodeState.SharesFloats
+                }
+            }
+            i += 1
+        }
     }
 
     private fn layoutResolvedTree(
@@ -48,47 +75,27 @@ struct FlexPass {
         _ ownerHeight: F32,
         _ ownerDirection: WritingDirection
     ) {
-        let style = tree.styles[index]
-        let direction = style.writingDirection.resolved(against: ownerDirection)
-        var width = F32.nan
-        var widthMode = SizingMode.MaxContent
-        if hasDefiniteLength(index, .Width, ownerWidth) {
-            width = resolvedDimension(index, .Width, ownerWidth, ownerWidth, direction)
-                + StyleResolution.marginForAxis(style, .Row, ownerWidth)
-            widthMode = .StretchFit
-        } else if !StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction).isNaN {
-            width = StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction)
-            widthMode = .FitContent
-        } else {
-            width = ownerWidth
-            widthMode = width.isNaN ? .MaxContent : .StretchFit
-        }
-        var height = F32.nan
-        var heightMode = SizingMode.MaxContent
-        if hasDefiniteLength(index, .Height, ownerHeight) {
-            height = resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
-                + StyleResolution.marginForAxis(style, .Column, ownerWidth)
-            heightMode = .StretchFit
-        } else if !StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction).isNaN {
-            height = StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
-            heightMode = .FitContent
-        } else {
-            height = ownerHeight
-            heightMode = height.isNaN ? .MaxContent : .StretchFit
-        }
+        let direction = tree.styles[index].writingDirection.resolved(against: ownerDirection)
+        // The root's own box against the containing block the caller gave:
+        // CSS 2.1 § 10.3.7 and § 10.6.4 size it and § 10.3.3 places it
+        // (#54). Every other box is sized and placed by its parent, which
+        // is why this is the one node with a file of its own.
+        let root = RootPlacement(self)
+        let width = root.offer(index, .Width, ownerWidth, ownerWidth, direction)
+        let height = root.offer(index, .Height, ownerHeight, ownerWidth, direction)
         if layoutInternal(
             index,
-            width,
-            height,
+            width.size,
+            height.size,
             ownerDirection,
-            widthMode,
-            heightMode,
+            width.mode,
+            height.mode,
             ownerWidth,
             ownerHeight,
             true,
             0
         ) {
-            setPosition(index, tree.results[index].direction, ownerWidth, ownerHeight)
+            root.place(index, ownerWidth, ownerHeight, direction)
             PixelGrid(tree).round(index, 0, 0)
         }
     }
@@ -320,6 +327,23 @@ struct FlexPass {
         tree.results[index].bottomCollapsibleMargin = CollapsibleMargin.of(marginColumnTrailing)
         tree.results[index].marginsCollapseThrough = false
 
+        if tree.hasSizeContainment
+            && layoutSizeContained(
+                index,
+                availableWidth,
+                availableHeight,
+                ownerDirection,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth,
+                marginAxisRow,
+                marginAxisColumn
+            ) {
+            return
+        }
         if tree.flags[index].contains(.HasMeasureFunction) {
             measureNodeWithMeasureFunction(
                 index,
@@ -347,11 +371,28 @@ struct FlexPass {
         // collapse-through case — the margins above and below it meet
         // through it — and the shortcut would return a size without ever
         // reporting that. About twenty of Taffy's block fixtures turn on
-        // it. Grid (#30) joins block ahead of the shortcut for a reason
+        // it. Grid joins block ahead of the shortcut for a reason
         // of its own: `grid-template-rows: 40px 40px` with nothing in it
         // is 80 points tall, and the shortcut would answer with the
         // padding box.
         let childCount = tree.layoutChildCount(index)
+        if tree.styles[index].display == .Grid {
+            GridPass(self).layout(
+                index,
+                availableWidth,
+                availableHeight,
+                direction,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth,
+                marginAxisRow,
+                marginAxisColumn
+            )
+            return
+        }
         if tree.styles[index].display.isFlow {
             BlockPass(self).layout(
                 index,
@@ -966,7 +1007,7 @@ struct FlexPass {
         }
 
         // STEP 11: the absolutely positioned descendants
-        if tree.styles[index].positionType != .Static || currentDepth == 1 {
+        if tree.styles[index].isAbsoluteContainingBlock || currentDepth == 1 {
             _ = AbsolutePass(self).layoutDescendants(
                 index,
                 index,
@@ -1075,6 +1116,70 @@ struct FlexPass {
             ownerHeight,
             ownerWidth
         )
+    }
+
+    // Size containment (CSS Containment 2 § 3.1, § 3.2), and it is NOT a
+    // branch that skips the children: the box is sized as if it had none
+    // and then laid out like any other, children and all, at that size.
+    // So the axes it contains are settled first, by the same measurement
+    // an empty box gets, and the node is laid out again with them imposed
+    // — every algorithm answers an imposed size with that size, a
+    // measured leaf included, so nothing inside can move the box.
+    // `inline-size` settles the width alone, and the height comes from
+    // the contents at that width, which is all that separates it from
+    // `size`.
+    //
+    // An axis that is already imposed has nothing to settle, which is
+    // also what ends the recursion: the second call finds both its axes
+    // imposed and answers false. Never inlined: `layoutImpl` is the
+    // hottest function in the module, and a tree with no containment
+    // never reaches this (#83).
+    @inline(never)
+    private fn layoutSizeContained(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ ownerDirection: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) -> Bool {
+        let containment = tree.styles[index].containment
+        let pinWidth = containment.containsInlineSize && widthSizingMode != .StretchFit
+        let pinHeight = containment.containsBlockSize && heightSizingMode != .StretchFit
+        if !pinWidth && !pinHeight {
+            return false
+        }
+        measureNodeWithoutChildren(
+            index,
+            tree.results[index].direction,
+            availableWidth - marginAxisRow,
+            availableHeight - marginAxisColumn,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight
+        )
+        let emptyWidth = tree.results[index].measuredDimensions[Dimension.Width.slot] + marginAxisRow
+        let emptyHeight = tree.results[index].measuredDimensions[Dimension.Height.slot] + marginAxisColumn
+        layoutImpl(
+            index,
+            pinWidth ? emptyWidth : availableWidth,
+            pinHeight ? emptyHeight : availableHeight,
+            ownerDirection,
+            pinWidth ? .StretchFit : widthSizingMode,
+            pinHeight ? .StretchFit : heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            performLayout,
+            currentDepth
+        )
+        return true
     }
 
     // A box with no children: as big as its own padding, border and
@@ -1283,7 +1388,7 @@ struct FlexPass {
         let processedFlexBasis = StyleResolution.processedFlexBasis(childStyle)
         let resolvedFlexBasis = StyleResolution.withBoxSizing(
             childStyle,
-            processedFlexBasis.resolve(against: mainAxisOwnerSize),
+            stretchedBasis(child, processedFlexBasis, FlexAxis.dimensionOf(mainAxis), mainAxisOwnerSize, ownerWidth),
             FlexAxis.dimensionOf(mainAxis),
             ownerWidth,
             direction
@@ -1590,7 +1695,7 @@ struct FlexPass {
             }
             let resolvedFlexBasis = StyleResolution.withBoxSizing(
                 childStyle,
-                processedFlexBasis.resolve(against: mainAxisOwnerSize),
+                stretchedBasis(child, processedFlexBasis, FlexAxis.dimensionOf(mainAxis), mainAxisOwnerSize, ownerWidth),
                 FlexAxis.dimensionOf(mainAxis),
                 ownerWidth,
                 direction
@@ -2108,13 +2213,17 @@ struct FlexPass {
         }
         var leadingMainDim: F32 = 0
         var betweenMainDim = gap
-        var justifyContent = style.justifyContent
+        var justifyKeyword = style.justifyContent
         if line.remainingFreeSpace < 0 {
-            justifyContent = style.justifyContent.whenThereIsNoRoom
+            justifyKeyword = style.justifyContent.whenThereIsNoRoom
             if !style.justifyContentOverflow.keepsAlignment(whenFreeSpaceIs: line.remainingFreeSpace) {
-                justifyContent = .FlexStart
+                // § 4.4's fallback is `start`, which is writing-relative:
+                // a `safe` keyword on a reversed axis falls back to the
+                // edge the text begins at, not to the edge the items do.
+                justifyKeyword = .Start
             }
         }
+        let justifyContent = AlignmentAxis(mainAxis, direction).resolve(justifyKeyword)
         // An `auto` margin eats the free space before any of the
         // distribution keywords sees it.
         if line.autoMarginCount == 0 {
@@ -2319,7 +2428,7 @@ struct FlexPass {
                 // where a `safe` alignment gets to change its mind.
                 if !resolveChildAlignmentOverflow(index, child)
                     .keepsAlignment(whenFreeSpaceIs: remainingCrossDim) {
-                    alignItem = .FlexStart
+                    alignItem = crossAlignmentAxis(index, child).resolve(Align.Start)
                 }
                 if startIsAuto && endIsAuto {
                     leadingCrossDim += LayoutMath.larger(0, remainingCrossDim / 2)
@@ -2385,13 +2494,14 @@ struct FlexPass {
         let innerCrossDim = boundAxis(index, crossAxis, direction, unclampedCrossDim, crossAxisOwnerSize, ownerWidth)
             - contentInsetAxisCross
         let remaining = innerCrossDim - totalLineCrossDim
-        var alignContent = style.alignContent
+        var alignKeyword = style.alignContent
         if remaining < 0 {
-            alignContent = style.alignContent.whenThereIsNoRoom
+            alignKeyword = style.alignContent.whenThereIsNoRoom
             if !style.alignContentOverflow.keepsAlignment(whenFreeSpaceIs: remaining) {
-                alignContent = .FlexStart
+                alignKeyword = .Start
             }
         }
+        let alignContent = AlignmentAxis(crossAxis, direction).resolve(alignKeyword)
         if alignContent == .FlexEnd {
             currentLead += remaining
         } else if alignContent == .Center {
@@ -2502,7 +2612,7 @@ struct FlexPass {
                 let itemFreeSpace = lineHeight - dimensionWithMargin(child, crossAxis, availableInnerWidth)
                 var align = resolveChildAlignment(index, child)
                 if !resolveChildAlignmentOverflow(index, child).keepsAlignment(whenFreeSpaceIs: itemFreeSpace) {
-                    align = .FlexStart
+                    align = crossAlignmentAxis(index, child).resolve(Align.Start)
                 }
                 // § 9.6 step 1: an `auto` cross margin takes the line's
                 // free space before any alignment keyword sees it, so an
@@ -2659,6 +2769,14 @@ struct FlexPass {
     // its callback says, else its first item's, else its bottom edge
     // (CSS Box Alignment 3 § 9.3's synthesis rule).
     fn calculateBaseline(_ index: Int) -> F32 {
+        // Layout containment leaves a box with no baseline at all, its
+        // contents' or its own callback's (CSS Containment 2 § 3.3), so the
+        // one it is aligned by is § 9.3's synthesis from its border box.
+        // `contain_layout_flex_baseline` is the case: a 20-point item
+        // whose 10-point child would have lent it 10 aligns by 20.
+        if tree.styles[index].containment.suppressesBaseline {
+            return tree.results[index].measuredDimensions[Dimension.Height.slot]
+        }
         if tree.flags[index].contains(.HasBaselineFunction) {
             return tree.baseline(
                 index,
@@ -2681,6 +2799,24 @@ struct FlexPass {
             let inherited = flowContentBaseline(index)
             return inherited.isNaN ? tree.results[index].measuredDimensions[Dimension.Height.slot] : inherited
         }
+        // A BOX THAT CLIPS DOES NOT LEND A BASELINE FROM INSIDE IT,
+        // whatever lays its children out. CSS 2.1 § 10.8.1 puts the
+        // baseline of a box whose `overflow` is not `visible` on its own
+        // bottom edge, because the content that would have given it one
+        // can be scrolled out of sight — which is the clamp the flow
+        // branch above has always applied, and which a flex or grid
+        // container that clips was not. The sibling aligned against such
+        // a box lands as far down as the hidden content is tall:
+        // `flex_container_baseline_column_scroll_container_clamped` is a
+        // 30-point box inside a 10-point clipped grid, and the 10-point
+        // sibling beside it was 20 points low.
+        //
+        // A clamp rather than a replacement, as the flow branch does it:
+        // a clipped box whose content gives it a baseline ABOVE its own
+        // bottom edge keeps that one, since nothing was scrolled away.
+        let clipsItsContent = overflowOn(index, .Width) != .Visible || overflowOn(index, .Height) != .Visible
+        let ownBottomEdge = tree.results[index].measuredDimensions[Dimension.Height.slot]
+
         // § 8.3: a flex container's baseline is its first item's, "taking
         // the flex-direction's reversal into account" — so it is the item
         // at the VISUAL start of the first line, which under a reversed
@@ -2706,7 +2842,7 @@ struct FlexPass {
             if tree.results[child].lineIndex != line {
                 continue
             }
-            if resolveChildAlignment(index, child) == .Baseline
+            if (resolveChildAlignment(index, child) == .Baseline && !hasAutoBlockMargin(child))
                 || tree.flags[child].contains(.IsReferenceBaseline) {
                 baselineChild = child
                 break
@@ -2716,9 +2852,50 @@ struct FlexPass {
             }
         }
         if baselineChild < 0 {
-            return tree.results[index].measuredDimensions[Dimension.Height.slot]
+            return ownBottomEdge
         }
-        return calculateBaseline(baselineChild) + tree.results[baselineChild].position[Edge.Top.slot]
+        let borrowed = calculateBaseline(baselineChild) + unoffsetTop(baselineChild, index)
+        return clipsItsContent ? LayoutMath.smaller(borrowed, ownBottomEdge) : borrowed
+    }
+
+    // Whether an item has an `auto` margin above or below it. Such an item
+    // does not take part in baseline alignment, so it does not lend its
+    // container a baseline either: CSS Box Alignment 3 § 10.2 gives the
+    // free space to the auto margin and the alignment does nothing.
+    // `grid_baseline_child_auto_margin_container_baseline` is a grid whose
+    // second item is `align-self: baseline` with `margin-top: auto`, and
+    // Chrome takes the grid's baseline from its first item, 20 points
+    // down, where this walk took the second's, 40.
+    private fn hasAutoBlockMargin(_ child: Int) -> Bool {
+        return StyleResolution.inlineStartMarginIsAuto(tree.styles[child], .Column, .Ltr)
+            || StyleResolution.inlineEndMarginIsAuto(tree.styles[child], .Column, .Ltr)
+    }
+
+    // Where a child's top edge would be without its relative offset: the
+    // position a baseline is borrowed through.
+    //
+    // CSS Position 3 § 2.2 makes relative positioning an offset applied
+    // when the box is painted, "as if" the box had not moved for
+    // everything else, and a baseline its container borrows from it is
+    // part of everything else. Every pass writes the offset into the
+    // position it records, so it is taken back out here, for a child that
+    // has one. `block_container_baseline_ignores_relative_offset` and its
+    // grid twin put a 7-point `top` on the box the baseline comes from,
+    // and the sibling aligned against it was 7 points low.
+    //
+    // The basis a percentage offset resolves against is the container's
+    // content box, as the passes resolve it when they place the child.
+    private fn unoffsetTop(_ child: Int, _ container: Int) -> F32 {
+        let top = tree.results[child].position[Edge.Top.slot]
+        if tree.styles[child].positionType != .Relative {
+            return top
+        }
+        let contentHeight = tree.results[container].measuredDimensions[Dimension.Height.slot]
+            - tree.results[container].padding[Edge.Top.slot]
+            - tree.results[container].padding[Edge.Bottom.slot]
+            - tree.results[container].border[Edge.Top.slot]
+            - tree.results[container].border[Edge.Bottom.slot]
+        return top - relativePosition(child, .Column, .Ltr, contentHeight)
     }
 
     // The first baseline a block container's own content gives it, or NaN
@@ -2735,7 +2912,7 @@ struct FlexPass {
             }
             let own = baselineToGive(child)
             if !own.isNaN {
-                return own + tree.results[child].position[Edge.Top.slot]
+                return own + unoffsetTop(child, index)
             }
         }
         return F32.nan
@@ -2751,6 +2928,12 @@ struct FlexPass {
     // has a baseline of 20 and not of 10, which is
     // `block_align_baseline_child`.
     private fn baselineToGive(_ index: Int) -> F32 {
+        // No baseline to hand over from a box with layout containment
+        // (§ 3.3); its block container synthesises one if nothing else
+        // gives it one.
+        if tree.styles[index].containment.suppressesBaseline {
+            return F32.nan
+        }
         if tree.flags[index].contains(.HasBaselineFunction) {
             return calculateBaseline(index)
         }
@@ -2882,8 +3065,15 @@ struct FlexPass {
 
     // Whether the node states a size on an axis that resolves to a number.
     fn hasDefiniteLength(_ index: Int, _ dimension: Dimension, _ ownerSize: F32) -> Bool {
-        let value = StyleResolution.processedDimension(tree.styles[index], dimension).resolve(against: ownerSize)
-        return !value.isNaN && value >= 0
+        let length = StyleResolution.processedDimension(tree.styles[index], dimension)
+        let value = length.resolve(against: ownerSize)
+        if value.isNaN {
+            // `stretch` fills a definite containing block and is `auto`
+            // in an indefinite one (CSS Box Sizing 3 § 4.2), and what it
+            // fills it with is never negative.
+            return length.unit == .Stretch && !ownerSize.isNaN
+        }
+        return value >= 0
     }
 
     // Whether the sizes this box is being laid out at are DEFINITE ones —
@@ -2991,6 +3181,7 @@ struct FlexPass {
     }
 
     // The size the node states on an axis, as a border box.
+    @inline(always)
     fn resolvedDimension(
         _ index: Int,
         _ dimension: Dimension,
@@ -2999,13 +3190,54 @@ struct FlexPass {
         _ direction: WritingDirection
     ) -> F32 {
         let style = tree.styles[index]
+        var value = StyleResolution.processedDimension(style, dimension).resolve(against: referenceLength)
+        if value.isNaN && tree.hasStretch {
+            value = stretchedSize(index, dimension, referenceLength, ownerWidth)
+        }
         return StyleResolution.withBoxSizing(
             style,
-            StyleResolution.processedDimension(style, dimension).resolve(against: referenceLength),
+            value,
             dimension,
             ownerWidth,
             direction
         )
+    }
+
+    // A size that resolved to nothing, settled if it says `stretch` (CSS
+    // Box Sizing 3 § 4.2): the node's margin box fills `reference`, and
+    // an indefinite reference leaves it NaN, which is `auto`. Never
+    // inlined and handed the index rather than the style, so that the
+    // callers on the hot path neither grow nor copy a `LayoutStyle` to
+    // pass it (#83); they only ask when the tree has the keyword at all.
+    @inline(never)
+    fn stretchedSize(_ index: Int, _ dimension: Dimension, _ reference: F32, _ widthSize: F32) -> F32 {
+        let style = tree.styles[index]
+        if !StyleResolution.processedDimension(style, dimension).isStretch {
+            return F32.nan
+        }
+        return StyleResolution.stretchFit(style, dimension, reference, widthSize, countsStart: true, countsEnd: true)
+    }
+
+    // A flex basis as a number against the main size, with `stretch`
+    // filling it as a main size would (CSS Box Sizing 3 § 3.2 gives
+    // `flex-basis` the keyword by reference to `width`).
+    fn stretchedBasis(
+        _ child: Int,
+        _ basis: StyleLength,
+        _ dimension: Dimension,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let value = basis.resolve(against: mainAxisOwnerSize)
+        if value.isNaN && basis.unit == .Stretch {
+            return stretchedFlexBasis(child, dimension, mainAxisOwnerSize, ownerWidth)
+        }
+        return value
+    }
+
+    @inline(never)
+    private fn stretchedFlexBasis(_ child: Int, _ dimension: Dimension, _ reference: F32, _ widthSize: F32) -> F32 {
+        return StyleResolution.stretchFit(tree.styles[child], dimension, reference, widthSize, countsStart: true, countsEnd: true)
     }
 
     // Whether the node can flex at all.
@@ -3033,17 +3265,101 @@ struct FlexPass {
     // How a child is placed across the cross axis: its own `align-self`,
     // or its container's `align-items` where it does not say. `baseline`
     // on a column has no baseline to align on and degrades to the start.
+    //
+    // A writing-relative keyword is resolved here and nowhere else, which
+    // is why STEP 3, STEP 7 and STEP 8 all read it without knowing that
+    // `start` exists: this is the one funnel every one of them already
+    // went through.
     fn resolveChildAlignment(_ index: Int, _ child: Int) -> Align {
         let align = tree.styles[child].alignSelf == .Auto
             ? tree.styles[index].alignItems
             : tree.styles[child].alignSelf
-        return align == .Baseline && !tree.styles[index].flexDirection.isHorizontal ? .FlexStart : align
+        if align == .Baseline && !tree.styles[index].flexDirection.isHorizontal {
+            return .FlexStart
+        }
+        return align.isWritingRelative ? crossAlignmentAxis(index, child).resolve(align) : align
+    }
+
+    // The axis a child's `align-self` is resolved on: its container's
+    // cross axis, the container's own writing direction, and the child's.
+    //
+    // The child's direction is taken from its STYLE rather than from its
+    // result, because STEP 3 asks this before the child has been laid out
+    // and has no resolved direction of its own yet.
+    //
+    // `wrap-reverse` turns the axis round here, and the reason is worth
+    // the line: STEP 9 does `wrap-reverse` by mirroring every box about
+    // the container's cross size once the forward layout is done, so a
+    // keyword resolved against the forward axis would come out the other
+    // way up. Resolving against the REVERSED axis is what survives that
+    // mirror — and it is also the right answer, because § 5.3 says
+    // `wrap-reverse` swaps the cross-start and cross-end sides while the
+    // writing direction does not know it happened. This is where
+    // `self-end` and `flex-end` differ most visibly: `align-self: selfEnd`
+    // on a `wrap-reverse` row is the bottom and `flex-end` is the top
+    // (`align_self_self_end_wrap_reverse`).
+    fn crossAlignmentAxis(_ index: Int, _ child: Int) -> AlignmentAxis {
+        let direction = tree.results[index].direction
+        let mainAxis = FlexAxis.resolve(tree.styles[index].flexDirection, direction)
+        let crossAxis = FlexAxis.resolveCross(mainAxis, direction)
+        return AlignmentAxis(
+            tree.styles[index].flexWrap == .WrapReverse ? FlexAxis.reversed(crossAxis) : crossAxis,
+            container: direction,
+            subject: tree.styles[child].writingDirection.resolved(against: direction)
+        )
     }
 
     fn resolveChildAlignmentOverflow(_ index: Int, _ child: Int) -> OverflowAlignment {
         return tree.styles[child].alignSelf == .Auto
             ? tree.styles[index].alignItemsOverflow
             : tree.styles[child].alignSelfOverflow
+    }
+
+    // How a child is placed along its container's INLINE axis: its own
+    // `justify-self`, or its container's `justify-items` where it says
+    // `auto` (CSS Box Alignment 3 § 6.2).
+    //
+    // Answered in flex-relative terms on the axis in WRITING order, so a
+    // resolved `FlexStart` is the edge the text begins at — which is the
+    // term both callers already place a box in, and spares them a second
+    // mapping for `rtl`.
+    //
+    // `Baseline` and the distribution keywords read as `Stretch`: there
+    // is one subject here and no line to share room between, and § 4.2's
+    // fallbacks make `normal` of them all. `Stretch` is what the initial
+    // value means and is the keyword that leaves `width: auto` filling
+    // the line.
+    fn resolveChildJustification(_ index: Int, _ child: Int, _ direction: WritingDirection) -> Align {
+        let justify = tree.styles[child].justifySelf == .Auto
+            ? tree.styles[index].justifyItems
+            : tree.styles[child].justifySelf
+        if justify == .Auto || justify == .Baseline || justify.distributesRoom {
+            return .Stretch
+        }
+        // Only the four writing-relative keywords need an axis to resolve
+        // against; every other one is its own answer, and the grid pass
+        // asks this once per item.
+        if !justify.isWritingRelative {
+            return justify
+        }
+        return inlineAlignmentAxis(child, direction).resolve(justify)
+    }
+
+    fn resolveChildJustificationOverflow(_ index: Int, _ child: Int) -> OverflowAlignment {
+        return tree.styles[child].justifySelf == .Auto
+            ? tree.styles[index].justifyItemsOverflow
+            : tree.styles[child].justifySelfOverflow
+    }
+
+    // The axis a `justify-self` is resolved on: the container's inline
+    // axis in writing order, with the subject's own `direction` for the
+    // `self-` pair.
+    fn inlineAlignmentAxis(_ child: Int, _ direction: WritingDirection) -> AlignmentAxis {
+        return AlignmentAxis(
+            FlexAxis.resolve(.Row, direction),
+            container: direction,
+            subject: tree.styles[child].writingDirection.resolved(against: direction)
+        )
     }
 
     fn overflowOn(_ index: Int, _ dimension: Dimension) -> Overflow {
@@ -3498,23 +3814,26 @@ struct FlexPass {
 
     // A node's starting position: its margins, and the offset its insets
     // ask for. Every later step adds to this.
+    // Where a child sits inside its parent, before its own layout moves
+    // it: its margins, and the offset a relative position adds.
+    //
+    // The root does not come here — `RootPlacement` answers for it,
+    // because a root's offsets are from the containing block the caller
+    // named rather than from a parent it has not got.
     fn setPosition(_ index: Int, _ direction: WritingDirection, _ ownerWidth: F32, _ ownerHeight: F32) {
-        // A root has no container to be reversed against, so its own axes
-        // are read left to right.
-        let directionRespectingRoot = tree.links[index].parent >= 0 ? direction : WritingDirection.Ltr
         let style = tree.styles[index]
-        let mainAxis = FlexAxis.resolve(style.flexDirection, directionRespectingRoot)
-        let crossAxis = FlexAxis.resolveCross(mainAxis, directionRespectingRoot)
+        let mainAxis = FlexAxis.resolve(style.flexDirection, direction)
+        let crossAxis = FlexAxis.resolveCross(mainAxis, direction)
         let relativeMain = relativePosition(
             index,
             mainAxis,
-            directionRespectingRoot,
+            direction,
             mainAxis.isHorizontal ? ownerWidth : ownerHeight
         )
         let relativeCross = relativePosition(
             index,
             crossAxis,
-            directionRespectingRoot,
+            direction,
             mainAxis.isHorizontal ? ownerHeight : ownerWidth
         )
         let mainStart = FlexAxis.inlineStartEdge(mainAxis, direction).slot
