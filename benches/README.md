@@ -35,6 +35,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `grid-track-sizing` | one grid pass over 1,345 boxes, three grids deep, whose tracks mix every class § 12 branches on |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
+| `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 
 What is worth measuring, once there is something to measure: shaping and
 breaking a paragraph.
