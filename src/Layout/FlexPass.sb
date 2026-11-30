@@ -3070,8 +3070,11 @@ struct FlexPass {
         if value.isNaN {
             // `stretch` fills a definite containing block and is `auto`
             // in an indefinite one (CSS Box Sizing 3 § 4.2), and what it
-            // fills it with is never negative.
-            return length.unit == .Stretch && !ownerSize.isNaN
+            // fills it with is never negative. A content keyword on the
+            // inline axis is a width the box's content settles whatever
+            // its containing block is; on the block axis it is `auto`.
+            return (length.unit == .Stretch && !ownerSize.isNaN)
+                || (dimension == .Width && length.isContentKeyword)
         }
         return value >= 0
     }
@@ -3191,8 +3194,8 @@ struct FlexPass {
     ) -> F32 {
         let style = tree.styles[index]
         var value = StyleResolution.processedDimension(style, dimension).resolve(against: referenceLength)
-        if value.isNaN && tree.hasStretch {
-            value = stretchedSize(index, dimension, referenceLength, ownerWidth)
+        if value.isNaN && tree.hasSizingKeywords {
+            value = stretchedSize(index, dimension, referenceLength, ownerWidth, direction)
         }
         return StyleResolution.withBoxSizing(
             style,
@@ -3209,10 +3212,23 @@ struct FlexPass {
     // inlined and handed the index rather than the style, so that the
     // callers on the hot path neither grow nor copy a `LayoutStyle` to
     // pass it (#83); they only ask when the tree has the keyword at all.
+    //
+    // A content keyword is settled here too (#97): `ContentSizing` lays
+    // the node out for the size its content asks.
     @inline(never)
-    fn stretchedSize(_ index: Int, _ dimension: Dimension, _ reference: F32, _ widthSize: F32) -> F32 {
+    fn stretchedSize(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ reference: F32,
+        _ widthSize: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
         let style = tree.styles[index]
-        if !StyleResolution.processedDimension(style, dimension).isStretch {
+        let length = StyleResolution.processedDimension(style, dimension)
+        if length.isContentKeyword {
+            return ContentSizing(self).size(index, dimension, length, reference, widthSize, F32.nan, direction)
+        }
+        if !length.isStretch {
             return F32.nan
         }
         return StyleResolution.stretchFit(style, dimension, reference, widthSize, countsStart: true, countsEnd: true)
@@ -3232,7 +3248,24 @@ struct FlexPass {
         if value.isNaN && basis.unit == .Stretch {
             return stretchedFlexBasis(child, dimension, mainAxisOwnerSize, ownerWidth)
         }
+        if value.isNaN && basis.isContentKeyword {
+            return contentFlexBasis(child, basis, dimension, mainAxisOwnerSize, ownerWidth)
+        }
         return value
+    }
+
+    // A content keyword basis, in the item's `box-sizing` terms; see
+    // `ContentSizing.basis`.
+    @inline(never)
+    private fn contentFlexBasis(
+        _ child: Int,
+        _ basis: StyleLength,
+        _ dimension: Dimension,
+        _ reference: F32,
+        _ widthSize: F32
+    ) -> F32 {
+        let direction = tree.styles[child].writingDirection.resolved(against: tree.results[tree.layoutParent(child)].direction)
+        return ContentSizing(self).basis(child, basis, dimension, reference, widthSize, F32.nan, direction)
     }
 
     @inline(never)
@@ -3277,6 +3310,9 @@ struct FlexPass {
         if align == .Baseline && !tree.styles[index].flexDirection.isHorizontal {
             return .FlexStart
         }
+        if align == .Stretch && tree.hasSizingKeywords {
+            return stretchUnlessSized(index, child)
+        }
         return align.isWritingRelative ? crossAlignmentAxis(index, child).resolve(align) : align
     }
 
@@ -3298,6 +3334,17 @@ struct FlexPass {
     // `self-end` and `flex-end` differ most visibly: `align-self: selfEnd`
     // on a `wrap-reverse` row is the bottom and `flex-end` is the top
     // (`align_self_self_end_wrap_reverse`).
+    // `stretch` for an item whose cross size is a content keyword is
+    // `flex-start`: § 9.4 step 11 stretches only an item whose cross size
+    // is `auto`, and a keyword is a size even where, on the block axis,
+    // it is an automatic one (#97). Out of line, so that the hot path
+    // above pays one test for the trees that have no keyword at all.
+    @inline(never)
+    private fn stretchUnlessSized(_ index: Int, _ child: Int) -> Align {
+        let crossDimension = tree.styles[index].flexDirection.isHorizontal ? Dimension.Height : Dimension.Width
+        return ContentSizing(self).isUnstretchable(child, crossDimension) ? .FlexStart : .Stretch
+    }
+
     fn crossAlignmentAxis(_ index: Int, _ child: Int) -> AlignmentAxis {
         let direction = tree.results[index].direction
         let mainAxis = FlexAxis.resolve(tree.styles[index].flexDirection, direction)
@@ -3475,6 +3522,10 @@ struct FlexPass {
             || style.aspectRatio <= 0 {
             minimum = StyleResolution.resolvedMinDimension(style, dimension, axisSize, widthSize, direction)
             maximum = StyleResolution.resolvedMaxDimension(style, dimension, axisSize, widthSize, direction)
+            if tree.hasSizingKeywords && isRow {
+                minimum = keywordWidthBound(index, style.minimumSize(.Width), minimum, axisSize, widthSize, direction)
+                maximum = keywordWidthBound(index, style.maximumSize(.Width), maximum, axisSize, widthSize, direction)
+            }
         } else {
             let bounds = resolveAspectBounds(index, direction, widthSize, isRow ? F32.nan : axisSize)
             minimum = isRow ? bounds.minWidth : bounds.minHeight
@@ -3485,6 +3536,31 @@ struct FlexPass {
 
     // The same, with the node's own padding and border as a floor: a box
     // is never smaller than what it carries.
+    // A `min-width` or `max-width` that is a content keyword, as the
+    // border box it bounds the width to (#97); any other bound as it was
+    // resolved. Out of line, and handed the index rather than the style,
+    // for the reason `stretchedSize` is (#83).
+    @inline(never)
+    private fn keywordWidthBound(
+        _ index: Int,
+        _ bound: StyleLength,
+        _ resolved: F32,
+        _ reference: F32,
+        _ widthSize: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        if !bound.isContentKeyword {
+            return resolved
+        }
+        return StyleResolution.withBoxSizing(
+            tree.styles[index],
+            ContentSizing(self).size(index, .Width, bound, reference, widthSize, F32.nan, direction),
+            .Width,
+            widthSize,
+            direction
+        )
+    }
+
     fn boundAxis(
         _ index: Int,
         _ axis: FlexDirection,
