@@ -1,0 +1,439 @@
+module Anbu.Layout
+
+// The float exclusion list: CSS 2.1 § 9.5's floats and § 9.5.2's
+// clearance, as the block pass reads them. Ported from Vixen's
+// `LayoutTree.Floats.cs`.
+//
+// A FLOAT IS THE FIRST THING IN THE STORE WHOSE GEOMETRY IS READ BY A BOX
+// THAT IS NOT ITS PARENT. Everything else — margins, alignment, tracks,
+// even the collapsible margin sets that cross a block boundary — travels
+// up and down the parent link. A float does not: it is placed by whichever
+// container holds it, and then it narrows a COUSIN, because § 9.5's unit
+// is the block formatting context and not the box.
+// `float_bfc_avoids_float_from_sibling_subtree` is that fixture exactly —
+// a float two levels down one subtree moves a box in the next one.
+//
+// So the list is per formatting context, and its coordinates are the
+// context root's CONTENT box: § 9.5.1's rules 1, 2 and 7 are stated
+// against that edge. `originX` and `originY` hold where the container
+// being walked has its BORDER box top-left in those coordinates, so a
+// child written at container-relative `p` is at `origin + p` in the list.
+//
+// `scopeStart` is why a nested context cannot see the outer one's floats,
+// and why it needs no second list to prove it: a block formatting context
+// root is defined by not being affected by the floats outside it, so the
+// entries below the mark are simply invisible to it, and the mark is put
+// back on the way out together with the entries it added. One list, one
+// integer, no allocation per context.
+//
+// The list is the tree's, kept between passes so that its storage is
+// reused: a tree that lays out the same floats every frame allocates
+// nothing for them after the first.
+final class FloatContext {
+    var placed: PlacedFloat[>..] = []
+
+    // The first entry the current context can see.
+    var scopeStart = 0
+
+    // The current container's border-box top-left, in the context root's
+    // content coordinates.
+    var originX: F32 = 0
+    var originY: F32 = 0
+
+    // The context root's content-box width: the right edge the floats
+    // stop at.
+    var contextWidth: F32 = 0
+
+    // Whose box `originX` and `originY` describe, or -1.
+    //
+    // The whole of what makes `LayoutTree.contentBands` answerable, and a
+    // guard rather than a convenience: the origin is a walk cursor, which
+    // names the child the block walk is laying out at this instant and
+    // means nothing before or after that call. A query that trusted it
+    // without checking whose it is would hand a node the band belonging
+    // to whichever sibling was measured last — right on the paragraph
+    // beside the float and wrong everywhere else.
+    var originNode = -1
+
+    // Which way that node's own content runs: a band is physical and the
+    // answer is inline-relative, and the direction a child is laid out in
+    // is a parameter of the walk rather than something stored.
+    var originDirection: WritingDirection = .Ltr
+
+    init() { }
+
+    // Back to an empty list for a new pass, keeping the storage.
+    fn reset() {
+        placed.removeAll(keepingCapacity: true)
+        scopeStart = 0
+        originX = 0
+        originY = 0
+        contextWidth = 0
+        originNode = -1
+    }
+
+    // ── Scopes ──────────────────────────────────────────────────────────
+
+    // How many entries there are, to roll back to: a box measured for its
+    // size rather than placed lays its children out, and laying out a
+    // block container appends ITS floats to the context around it, at an
+    // origin that belongs to a box whose position has not been decided.
+    var mark: Int => placed.count
+
+    // Forgets the entries a measurement placed.
+    fn rollBack(to mark: Int) {
+        if placed.count > mark {
+            placed.removeLast(placed.count - mark)
+        }
+    }
+
+    // Opens a fresh scope for a box that establishes a formatting context,
+    // whose content box is `insetLeft` and `insetTop` inside its border
+    // box and `innerWidth` wide. Answers what `end` puts back.
+    fn begin(_ insetLeft: F32, _ insetTop: F32, _ innerWidth: F32) -> (
+        start: Int,
+        originX: F32,
+        originY: F32,
+        contextWidth: F32
+    ) {
+        let saved = (start: scopeStart, originX: originX, originY: originY, contextWidth: contextWidth)
+        scopeStart = placed.count
+        originX = -insetLeft
+        originY = -insetTop
+        contextWidth = innerWidth
+        return saved
+    }
+
+    // Discards a formatting context's floats and restores the one around
+    // it.
+    fn end(_ saved: (start: Int, originX: F32, originY: F32, contextWidth: F32)) {
+        rollBack(to: scopeStart)
+        scopeStart = saved.start
+        originX = saved.originX
+        originY = saved.originY
+        contextWidth = saved.contextWidth
+    }
+
+    // ── Reading the list ────────────────────────────────────────────────
+
+    // How far the lowest visible float reaches, in the current container's
+    // border-box coordinates, or minus infinity where there is none.
+    //
+    // What § 10.6.7 needs: a formatting context root's `height: auto` is
+    // tall enough to contain the floats in it, which is the whole of what
+    // `overflow: hidden` and `display: flow-root` are asked for in the
+    // wild.
+    fn lowestBottom() -> F32 {
+        var lowest = -F32.infinity
+        var i = scopeStart
+        while i < placed.count {
+            lowest = LayoutMath.larger(lowest, placed[i].bottom)
+            i += 1
+        }
+        return lowest == -F32.infinity ? lowest : lowest - originY
+    }
+
+    // The band a horizontal slice leaves between the floats crossing it,
+    // in context coordinates.
+    fn band(_ top: F32, _ height: F32) -> (left: F32, right: F32) {
+        var left: F32 = 0
+        var right = contextWidth
+        let bottom = top + LayoutMath.larger(0, height)
+        var i = scopeStart
+        while i < placed.count {
+            let float = placed[i]
+            i += 1
+            if !float.crosses(top, bottom) {
+                continue
+            }
+            if float.side == .Left {
+                left = LayoutMath.larger(left, float.right)
+            } else {
+                right = LayoutMath.smaller(right, float.left)
+            }
+        }
+        return (left: left, right: right)
+    }
+
+    // The same band narrowed to the containing block the box being placed
+    // lives in.
+    //
+    // § 9.5.1's rules 1 and 7 name the float's CONTAINING BLOCK, and the
+    // list is in the formatting context ROOT's coordinates: the same edges
+    // only where the chain of parents between them adds no inset. A float
+    // in a container with a left margin would otherwise be placed at the
+    // root's content edge and come out at a negative offset from its own
+    // parent.
+    fn clampedBand(_ top: F32, _ height: F32, _ clampLeft: F32, _ clampRight: F32) -> (left: F32, right: F32) {
+        let free = band(top, height)
+        return (
+            left: LayoutMath.larger(free.left, clampLeft),
+            right: LayoutMath.smaller(free.right, clampRight)
+        )
+    }
+
+    // The bottom of the highest float crossing a slice, which is where the
+    // band next changes, or NaN where nothing crosses it.
+    fn nextBottomBelow(_ top: F32, _ height: F32) -> F32 {
+        let bottom = top + LayoutMath.larger(0, height)
+        var next = F32.nan
+        var i = scopeStart
+        while i < placed.count {
+            let float = placed[i]
+            i += 1
+            if float.crosses(top, bottom) && (next.isNaN || float.bottom < next) {
+                next = float.bottom
+            }
+        }
+        return next
+    }
+
+    // The first slice at or below `top` with room for a margin box this
+    // wide and this tall.
+    //
+    // § 9.5.1's rules 1, 2, 3 and 6 in one loop: try the position asked
+    // for, and if the band there is too narrow, drop to the next float's
+    // bottom and try again. A box wider than the containing block never
+    // fits, and the loop ends where no float crosses the slice any more —
+    // which is the overflow § 9.5.1 permits rather than a failure.
+    fn firstBandFitting(_ top: F32, _ width: F32, _ height: F32, _ clampLeft: F32, _ clampRight: F32) -> F32 {
+        var y = top
+        while true {
+            let free = clampedBand(y, height, clampLeft, clampRight)
+            if free.right - free.left >= width {
+                return y
+            }
+            let next = nextBottomBelow(y, height)
+            if next.isNaN || next <= y {
+                return y
+            }
+            y = next
+        }
+    }
+
+    // How far down a box has to start to have cleared what it names, in
+    // the current container's coordinates, or NaN where nothing is to be
+    // cleared.
+    fn clearancePoint(_ clear: Clear) -> F32 {
+        if clear == .None {
+            return F32.nan
+        }
+        var point = F32.nan
+        var i = scopeStart
+        while i < placed.count {
+            let float = placed[i]
+            i += 1
+            if clear.clears(float.side) && (point.isNaN || float.bottom > point) {
+                point = float.bottom
+            }
+        }
+        return point.isNaN ? point : point - originY
+    }
+
+    // § 9.5.1 rule 3: no float's top is higher than the top of one placed
+    // before it. Minus infinity where there is none.
+    fn highestPermittedTop() -> F32 {
+        var top = -F32.infinity
+        var i = scopeStart
+        while i < placed.count {
+            top = LayoutMath.larger(top, placed[i].top)
+            i += 1
+        }
+        return top
+    }
+
+    // ── Boxes that keep clear of the floats ─────────────────────────────
+
+    // Where a box that establishes a formatting context goes beside the
+    // floats, and how wide it may be.
+    //
+    // THIS IS THE RULE PEOPLE DO NOT KNOW IS A RULE. § 9.5: a float
+    // overlaps the border box of an ordinary block-level box and only
+    // shortens its line boxes, but a box that establishes a block
+    // formatting context of its own may not overlap a float's margin box
+    // at all. So `overflow: hidden` and `display: flow-root` quietly change
+    // a sibling from "text wraps around the float" to "the whole box
+    // moves".
+    //
+    // An `auto` width narrows and a stated one moves down, and the two are
+    // not the same test: `float_bfc_narrows_beside_float` and
+    // `float_bfc_moves_below_float` are the same shape with and without a
+    // `width`, and the first is 50 wide beside the float where the second
+    // keeps its 200 and goes underneath.
+    //
+    // The inline-start margin is absorbed by the slide, and the end margin
+    // is not: `float_bfc_positive_margin_absorbed_by_float` puts a 20-point
+    // left margin beside a 50-point float and Chrome answers 50, not 70.
+    //
+    // `flowTop` is where margin collapsing put the box, container-relative;
+    // `statedWidth` its border-box width if the style gave one, else NaN,
+    // and `minimumWidth` the narrowest an `auto` one can be, its own
+    // padding and border;
+    // `clampLeft` and `clampRight` its containing block's content edges in
+    // context coordinates. The answer's `top` is container-relative, and
+    // its `left` is the border-box offset from the container's content
+    // edge, NaN where the box ended up clear of every float — it is then
+    // an ordinary § 10.3.3 box again and only its top was decided here.
+    fn avoid(
+        _ direction: WritingDirection,
+        _ flowTop: F32,
+        _ statedWidth: F32,
+        _ minimumWidth: F32,
+        _ height: F32,
+        _ marginLeft: F32,
+        _ marginRight: F32,
+        _ clampLeft: F32,
+        _ clampRight: F32
+    ) -> (top: F32, left: F32, width: F32) {
+        var y = originY + flowTop
+        while !fits(direction, y, statedWidth, minimumWidth, height, marginLeft, marginRight, clampLeft, clampRight) {
+            let next = nextBottomBelow(y, height)
+            if next.isNaN || next <= y {
+                break
+            }
+            y = next
+        }
+        let top = y - originY
+        let free = clampedBand(y, height, clampLeft, clampRight)
+        // Context-relative to container-relative, once, so that every
+        // comparison below is against the container's own content box and
+        // the edge returned is the offset the caller writes.
+        let innerWidth = clampRight - clampLeft
+        let bandLeft = free.left - clampLeft
+        let bandRight = free.right - clampLeft
+        // A box that ended up clear of every float is not a float-avoiding
+        // box any more: § 10.3.3 puts its margins back.
+        // `float_bfc_large_negative_margin_moves_below_float` turns on it.
+        if bandLeft <= 0 && bandRight >= innerWidth {
+            return (top: top, left: F32.nan, width: F32.nan)
+        }
+        // The absorption is physical and does not consult the direction,
+        // because § 9.5 names the float's SIDE rather than the
+        // container's inline start: seven of the `float_bfc_*` families'
+        // right-to-left variants have the same input and the same answer
+        // as the left-to-right ones. Every one of those that differ states
+        // a `width`, which is the only thing the anchor can change.
+        if direction == .Rtl && !statedWidth.isNaN {
+            return (
+                top: top,
+                left: LayoutMath.smaller(bandRight, innerWidth - marginRight) - statedWidth,
+                width: statedWidth
+            )
+        }
+        let borderLeft = bandLeft > 0 ? LayoutMath.larger(bandLeft, marginLeft) : marginLeft
+        let width = statedWidth.isNaN ? LayoutMath.larger(0, bandRight - borderLeft - marginRight) : statedWidth
+        return (top: top, left: borderLeft, width: width)
+    }
+
+    // Whether a float-avoiding box can sit in the band at a height, in
+    // context coordinates.
+    //
+    // Two questions, asked of different edges. A stated width has to fit
+    // between the band's edges as a BORDER box — the far margin may hang
+    // out, which is what `float_bfc_trailing_margin_fixed_width` pins at
+    // 50 + 10 in a band of 50. An `auto` width fits where what the band
+    // leaves it is no narrower than its own padding and border — a box
+    // cannot be narrower than its edges, so
+    // `float_bfc_auto_width_padding_border_moves_below_float` goes below a
+    // band of 10 with 15 points of them — and where a negative near
+    // margin does not drag the box's own margin edge past the far side of
+    // the band and leave no rectangle to sit in: −20 in a band of 50 fits
+    // and −60 does not.
+    fn fits(
+        _ direction: WritingDirection,
+        _ y: F32,
+        _ statedWidth: F32,
+        _ minimumWidth: F32,
+        _ height: F32,
+        _ marginLeft: F32,
+        _ marginRight: F32,
+        _ clampLeft: F32,
+        _ clampRight: F32
+    ) -> Bool {
+        let free = clampedBand(y, height, clampLeft, clampRight)
+        // The same translation `avoid` makes, and it has to be the same
+        // one: this decides which slice the box lands in and that one where
+        // in the slice it goes.
+        let innerWidth = clampRight - clampLeft
+        let bandLeft = free.left - clampLeft
+        let bandRight = free.right - clampLeft
+        if bandLeft <= 0 && bandRight >= innerWidth {
+            return true
+        }
+        let borderLeft = bandLeft > 0 ? LayoutMath.larger(bandLeft, marginLeft) : marginLeft
+        if borderLeft - marginLeft > bandRight {
+            return false
+        }
+        if statedWidth.isNaN {
+            return bandRight - borderLeft - marginRight >= minimumWidth
+        }
+        // A stated width is the one place the direction has a say: § 10.3.3
+        // puts a box that insists on its width at the inline start, the
+        // left of the band in LTR and the right in RTL. That is the whole
+        // difference between the two halves of
+        // `float_bfc_trailing_margin_fixed_width`, whose input is the same
+        // and whose answers are beside the float in LTR and below it in
+        // RTL.
+        if direction == .Ltr {
+            return borderLeft + statedWidth <= bandRight
+        }
+        return LayoutMath.smaller(bandRight, innerWidth - marginRight) - statedWidth >= bandLeft
+    }
+
+    // ── A leaf's lines ──────────────────────────────────────────────────
+
+    // How many line slots a band list may describe before the caller is
+    // on its own: a guard against a caller, not against the floats. A line
+    // height of a fraction of a point beside a float a thousand points
+    // tall is a list nobody wants, and past it the caller's own full width
+    // is the answer it would have used anyway.
+    static let maximumBandSlots = 4096
+
+    // The room each of a node's lines has, from its content top down, for
+    // as long as a float takes any of it; see `LayoutTree.contentBands`.
+    // `insetLeft` and `insetTop` are the node's own border and padding.
+    fn contentBands(
+        _ node: Int,
+        _ insetLeft: F32,
+        _ insetTop: F32,
+        _ lineHeight: F32,
+        _ width: F32
+    ) -> LineBand[>..] {
+        var bands: LineBand[>..] = []
+        if node != originNode || width.isNaN || width.isInfinite || width <= 0 || !(lineHeight > 0) {
+            return bands
+        }
+        let reach = lowestBottom() - insetTop
+        if !(reach > 0) {
+            return bands
+        }
+        let contentTop = originY + insetTop
+        let contentLeft = originX + insetLeft
+        let wanted = (reach / lineHeight).rounded(.Up)
+        let slots = wanted >= (FloatContext.maximumBandSlots as F32)
+            ? FloatContext.maximumBandSlots
+            : wanted as Int
+        var narrowed = false
+        var i = 0
+        while i < slots {
+            let free = band(contentTop + (i as F32) * lineHeight, lineHeight)
+            let left = LayoutMath.larger(0, free.left - contentLeft)
+            let right = LayoutMath.smaller(width, free.right - contentLeft)
+            let available = LayoutMath.larger(0, right - left)
+            narrowed = narrowed || left > 0 || available < width
+            bands.append(LineBand(
+                start: originDirection == .Ltr ? left : LayoutMath.larger(0, width - right),
+                available: available
+            ))
+            i += 1
+        }
+        // Nothing rather than a list of full-width slots, so that "is this
+        // leaf beside a float" is one test on the count: a float below the
+        // leaf, or beside a sibling, reaches `lowestBottom` and takes
+        // nothing from any line here.
+        if !narrowed {
+            bands.removeAll()
+        }
+        return bands
+    }
+}
