@@ -17,6 +17,8 @@
 # and, for grid-template-areas alone, those two and grid-definition's
 # testGridTemplateAreas with the serialisation each asserts
 #                                                    -> grid-areas.tsv
+# and the '@container' prelude cases of container-queries' own helpers
+#                                                    -> container-queries.tsv
 #
 # selectors.tsv and rules.tsv hold '<what><TAB>valid|invalid<TAB>case<TAB>source'
 # and are what this module answers for; values.tsv holds
@@ -24,12 +26,12 @@
 # per-property parser's (#7), fetched here so that one script fetches the
 # suite once.
 #
-# ⚠ These three helpers are every machine-readable parsing case WPT has for
-# the modules in #6's table. '@media', '@supports' and '@container' are
-# tested there through CSSOM — 'CSS.supports(…)', 'matchMedia(…)' and a
-# style element a browser has already parsed — which is behaviour and not
-# parse data, so nothing of them is extracted and this script does not
-# pretend otherwise. Their parsing is covered by AcssParserTests instead.
+# ⚠ These three helpers are every generic parsing case WPT has for the
+# modules in #6's table. '@media' and '@supports' are tested there through
+# CSSOM — 'CSS.supports(…)', 'matchMedia(…)' — which is behaviour and not
+# parse data, and their parsing is covered by AcssParserTests instead.
+# '@container' is the exception: its cases are one string each, handed to
+# helpers whose assertion the helper's name says, so they are data.
 #
 # Usage: tools/conformance/css/fetch.sh [--out DIR] [--revision SHA] [--keep]
 #
@@ -295,6 +297,57 @@ areas() {
 }
 areas
 
+# '@container', for Anbu.Styling's container queries (#49): every case of
+# container-queries/at-container-parsing.html's helpers, as
+# '<helper><TAB>case<TAB>source', escaped as above. The helper says what WPT
+# asserts of the case (cq-testcommon.js, read, never run):
+#
+#   cq_condition_known / cq_condition_unknown / cq_condition_invalid
+#       '@container name <case> {}' parses, and '(<case>) or (not (<case>))'
+#       is true / is unknown / the rule does not parse;
+#   cq_rule_valid / cq_rule_invalid    '@container <case> {}' parses or not;
+#   container_name_valid / container_name_invalid
+#                                      '@container <case> not (width) {}'.
+#
+# Only single-literal calls are read; anything else is left out and counted.
+containers() {
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                out = out c
+            }
+            return out
+        }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            if (!match($0, "^[ \t]*test_(cq_condition_(known|unknown|invalid)|cq_rule_(valid|invalid)|container_name_(valid|invalid))[ \t]*\\(")) next
+            head = substr($0, RSTART, RLENGTH)
+            sub(/^[ \t]*test_/, "", head)
+            sub(/[ \t]*\($/, "", head)
+            rest = substr($0, RSTART + RLENGTH)
+            quote = substr(rest, 1, 1)
+            if (quote != "\"" && quote != "'"'"'") { skipped++; next }
+            body = substr(rest, 2)
+            end = index(body, quote)
+            if (end == 0) { skipped++; next }
+            text = substr(body, 1, end - 1)
+            if (index(text, "\\") > 0 || substr(body, end + 1, 1) != ")") { skipped++; next }
+            printf "%s\t%s\t%s\n", head, encode(text), source
+            kept++
+        }
+        END { if (skipped > 0) printf "fetch.sh: container-queries.tsv left out %d calls it could not read\n", skipped > "/dev/stderr" }
+    ' "$clone/css/css-conditional/container-queries/at-container-parsing.html" \
+      > "$out/container-queries.tsv"
+    echo "fetch.sh: container-queries.tsv — $(wc -l < "$out/container-queries.tsv" | tr -d ' ') cases"
+}
+containers
+
 printf '%s\n' "$pinned" > "$out/REVISION"
 {
     echo "web-platform-tests"
@@ -313,4 +366,4 @@ if [ "$keep" -eq 0 ]; then
 fi
 
 echo "fetch.sh: web-platform-tests at $pinned ($when)"
-echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/MANIFEST"
+echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/MANIFEST"
