@@ -10,7 +10,7 @@ read, never executed.
 | `layout/` | Yoga's and Taffy's fixtures | facebook/yoga, DioxusLabs/taffy |
 | `css/` | the parsing tests for each CSS module ACSS targets — Syntax 3, Selectors 4, Cascade 5, Nesting 1, Scoping 1, Containment 3, Conditional 4, Media Queries 4, Values 4, Color 4, `@property` | web-platform-tests/wpt |
 | `text/` | UAX #14 line breaking, UAX #9 bidi | unicode.org |
-| `shaping/` | HarfBuzz's shaping cases | harfbuzz/harfbuzz |
+| `shaping/` | HarfBuzz's shaping cases, through `Anbu.Text` | harfbuzz/harfbuzz |
 | `styling/` | every stylesheet of Vixen's editor and tests | ~/Projects/Vixen |
 | `markup/` | every markup document of Vixen's editor, samples and tests | ~/Projects/Vixen |
 | `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
@@ -25,7 +25,7 @@ in the unit-test job: the suites run nightly, or when their paths change
 the reason when its data is absent, so `sable test` on a fresh checkout is
 green and says which script to run.
 
-## The five that exist
+## The six that exist
 
 | Script | What it does |
 |---|---|
@@ -33,9 +33,10 @@ green and says which script to run.
 | `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, `test_valid_value` / `test_invalid_value` into `values.tsv`, and, from `css/css-grid`, every `grid-template-areas` case with the serialisation it asserts into `grid-areas.tsv` (read by `GridAreaTemplateTests`, #63) |
 | `styling/collect.sh` | copies every `.vcss` Vixen tracks (as `.acss`: the extension is renamed) and `CombinatorPairs.txt`, the census ExCSS gave Vixen of them |
 | `markup/collect.sh` | copies every `.vxml` Vixen tracks (as `.axml`: the extension is renamed) and writes `CENSUS`, the count of each header directive of each document, read from the text with grep |
+| `shaping/fetch.py` | downloads HarfBuzz 10.1.0 (the release Sable's own run of its shaper reads), checks its SHA-256, and digests `test/shape/data`'s in-house, AOTS and text-rendering-tests cases into `cases.tsv`: the cases Sable.Drawing's first tier covers, chosen by the same rules as Sable's `tools/conformance/drawing/shape.py` (ported into the script), glyph names made ids from each font's `post`, and each CFF font given a TrueType-flavoured copy as Sable's runner gives one. `skipped.tsv` says what was left out and why. Read by `ShapingConformanceTests`; the cases that disagree on purpose are rows of `tests/ShapingDifferences.txt` |
 | `utilities/collect.sh` | replays Vixen's utility build step over the editor's seven participating assemblies: copies the `.cs`, `.vxml` and `.vcss` each scans and the editor's `@theme`, then builds Vixen's `Vixen.Ui.Styling.Utilities` from the checkout and runs its generator (`VixenUtilities.cs`) on every candidate one at a time (`CANDIDATES`, `RULES`), and on a probe of every family and variant under the default theme (`SURFACE`) |
 
-`css/fetch.sh` and `layout/fetch.py` run in CI; `styling/collect.sh`,
+`css/fetch.sh`, `layout/fetch.py` and `shaping/fetch.py` run in CI; `styling/collect.sh`,
 `markup/collect.sh` and `utilities/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
@@ -52,7 +53,8 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 | `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
 | `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |
 | `utilities/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/utilities/REVISION` |
-| `text/`, `shaping/` | — | no script yet: they wait on a Sable release carrying the OpenType shaper (#5, #16) |
+| `shaping/` | `RELEASE` and `SHA256` in `shaping/fetch.py` | HarfBuzz 10.1.0, `c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88`: 5,923 cases, 2,082 kept by the first tier's rules, 1,720 of those in fonts `Font` does not read (skipped at run time, as Sable's runner skips them), 362 shaped: 346 agree, 16 differ as `tests/ShapingDifferences.txt` enumerates (Sable's six, and ten AOTS cases a paragraph separator cuts) |
+| `text/` | — | no script yet: UAX #14's test file comes with line breaking (#5) |
 
 The goldens of the image comparisons are not a revision of anything: the nine
 PNGs under `tests/golden/draw/` are committed, and `sable test --bless`

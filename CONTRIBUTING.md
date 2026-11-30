@@ -73,6 +73,10 @@ tools/conformance/css/fetch.sh
 ```
 
 ```bash
+python3 -I tools/conformance/shaping/fetch.py
+```
+
+```bash
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 
@@ -81,7 +85,7 @@ tools/conformance/markup/collect.sh --vixen ~/Projects/Vixen
 ```
 
 None of them runs in the unit-test job, and a test that reads a suite skips
-with the reason until its script has been run. The layout and CSS ones run
+with the reason until its script has been run. The layout, CSS and shaping ones run
 nightly in CI, with the golden-image comparisons
 (`.github/workflows/conformance.yml`); the styling and markup ones read a
 Vixen checkout on the machine, so they are local only, and will stay that
