@@ -17,6 +17,10 @@
 # and, for grid-template-areas alone, those two and grid-definition's
 # testGridTemplateAreas with the serialisation each asserts
 #                                                    -> grid-areas.tsv
+# and the '@container' prelude cases of container-queries' own helpers
+#                                                    -> container-queries.tsv
+# and the '@scope' preludes and evaluation templates of css-cascade
+#                                       -> scope-rules.tsv, scope-evaluation.tsv
 #
 # selectors.tsv and rules.tsv hold '<what><TAB>valid|invalid<TAB>case<TAB>source'
 # and are what this module answers for; values.tsv holds
@@ -24,12 +28,12 @@
 # per-property parser's (#7), fetched here so that one script fetches the
 # suite once.
 #
-# ⚠ These three helpers are every machine-readable parsing case WPT has for
-# the modules in #6's table. '@media', '@supports' and '@container' are
-# tested there through CSSOM — 'CSS.supports(…)', 'matchMedia(…)' and a
-# style element a browser has already parsed — which is behaviour and not
-# parse data, so nothing of them is extracted and this script does not
-# pretend otherwise. Their parsing is covered by AcssParserTests instead.
+# ⚠ These three helpers are every generic parsing case WPT has for the
+# modules in #6's table. '@media' and '@supports' are tested there through
+# CSSOM — 'CSS.supports(…)', 'matchMedia(…)' — which is behaviour and not
+# parse data, and their parsing is covered by AcssParserTests instead.
+# '@container' is the exception: its cases are one string each, handed to
+# helpers whose assertion the helper's name says, so they are data.
 #
 # Usage: tools/conformance/css/fetch.sh [--out DIR] [--revision SHA] [--keep]
 #
@@ -295,6 +299,145 @@ areas() {
 }
 areas
 
+# '@container', for Anbu.Styling's container queries (#49): every case of
+# container-queries/at-container-parsing.html's helpers, as
+# '<helper><TAB>case<TAB>source', escaped as above. The helper says what WPT
+# asserts of the case (cq-testcommon.js, read, never run):
+#
+#   cq_condition_known / cq_condition_unknown / cq_condition_invalid
+#       '@container name <case> {}' parses, and '(<case>) or (not (<case>))'
+#       is true / is unknown / the rule does not parse;
+#   cq_rule_valid / cq_rule_invalid    '@container <case> {}' parses or not;
+#   container_name_valid / container_name_invalid
+#                                      '@container <case> not (width) {}'.
+#
+# Only single-literal calls are read; anything else is left out and counted.
+containers() {
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                out = out c
+            }
+            return out
+        }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            if (!match($0, "^[ \t]*test_(cq_condition_(known|unknown|invalid)|cq_rule_(valid|invalid)|container_name_(valid|invalid))[ \t]*\\(")) next
+            head = substr($0, RSTART, RLENGTH)
+            sub(/^[ \t]*test_/, "", head)
+            sub(/[ \t]*\($/, "", head)
+            rest = substr($0, RSTART + RLENGTH)
+            quote = substr(rest, 1, 1)
+            if (quote != "\"" && quote != "'"'"'") { skipped++; next }
+            body = substr(rest, 2)
+            end = index(body, quote)
+            if (end == 0) { skipped++; next }
+            text = substr(body, 1, end - 1)
+            if (index(text, "\\") > 0 || substr(body, end + 1, 1) != ")") { skipped++; next }
+            printf "%s\t%s\t%s\n", head, encode(text), source
+            kept++
+        }
+        END { if (skipped > 0) printf "fetch.sh: container-queries.tsv left out %d calls it could not read\n", skipped > "/dev/stderr" }
+    ' "$clone/css/css-conditional/container-queries/at-container-parsing.html" \
+      > "$out/container-queries.tsv"
+    echo "fetch.sh: container-queries.tsv — $(wc -l < "$out/container-queries.tsv" | tr -d ' ') cases"
+}
+containers
+
+# '@scope', for Anbu.Styling's scoped cascade (#50), from two files of
+# css-cascade, read by awk and never run:
+#
+#   at-scope-parsing.html's test_valid / test_invalid, the prelude each is
+#   handed, as 'valid|invalid<TAB>prelude<TAB>source'  -> scope-rules.tsv
+#
+#   scope-evaluation.html's templates, one line each, as
+#   'description<TAB>style<TAB>markup<TAB>assertions<TAB>source', where the
+#   assertions are 'green <selector>' or 'not <selector>' joined by '\n'
+#   (each the argument of assert_green / assert_not_green, the selector a
+#   querySelector on <main>). A template whose script asserts anything else
+#   is left out and counted.                          -> scope-evaluation.tsv
+scopes() {
+    awk -v prefix="$clone/" '
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            if (!match($0, "^[ \t]*test_(valid|invalid)\\(")) next
+            validity = (index($0, "test_valid") > 0) ? "valid" : "invalid"
+            rest = substr($0, RSTART + RLENGTH)
+            quote = substr(rest, 1, 1)
+            if (quote != "'"'"'" && quote != "\"") next
+            body = substr(rest, 2)
+            end = index(body, quote)
+            if (end == 0) next
+            text = substr(body, 1, end - 1)
+            if (index(text, "\\") > 0) next
+            printf "%s\t%s\t%s\n", validity, text, source
+        }
+    ' "$clone/css/css-cascade/at-scope-parsing.html" > "$out/scope-rules.tsv"
+    echo "fetch.sh: scope-rules.tsv — $(wc -l < "$out/scope-rules.tsv" | tr -d ' ') cases"
+
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                if (c == "\n") { out = out "\\n"; continue }
+                out = out c
+            }
+            return out
+        }
+        BEGIN { state = "" }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            line = $0
+            if (state == "" && line ~ /^<template>/) { state = "template"; style = ""; markup = ""; next }
+            if (state == "template" && line ~ /^[ \t]*<style>/) { state = "style"; next }
+            if (state == "style") {
+                if (line ~ /^[ \t]*<\/style>/) { state = "template"; next }
+                style = style line "\n"
+                next
+            }
+            if (state == "template") {
+                if (line ~ /^<\/template>/) { state = "script"; asserts = ""; other = 0; next }
+                markup = markup line "\n"
+                next
+            }
+            if (state == "script") {
+                if (match(line, /assert_(not_)?green\(.[^)]*.\)/)) {
+                    call = substr(line, RSTART, RLENGTH)
+                    kind = (index(call, "assert_not_green") > 0) ? "not" : "green"
+                    sub(/^assert_(not_)?green\(./, "", call)
+                    sub(/.\)$/, "", call)
+                    asserts = asserts (asserts == "" ? "" : "\n") kind " " call
+                } else if (line ~ /assert_/) {
+                    other = 1
+                }
+                if (match(line, /^}, ['"'"'"].*['"'"'"]\);/)) {
+                    description = substr(line, 5, RLENGTH - 7)
+                    if (other || asserts == "") { skipped++ }
+                    else {
+                        printf "%s\t%s\t%s\t%s\t%s\n", encode(description), encode(style), encode(markup), encode(asserts), source
+                    }
+                    state = ""
+                }
+            }
+        }
+        END { if (skipped > 0) printf "fetch.sh: scope-evaluation.tsv left out %d templates that assert something else\n", skipped > "/dev/stderr" }
+    ' "$clone/css/css-cascade/scope-evaluation.html" > "$out/scope-evaluation.tsv"
+    echo "fetch.sh: scope-evaluation.tsv — $(wc -l < "$out/scope-evaluation.tsv" | tr -d ' ') templates"
+}
+scopes
+
 printf '%s\n' "$pinned" > "$out/REVISION"
 {
     echo "web-platform-tests"
@@ -313,4 +456,4 @@ if [ "$keep" -eq 0 ]; then
 fi
 
 echo "fetch.sh: web-platform-tests at $pinned ($when)"
-echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/MANIFEST"
+echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/scope-rules.tsv, $out/scope-evaluation.tsv, $out/MANIFEST"
