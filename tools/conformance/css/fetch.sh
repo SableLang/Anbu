@@ -21,6 +21,7 @@
 #                                                    -> container-queries.tsv
 # and the '@scope' preludes and evaluation templates of css-cascade
 #                                       -> scope-rules.tsv, scope-evaluation.tsv
+# and the '@property' syntax and initial-value cases -> property-syntax.tsv
 #
 # selectors.tsv and rules.tsv hold '<what><TAB>valid|invalid<TAB>case<TAB>source'
 # and are what this module answers for; values.tsv holds
@@ -438,6 +439,71 @@ scopes() {
 }
 scopes
 
+# '@property', for Anbu.Styling's registered custom properties (#51):
+# css-properties-values-api/register-property-syntax-parsing.html's
+# assert_valid(syntax, initial) and assert_invalid(syntax, initial) — whether
+# a registration of that syntax with that initial value is valid — as
+# 'valid|invalid<TAB>syntax<TAB>initial<TAB>source', escaped as above. A call
+# whose literals this cannot read exactly is left out and counted. Read by
+# awk, never run.                                    -> property-syntax.tsv
+properties() {
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                if (c == "\n") { out = out "\\n"; continue }
+                if (c == "\r") { out = out "\\r"; continue }
+                out = out c
+            }
+            return out
+        }
+        # One JavaScript string literal at the start of s: its value, with
+        # "rest" left after it; "\001" where it is not one this can read.
+        function literal(s,   quote, body, i, c) {
+            sub(/^[ \t]*/, "", s)
+            quote = substr(s, 1, 1)
+            if (quote != "\"" && quote != "'"'"'") return "\001"
+            body = ""
+            for (i = 2; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") {
+                    i++
+                    c = substr(s, i, 1)
+                    if (c == "n") body = body "\n"
+                    else if (c == "t") body = body "\t"
+                    else if (c == "r") body = body "\r"
+                    else if (c == "u" || c == "x" || c == "0") return "\001"
+                    else body = body c
+                    continue
+                }
+                if (c == quote) { rest = substr(s, i + 1); return body }
+                body = body c
+            }
+            return "\001"
+        }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            if (!match($0, /^[ \t]*assert_(valid|invalid)\(/)) next
+            validity = (index($0, "assert_valid") > 0) ? "valid" : "invalid"
+            syntax = literal(substr($0, RSTART + RLENGTH))
+            if (syntax == "\001") { skipped++; next }
+            after = rest
+            sub(/^[ \t]*,/, "", after)
+            initial = literal(after)
+            if (initial == "\001") { skipped++; next }
+            printf "%s\t%s\t%s\t%s\n", validity, encode(syntax), encode(initial), source
+        }
+        END { if (skipped > 0) printf "fetch.sh: property-syntax.tsv left out %d calls it could not read\n", skipped > "/dev/stderr" }
+    ' "$clone/css/css-properties-values-api/register-property-syntax-parsing.html" > "$out/property-syntax.tsv"
+    echo "fetch.sh: property-syntax.tsv — $(wc -l < "$out/property-syntax.tsv" | tr -d ' ') cases"
+}
+properties
+
 printf '%s\n' "$pinned" > "$out/REVISION"
 {
     echo "web-platform-tests"
@@ -456,4 +522,4 @@ if [ "$keep" -eq 0 ]; then
 fi
 
 echo "fetch.sh: web-platform-tests at $pinned ($when)"
-echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/scope-rules.tsv, $out/scope-evaluation.tsv, $out/MANIFEST"
+echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/scope-rules.tsv, $out/scope-evaluation.tsv, $out/property-syntax.tsv, $out/MANIFEST"
