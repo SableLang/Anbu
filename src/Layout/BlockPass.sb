@@ -1074,15 +1074,16 @@ struct BlockPass {
                     // `block_height_stretch_margins_next_to_float_flow_root`
                     // is Chrome's answer — a 50-point margin beside a
                     // 30-point float lands the box at 30, not 50.
-                    var avoided = (top: committed, left: F32.nan, width: F32.nan)
+                    // One call site, in a loop, rather than two: a second
+                    // one takes `avoid` out of this walk's inlining and
+                    // costs `float-layout` 1% (#83).
                     let separates = stillCollapsingWithFirst && collapseWithFirstChild && !clearanceApplied
-                    if separates {
-                        avoided = context.avoid(direction, committed, statedWidth, paddingAndBorder, height, startMargin, endMargin, clampLeft, clampLeft + innerWidth)
-                    }
-                    if !separates || avoided.top <= committed {
+                    var from = separates ? committed : committed + advance
+                    var avoided = (top: from, left: F32.nan, width: F32.nan)
+                    while true {
                         avoided = context.avoid(
                             direction,
-                            committed + advance,
+                            from,
                             statedWidth,
                             paddingAndBorder,
                             height,
@@ -1091,6 +1092,12 @@ struct BlockPass {
                             clampLeft,
                             clampLeft + innerWidth
                         )
+                        if avoided.top > from || from == committed + advance {
+                            break
+                        }
+                        // Nothing pushed it: the margin is not spent, and
+                        // the box is looked for where it puts it.
+                        from = committed + advance
                     }
                     advance = avoided.top - committed
                     if !avoided.left.isNaN {
@@ -1409,6 +1416,9 @@ struct BlockPass {
         _ innerWidth: F32,
         _ innerHeight: F32
     ) -> BlockChildBox {
+        if tree.hasStretch {
+            return resolveStretchedChildBox(child, direction, innerWidth, innerHeight)
+        }
         let style = tree.styles[child]
         let ratio = style.aspectRatio
         var width = StyleResolution.processedDimension(style, .Width).resolve(against: innerWidth)
@@ -1417,9 +1427,48 @@ struct BlockPass {
         var minHeight = style.minimumSize(.Height).resolve(against: innerHeight)
         var maxWidth = style.maximumSize(.Width).resolve(against: innerWidth)
         var maxHeight = style.maximumSize(.Height).resolve(against: innerHeight)
-        if tree.hasStretch {
-            stretchedLengths(child, innerWidth, innerHeight, &width, &height, &minWidth, &minHeight, &maxWidth, &maxHeight)
+        if !ratio.isNaN && ratio > 0 {
+            let sizes = BlockPass.transferred(width, height, ratio)
+            width = sizes.across
+            height = sizes.down
+            let minimums = BlockPass.transferred(minWidth, minHeight, ratio)
+            minWidth = minimums.across
+            minHeight = minimums.down
+            let maximums = BlockPass.transferred(maxWidth, maxHeight, ratio)
+            maxWidth = maximums.across
+            maxHeight = maximums.down
         }
+        return BlockChildBox(
+            width: sized(child, width, .Width, innerWidth, direction),
+            height: sized(child, height, .Height, innerWidth, direction),
+            minWidth: sized(child, minWidth, .Width, innerWidth, direction),
+            minHeight: sized(child, minHeight, .Height, innerWidth, direction),
+            maxWidth: sized(child, maxWidth, .Width, innerWidth, direction),
+            maxHeight: sized(child, maxHeight, .Height, innerWidth, direction)
+        )
+    }
+
+    // `resolveChildBox` in a tree that has `stretch` somewhere: the same
+    // six lengths, with the ones that say `stretch` settled before the
+    // ratio and the box sizing see them. A copy rather than a branch in
+    // the original, because the branch alone cost the block and float
+    // walks that never meet the keyword 0.75% and 1% (#83).
+    @inline(never)
+    private fn resolveStretchedChildBox(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeight: F32
+    ) -> BlockChildBox {
+        let style = tree.styles[child]
+        let ratio = style.aspectRatio
+        var width = StyleResolution.processedDimension(style, .Width).resolve(against: innerWidth)
+        var height = StyleResolution.processedDimension(style, .Height).resolve(against: innerHeight)
+        var minWidth = style.minimumSize(.Width).resolve(against: innerWidth)
+        var minHeight = style.minimumSize(.Height).resolve(against: innerHeight)
+        var maxWidth = style.maximumSize(.Width).resolve(against: innerWidth)
+        var maxHeight = style.maximumSize(.Height).resolve(against: innerHeight)
+        stretchedLengths(child, innerWidth, innerHeight, &width, &height, &minWidth, &minHeight, &maxWidth, &maxHeight)
         if !ratio.isNaN && ratio > 0 {
             let sizes = BlockPass.transferred(width, height, ratio)
             width = sizes.across
@@ -1443,12 +1492,11 @@ struct BlockPass {
 
     // The lengths of a block child that say `stretch`, settled (CSS Box
     // Sizing 3 § 4.2): each fills the containing block less the margins,
-    // and stays NaN where that block is indefinite on its axis. Out of
-    // `resolveChildBox` and never inlined into it, so that a tree with no
-    // `stretch` keeps the walk it had (#83).
+    // and stays NaN where that block is indefinite on its axis.
     //
-    // § 4.2's block-axis exception is the reason this is not
-    // `StyleResolution.resolvedSize`: an in-flow child's top (bottom)
+    // § 4.2's block-axis exception is why the block pass settles these
+    // itself rather than through `StyleResolution.stretchFit` alone: an
+    // in-flow child's top (bottom)
     // margin is taken as zero when its parent has no top (bottom) border
     // or padding and is not an independent formatting context, because
     // that margin would collapse with the parent's and so would not come
@@ -1475,12 +1523,19 @@ struct BlockPass {
         maxWidth = style.maximumSize(.Width).isStretch ? fillsWidth : maxWidth
         var countsTop = true
         var countsBottom = true
+        // Whether the parent is an independent formatting context is
+        // `opensFloatContext`'s reading, spelled out rather than called:
+        // a second caller takes that function out of `markFloatSharing`'s
+        // inlining, which `float-layout` pays for (#83).
         let parent = tree.layoutParent(child)
-        if parent >= 0
+        let grandparent = parent >= 0 ? tree.layoutParent(parent) : -1
+        if grandparent >= 0
             && style.float == .None
             && style.positionType != .Absolute
             && tree.styles[parent].display == .Block
-            && !opensFloatContext(parent) {
+            && tree.styles[parent].positionType != .Absolute
+            && tree.styles[grandparent].display.isFlow
+            && !establishesBlockFormattingContext(parent) {
             countsTop = tree.results[parent].padding[Edge.Top.slot] + tree.results[parent].border[Edge.Top.slot] > 0
             countsBottom =
                 tree.results[parent].padding[Edge.Bottom.slot] + tree.results[parent].border[Edge.Bottom.slot] > 0
