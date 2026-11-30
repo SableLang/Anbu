@@ -13,6 +13,7 @@ read, never executed.
 | `shaping/` | HarfBuzz's shaping cases | harfbuzz/harfbuzz |
 | `styling/` | every stylesheet of Vixen's editor and tests | ~/Projects/Vixen |
 | `markup/` | every markup document of Vixen's editor, samples and tests | ~/Projects/Vixen |
+| `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
 
 A small set of passing cases, and the fonts they need, may live under
 `tests/` where the licence allows it and the size is measured in kilobytes.
@@ -24,7 +25,7 @@ in the unit-test job: the suites run nightly, or when their paths change
 the reason when its data is absent, so `sable test` on a fresh checkout is
 green and says which script to run.
 
-## The four that exist
+## The five that exist
 
 | Script | What it does |
 |---|---|
@@ -32,9 +33,10 @@ green and says which script to run.
 | `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, and `test_valid_value` / `test_invalid_value` into `values.tsv` |
 | `styling/collect.sh` | copies every `.vcss` Vixen tracks (as `.acss`: the extension is renamed) and `CombinatorPairs.txt`, the census ExCSS gave Vixen of them |
 | `markup/collect.sh` | copies every `.vxml` Vixen tracks (as `.axml`: the extension is renamed) and writes `CENSUS`, the count of each header directive of each document, read from the text with grep |
+| `utilities/collect.sh` | replays Vixen's utility build step over the editor's seven participating assemblies: copies the `.cs`, `.vxml` and `.vcss` each scans and the editor's `@theme`, then builds Vixen's `Vixen.Ui.Styling.Utilities` from the checkout and runs its generator (`VixenUtilities.cs`) on every candidate one at a time (`CANDIDATES`, `RULES`), and on a probe of every family and variant under the default theme (`SURFACE`) |
 
-`css/fetch.sh` and `layout/fetch.py` run in CI; `styling/collect.sh` and
-`markup/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
+`css/fetch.sh` and `layout/fetch.py` run in CI; `styling/collect.sh`,
+`markup/collect.sh` and `utilities/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
 
@@ -49,6 +51,7 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 | `css/` | **nothing**: see below | the tip of `master` the last run saw, written to `data/css/REVISION` |
 | `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
 | `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |
+| `utilities/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/utilities/REVISION` |
 | `text/`, `shaping/` | — | no script yet: they wait on a Sable release carrying the OpenType shaper (#5, #16) |
 
 The goldens of the image comparisons are not a revision of anything: the nine
