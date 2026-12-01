@@ -28,10 +28,12 @@ module Anbu.Layout
 // a running collapsible margin; then the block size falls out of where
 // the walk finished.
 //
-// What is NOT here. A block container whose children are inline-level
-// flows them onto line boxes instead (#32, which waits on the text stack)
-// and a run of inline-level children among block-level ones is § 9.2.1.1's
-// anonymous block box, which is #32's too. Tables are #34.
+// A block container whose children are all inline-level lays them out on
+// line boxes instead (`InlinePass`, #32), and a run of inline-level
+// children among block-level ones is § 9.2.1.1's anonymous block box:
+// both walks below hand each run to `InlinePass.walkLines` over a
+// sub-range of the child list. A tree with no inline-level box pays one
+// test per container for it. Tables are #34.
 //
 // Floats ARE here (#33): `walkChildrenAmongFloats` places them, slides a
 // box that establishes a formatting context out from under them and
@@ -107,8 +109,15 @@ struct BlockPass {
     // establishes a block formatting context, and a flex or grid container,
     // which establishes a formatting context of its own kind and is
     // avoided for the same reason.
+    //
+    // An inline-level box is one too — an `inline-block` establishes a
+    // block formatting context — which is asked here rather than in
+    // `establishesBlockFormattingContext`, whose other callers have already
+    // asked for `display: block` and would only pay for the test.
     fn avoidsFloats(_ index: Int) -> Bool =>
-        !tree.styles[index].display.isFlow || establishesBlockFormattingContext(index)
+        !tree.styles[index].display.isFlow
+        || tree.styles[index].display.isInlineLevel
+        || establishesBlockFormattingContext(index)
 
     // Whether a node's floats are its own: the floats inside it are
     // placed in a scope it opens, and the floats outside it do not reach
@@ -176,6 +185,26 @@ struct BlockPass {
         _ marginAxisRow: F32,
         _ marginAxisColumn: F32
     ) {
+        // A block container whose in-flow children are all inline-level
+        // lays them out on line boxes INSTEAD: an inline formatting context
+        // is not a variant of block layout (CSS 2.1 § 9.2.1).
+        if tree.hasInlineLevel
+            && layoutInline(
+                index,
+                availableWidth,
+                availableHeight,
+                direction,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth,
+                marginAxisRow,
+                marginAxisColumn
+            ) {
+            return
+        }
         let style = tree.styles[index]
         let insetLeft = tree.results[index].padding[Edge.Left.slot]
             + tree.results[index].border[Edge.Left.slot]
@@ -284,8 +313,13 @@ struct BlockPass {
         // ── The block axis ──────────────────────────────────────────────
         //
         // A tree with a float or a `clear` in it walks the children among
-        // them, and that is one test per container for a tree without.
-        let walk = floatsActive
+        // them, and that is one test per container for a tree without. So
+        // does a container with a run of inline-level children in it, whose
+        // runs are § 9.2.1.1's anonymous block boxes: that walk is the one
+        // that knows them, so that `walkChildren` — the walk every
+        // float-free tree of block boxes runs — pays nothing per child for
+        // the fact that they exist.
+        let walk = floatsActive || (tree.hasInlineLevel && holdsInlineLevelChild(index))
             ? walkAmongFloatsInScope(
                 index,
                 direction,
@@ -416,11 +450,19 @@ struct BlockPass {
             : ownBottomMargin
         tree.results[index].marginsCollapseThrough =
             !preventedFromCollapsingThrough && walk.allChildrenCollapseThrough
+        if tree.hasInlineLevel {
+            tree.setLineBaselines(index, walk.firstLineBaseline, walk.lastLineBaseline)
+        }
 
         if !performLayout {
             return
         }
 
+        // A span its anonymous block boxes flattened is a containing block
+        // whose own layout never ran (`InlinePass.layoutFlattenedAbsolutes`).
+        if tree.hasInlineLevel {
+            InlinePass(pass).layoutFlattenedAbsolutes(index, widthSizingMode, direction, currentDepth)
+        }
         // The absolute descendants last, from the containing block down —
         // the same call and the same condition the flexbox pass ends on.
         if tree.styles[index].isAbsoluteContainingBlock || currentDepth == 1 {
@@ -478,6 +520,8 @@ struct BlockPass {
         var stillCollapsingWithFirst = true
         var allCollapseThrough = true
         var inFlowCount = 0
+        let textAlign = tree.styles[index].textAlign
+        let legacy = textAlign.movesBlockChildren
         let childCount = tree.layoutChildCount(index)
         var position = 0
         while position < childCount {
@@ -679,8 +723,12 @@ struct BlockPass {
                 )
                 // The box sits against the inline-start edge — the left
                 // in LTR, the right in RTL — and it is the inline-START
-                // margin that separates it from that edge either way.
-                let offsetFromLeft = direction == .Ltr
+                // margin that separates it from that edge either way,
+                // unless the container says `-webkit-left`, `-center` or
+                // `-right` and nothing on the child says otherwise.
+                let offsetFromLeft = legacy && justification == .Stretch
+                    ? BlockPass.legacyOffset(textAlign, direction, innerWidth, childOuterWidth, usedStart, usedEnd)
+                    : direction == .Ltr
                     ? usedStart + justified
                     : innerWidth - childOuterWidth - usedStart - justified
                 tree.results[child].position[Edge.Left.slot] = insetLeft + offsetFromLeft + relativeX
@@ -729,6 +777,120 @@ struct BlockPass {
             allChildrenCollapseThrough: allCollapseThrough,
             inFlowCount: inFlowCount
         )
+    }
+
+    // Whether any in-flow child starts a run of inline-level children.
+    @inline(never)
+    private fn holdsInlineLevelChild(_ index: Int) -> Bool {
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            if InlinePass.startsAnonymousRun(tree, tree.layoutChildAt(index, i)) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // One anonymous block box: the run of inline-level children that
+    // starts at `start`, flowed onto line boxes from `top` down, and where
+    // the run ends. Never inlined, for `walkAmongFloatsInScope`'s reason:
+    // inlined into the walks, it made `block-margin-collapse`, which has no
+    // inline-level box, pay for it on every child.
+    @inline(never)
+    private fn walkRun(
+        _ index: Int,
+        _ start: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ top: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32, end: Int) {
+        let end = InlinePass.anonymousRunEnd(tree, index, start)
+        let walk = InlinePass(pass).walkLines(
+            index,
+            start,
+            end,
+            direction,
+            outerWidth,
+            innerWidth,
+            innerHeightForPercentages,
+            insetLeft,
+            insetRight,
+            top,
+            performLayout,
+            currentDepth
+        )
+        return (contentHeight: walk.contentHeight, firstBaseline: walk.firstBaseline, lastBaseline: walk.lastBaseline, end: end)
+    }
+
+    // The width a run of inline-level children wants, and where it ends.
+    @inline(never)
+    private fn runContentWidth(
+        _ index: Int,
+        _ start: Int,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ availableInnerWidth: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> (width: F32, end: Int) {
+        let end = InlinePass.anonymousRunEnd(tree, index, start)
+        let width = InlinePass(pass).contentWidth(
+            index,
+            start,
+            end,
+            direction,
+            widthSizingMode,
+            availableInnerWidth,
+            ownerWidth,
+            ownerHeight,
+            currentDepth
+        )
+        return (width: width, end: end)
+    }
+
+    // Lays out a container whose content is one inline formatting context.
+    @inline(never)
+    private fn layoutInline(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) -> Bool {
+        if !InlinePass.establishesInlineFormattingContext(tree, index) {
+            return false
+        }
+        InlinePass(pass).layout(
+            index,
+            availableWidth,
+            availableHeight,
+            direction,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            performLayout,
+            currentDepth,
+            marginAxisRow,
+            marginAxisColumn
+        )
+        return true
     }
 
     // ── The walk among floats ───────────────────────────────────────────
@@ -890,11 +1052,57 @@ struct BlockPass {
         var stillCollapsingWithFirst = true
         var allCollapseThrough = true
         var inFlowCount = 0
+        let textAlign = tree.styles[index].textAlign
+        let legacy = textAlign.movesBlockChildren
+        // Whether a child may start a run of inline-level children: asked
+        // once per container, so a tree with no inline-level box pays one
+        // test here and none per child.
+        let runs = tree.hasInlineLevel
+        var firstLineBaseline = F32.nan
+        var lastLineBaseline = F32.nan
         let childCount = tree.layoutChildCount(index)
         var position = 0
         while position < childCount {
             let child = tree.layoutChildAt(index, position)
             position += 1
+            // CSS 2.1 § 9.2.1.1: a block container holding both kinds of
+            // child wraps each run of the inline-level ones in an
+            // ANONYMOUS block box. It takes initial values for every
+            // non-inherited property — no margin, border, padding or
+            // background — so it is never drawn and has no node: it is a
+            // line walk over a sub-range of the child list, from where the
+            // margins seen so far put it. Its zero margins spend whatever
+            // was running and start a fresh set, and it never collapses
+            // through: it holds at least one line box.
+            if runs && InlinePass.startsAnonymousRun(tree, child) {
+                inFlowCount += 1
+                let runAdvance = stillCollapsingWithFirst && collapseWithFirstChild ? 0 : active.collapsed
+                let run = walkRun(
+                    index,
+                    position - 1,
+                    direction,
+                    outerWidth,
+                    innerWidth,
+                    innerHeightForPercentages,
+                    insetLeft,
+                    insetRight,
+                    committed + runAdvance,
+                    performLayout,
+                    currentDepth
+                )
+                let runEnd = run.end
+                allCollapseThrough = false
+                stillCollapsingWithFirst = false
+                committed = run.contentHeight
+                active = CollapsibleMargin.zero
+                staticPositionY = committed
+                if inFlowCount == 1 {
+                    firstLineBaseline = run.firstBaseline
+                }
+                lastLineBaseline = run.lastBaseline
+                position = runEnd
+                continue
+            }
             if tree.styles[child].display == .None {
                 if performLayout {
                     pass.zeroOutLayoutRecursively(child)
@@ -921,6 +1129,9 @@ struct BlockPass {
                 continue
             }
             inFlowCount += 1
+            if runs {
+                lastLineBaseline = F32.nan
+            }
             let childStyle = tree.styles[child]
             let marginStartIsAuto = StyleResolution.inlineStartMarginIsAuto(childStyle, .Row, direction)
             let marginEndIsAuto = StyleResolution.inlineEndMarginIsAuto(childStyle, .Row, direction)
@@ -1125,7 +1336,8 @@ struct BlockPass {
                 marginEndIsAuto,
                 isJustified,
                 justification,
-                justificationOverflow
+                justificationOverflow,
+                legacy ? textAlign : LineAlign.Start
             )
             let mark = context.mark
             context.originX = containerOriginX + insetLeft + (floatLeft.isNaN ? planned.offsetFromLeft : floatLeft)
@@ -1193,7 +1405,8 @@ struct BlockPass {
                     marginEndIsAuto,
                     isJustified,
                     justification,
-                    justificationOverflow
+                    justificationOverflow,
+                    legacy ? textAlign : LineAlign.Start
                 )
                 let relative = pass.relativePosition(child, .Row, direction, innerWidth)
                 let relativeX = direction == .Ltr ? relative : -relative
@@ -1255,13 +1468,16 @@ struct BlockPass {
         }
         let lastChildBottomMargin = active
         let trailing = collapseWithLastChild ? 0 : lastChildBottomMargin.collapsed
-        return BlockWalk(
+        var walk = BlockWalk(
             contentHeight: LayoutMath.larger(0, committed + trailing + insetBottom),
             firstChildTopMargin: firstChildTopMargin,
             lastChildBottomMargin: lastChildBottomMargin,
             allChildrenCollapseThrough: allCollapseThrough,
             inFlowCount: inFlowCount
         )
+        walk.firstLineBaseline = firstLineBaseline
+        walk.lastLineBaseline = lastLineBaseline
+        return walk
     }
 
     // Where a block child's border box sits on the inline axis, as an
@@ -1280,7 +1496,8 @@ struct BlockPass {
         _ marginEndIsAuto: Bool,
         _ isJustified: Bool,
         _ justification: Align,
-        _ justificationOverflow: OverflowAlignment
+        _ justificationOverflow: OverflowAlignment,
+        _ textAlign: LineAlign
     ) -> (offsetFromLeft: F32, usedStart: F32, usedEnd: F32) {
         let signedFreeInline = stretchWidth - childOuterWidth
         let freeInline = LayoutMath.larger(0, signedFreeInline)
@@ -1296,10 +1513,45 @@ struct BlockPass {
                 signedFreeInline
             )
             : 0
-        let offsetFromLeft = direction == .Ltr
+        let offsetFromLeft = justification == .Stretch && textAlign.movesBlockChildren
+            ? BlockPass.legacyOffset(textAlign, direction, innerWidth, childOuterWidth, usedStart, usedEnd)
+            : direction == .Ltr
             ? usedStart + justified
             : innerWidth - childOuterWidth - usedStart - justified
         return (offsetFromLeft: offsetFromLeft, usedStart: usedStart, usedEnd: usedEnd)
+    }
+
+    // Where `-webkit-left`, `-webkit-center` and `-webkit-right` put a
+    // block-level child, as an offset from the container's content-box
+    // left edge (CSS Box Alignment 3 § 6.1's `legacy`, which is what
+    // `justify-items: normal` reads `text-align`'s legacy keywords as).
+    //
+    // Physical, and they do not flip in a right-to-left container: the
+    // keywords predate writing-relative alignment and were never
+    // respecified in its terms. `block_item_text_align_left__border_box_rtl`
+    // is the fixture, a 100-point child Chrome puts at x = 0 in an RTL
+    // container where § 10.3.3 alone would have put it at 100.
+    //
+    // The margins are the USED ones, automatic margins already resolved —
+    // which leave no free room for the keyword to move the box in, so an
+    // `auto` margin wins as it does over `justify-self`. The centre floors
+    // its free room at zero rather than halving a negative, as § 10.3.3
+    // floors an over-constrained `auto` margin.
+    static fn legacyOffset(
+        _ textAlign: LineAlign,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ childOuterWidth: F32,
+        _ usedStart: F32,
+        _ usedEnd: F32
+    ) -> F32 {
+        let usedLeft = direction == .Ltr ? usedStart : usedEnd
+        let usedRight = direction == .Ltr ? usedEnd : usedStart
+        return match textAlign.resolved(direction) {
+            case .Center => usedLeft + LayoutMath.larger(0, innerWidth - usedLeft - usedRight - childOuterWidth) / 2
+            case .Right  => innerWidth - childOuterWidth - usedRight
+            default      => usedLeft
+        }
     }
 
     // ── Placing a float ─────────────────────────────────────────────────
@@ -1316,7 +1568,7 @@ struct BlockPass {
     // against its own `clear` first and its width second: § 9.5.2 applies
     // to floats as much as to in-flow boxes, so clearance raises the floor
     // before rule 3 and the search for a band ever run.
-    private fn placeFloat(
+    fn placeFloat(
         _ child: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32,
@@ -1411,7 +1663,7 @@ struct BlockPass {
     // `content-box` child's ratio is a ratio of content boxes and the
     // padding goes on both sides afterwards rather than being folded into
     // one of them first.
-    private fn resolveChildBox(
+    fn resolveChildBox(
         _ child: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32,
@@ -1646,11 +1898,30 @@ struct BlockPass {
         var floatRightRun: F32 = 0
         var floatRun: F32 = 0
         var floatWidest: F32 = 0
+        let runs = tree.hasInlineLevel
         let childCount = tree.layoutChildCount(index)
         var i = 0
         while i < childCount {
             let child = tree.layoutChildAt(index, i)
             i += 1
+            // A run of inline-level children shares its lines, so what it
+            // contributes is its line boxes' width, not its widest child:
+            // three 20-point boxes beside a block sibling are 60 wide.
+            if runs && InlinePass.startsAnonymousRun(tree, child) {
+                let run = runContentWidth(
+                    index,
+                    i - 1,
+                    direction,
+                    widthSizingMode,
+                    availableInnerWidth,
+                    ownerWidth,
+                    ownerHeight,
+                    currentDepth
+                )
+                widest = LayoutMath.larger(widest, run.width)
+                i = run.end
+                continue
+            }
             if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
                 continue
             }

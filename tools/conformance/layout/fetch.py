@@ -972,8 +972,16 @@ def taffy_style(attrs, case_direction):
 
     used.add("text-align")
     if "text-align" in attrs:
-        # Chrome reports the -webkit- prefixed forms; keep the plain keyword.
-        style["textAlign"] = camel(attrs["text-align"].replace("-webkit-", ""))
+        # Taffy's fixtures write the -webkit- prefixed forms, which move a
+        # block container's block-level children as well as its lines and
+        # are a different keyword from the plain one: `-webkit-center` is
+        # `legacyCenter`, `center` stays `center`.
+        value = attrs["text-align"].strip()
+        style["textAlign"] = (
+            "legacy" + camel(value[len("-webkit-"):]).capitalize()
+            if value.startswith("-webkit-")
+            else camel(value)
+        )
 
     for attr, key in TAFFY_GRID_STRINGS.items():
         used.add(attr)
