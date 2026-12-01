@@ -1,0 +1,1744 @@
+module Anbu.Layout
+
+// Inline formatting: CSS 2.1 § 9.4.2's line boxes, § 10.3.9's
+// shrink-to-fit, § 10.8's line height and vertical alignment, and CSS
+// Display 3 § 2.2's fragments, over the same store the other passes run
+// on. Ported from Vixen's `LayoutTree.Inline.cs`, `LayoutTree.InlineItems.cs`
+// and `LayoutTree.Fragments.cs`.
+//
+// An inline formatting context is not a variant of block layout: it is
+// what a block container does INSTEAD when what is in it is inline-level.
+// `BlockPass.layout` sends a container here when every in-flow child is
+// inline-level, and its own walk sends each RUN of inline-level children
+// among block-level ones here as CSS 2.1 § 9.2.1.1's anonymous block box —
+// which has no node, no style and no stored rectangle, and is a line walk
+// over a sub-range of the child list.
+//
+// TEXT IS NOT BROKEN HERE. A text leaf reaches this pass the way every
+// leaf reaches every pass: as a node with a measure function, which
+// `Anbu.Text` answers by shaping, breaking and measuring its paragraph.
+// To this pass it is one atomic item, sized by the question the measure
+// cache is keyed on, and its baseline is its first line's (the element
+// tree gives it a baseline function). A second line breaker here would
+// disagree with `Anbu.Text`'s about kerning, fallback and UAX #14 the
+// moment either changed. What that costs is stated rather than hidden: a
+// text leaf does not share its first line with the boxes before it on a
+// line box, nor its last with the boxes after it, because splitting it
+// would be fragmenting text.
+//
+// The steady state allocates nothing. The flattened stream, the fragment
+// scratch and the open-box stack are `InlineScratch`'s watermarked
+// buffers, and a span that fragments the same way every frame writes into
+// the fragment block it already has.
+struct InlinePass {
+    let pass: FlexPass
+    let tree: LayoutTree
+    let scratch: InlineScratch
+
+    // The slack a line-fitting comparison is allowed: the widths compared
+    // are sums of resolved percentages, and a line that fits exactly is
+    // the commonest case in a hand-written layout. Two `width: 50%` boxes
+    // must not break onto two lines because they add to 100.00001.
+    static let lineFitTolerance: F32 = 0.0001
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        self.tree = pass.tree
+        self.scratch = pass.tree.inlineWorkspace()
+    }
+
+    // ── Which containers, which boxes ───────────────────────────────────
+
+    // Whether a block container's whole content is one inline formatting
+    // context: every in-flow child inline-level, and at least one of them.
+    //
+    // A floated child is block-level whatever its `display` says (CSS 2.1
+    // § 9.7), so it sends the container to block layout, whose walk wraps
+    // the inline-level children around it in anonymous block boxes and
+    // places it on the line it was written on.
+    static fn establishesInlineFormattingContext(_ tree: LayoutTree, _ index: Int) -> Bool {
+        var found = false
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            let style = tree.styles[child]
+            if style.display == .None || style.positionType == .Absolute {
+                continue
+            }
+            if !style.display.isInlineLevel || style.float != .None {
+                return false
+            }
+            found = true
+        }
+        return found
+    }
+
+    // Whether a child begins a run of inline-level children that § 9.2.1.1
+    // wraps in an anonymous block box. A float never starts one; it may
+    // sit inside one (see `anonymousRunEnd`).
+    static fn startsAnonymousRun(_ tree: LayoutTree, _ child: Int) -> Bool {
+        let style = tree.styles[child]
+        return style.display.isInlineLevel && style.positionType != .Absolute && style.float == .None
+    }
+
+    // One past the last child of the run that starts at `start`.
+    //
+    // A hidden or out-of-flow child does not end a run — two inline-level
+    // boxes with a hidden one between them still share a line — but a run
+    // does not END on one either, or it would hand it the anonymous box's
+    // static position rather than the place after it. A float does not
+    // end a run: § 9.5.1's rules 5 and 6 put it at the top of the line it
+    // was written on, so it belongs to the run, and a trailing float sits
+    // on the run's last line.
+    static fn anonymousRunEnd(_ tree: LayoutTree, _ index: Int, _ start: Int) -> Int {
+        var end = start + 1
+        let childCount = tree.layoutChildCount(index)
+        var i = start + 1
+        while i < childCount {
+            let style = tree.styles[tree.layoutChildAt(index, i)]
+            i += 1
+            if style.display == .None || style.positionType == .Absolute {
+                continue
+            }
+            if style.float != .None {
+                end = i
+                continue
+            }
+            if !style.display.isInlineLevel {
+                break
+            }
+            end = i
+        }
+        return end
+    }
+
+    // Whether this box's children join its parent's lines instead of the
+    // box itself doing so: CSS Display 3 § 2.2's non-atomic inline box,
+    // which wraps a run of other boxes and draws its edges around
+    // whichever part of the run each line ended up with.
+    //
+    // Not a box with a measure function, which is a leaf: an inline box
+    // holding TEXT is one atomic item, and the only thing that breaks a
+    // string is `Anbu.Text`. Not an out-of-flow box, which is on no line.
+    // And not a box with a floated child: a float is placed in the
+    // CONTAINER's coordinates and a flattened box's children are rebased
+    // into the box's own on the way out, so a float inside one would be
+    // moved by the box's origin twice. Such a box stays atomic and lays
+    // its float out against itself — un-split, rather than misplaced.
+    //
+    // An EMPTY inline box is flattened: § 10.8.1 still gives it an inline
+    // box on its line, its line height about its baseline, and its strut
+    // can grow the line.
+    fn isNonAtomicInline(_ index: Int) -> Bool {
+        let style = tree.styles[index]
+        if style.display != .Inline || style.positionType == .Absolute {
+            return false
+        }
+        if tree.flags[index].contains(.HasMeasureFunction) {
+            return false
+        }
+        let childCount = tree.layoutChildCount(index)
+        var i = 0
+        while i < childCount {
+            if tree.styles[tree.layoutChildAt(index, i)].float != .None {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    // ── The container ───────────────────────────────────────────────────
+
+    // Lays a container whose in-flow children are all inline-level out on
+    // line boxes. The shape is `BlockPass.layout`'s: settle the inline
+    // size, walk the children once, and let the block size fall out of
+    // where the walk finished.
+    fn layout(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let style = tree.styles[index]
+        let insetLeft = tree.results[index].padding[Edge.Left.slot]
+            + tree.results[index].border[Edge.Left.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Left, direction)
+        let insetRight = tree.results[index].padding[Edge.Right.slot]
+            + tree.results[index].border[Edge.Right.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Right, direction)
+        let insetTop = tree.results[index].padding[Edge.Top.slot]
+            + tree.results[index].border[Edge.Top.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Top, direction)
+        let insetBottom = tree.results[index].padding[Edge.Bottom.slot]
+            + tree.results[index].border[Edge.Bottom.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Bottom, direction)
+        let insetRow = insetLeft + insetRight
+        let insetColumn = insetTop + insetBottom
+        // Floored at padding and border WITHOUT the scrollbar gutter, as
+        // `BlockPass.layout` is and for its reason.
+        let paddingBorderRow = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, ownerWidth)
+        let paddingBorderColumn = StyleResolution.paddingAndBorderForAxis(style, .Column, direction, ownerWidth)
+
+        // ── The inline axis ─────────────────────────────────────────────
+        // A container establishing an inline formatting context is still
+        // block-level itself unless its own `display` says otherwise, so a
+        // stretch-fit offer is taken whole: it is the ITEMS that
+        // shrink-to-fit, one level down. Asked for its own width, it asks
+        // its line content (§ 10.3.9).
+        var rawWidth = F32.nan
+        if widthSizingMode == .StretchFit {
+            rawWidth = availableWidth - marginAxisRow
+        } else {
+            let probeWidth = availableWidth.isNaN ? F32.nan : availableWidth - marginAxisRow - insetRow
+            // Asking an item how wide it wants to be lays it out, and a
+            // layout that opens no scope of its own appends its floats to
+            // the ENCLOSING context; a measurement is not a placement.
+            let mark = tree.hasFloats ? tree.floatWorkspace().mark : -1
+            rawWidth = contentWidth(
+                index,
+                0,
+                tree.layoutChildCount(index),
+                direction,
+                widthSizingMode,
+                probeWidth,
+                ownerWidth,
+                ownerHeight,
+                currentDepth
+            )
+                + insetRow
+            if mark >= 0 {
+                tree.floatWorkspace().rollBack(to: mark)
+            }
+        }
+        let outerWidth = pass.boundAxis(index, .Row, direction, rawWidth, ownerWidth, ownerWidth)
+        let innerWidth = LayoutMath.larger(0, outerWidth - insetRow)
+
+        let definiteHeight = pass
+            .definiteImposedSizes(index, widthSizingMode, heightSizingMode, ownerWidth, ownerHeight)
+            .height
+            ? (heightSizingMode == .StretchFit
+                ? availableHeight - marginAxisColumn
+                : pass.resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction))
+            : F32.nan
+        let innerHeightForPercentages = definiteHeight.isNaN
+            ? F32.nan
+            : LayoutMath.larger(0, definiteHeight - insetColumn)
+
+        // ── The block axis: one walk, breaking into lines ───────────────
+        // A container that establishes a formatting context of its own
+        // opens a float scope for one reason: to make the floats OUTSIDE
+        // it invisible. It never places one of its own — a container with
+        // a floated child goes to block layout — but an `overflow: hidden`
+        // paragraph beside a float has been moved aside whole by its
+        // parent's walk, and its line boxes must be full width rather than
+        // shortened a second time by a float it has already cleared.
+        let ownScope = tree.hasFloats && !tree.flags[index].contains(.SharesFloats)
+        var scope = (start: 0, originX: F32(0), originY: F32(0), contextWidth: F32(0))
+        if ownScope {
+            scope = tree.floatWorkspace().begin(insetLeft, insetTop, innerWidth)
+        }
+        let walk = walkLines(
+            index,
+            0,
+            tree.layoutChildCount(index),
+            direction,
+            outerWidth,
+            innerWidth,
+            innerHeightForPercentages,
+            insetLeft,
+            insetRight,
+            insetTop,
+            performLayout,
+            currentDepth
+        )
+        if ownScope {
+            tree.floatWorkspace().end(scope)
+        }
+        let intrinsicHeight = walk.contentHeight + insetBottom
+        let rawHeight = heightSizingMode == .StretchFit ? availableHeight - marginAxisColumn : intrinsicHeight
+        let outerHeight = pass.boundAxis(index, .Column, direction, rawHeight, ownerHeight, ownerWidth)
+        pass.writeMeasuredDimension(index, .Width, outerWidth, LayoutMath.larger(rawWidth, paddingBorderRow))
+        pass.writeMeasuredDimension(index, .Height, outerHeight, LayoutMath.larger(rawHeight, paddingBorderColumn))
+
+        // An inline formatting context is a barrier to margin collapsing
+        // both ways — § 8.3.1 collapses only BLOCK-level boxes' margins —
+        // and `FlexPass.layoutImpl` has already written "my own margin,
+        // and no". What only this walk can report is where the lines put
+        // their baselines.
+        tree.setLineBaselines(index, walk.firstBaseline, walk.lastBaseline)
+        if !performLayout {
+            return
+        }
+        layoutFlattenedAbsolutes(index, widthSizingMode, direction, currentDepth)
+        if style.isAbsoluteContainingBlock || currentDepth == 1 {
+            _ = AbsolutePass(pass).layoutDescendants(index, index, widthSizingMode, direction, currentDepth, 0, 0)
+        }
+    }
+
+    // Starts the absolute walk inside every non-atomic inline box this
+    // container flattened, because nothing else will.
+    //
+    // The absolute walk descends only through children that are NOT
+    // containing blocks, and a box's default `position` here is Yoga's
+    // `relative` rather than CSS's `static` — so a span is one, the
+    // container's walk stops at it, and the span's own layout, which would
+    // have started one, never runs. Its out-of-flow children would be
+    // sized, given a static position, and placed by nobody. CSS 2.1 § 10.1
+    // makes their containing block the bounding box of the span's first
+    // and last fragments, which is the union the span's own box holds.
+    //
+    // Every flattened box is descended into whether or not it was itself
+    // worth a call: one that is not a containing block can still hold a
+    // nested span that is.
+    fn layoutFlattenedAbsolutes(
+        _ container: Int,
+        _ widthSizingMode: SizingMode,
+        _ direction: WritingDirection,
+        _ currentDepth: Int
+    ) {
+        let childCount = tree.layoutChildCount(container)
+        var i = 0
+        while i < childCount {
+            let child = tree.layoutChildAt(container, i)
+            i += 1
+            if tree.styles[child].display != .Inline || !isNonAtomicInline(child) {
+                continue
+            }
+            let childDirection = tree.styles[child].writingDirection.resolved(against: direction)
+            if tree.styles[child].isAbsoluteContainingBlock {
+                _ = AbsolutePass(pass).layoutDescendants(
+                    child,
+                    child,
+                    widthSizingMode,
+                    childDirection,
+                    currentDepth + 1,
+                    0,
+                    0
+                )
+            }
+            layoutFlattenedAbsolutes(child, widthSizingMode, childDirection, currentDepth + 1)
+        }
+    }
+
+    // ── The stream ──────────────────────────────────────────────────────
+
+    // Flattens a sub-range of a container's children into the stream, and
+    // answers where it starts; it runs to `scratch.itemTop`. The sub-range
+    // is the whole of what § 9.2.1.1's anonymous block box costs.
+    fn buildItems(_ index: Int, _ childStart: Int, _ childEnd: Int) -> Int {
+        let start = scratch.itemTop
+        var i = childStart
+        while i < childEnd {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            let style = tree.styles[child]
+            if style.display == .None {
+                continue
+            }
+            // In the stream but not on the line: the walk has to reach an
+            // out-of-flow child in SOURCE ORDER to know where its
+            // hypothetical box would have gone.
+            if style.positionType == .Absolute {
+                scratch.appendItem(InlineItem(child, .OutOfFlow))
+                continue
+            }
+            // Before the flattening test: a floated `inline-block` is
+            // inline-level by its `display` and must still reach § 9.5.
+            if style.float != .None {
+                scratch.appendItem(InlineItem(child, .Float))
+                continue
+            }
+            if isNonAtomicInline(child) {
+                scratch.appendItem(InlineItem(child, .Open))
+                _ = buildItems(child, 0, tree.layoutChildCount(child))
+                scratch.appendItem(InlineItem(child, .Close))
+                continue
+            }
+            scratch.appendItem(InlineItem(child, .Atomic))
+        }
+        return start
+    }
+
+    // ── The walk ────────────────────────────────────────────────────────
+
+    // Breaks a sub-range of a container's children into line boxes from
+    // `contentTop` down, places them where `performLayout` says to, and
+    // answers how far down the last line ended and where the first and
+    // last lines put their baselines.
+    //
+    // Every item is sized once, against the CONTAINER's inner width rather
+    // than against what is left on its line: § 10.3.9 resolves
+    // shrink-to-fit against the containing block, and it makes the result
+    // independent of where lines happen to break, so the measure cache
+    // serves the readings after the first.
+    //
+    // An item that does not fit still goes on a line that is empty:
+    // § 9.4.2's line box that cannot hold its one atomic item overflows
+    // rather than producing an empty line and overflowing anyway. Beside a
+    // float the line is moved down first, and overflows only once there is
+    // no float left to get out from under.
+    fn walkLines(
+        _ index: Int,
+        _ childStart: Int,
+        _ childEnd: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ contentTop: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32) {
+        let streamBase = scratch.itemTop
+        let fragmentBase = scratch.fragmentTop
+        let openBase = scratch.openTop
+        let strut = tree.strutAt(index)
+        _ = buildItems(index, childStart, childEnd)
+        let streamEnd = scratch.itemTop
+
+        // ── Sizing ──────────────────────────────────────────────────────
+        hideAndPositionOutOfFlow(
+            index,
+            childStart,
+            childEnd,
+            direction,
+            outerWidth,
+            insetLeft,
+            insetRight,
+            contentTop,
+            performLayout
+        )
+        var at = streamBase
+        while at < streamEnd {
+            // Read afresh each time: sizing an item runs a nested layout,
+            // which may build a stream of its own and grow the buffer.
+            let item = scratch.items[at]
+            at += 1
+            if item.kind == .Atomic {
+                layoutItem(item.node, direction, innerWidth, innerHeightForPercentages, performLayout, currentDepth)
+            } else if item.kind == .Open {
+                resolveInlineBoxMetrics(item.node, direction, innerWidth)
+                hideAndPositionOutOfFlow(
+                    item.node,
+                    0,
+                    tree.layoutChildCount(item.node),
+                    direction,
+                    outerWidth,
+                    insetLeft,
+                    insetRight,
+                    contentTop,
+                    performLayout
+                )
+            }
+        }
+
+        // ── Breaking and placing ────────────────────────────────────────
+        // With no float in the tree every float branch below is dead and
+        // each line is broken once against the whole inner width. A tree
+        // with floats breaks a line up to five times, and a tree without
+        // pays for none of them.
+        let floatsActive = tree.hasFloats
+        var y = contentTop
+        var firstBaseline = F32.nan
+        var lastBaseline = F32.nan
+        var cursor = streamBase
+        // A watermark over the stream: every float below it is in the
+        // exclusion list. A line is re-broken up to five times and a
+        // narrower band can move its end backwards, so "the floats on
+        // this line" is not a stable range — and a float placed twice is
+        // an exclusion that never goes away.
+        var floatsPlacedThrough = streamBase
+        while cursor < streamEnd {
+            let lineStart = cursor
+            var lineTop = y
+            var lineStartInset: F32 = 0
+            // How wide this line box is: the inner width until a float
+            // takes some of it, and `text-align` distributes the slack the
+            // LINE has, so a centred line beside a float centres in the
+            // band and not half a float's width into it.
+            var lineAvailable = innerWidth
+            var lineEnd = lineStart
+            var placed = 0
+            var metrics = (ascent: F32(0), height: F32(0))
+            var zeroHeight = false
+            if !floatsActive {
+                let broken = breakLine(lineStart, streamEnd, direction, innerWidth, innerWidth)
+                lineEnd = broken.end
+                placed = broken.placed
+                if placed == 0 && !holdsInlineBox(lineStart, lineEnd) {
+                    break
+                }
+                zeroHeight = placed == 0 && !hasNonZeroInlineBoxEdge(lineStart, lineEnd)
+                if !zeroHeight {
+                    metrics = measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                }
+            } else {
+                // § 9.5: the band a line gets depends on how tall the line
+                // is, and how tall it is depends on what fits the band. So
+                // probe at zero height, break, measure, and ask again with
+                // that height if the line came out taller. The zero-height
+                // first probe is what sees a float whose top is exactly
+                // the line's: `band` leaves out a float that only touches
+                // the slice's top, so a taller probe would step over it.
+                let needed = firstChunkWidth(lineStart, streamEnd, direction, innerWidth)
+                var probeHeight: F32 = 0
+                var attempt = 0
+                while attempt < 5 {
+                    attempt += 1
+                    lineTop = shiftLinePastFloats(lineTop, probeHeight, needed, innerWidth, insetLeft)
+                    let band = bandForLine(lineTop, probeHeight, innerWidth, insetLeft, direction)
+                    lineStartInset = band.startInset
+                    lineAvailable = band.available
+                    let broken = breakLine(lineStart, streamEnd, direction, innerWidth, band.available)
+                    lineEnd = broken.end
+                    placed = broken.placed
+                    if placed == 0 {
+                        break
+                    }
+                    metrics = measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                    // § 9.5.1's rules 5 and 6: a float written between two
+                    // items may not start above the top of the line box
+                    // holding what came before it. Placed here, it
+                    // shortens the line it is on — the items ahead of it
+                    // included, which is what Chrome does.
+                    let movedBand = placeFloatsOnLine(
+                        &floatsPlacedThrough,
+                        lineEnd,
+                        direction,
+                        innerWidth,
+                        innerHeightForPercentages,
+                        lineTop,
+                        insetLeft,
+                        performLayout,
+                        currentDepth
+                    )
+                    if movedBand {
+                        probeHeight = 0
+                        continue
+                    }
+                    if metrics.height <= probeHeight {
+                        break
+                    }
+                    probeHeight = metrics.height
+                }
+                if placed == 0 {
+                    if !holdsInlineBox(lineStart, lineEnd) {
+                        // Nothing but floats and out-of-flow boxes are
+                        // left: the floats still go at this line's top.
+                        _ = placeFloatsOnLine(
+                            &floatsPlacedThrough,
+                            streamEnd,
+                            direction,
+                            innerWidth,
+                            innerHeightForPercentages,
+                            lineTop,
+                            insetLeft,
+                            performLayout,
+                            currentDepth
+                        )
+                        if performLayout {
+                            placeOutOfFlowTail(lineStart, streamEnd, direction, outerWidth, insetLeft, insetRight, lineTop)
+                        }
+                        break
+                    }
+                    zeroHeight = !hasNonZeroInlineBoxEdge(lineStart, lineEnd)
+                    metrics = zeroHeight
+                        ? (ascent: F32(0), height: F32(0))
+                        : measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                }
+            }
+            cursor = lineEnd
+            if performLayout {
+                placeLine(
+                    index,
+                    lineStart,
+                    lineEnd,
+                    direction,
+                    outerWidth,
+                    innerWidth,
+                    insetLeft,
+                    insetRight,
+                    lineStartInset,
+                    lineAvailable,
+                    lineTop,
+                    metrics,
+                    strut,
+                    openBase
+                )
+            }
+            // § 9.4.2's zero-height line box is absent for every purpose
+            // but its position: it has no baseline to give.
+            if !zeroHeight {
+                if firstBaseline.isNaN {
+                    firstBaseline = lineTop + metrics.ascent
+                }
+                lastBaseline = lineTop + metrics.ascent
+            }
+            y = lineTop + metrics.height
+        }
+        if performLayout && !floatsActive && cursor < streamEnd {
+            placeOutOfFlowTail(cursor, streamEnd, direction, outerWidth, insetLeft, insetRight, y)
+        }
+        scratch.itemTop = streamBase
+        scratch.fragmentTop = fragmentBase
+        scratch.openTop = openBase
+        return (contentHeight: y, firstBaseline: firstBaseline, lastBaseline: lastBaseline)
+    }
+
+    // The static position of the out-of-flow boxes after the last line —
+    // the stream's tail, where no line was left to place them on — is the
+    // pen at the line's start, where the next line would have begun.
+    private fn placeOutOfFlowTail(
+        _ from: Int,
+        _ to: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ top: F32
+    ) {
+        var i = from
+        while i < to {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .OutOfFlow {
+                tree.results[item.node].blockStaticLeft = direction == .Ltr ? insetLeft : outerWidth - insetRight
+                tree.results[item.node].blockStaticTop = top
+            }
+        }
+    }
+
+    // Clears what `display: none` left behind, and gives every out-of-flow
+    // child the container's content edge as its static position until the
+    // line walk passes it and says where it really was. Run for the
+    // container and again for every flattened box, whose own children
+    // never reach the container's loop.
+    private fn hideAndPositionOutOfFlow(
+        _ index: Int,
+        _ childStart: Int,
+        _ childEnd: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ contentTop: F32,
+        _ performLayout: Bool
+    ) {
+        var i = childStart
+        while i < childEnd {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if tree.styles[child].display == .None {
+                if performLayout {
+                    pass.zeroOutLayoutRecursively(child)
+                }
+                continue
+            }
+            if tree.styles[child].positionType == .Absolute {
+                tree.results[child].blockStaticTop = contentTop
+                tree.results[child].blockStaticLeft = direction == .Ltr ? insetLeft : outerWidth - insetRight
+            }
+        }
+    }
+
+    // Sizes one atomic item by whichever algorithm its inner display type
+    // names. `FitContent` against the line is the whole of what makes an
+    // `inline-block` not fill the line: block layout's `width: auto`
+    // already splits on a stretch-fit offer against everything else. A
+    // stated width is resolved here and IMPOSED, as block layout's walk
+    // does it, because neither algorithm reads its own `width` on the way
+    // in.
+    private fn layoutItem(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        let style = tree.styles[child]
+        let box = BlockPass(pass).resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
+        let marginRow = StyleResolution.marginForAxis(style, .Row, LayoutMath.orZero(innerWidth))
+        let marginColumn = StyleResolution.marginForAxis(style, .Column, LayoutMath.orZero(innerWidth))
+        let definiteWidth = !box.width.isNaN
+        let childWidth = definiteWidth
+            ? LayoutMath.larger(
+                LayoutMath.clamped(box.width, minimum: box.minWidth, maximum: box.maxWidth),
+                StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
+            )
+            : F32.nan
+        var childHeight = F32.nan
+        var heightMode = SizingMode.MaxContent
+        if !box.height.isNaN {
+            childHeight = LayoutMath.clamped(box.height, minimum: box.minHeight, maximum: box.maxHeight) + marginColumn
+            heightMode = .StretchFit
+        }
+        _ = pass.layoutInternal(
+            child,
+            definiteWidth ? childWidth + marginRow : innerWidth,
+            childHeight,
+            direction,
+            definiteWidth ? SizingMode.StretchFit : SizingMode.FitContent,
+            heightMode,
+            innerWidth,
+            innerHeightForPercentages,
+            performLayout,
+            currentDepth
+        )
+    }
+
+    // ── Inline boxes' edges ─────────────────────────────────────────────
+
+    // How far the inline-start edge of a non-atomic inline box advances
+    // the line: its start margin, border and padding.
+    private fn startEdge(_ index: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+        let style = tree.styles[index]
+        return StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
+            + StyleResolution.inlineStartBorder(style, .Row, direction)
+            + StyleResolution.inlineStartPadding(style, .Row, direction, innerWidth)
+    }
+
+    // How far its inline-end edge advances the line.
+    private fn endEdge(_ index: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+        let style = tree.styles[index]
+        return StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
+            + StyleResolution.inlineEndBorder(style, .Row, direction)
+            + StyleResolution.inlineEndPadding(style, .Row, direction, innerWidth)
+    }
+
+    // Writes the resolved margins, borders and padding of a non-atomic
+    // inline box, which nothing else will: a flattened box never reaches
+    // `FlexPass.layoutImpl`, which is where every other node's are
+    // written, and the draw pass insets a background by them.
+    private fn resolveInlineBoxMetrics(_ index: Int, _ direction: WritingDirection, _ ownerWidth: F32) {
+        let style = tree.styles[index]
+        let startSide = direction == .Rtl ? Edge.Right : Edge.Left
+        let endSide = direction == .Rtl ? Edge.Left : Edge.Right
+        tree.results[index].margin[startSide.slot] = StyleResolution.inlineStartMargin(style, .Row, direction, ownerWidth)
+        tree.results[index].margin[endSide.slot] = StyleResolution.inlineEndMargin(style, .Row, direction, ownerWidth)
+        tree.results[index].margin[Edge.Top.slot] = StyleResolution.inlineStartMargin(style, .Column, direction, ownerWidth)
+        tree.results[index].margin[Edge.Bottom.slot] =
+            StyleResolution.inlineEndMargin(style, .Column, direction, ownerWidth)
+        tree.results[index].border[startSide.slot] = StyleResolution.inlineStartBorder(style, .Row, direction)
+        tree.results[index].border[endSide.slot] = StyleResolution.inlineEndBorder(style, .Row, direction)
+        tree.results[index].border[Edge.Top.slot] = StyleResolution.inlineStartBorder(style, .Column, direction)
+        tree.results[index].border[Edge.Bottom.slot] = StyleResolution.inlineEndBorder(style, .Column, direction)
+        tree.results[index].padding[startSide.slot] =
+            StyleResolution.inlineStartPadding(style, .Row, direction, ownerWidth)
+        tree.results[index].padding[endSide.slot] = StyleResolution.inlineEndPadding(style, .Row, direction, ownerWidth)
+        tree.results[index].padding[Edge.Top.slot] =
+            StyleResolution.inlineStartPadding(style, .Column, direction, ownerWidth)
+        tree.results[index].padding[Edge.Bottom.slot] =
+            StyleResolution.inlineEndPadding(style, .Column, direction, ownerWidth)
+        tree.results[index].direction = direction
+        tree.setLineBaselines(index, F32.nan, F32.nan)
+    }
+
+    // Whether a run of the stream holds an inline box's `Open`. A run of
+    // edges with no atomic box between them is an empty span, which still
+    // needs a fragment and a position (CSS 2.1 § 10.8.1).
+    private fn holdsInlineBox(_ lineStart: Int, _ lineEnd: Int) -> Bool {
+        var i = lineStart
+        while i < lineEnd {
+            if scratch.items[i].kind == .Open {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // Whether any inline box opened in a run has a margin, border or
+    // padding, which is what keeps a line of nothing else from being
+    // § 9.4.2's zero-height line box. All four edges: § 9.4.2 names
+    // "non-zero margins, padding, or borders" without an axis.
+    private fn hasNonZeroInlineBoxEdge(_ lineStart: Int, _ lineEnd: Int) -> Bool {
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind != .Open {
+                continue
+            }
+            var edge = 0
+            while edge < 4 {
+                if tree.results[item.node].margin[edge] != 0
+                    || tree.results[item.node].border[edge] != 0
+                    || tree.results[item.node].padding[edge] != 0 {
+                    return true
+                }
+                edge += 1
+            }
+        }
+        return false
+    }
+
+    // ── Breaking ────────────────────────────────────────────────────────
+
+    // An item's width on the line, margins included.
+    private fn outerWidth(_ child: Int, _ innerWidth: F32) -> F32 {
+        return tree.results[child].measuredDimensions[Dimension.Width.slot]
+            + StyleResolution.marginForAxis(tree.styles[child], .Row, LayoutMath.orZero(innerWidth))
+    }
+
+    // Fills one line box from the stream: where it ends, and how many
+    // atomic items it took.
+    //
+    // `innerWidth` and `availableWidth` are two questions, and only the
+    // second is one floats change: the first is the containing block's
+    // inline size, which every percentage on the line resolves against;
+    // the second is how much room this line box has.
+    //
+    // The fit test is run against what the line will have spent by the
+    // time the item's boxes close (`closingEdgesAfter`), not against what
+    // it has spent so far.
+    private fn breakLine(
+        _ lineStart: Int,
+        _ streamEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ availableWidth: F32
+    ) -> (end: Int, placed: Int) {
+        var cursor = lineStart
+        var lineWidth: F32 = 0
+        var placed = 0
+        while cursor < streamEnd {
+            let item = scratch.items[cursor]
+            if item.kind != .Atomic {
+                // An edge is not a break opportunity and cannot start a
+                // line on its own; it costs its border, padding and margin
+                // wherever it falls. A float and an out-of-flow box cost
+                // the line nothing.
+                if item.kind == .Open {
+                    lineWidth += startEdge(item.node, direction, innerWidth)
+                } else if item.kind == .Close {
+                    lineWidth += endEdge(item.node, direction, innerWidth)
+                }
+                cursor += 1
+                continue
+            }
+            let advance = outerWidth(item.node, innerWidth)
+            let spent = lineWidth + advance + closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth)
+            if placed > 0 && spent > availableWidth + InlinePass.lineFitTolerance {
+                // The line ends BEFORE the boxes that opened just ahead of
+                // the item that did not fit: Chrome moves an opening tag
+                // down with what it opened, rather than leaving its start
+                // padding on a line holding none of its content.
+                while cursor > lineStart && scratch.items[cursor - 1].kind == .Open {
+                    cursor -= 1
+                }
+                break
+            }
+            lineWidth += advance
+            placed += 1
+            cursor += 1
+        }
+        return (end: cursor, placed: placed)
+    }
+
+    // How much room a line box needs before it can hold anything: the
+    // edges that open before the first atomic item, the item, and the
+    // edges that close straight after it. Chrome, in a 200-wide box with a
+    // 60-wide left float: a 130-wide item in a span padded 30 at its end
+    // drops below the float, and the same item in a span padded 5 stays
+    // beside it.
+    private fn firstChunkWidth(
+        _ lineStart: Int,
+        _ streamEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32
+    ) -> F32 {
+        var width: F32 = 0
+        var i = lineStart
+        while i < streamEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .Open {
+                width += startEdge(item.node, direction, innerWidth)
+            } else if item.kind == .Close {
+                width += endEdge(item.node, direction, innerWidth)
+            } else if item.kind == .Atomic {
+                return width + outerWidth(item.node, innerWidth) + closingEdgesAfter(i, streamEnd, direction, innerWidth)
+            }
+        }
+        return width
+    }
+
+    // What the boxes that close immediately after an item will spend on
+    // the line it ends. Only those, which is not the same as "the boxes
+    // that are open": a box whose content carries on past a break draws no
+    // end edge there (§ 9.2.1.1). Chrome, measured: an outer span padded
+    // 30 at its end holding four 60-wide items in a 200-wide box puts
+    // three on the first line, and spends the 30 on the second. A float or
+    // an out-of-flow box in between is stepped over: neither spends any of
+    // the line, so neither separates an end edge from its item.
+    private fn closingEdgesAfter(
+        _ after: Int,
+        _ streamEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32
+    ) -> F32 {
+        var edges: F32 = 0
+        var i = after
+        while i < streamEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .Float || item.kind == .OutOfFlow {
+                continue
+            }
+            if item.kind != .Close {
+                break
+            }
+            edges += endEdge(item.node, direction, innerWidth)
+        }
+        return edges
+    }
+
+    // ── Floats on a line ────────────────────────────────────────────────
+
+    // How much of a line box the floats crossing it leave, and how far its
+    // start edge sits inside the container's content start edge.
+    //
+    // The exclusion list is in the formatting context ROOT's coordinates,
+    // and the context's origin is this container's border box in them; a
+    // line box is addressed in the container's own. The band is clamped to
+    // the container, since the list's far edge is the root's. The inset is
+    // inline-relative and the band physical, which is all right to left
+    // costs here: an RTL line starts at the band's right edge.
+    private fn bandForLine(
+        _ lineTop: F32,
+        _ lineHeight: F32,
+        _ innerWidth: F32,
+        _ insetLeft: F32,
+        _ direction: WritingDirection
+    ) -> (startInset: F32, available: F32) {
+        let context = tree.floatWorkspace()
+        let contentLeft = context.originX + insetLeft
+        let free = context.band(context.originY + lineTop, lineHeight)
+        let left = LayoutMath.larger(0, free.left - contentLeft)
+        let right = LayoutMath.smaller(innerWidth, free.right - contentLeft)
+        return (
+            startInset: direction == .Ltr ? left : LayoutMath.larger(0, innerWidth - right),
+            available: LayoutMath.larger(0, right - left)
+        )
+    }
+
+    // § 9.5's other clause: a line box with no room for its content is
+    // moved down until it has some, or until there are no floats left to
+    // move past — where § 9.4.2's overflow takes over. Chrome: a 150-wide
+    // item in a 100-wide box with a 60 × 40 left float comes out at
+    // x = 0, y = 40, below the float and hanging 50 points off the right.
+    private fn shiftLinePastFloats(
+        _ lineTop: F32,
+        _ lineHeight: F32,
+        _ needed: F32,
+        _ innerWidth: F32,
+        _ insetLeft: F32
+    ) -> F32 {
+        let context = tree.floatWorkspace()
+        var y = lineTop
+        while true {
+            let band = bandForLine(y, lineHeight, innerWidth, insetLeft, .Ltr)
+            if band.available + InlinePass.lineFitTolerance >= needed {
+                return y
+            }
+            let next = context.nextBottomBelow(context.originY + y, lineHeight)
+            if next.isNaN {
+                return y
+            }
+            let candidate = next - context.originY
+            if candidate <= y {
+                return y
+            }
+            y = candidate
+        }
+    }
+
+    // Places every float the stream carries up to `lineEnd` at this line's
+    // top, and answers whether it placed any — whether the band the line
+    // saw has moved. § 9.5.1's rules 5 and 6 are the only thing this adds
+    // to `BlockPass.placeFloat`: WHERE it starts the search from.
+    private fn placeFloatsOnLine(
+        _ floatsPlacedThrough: inout Int,
+        _ lineEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ lineTop: F32,
+        _ insetLeft: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> Bool {
+        var found = false
+        var i = floatsPlacedThrough
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind != .Float {
+                continue
+            }
+            BlockPass(pass).placeFloat(
+                item.node,
+                direction,
+                innerWidth,
+                innerHeightForPercentages,
+                lineTop,
+                insetLeft,
+                performLayout,
+                currentDepth
+            )
+            found = true
+        }
+        if lineEnd > floatsPlacedThrough {
+            floatsPlacedThrough = lineEnd
+        }
+        return found
+    }
+
+    // ── A line's height ─────────────────────────────────────────────────
+
+    // A line box's baseline and height, per CSS 2.1 § 10.8.1, in two
+    // rounds. The baseline-aligned boxes first — each at its baseline's
+    // offset from its parent's — which fixes the baseline; then the `top`
+    // and `bottom` ones, which are defined against the line's edges and so
+    // can only grow the side they are not pinned to. Doing it in one round
+    // puts a tall `top` image's overflow above the text instead of below.
+    //
+    // The strut seeds round one as an ordinary baseline-aligned box rather
+    // than as a floor applied afterwards: a box taller than the strut but
+    // hanging lower must grow the line downward AND be raised to clear the
+    // strut's ascent.
+    private fn measureLine(
+        _ container: Int,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ strut: StrutMetrics
+    ) -> (ascent: F32, height: F32) {
+        let extent = alignedSubtreeExtent(container, container, lineStart, lineEnd, direction, innerWidth, strut)
+        var ascent = extent.ascent
+        var descent = extent.descent
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .Atomic {
+                let child = item.node
+                let alignment = effectiveVerticalAlign(child, parentStrut(child, container, strut))
+                if alignment.isEdge {
+                    let margins = verticalMargins(child, direction, innerWidth)
+                    let outer = tree.results[child].measuredDimensions[Dimension.Height.slot] + margins.top + margins.bottom
+                    let grown = growForEdgeAligned(ascent, descent, alignment, outer)
+                    ascent = grown.ascent
+                    descent = grown.descent
+                }
+            }
+            if item.kind != .Atomic && item.kind != .Open && item.kind != .Close {
+                continue
+            }
+            // Every span this item is inside, for the continuation's sake:
+            // a span opened on an earlier line has a fragment here and no
+            // entry. Growing again finds no slack, so a span met once per
+            // item it encloses costs only the walk.
+            var span = item.kind == .Atomic ? tree.layoutParent(item.node) : item.node
+            while span >= 0 && span != container {
+                let alignment = spanVerticalAlign(span, container, strut)
+                if alignment.isEdge {
+                    let subtree = alignedSubtreeExtent(span, container, lineStart, lineEnd, direction, innerWidth, strut)
+                    let grown = growForEdgeAligned(ascent, descent, alignment, subtree.ascent + subtree.descent)
+                    ascent = grown.ascent
+                    descent = grown.descent
+                }
+                span = tree.layoutParent(span)
+            }
+        }
+        return (ascent: ascent, height: ascent + descent)
+    }
+
+    // Grows a line for one `top`- or `bottom`-aligned box, on the side it
+    // is not pinned to.
+    private fn growForEdgeAligned(_ ascent: F32, _ descent: F32, _ alignment: VerticalAlign, _ outer: F32)
+        -> (ascent: F32, descent: F32) {
+        let slack = outer - (ascent + descent)
+        if slack <= 0 {
+            return (ascent: ascent, descent: descent)
+        }
+        return alignment == .Bottom
+            ? (ascent: ascent + slack, descent: descent)
+            : (ascent: ascent, descent: descent + slack)
+    }
+
+    // How far one § 10.8 aligned subtree reaches above and below its
+    // root's baseline, over one line's items: the root's own inline box
+    // (the strut, for the container), then every span and atomic box
+    // anchored to it at its baseline's offset from the root's — the sum of
+    // every shift between them, since § 10.8.1 aligns each box against its
+    // PARENT inline box and a shifted parent carries its children with it.
+    // A box anchored elsewhere — inside a `top` or `bottom` span, or one
+    // itself — is skipped: it reaches the line in round two.
+    private fn alignedSubtreeExtent(
+        _ root: Int,
+        _ container: Int,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ strut: StrutMetrics
+    ) -> (ascent: F32, descent: F32) {
+        let rootStrut = root == container ? strut : inlineBoxStrut(root, container, strut)
+        var ascent = rootStrut.ascent
+        var descent = rootStrut.descent
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind != .Atomic && item.kind != .Open && item.kind != .Close {
+                continue
+            }
+            // Every span with a fragment on this line is an inline box ON
+            // it, its line height about its own baseline, an empty one
+            // included.
+            var span = item.kind == .Atomic ? tree.layoutParent(item.node) : item.node
+            while span >= 0 && span != container && span != root {
+                let current = span
+                span = tree.layoutParent(span)
+                if spanVerticalAlign(current, container, strut).isEdge {
+                    continue
+                }
+                let anchor = inlineAnchor(current, container, strut)
+                if anchor.node != root {
+                    continue
+                }
+                let own = inlineBoxStrut(current, container, strut)
+                if !own.hasFont {
+                    continue
+                }
+                let shift = anchor.shift + spanOwnShift(current, container, strut)
+                ascent = LayoutMath.larger(ascent, own.ascent - shift)
+                descent = LayoutMath.larger(descent, own.descent + shift)
+            }
+            // An inline box's own edges are horizontal, and § 10.8 is
+            // explicit that a non-replaced inline box's vertical padding
+            // and border do not affect the line box's height.
+            if item.kind != .Atomic {
+                continue
+            }
+            let child = item.node
+            let parent = parentStrut(child, container, strut)
+            let alignment = effectiveVerticalAlign(child, parent)
+            if alignment.isEdge {
+                continue
+            }
+            let anchor = inlineAnchor(child, container, strut)
+            if anchor.node != root {
+                continue
+            }
+            let margins = verticalMargins(child, direction, innerWidth)
+            let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
+            let baseline = itemBaseline(child)
+            // Every shift is this with a different offset: each moves the
+            // box's own baseline away from its parent's, and none changes
+            // which side of the baseline the box's two halves are on.
+            let itemShift = anchor.shift
+                + baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
+            ascent = LayoutMath.larger(ascent, margins.top + baseline - itemShift)
+            descent = LayoutMath.larger(descent, height - baseline + margins.bottom + itemShift)
+        }
+        return (ascent: ascent, descent: descent)
+    }
+
+    // The aligned subtree a box hangs from — the first `top` or `bottom`
+    // span above it, or the container — and how far its parent inline
+    // box's baseline sits below that subtree root's, positive down.
+    private fn inlineAnchor(_ node: Int, _ container: Int, _ strut: StrutMetrics) -> (shift: F32, node: Int) {
+        var shift: F32 = 0
+        var span = tree.layoutParent(node)
+        while span >= 0 && span != container {
+            if spanVerticalAlign(span, container, strut).isEdge {
+                return (shift: shift, node: span)
+            }
+            shift += spanOwnShift(span, container, strut)
+            span = tree.layoutParent(span)
+        }
+        return (shift: shift, node: container)
+    }
+
+    // The `vertical-align` a flattened span is laid out with, against its
+    // own parent's strut.
+    private fn spanVerticalAlign(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> VerticalAlign {
+        return effectiveVerticalAlign(span, parentStrut(span, container, strut))
+    }
+
+    // How far a flattened span's baseline sits below its parent inline
+    // box's, positive down, and zero for `top` and `bottom`, which are not
+    // shifts. The two halves it centres are its own inline box's, and the
+    // strut it measures against is its PARENT's, as for an atomic box.
+    private fn spanOwnShift(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> F32 {
+        let parent = parentStrut(span, container, strut)
+        let alignment = effectiveVerticalAlign(span, parent)
+        if !alignment.isShift {
+            return 0
+        }
+        let own = inlineBoxStrut(span, container, strut)
+        return InlinePass.baselineShift(alignment, parent, own.ascent, own.descent)
+    }
+
+    // The strut a flattened span's own inline box is made of: its own, or
+    // the nearest font above it.
+    private fn inlineBoxStrut(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> StrutMetrics {
+        let own = tree.strutAt(span)
+        return own.hasFont ? own : parentStrut(span, container, strut)
+    }
+
+    // The strut of a box's PARENT inline box, which § 10.8.1 measures
+    // `middle`, `text-top`, `text-bottom`, `sub` and `super` against: the
+    // nearest flattened span between the box and the container that was
+    // given a font, else the container's own.
+    private fn parentStrut(_ child: Int, _ container: Int, _ containerStrut: StrutMetrics) -> StrutMetrics {
+        var span = tree.layoutParent(child)
+        while span >= 0 && span != container {
+            let own = tree.strutAt(span)
+            if own.hasFont {
+                return own
+            }
+            span = tree.layoutParent(span)
+        }
+        return containerStrut
+    }
+
+    // The `vertical-align` a box is laid out with: the five font-relative
+    // keywords are measured against the parent's font, and where there is
+    // none they fall back to `baseline` — which is what a layout engine
+    // must do with a value it cannot honour.
+    private fn effectiveVerticalAlign(_ child: Int, _ strut: StrutMetrics) -> VerticalAlign {
+        let requested = tree.verticalAlignAt(child)
+        return requested.isFontRelative && !strut.hasFont ? VerticalAlign.Baseline : requested
+    }
+
+    // How far below its parent's baseline a box's own baseline sits, per
+    // § 10.8.1. Positive is DOWN here and up in the CSS property, which is
+    // why a `Length` is negated: `vertical-align: 5px` raises a box.
+    static fn baselineShift(
+        _ alignment: VerticalAlign,
+        _ strut: StrutMetrics,
+        _ itemAscent: F32,
+        _ itemDescent: F32
+    ) -> F32 {
+        return match alignment {
+            case .Sub                => strut.subOffset
+            case .Super              => -strut.superOffset
+            case .Length(let raised) => -raised
+            // The box's midpoint on the baseline plus half an x-height,
+            // written as a shift of the baseline so that it composes with
+            // the two rounds, which only ever move baselines.
+            case .Middle => itemAscent - (itemAscent + itemDescent) / 2 - strut.xHeight / 2
+            // The content area's two edges, which are why `textAscent`
+            // and `textDescent` are not `ascent` and `descent`.
+            case .TextTop    => itemAscent - strut.textAscent
+            case .TextBottom => strut.textDescent - itemDescent
+            default          => 0
+        }
+    }
+
+    // How far below an atomic item's top edge its baseline sits. The last
+    // line box's for a box that laid lines out — § 10.8.1's `inline-block`
+    // rule — unless its `overflow` is not `visible`, when it is the bottom
+    // margin edge: a box that clips hangs nothing off a line that might
+    // scroll away, and a card, a badge and a chip are exactly such boxes.
+    private fn itemBaseline(_ child: Int) -> F32 {
+        let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
+        if tree.styles[child].overflowX != .Visible || tree.styles[child].overflowY != .Visible {
+            return height
+        }
+        let last = tree.lastLineBaseline(child)
+        return last.isNaN ? pass.calculateBaseline(child) : last
+    }
+
+    // An item's resolved vertical margins, which a percentage resolves
+    // against the containing block's INLINE size (CSS 2.1 § 8.3).
+    private fn verticalMargins(_ child: Int, _ direction: WritingDirection, _ innerWidth: F32) -> (top: F32, bottom: F32) {
+        let style = tree.styles[child]
+        return (
+            top: StyleResolution.inlineStartMargin(style, .Column, direction, innerWidth),
+            bottom: StyleResolution.inlineEndMargin(style, .Column, direction, innerWidth)
+        )
+    }
+
+    // Where an aligned subtree root's baseline sits on a placed line, from
+    // the line's top.
+    private fn anchorBaseline(
+        _ anchor: Int,
+        _ container: Int,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ metrics: (ascent: F32, height: F32),
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ strut: StrutMetrics
+    ) -> F32 {
+        if anchor == container {
+            return metrics.ascent
+        }
+        let extent = alignedSubtreeExtent(anchor, container, lineStart, lineEnd, direction, innerWidth, strut)
+        return spanVerticalAlign(anchor, container, strut) == .Bottom
+            ? metrics.height - extent.descent
+            : extent.ascent
+    }
+
+    // The vertical extent of a flattened span's fragment on one line: the
+    // whole line box for a span on the line's baseline, or its own inline
+    // box — its line height about its own baseline — for one that is
+    // shifted or inside one that is. A baseline span's line box is what a
+    // span background and a selection have always been drawn against; a
+    // `super` span's box is somewhere else. A span with no font above it
+    // has no height of its own and keeps the line box.
+    private fn fragmentExtent(
+        _ span: Int,
+        _ container: Int,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ lineTop: F32,
+        _ metrics: (ascent: F32, height: F32),
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ strut: StrutMetrics
+    ) -> (top: F32, height: F32) {
+        var displaced = false
+        var s = span
+        while s >= 0 && s != container {
+            if spanVerticalAlign(s, container, strut) != .Baseline {
+                displaced = true
+                break
+            }
+            s = tree.layoutParent(s)
+        }
+        let own = inlineBoxStrut(span, container, strut)
+        if !displaced || !own.hasFont {
+            return (top: lineTop, height: metrics.height)
+        }
+        var baseline: F32 = 0
+        if spanVerticalAlign(span, container, strut).isEdge {
+            baseline = anchorBaseline(span, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
+        } else {
+            let anchor = inlineAnchor(span, container, strut)
+            baseline = anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
+                + anchor.shift
+                + spanOwnShift(span, container, strut)
+        }
+        return (top: lineTop + baseline - own.ascent, height: own.ascent + own.descent)
+    }
+
+    // ── Placing a line ──────────────────────────────────────────────────
+
+    // How far along the inline axis `text-align` pushes a line's content,
+    // inline-relative: added to the pen that `placeLine` already mirrors,
+    // so a positive offset is towards the inline END in either direction.
+    // Content wider than its line is not pulled backwards: it overflows
+    // past the end edge whatever the alignment, because centring it would
+    // hide its beginning.
+    private fn textAlignOffset(
+        _ textAlign: LineAlign,
+        _ direction: WritingDirection,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ innerWidth: F32,
+        _ lineAvailable: F32
+    ) -> F32 {
+        let resolved = textAlign.resolved(direction)
+        let startSide = direction == .Rtl ? LineAlign.Right : LineAlign.Left
+        if resolved == startSide {
+            return 0
+        }
+        let slack = lineAvailable - lineExtent(lineStart, lineEnd, direction, innerWidth)
+        if slack <= 0 {
+            return 0
+        }
+        return resolved == .Center ? slack / 2 : slack
+    }
+
+    // How much of the inline axis one line's content takes, edges and
+    // margins included: the same sum `placeLine`'s pen accumulates, or a
+    // line would be pushed off its own end by the difference.
+    private fn lineExtent(_ lineStart: Int, _ lineEnd: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+        var width: F32 = 0
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            width += match item.kind {
+                case .Open   => startEdge(item.node, direction, innerWidth)
+                case .Close  => endEdge(item.node, direction, innerWidth)
+                case .Atomic => outerWidth(item.node, innerWidth)
+                default      => F32(0)
+            }
+        }
+        return width
+    }
+
+    // Positions everything on one line box and records the fragments the
+    // line ends.
+    //
+    // `lineStartInset` is how far this line box's start edge sits inside
+    // the container's content start edge, which a float may push; it is
+    // inline-relative, like the pen it seeds.
+    private fn placeLine(
+        _ container: Int,
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ innerWidth: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ lineStartInset: F32,
+        _ lineAvailable: F32,
+        _ lineTop: F32,
+        _ metrics: (ascent: F32, height: F32),
+        _ strut: StrutMetrics,
+        _ openBase: Int
+    ) {
+        var x = lineStartInset
+            + textAlignOffset(tree.styles[container].textAlign, direction, lineStart, lineEnd, innerWidth, lineAvailable)
+        // Every box still open when the last line ended reopens at THIS
+        // line's start, all at the same x however deeply they nest: a
+        // continuation carries no start edge.
+        var b = openBase
+        while b < scratch.openTop {
+            scratch.openBoxes[b].start = x
+            b += 1
+        }
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .Float {
+                // Already placed against the exclusion list.
+                continue
+            }
+            if item.kind == .OutOfFlow {
+                // § 10.6.4: where the walk had got to when it passed the
+                // box, which only the walk knows.
+                tree.results[item.node].blockStaticLeft = direction == .Ltr
+                    ? insetLeft + x
+                    : outerWidth - insetRight - x
+                tree.results[item.node].blockStaticTop = lineTop
+                continue
+            }
+            if item.kind == .Open {
+                scratch.pushOpen(OpenInlineBox(item.node, x))
+                x += startEdge(item.node, direction, innerWidth)
+                continue
+            }
+            if item.kind == .Close {
+                x += endEdge(item.node, direction, innerWidth)
+                // The stream nests, so a `Close` names the top of the
+                // stack. The chain is read before the box is popped.
+                scratch.openTop -= 1
+                let closing = scratch.openTop
+                let extent = fragmentExtent(
+                    item.node,
+                    container,
+                    lineStart,
+                    lineEnd,
+                    lineTop,
+                    metrics,
+                    direction,
+                    innerWidth,
+                    strut
+                )
+                emitFragment(closing, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, true)
+                commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth)
+                continue
+            }
+            let child = item.node
+            let style = tree.styles[child]
+            let margins = verticalMargins(child, direction, innerWidth)
+            let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
+            let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
+            let width = tree.results[child].measuredDimensions[Dimension.Width.slot]
+            let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
+            let parent = parentStrut(child, container, strut)
+            let alignment = effectiveVerticalAlign(child, parent)
+            var top: F32 = 0
+            if alignment == .Top {
+                top = lineTop + margins.top
+            } else if alignment == .Bottom {
+                top = lineTop + metrics.height - margins.bottom - height
+            } else {
+                // From its PARENT inline box's baseline — the root of the
+                // aligned subtree it is in, moved by every span shift on
+                // the way down — with the shift `measureLine` fed the same
+                // two sums, so the box lands inside the line measured for
+                // it.
+                let baseline = itemBaseline(child)
+                let anchor = inlineAnchor(child, container, strut)
+                top = lineTop
+                    + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
+                    + anchor.shift
+                    - baseline
+                    + InlinePass.baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
+            }
+            // Physical, and mirrored rather than negated: in RTL the first
+            // item on a line is the rightmost. § 9.4.3's relative offsets
+            // are physical even where the flow is not.
+            let relative = pass.relativePosition(child, .Row, direction, innerWidth)
+            let relativeX = direction == .Ltr ? relative : -relative
+            let relativeY = pass.relativePosition(child, .Column, direction, metrics.height)
+            tree.results[child].position[Edge.Left.slot] = direction == .Ltr
+                ? insetLeft + x + marginStart + relativeX
+                : outerWidth - insetRight - x - marginStart - width + relativeX
+            tree.results[child].position[Edge.Top.slot] = top + relativeY
+            x += width + marginStart + marginEnd
+        }
+        // A box still open when the line ends is the fragmentation itself:
+        // it gets a fragment carrying neither real end unless this was its
+        // first, and every open box ends at the same x.
+        var level = scratch.openTop - 1
+        while level >= openBase {
+            let extent = fragmentExtent(
+                scratch.openBoxes[level].node,
+                container,
+                lineStart,
+                lineEnd,
+                lineTop,
+                metrics,
+                direction,
+                innerWidth,
+                strut
+            )
+            emitFragment(level, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, false)
+            scratch.openBoxes[level].isFirstFragment = false
+            level -= 1
+        }
+    }
+
+    // Records one fragment of an open box, in the container's coordinates,
+    // and chains it to the box's others. Physical and mirrored: the
+    // logical span `[start, end)` is from the line's start edge, which in
+    // RTL is the right one.
+    private fn emitFragment(
+        _ slot: Int,
+        _ direction: WritingDirection,
+        _ outerWidth: F32,
+        _ insetLeft: F32,
+        _ insetRight: F32,
+        _ top: F32,
+        _ height: F32,
+        _ endX: F32,
+        _ isClosing: Bool
+    ) {
+        let box = scratch.openBoxes[slot]
+        let at = scratch.appendFragment(LayoutFragment(
+            left: direction == .Ltr ? insetLeft + box.start : outerWidth - insetRight - endX,
+            top: top,
+            width: endX - box.start,
+            height: height,
+            carriesStart: box.isFirstFragment,
+            carriesEnd: isClosing
+        ))
+        if box.first < 0 {
+            scratch.openBoxes[slot].first = at
+        } else {
+            scratch.fragmentNext[box.last] = at
+        }
+        scratch.openBoxes[slot].last = at
+    }
+
+    // Turns the fragments a closed box gathered into its stored layout,
+    // and rebases what is in it.
+    //
+    // The union of the fragments is the node's own box: CSS 2.1 § 10.1's
+    // containing block for its absolutely positioned descendants, and the
+    // rectangle a scroll extent and a coarse hit test want. The line walk
+    // placed the box's children in the CONTAINER's coordinates, where lines
+    // live, and a position here is from the PARENT's border box — and the
+    // parent of a span's child is the span — so each one is moved back by
+    // the union's origin. An out-of-flow child's static position moves
+    // with them.
+    //
+    // § 9.4.3's relative offset is applied to the union and not the
+    // fragments: `position: relative` moves a box and everything in it, and
+    // the children are already relative to this origin.
+    private fn commitFragments(_ index: Int, _ first: Int, _ direction: WritingDirection, _ innerWidth: F32) {
+        var count = 0
+        var at = first
+        while at >= 0 {
+            if count == scratch.gather.count {
+                scratch.gather.append(scratch.fragments[at])
+            } else {
+                scratch.gather[count] = scratch.fragments[at]
+            }
+            count += 1
+            at = scratch.fragmentNext[at]
+        }
+        if count == 0 {
+            if let arena = tree.fragmentArena {
+                arena.release(index)
+            }
+            return
+        }
+        var left = F32.infinity
+        var top = F32.infinity
+        var right = -F32.infinity
+        var bottom = -F32.infinity
+        var i = 0
+        while i < count {
+            let box = scratch.gather[i]
+            left = LayoutMath.smaller(left, box.left)
+            top = LayoutMath.smaller(top, box.top)
+            right = LayoutMath.larger(right, box.left + box.width)
+            bottom = LayoutMath.larger(bottom, box.top + box.height)
+            i += 1
+        }
+        i = 0
+        while i < count {
+            scratch.gather[i].left -= left
+            scratch.gather[i].top -= top
+            i += 1
+        }
+        let childCount = tree.layoutChildCount(index)
+        var c = 0
+        while c < childCount {
+            let child = tree.layoutChildAt(index, c)
+            c += 1
+            // Only what the walk placed: moving a hidden child's zero by
+            // the origin would turn "nowhere" into a real rectangle.
+            if tree.styles[child].display == .None {
+                continue
+            }
+            if tree.styles[child].positionType == .Absolute {
+                tree.results[child].blockStaticLeft -= left
+                tree.results[child].blockStaticTop -= top
+                continue
+            }
+            tree.results[child].position[Edge.Left.slot] -= left
+            tree.results[child].position[Edge.Top.slot] -= top
+        }
+        let relative = pass.relativePosition(index, .Row, direction, innerWidth)
+        let relativeX = direction == .Ltr ? relative : -relative
+        tree.results[index].position[Edge.Left.slot] = left + relativeX
+        tree.results[index].position[Edge.Top.slot] = top + pass.relativePosition(index, .Column, direction, bottom - top)
+        tree.results[index].dimensions[Dimension.Width.slot] = right - left
+        tree.results[index].dimensions[Dimension.Height.slot] = bottom - top
+        pass.writeMeasuredDimension(index, .Width, right - left, right - left)
+        pass.writeMeasuredDimension(index, .Height, bottom - top, bottom - top)
+        tree.results[index].direction = direction
+        // Claimed on the box's behalf because it is true and the rounding
+        // walk acts on it: an algorithm DID run for this subtree this pass
+        // — the container's — and its children's raw positions were just
+        // rewritten. The previous generation would let the rounding walk
+        // take its "nothing below me moved" shortcut over a subtree that
+        // moved.
+        tree.results[index].implGeneration = tree.generation
+        tree.results[index].generationCount = tree.generation
+        tree.flags[index] = tree.flags[index] | .HasNewLayout
+        tree.markClean(index)
+        tree.fragmentStore().write(index, scratch.gather, count)
+    }
+
+    // ── Shrink-to-fit ───────────────────────────────────────────────────
+
+    // How wide a run of inline-level children wants its line boxes to be,
+    // for a container whose own width is being asked for: § 10.3.9's
+    // `min(max(preferred minimum, available), preferred)`. The PREFERRED
+    // width is every item on one line, their sum; the preferred MINIMUM is
+    // the widest single item, since an atomic box is by definition what
+    // cannot be broken. An inline box's edges are content width but not a
+    // minimum, since they cannot be alone on a line. A float in a run adds
+    // to both as an atomic item does: it sits BESIDE the lines it crosses.
+    // An out-of-flow box contributes nothing (§ 10.3.5).
+    fn contentWidth(
+        _ index: Int,
+        _ childStart: Int,
+        _ childEnd: Int,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ availableInnerWidth: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        var preferred: F32 = 0
+        var minimum: F32 = 0
+        let reference = LayoutMath.orZero(availableInnerWidth)
+        let streamBase = buildItems(index, childStart, childEnd)
+        let streamEnd = scratch.itemTop
+        var at = streamBase
+        while at < streamEnd {
+            let item = scratch.items[at]
+            at += 1
+            if item.kind == .Open {
+                preferred += startEdge(item.node, direction, reference)
+                continue
+            }
+            if item.kind == .Close {
+                preferred += endEdge(item.node, direction, reference)
+                continue
+            }
+            if item.kind == .OutOfFlow {
+                continue
+            }
+            let width = itemContentWidth(item.node, direction, availableInnerWidth, ownerWidth, ownerHeight, currentDepth)
+            preferred += width
+            minimum = LayoutMath.larger(minimum, width)
+        }
+        scratch.itemTop = streamBase
+        if widthSizingMode == .MaxContent || availableInnerWidth.isNaN {
+            return preferred
+        }
+        return LayoutMath.larger(minimum, LayoutMath.smaller(preferred, availableInnerWidth))
+    }
+
+    // How wide one item wants to be, margins included. A box with a
+    // definite width contributes that and its contents are never asked:
+    // CSS Sizing 3 § 5.2.2's min-content CONTRIBUTION, which an empty
+    // `width: 400px` box asked to measure itself would answer as zero.
+    private fn itemContentWidth(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ availableInnerWidth: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let margin = StyleResolution.marginForAxis(tree.styles[child], .Row, LayoutMath.orZero(availableInnerWidth))
+        if pass.hasDefiniteLength(child, .Width, availableInnerWidth) {
+            return pass.boundAxis(
+                child,
+                .Row,
+                direction,
+                pass.resolvedDimension(child, .Width, availableInnerWidth, availableInnerWidth, direction),
+                availableInnerWidth,
+                availableInnerWidth
+            )
+                + margin
+        }
+        _ = pass.layoutInternal(
+            child,
+            F32.nan,
+            F32.nan,
+            direction,
+            .MaxContent,
+            .MaxContent,
+            ownerWidth,
+            ownerHeight,
+            false,
+            currentDepth
+        )
+        return tree.results[child].measuredDimensions[Dimension.Width.slot] + margin
+    }
+}
