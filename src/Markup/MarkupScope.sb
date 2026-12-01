@@ -1,6 +1,7 @@
 module Anbu.Markup
 
 import Anbu
+import Anbu.Reactive
 
 /// What the expressions of a markup document read when it is built, by
 /// name, and where its `ref`s hand back the elements they name.
@@ -28,6 +29,14 @@ import Anbu
 /// assert(row.resolve(["quest", "stage"]) == none)
 /// ```
 ///
+/// **A signal or a computed value** (`set(_:signal:)`) is read through:
+/// an expression that reads it is a *binding*, and what it set — a
+/// property, text, a class, an attribute, the arm of an `@if` or the rows of
+/// an `@for` — is set again when it changes (`MarkupTemplate`). A path goes
+/// on through a signal holding a scope. **A handler** (`on`) is what an
+/// `on:` attribute calls, and what a `change:` attribute calls with the new
+/// value.
+///
 /// A value is whatever the property it lands in takes — a `Visibility` set
 /// as one lands in `visibility` as itself — or a `String`, converted the way
 /// text written in the markup would be. What an `@if` reads is a `Bool`,
@@ -40,6 +49,8 @@ public final class MarkupScope {
 
     var names: String[>..] = []
     var values: (any Any)[>..] = []
+    // Whether a signal was set here: only then is a value read through.
+    var holdsSignals: Bool = false
     var refNames: String[>..] = []
     var refElements: Element[>..] = []
 
@@ -62,6 +73,68 @@ public final class MarkupScope {
         values.append(value)
     }
 
+    /// Gives a name a signal or a computed value: what an expression reads
+    /// through it, and a binding follows. A `Signal` can also be written
+    /// back to, by a `bind:` attribute.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let title = Signal("Quests", in: graph)
+    /// let scope = MarkupScope()
+    /// scope.set("title", signal: title)
+    /// assert((scope.resolve(["title"]) as? String) == "Quests")
+    /// let built = MarkupTemplate.parse("<label text=\"@title\"/>", types: ElementTypes()).build(scope, on: scheduler)
+    /// title.value = "Journal"
+    /// _ = scheduler.flush()
+    /// assert(built.roots[0].text == "Journal")
+    /// ```
+    public fn set<T, S: ReadOnlySignal<T>>(_ name: String, signal: S) {
+        var write: ((any Any) -> Bool)? = none
+        if let writable = signal as? Signal<T> {
+            write = (value: any Any) => {
+                guard let typed = value as? T else {
+                    return false
+                }
+                writable.value = typed
+                return true
+            }
+        }
+        holdsSignals = true
+        self.set(name, MarkupSignal(read: () => signal.value, write: write, valueType: T.self))
+    }
+
+    /// Gives a name a handler that takes nothing: what `on:click="@save"`
+    /// calls, whatever the event.
+    ///
+    /// ```sable
+    /// let scope = MarkupScope()
+    /// var saved = 0
+    /// scope.on("save") { saved += 1 }
+    /// let field = MarkupTemplate.parse("<field on:blur=\"@save\"/>", types: ElementTypes()).build(scope).roots[0]
+    /// _ = EventRouter.raise(FocusEvent(gained: false, previous: field, next: none), at: field)
+    /// assert(saved == 1)
+    /// ```
+    public fn on(_ name: String, _ action: @escaping () -> Void) {
+        self.set(name, MarkupHandler(payload: none, call: (_: any Any) => action()))
+    }
+
+    /// Gives a name a handler that takes what it is called with: a
+    /// `RoutedEvent<E>` for an event, the new value for a `change:`. One
+    /// called with anything else is an error where the markup names it.
+    ///
+    /// ```sable
+    /// let scope = MarkupScope()
+    /// var gained: Bool[>..] = []
+    /// scope.on("focused", RoutedEvent<FocusEvent>.self) { event in gained.append(event.args.gained) }
+    /// let field = MarkupTemplate.parse("<field on:focus=\"@focused\"/>", types: ElementTypes()).build(scope).roots[0]
+    /// _ = EventRouter.raise(FocusEvent(gained: true, previous: none, next: field), at: field)
+    /// assert(gained == [true])
+    /// ```
+    public fn on<P>(_ name: String, _ type: P.Type, _ action: @escaping (P) -> Void) {
+        self.set(name, MarkupHandler(payload: P.self, call: (given: any Any) => action(given as! P)))
+    }
+
     /// The value of a name here or in a parent, or none.
     public fn value(named name: String) -> (any Any)? {
         var scope: MarkupScope? = self
@@ -81,25 +154,88 @@ public final class MarkupScope {
     /// The value at the end of a path: its first name looked up here, each
     /// after it in the `MarkupScope` the one before held. None where a name
     /// is missing or a value before the end is not a scope.
+    ///
+    /// A signal on the way (`set(_:signal:)`) is read through, recording a
+    /// dependency of whatever effect is running.
     public fn resolve(_ path: String[:]) -> (any Any)? {
+        var reads = false
+        return resolve(path, reads: &reads)
+    }
+
+    // The same, saying whether it read a signal on the way.
+    fn resolve(_ path: String[:], reads: inout Bool) -> (any Any)? {
         if path.isEmpty {
             return none
         }
-        guard var current = value(named: path[0]) else {
+        var signalled = false
+        guard var current = find(path[0], &signalled) else {
             return none
         }
         var at = 1
-        while at < path.count {
+        while true {
+            if signalled {
+                if let signal = current as? MarkupSignal {
+                    // Said once, whatever else read one before.
+                    if !reads {
+                        reads = true
+                    }
+                    current = signal.read()
+                }
+            }
+            if at == path.count {
+                return current
+            }
             guard let inner = current as? MarkupScope else {
                 return none
             }
-            guard let next = inner.value(named: path[at]) else {
+            guard let next = inner.find(path[at], &signalled) else {
                 return none
             }
             current = next
             at += 1
         }
-        return current
+    }
+
+    // A name's value here or in a parent, saying whether the scope it was
+    // found in holds signals — where it may be one.
+    fn find(_ name: String, _ signalled: inout Bool) -> (any Any)? {
+        var scope: MarkupScope? = self
+        while let current = scope {
+            var at = 0
+            while at < current.names.count {
+                if current.names[at] == name {
+                    if signalled != current.holdsSignals {
+                        signalled = current.holdsSignals
+                    }
+                    return current.values[at]
+                }
+                at += 1
+            }
+            scope = current.parent
+        }
+        return none
+    }
+
+    // The signal a name holds, not read: what a `bind:` writes back to. None
+    // where the path does not end at one.
+    fn signal(at path: String[:]) -> MarkupSignal? {
+        if path.isEmpty {
+            return none
+        }
+        if path.count == 1 {
+            return value(named: path[0]) as? MarkupSignal
+        }
+        var reads = false
+        var before: String[>..] = []
+        var at = 0
+        while at + 1 < path.count {
+            before.append(path[at])
+            at += 1
+        }
+        guard let inner = resolve(before, reads: &reads) as? MarkupScope else {
+            return none
+        }
+        return inner.value(named: path[path.count - 1]) as? MarkupSignal
     }
 
     /// The element a `ref="@name"` handed back when the document was built
