@@ -40,5 +40,6 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |
 | `text-layout` | a 7,000-byte paragraph of both directions laid out at a width: lines ordered by bidi, runs and clusters placed, heights, every glyph's place |
 | `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
+| `theme-switch` | the same 2,047 elements coloured through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 
