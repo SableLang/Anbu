@@ -22,6 +22,7 @@
 # and the '@scope' preludes and evaluation templates of css-cascade
 #                                       -> scope-rules.tsv, scope-evaluation.tsv
 # and the '@property' syntax and initial-value cases -> property-syntax.tsv
+# and the '@supports' cases of CSS.supports()          -> supports.tsv
 #
 # selectors.tsv and rules.tsv hold '<what><TAB>valid|invalid<TAB>case<TAB>source'
 # and are what this module answers for; values.tsv holds
@@ -30,11 +31,12 @@
 # suite once.
 #
 # ⚠ These three helpers are every generic parsing case WPT has for the
-# modules in #6's table. '@media' and '@supports' are tested there through
-# CSSOM — 'CSS.supports(…)', 'matchMedia(…)' — which is behaviour and not
-# parse data, and their parsing is covered by AcssParserTests instead.
-# '@container' is the exception: its cases are one string each, handed to
-# helpers whose assertion the helper's name says, so they are data.
+# modules in #6's table. '@media' is tested there through CSSOM
+# ('matchMedia(…)'), which is behaviour and not parse data, and its parsing
+# is covered by AcssParserTests instead. '@container' and '@supports' are
+# the exceptions: a container case is one string handed to a helper whose
+# assertion its name says, and a 'CSS.supports(…)' case is one or two string
+# literals compared with a literal true or false, so both are data.
 #
 # Usage: tools/conformance/css/fetch.sh [--out DIR] [--revision SHA] [--keep]
 #
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
         --out) out=${2?--out needs a directory}; shift 2 ;;
         --revision) revision=${2?--revision needs a commit}; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "fetch.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
     esac
 done
@@ -504,6 +506,67 @@ properties() {
 }
 properties
 
+# '@supports', for Anbu.Styling's SupportsCondition (#48): every
+# 'assert_equals(CSS.supports(…), true|false)' of css-conditional's js/
+# tests whose arguments are string literals, as
+# '<true|false><TAB>condition|declaration<TAB>case<TAB>source', escaped as
+# above. One argument is CSS.supports(conditionText), kept as written; two
+# are CSS.supports(property, value), kept as 'property: value'. Read by awk,
+# never run; a call with anything else in it is left out and counted.
+supports() {
+    awk -v prefix="$clone/" '
+        function encode(s,   out, i, c, n) {
+            out = ""
+            n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") { out = out "\\\\"; continue }
+                if (c == "\t") { out = out "\\t"; continue }
+                out = out c
+            }
+            return out
+        }
+        # The string literal at the start of rest, or "\001" where there is
+        # none it can read exactly; after it, rest is what follows it.
+        function literal(   quote, body, end, text) {
+            sub(/^[ \t]*/, "", rest)
+            quote = substr(rest, 1, 1)
+            if (quote != "\"" && quote != "'"'"'") return "\001"
+            body = substr(rest, 2)
+            end = index(body, quote)
+            if (end == 0) return "\001"
+            text = substr(body, 1, end - 1)
+            if (index(text, "\\") > 0) return "\001"
+            rest = substr(body, end + 1)
+            return text
+        }
+        {
+            source = FILENAME
+            sub(prefix, "", source)
+            if (!match($0, /assert_equals\([ \t]*CSS\.supports\(/)) next
+            rest = substr($0, RSTART + RLENGTH)
+            first = literal()
+            if (first == "\001") { skipped++; next }
+            form = "condition"
+            text = first
+            if (rest ~ /^[ \t]*,/) {
+                sub(/^[ \t]*,/, "", rest)
+                second = literal()
+                if (second == "\001") { skipped++; next }
+                form = "declaration"
+                text = first ": " second
+            }
+            if (!match(rest, /^[ \t]*\)[ \t]*,[ \t]*(true|false)[ \t]*\)/)) { skipped++; next }
+            expected = substr(rest, RSTART, RLENGTH)
+            expected = (expected ~ /true/) ? "true" : "false"
+            printf "%s\t%s\t%s\t%s\n", expected, form, encode(text), source
+        }
+        END { if (skipped > 0) printf "fetch.sh: supports.tsv left out %d calls it could not read\n", skipped > "/dev/stderr" }
+    ' "$clone"/css/css-conditional/js/CSS-supports-*.html > "$out/supports.tsv"
+    echo "fetch.sh: supports.tsv — $(wc -l < "$out/supports.tsv" | tr -d ' ') cases"
+}
+supports
+
 printf '%s\n' "$pinned" > "$out/REVISION"
 {
     echo "web-platform-tests"
@@ -522,4 +585,4 @@ if [ "$keep" -eq 0 ]; then
 fi
 
 echo "fetch.sh: web-platform-tests at $pinned ($when)"
-echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/scope-rules.tsv, $out/scope-evaluation.tsv, $out/property-syntax.tsv, $out/MANIFEST"
+echo "fetch.sh: wrote $out/selectors.tsv, $out/rules.tsv, $out/values.tsv, $out/grid-areas.tsv, $out/container-queries.tsv, $out/scope-rules.tsv, $out/scope-evaluation.tsv, $out/property-syntax.tsv, $out/supports.tsv, $out/MANIFEST"
