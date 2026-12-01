@@ -1,7 +1,11 @@
 module Anbu
 
+import Anbu.Draw
+import Anbu.Layout
 import Anbu.Reactive
 import Anbu.Styling
+import Anbu.Text
+import Sable.Drawing
 
 /// An element tree with its stylesheets, and the passes that make it
 /// something to look at: style, measure, arrange and draw.
@@ -34,7 +38,7 @@ import Anbu.Styling
 /// whole of the parent's children. A property says which passes it makes
 /// stale (`ElementPropertyKey.invalidates`); the element owes them
 /// (`Element.owed`) and so does the document (`owed`), until a pass runs.
-public final class Document {
+public final class Document: ContainerBoxes {
     /// The cascade: the names, the rules, the store the elements are
     /// mirrored into, and the pass.
     public let styles: StyleEngine
@@ -46,6 +50,17 @@ public final class Document {
     /// cannot be moved or removed.
     public let root: Element
 
+    /// The layout tree, which mirrors the element tree node for node and is
+    /// changed as it is (`Anbu.Layout`).
+    public let layout: LayoutTree
+
+    /// What turns a resolved style into what layout reads.
+    public let builder: LayoutStyleBuilder
+
+    /// The font size `rem` is measured against before the root says
+    /// otherwise, and the root's when it says nothing: CSS's `medium`.
+    public static let initialFontSize: F32 = 16
+
     var surfaceWidth: F32
     var surfaceHeight: F32
     var bySlot: Element?[>..] = []
@@ -56,6 +71,16 @@ public final class Document {
     var owedPasses: Invalidation = [.Style, .Measure, .Arrange, .Draw]
     var resolvedLast: Int = 0
     var lastWasCold: Bool = false
+    var appliedLast: Int = 0
+    var placedLast: Int = 0
+    var drawnLast: Int = 0
+    var laidOutLast: Bool = false
+    var reapplyAll: Bool = false
+    var hasContainers: Bool = false
+    var fontChain: FontChain? = none
+    var recorder: DrawRecorder = DrawRecorder()
+    var glyphBuffer: PositionedGlyph[>..] = []
+    let paintIds: PaintProperties
 
     /// A document on a surface of a size, in device-independent pixels, with
     /// nothing loaded and nothing under its root.
@@ -65,9 +90,13 @@ public final class Document {
         surfaceWidth = width
         surfaceHeight = height
         root = Element("root")
+        layout = LayoutTree()
+        builder = LayoutStyleBuilder(engine: styles)
+        paintIds = PaintProperties(styles.properties)
         styles.setMedia(MediaContext(width: width, height: height))
         root.documentLink = self
         root.node = styles.tree.createElement(root.tag)
+        root.layoutId = layout.createNode()
         register(root)
     }
 
@@ -98,7 +127,51 @@ public final class Document {
         surfaceWidth = width
         surfaceHeight = height
         styles.setMedia(MediaContext(width: width, height: height))
+        // A viewport unit anywhere may have moved.
+        reapplyAll = true
         root.invalidate(.Measure)
+    }
+
+    /// The fonts text is shaped and measured in, first choice first; none
+    /// measures every text as empty. Setting it measures every text again.
+    public var fonts: FontChain? {
+        get => fontChain
+        set {
+            fontChain = newValue
+            var at = 0
+            while at < bySlot.count {
+                if let element = bySlot[at] {
+                    element.shaped = none
+                    element.paragraph = none
+                    if element.measuring {
+                        element.invalidate(.Measure)
+                    }
+                }
+                at += 1
+            }
+        }
+    }
+
+    /// The font a glyph run was recorded in (`DrawCommand.DrawGlyphs`): the
+    /// handle is the font's place in `fonts`, from one, so that a back end
+    /// can play the run back. None for a handle no font of the chain has.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// assert(document.font(for: FontHandle(1)) == none)
+    /// document.fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
+    /// assert(document.font(for: FontHandle(1)) != none)
+    /// assert(document.font(for: FontHandle.unresolved) == none)
+    /// ```
+    public fn font(for handle: FontHandle) -> Font? {
+        guard let chain = fontChain else {
+            return none
+        }
+        let index = Int(handle.id) - 1
+        if index < 0 || index >= chain.count {
+            return none
+        }
+        return chain[index]
     }
 
     // ---- Sheets -------------------------------------------------------------
@@ -180,6 +253,7 @@ public final class Document {
     /// nothing changed, it resolves nothing and changes nothing.
     public fn style() -> Int {
         var resolved = 0
+        styles.updater.tracksResolved = true
         if cold {
             styles.updater.resolveAll()
             resolved = styles.updater.lastPassResolved
@@ -199,12 +273,608 @@ public final class Document {
                 at += 1
             }
         }
-        changes.clear()
+        changes.removeAll(keepingCapacity: true)
         resolvedLast = resolved
         // No element owes a restyle of its own (`Element.invalidate`), so
         // there is nothing to walk.
         owedPasses = owedPasses & ~Invalidation.Style
+        appliedLast = applyResolved()
         return resolved
+    }
+
+    /// How many elements the last style pass gave a new layout style or
+    /// font size: what a test counts to say a restyle reached layout where it
+    /// had to and no further.
+    public var layoutStylesApplied: Int => appliedLast
+
+    // ---- The measure pass -----------------------------------------------------
+
+    /// Lays the tree out against the surface (`Anbu.Layout`), with every text
+    /// measured as a paragraph (`Anbu.Text`); whether layout ran.
+    ///
+    /// The layout tree mirrors the element tree and is changed as it is —
+    /// a node made, moved or destroyed with its element, a style set when the
+    /// style pass resolved one that moved — so this lays out only what is
+    /// dirty, and with nothing dirty does nothing. An element whose own
+    /// change owes a measure (its text, a collapse) has its layout style and
+    /// its measuring brought up to date first.
+    ///
+    /// Container queries are answered here, because what they ask is the
+    /// size this lays a container out at: the boxes go to the cascade
+    /// (`StyleEngine.contain`), what that restyles is applied, and the tree
+    /// is laid out again while it moves anything — at most three times, which
+    /// is what a container whose size does not depend on its queries needs.
+    ///
+    /// ```sable
+    /// let document = Document(width: 400, height: 300)
+    /// _ = document.load("root { display: flex } panel { width: 100px; padding: 10px }")
+    /// let panel = Element("panel")
+    /// document.root.append(panel)
+    /// _ = document.style()
+    /// assert(document.measure())
+    /// assert(!document.measure())
+    /// _ = document.arrange()
+    /// assert(panel.bounds.width == 120 && panel.bounds.height == 300)
+    /// ```
+    public fn measure() -> Bool {
+        if reapplyAll {
+            reapplyAll = false
+            _ = apply(force: true)
+        }
+        var at = 0
+        while at < owing.count {
+            let element = owing[at]
+            if element.layoutStale && holds(element) {
+                refresh(element, force: true)
+            }
+            at += 1
+        }
+        var ran = false
+        if layout.isDirty(root.layoutId) {
+            layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
+            ran = true
+        }
+        if hasContainers {
+            var rounds = 0
+            while rounds < 3 {
+                styles.updater.tracksResolved = true
+                if styles.contain(self) == 0 {
+                    styles.updater.forgetResolved()
+                    break
+                }
+                _ = applyResolved()
+                if layout.isDirty(root.layoutId) {
+                    layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
+                    ran = true
+                }
+                rounds += 1
+            }
+        }
+        laidOutLast = ran
+        settle(.Measure)
+        return ran
+    }
+
+    /// Whether the last measure pass laid anything out.
+    public var lastMeasureRan: Bool => laidOutLast
+
+    /// The content box of a query container, as the last layout measured
+    /// it: what `StyleEngine.contain` asks (`ContainerBoxes`).
+    public fn box(of node: StyleNodeId) -> ContainerBox? {
+        guard let element = element(at: node) else {
+            return none
+        }
+        let id = element.layoutId
+        let laid = layout.layout(of: id)
+        let width = laid.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
+            - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
+        let height = laid.height - layout.resolvedPadding(of: id, .Top) - layout.resolvedPadding(of: id, .Bottom)
+            - layout.resolvedBorder(of: id, .Top) - layout.resolvedBorder(of: id, .Bottom)
+        var made = ContainerBox(width: width > 0 ? width : 0, height: height > 0 ? height : 0)
+        made.fontSize = element.computedFontSize
+        made.rootFontSize = root.computedFontSize
+        return made
+    }
+
+    // ---- The arrange pass -----------------------------------------------------
+
+    /// Places every element in document space from what layout gave it
+    /// (`Element.bounds`), and lays each text out again at the width its box
+    /// ended up; how many elements moved or changed size.
+    ///
+    /// An element that moved owes a draw. Run again with nothing laid out
+    /// since, it moves nothing.
+    public fn arrange() -> Int {
+        var placed = 0
+        var stack: Element[>..] = [root]
+        while !stack.isEmpty {
+            let element = stack.removeLast()
+            var originX: F32 = 0
+            var originY: F32 = 0
+            if let owner = element.parentLink {
+                originX = owner.box.x
+                originY = owner.box.y
+            }
+            let laid = layout.layout(of: element.layoutId)
+            let rect = RectF(x: originX + laid.left, y: originY + laid.top, width: laid.width, height: laid.height)
+            if rect != element.box {
+                element.box = rect
+                element.invalidate(.Draw)
+                placed += 1
+            }
+            if element.measuring {
+                fit(element)
+            }
+            var child = element.childCount - 1
+            while child >= 0 {
+                stack.append(element.child(at: child))
+                child -= 1
+            }
+        }
+        placedLast = placed
+        settle(.Arrange)
+        return placed
+    }
+
+    /// How many elements the last arrange pass moved.
+    public var elementsPlaced: Int => placedLast
+
+    // A text measured at whatever width layout last asked is laid out
+    // again at the width its box has.
+    fn fit(_ element: Element) {
+        guard let shaped = element.shaped else {
+            return
+        }
+        let id = element.layoutId
+        let width = element.box.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
+            - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
+        if let laid = element.paragraph {
+            if laid.width == width {
+                return
+            }
+        }
+        element.paragraph = TextLayout(shaped, width: width)
+    }
+
+    // ---- The draw pass --------------------------------------------------------
+
+    /// What the last draw pass recorded.
+    public var drawing: DrawList => recorder.list
+
+    /// How many elements the last draw pass recorded anything for.
+    public var elementsDrawn: Int => drawnLast
+
+    /// Records the tree into a draw list (`Anbu.Draw`), parents under
+    /// children and siblings in order; how many elements it drew.
+    ///
+    /// Each element is its background (`background-color`, its corners
+    /// rounded by `border-top-left-radius`), its border, then what its type
+    /// draws (`Element.onDraw`), then its text, then its children — inside a
+    /// layer where its `opacity` is below one, and clipped to its padding box
+    /// where its overflow is not visible. An element that is not displayed,
+    /// or collapsed, is skipped with everything in it; a hidden one draws
+    /// nothing of its own and its children still draw if they are not hidden
+    /// themselves. Hidden is either source saying so: the `visibility`
+    /// property (`Element.visibilityProperty`, which inherits through the
+    /// tree) or CSS's `visibility` (which the cascade inherits).
+    ///
+    /// Run again with nothing changed, it records the same list.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// _ = document.load("panel { width: 50px; height: 20px; background-color: red }")
+    /// document.root.append(Element("panel"))
+    /// _ = document.update()
+    /// assert(document.elementsDrawn == 1)
+    /// assert(document.drawing.count == 1 && document.drawing.paint(at: 0) == Paint.Solid(Color.red))
+    /// ```
+    public fn draw() -> Int {
+        recorder.restart()
+        drawnLast = 0
+        record(root, Element.visibilityProperty.defaultValue)
+        settle(.Draw)
+        return drawnLast
+    }
+
+    // `inherited` is what the parent showed of `visibility`, passed down so
+    // that an element with no value of its own does not climb for it.
+    fn record(_ element: Element, _ inherited: Visibility) {
+        if element.paint.skipped {
+            return
+        }
+        var visibility = inherited
+        let own = element.slot(of: Element.visibilityProperty.id)
+        if own >= 0 {
+            visibility = element.storedValue(at: own) as! Visibility
+        }
+        if visibility == .Collapsed {
+            return
+        }
+        let opacity = element.paint.opacity
+        if opacity <= 0 {
+            return
+        }
+        if opacity < 1 {
+            recorder.pushLayer(opacity: opacity)
+        }
+        let id = element.layoutId
+        let box = element.box
+        if visibility == .Visible && !element.paint.hiddenByStyle {
+            let before = recorder.count
+            if element.paint.hasBackground && box.width > 0 && box.height > 0 {
+                let fill = Paint.Solid(element.paint.background)
+                if element.paint.radius > 0 {
+                    recorder.fill(roundedRect: box, radiusX: element.paint.radius, radiusY: element.paint.radius, with: fill)
+                } else {
+                    recorder.fill(rect: box, with: fill)
+                }
+            }
+            border(element, id, box)
+            element.onDraw(&recorder, box)
+            text(element, id, box, element.paint.ink)
+            if recorder.count > before {
+                drawnLast += 1
+            }
+        }
+        let clips = element.paint.clips
+        if clips {
+            let left = layout.resolvedBorder(of: id, .Left)
+            let top = layout.resolvedBorder(of: id, .Top)
+            recorder.pushClip(rect: RectF(
+                x: box.x + left,
+                y: box.y + top,
+                width: box.width - left - layout.resolvedBorder(of: id, .Right),
+                height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
+            ))
+        }
+        var at = 0
+        while at < element.childCount {
+            record(element.child(at: at), visibility)
+            at += 1
+        }
+        if clips {
+            recorder.popClip()
+        }
+        if opacity < 1 {
+            recorder.popLayer()
+        }
+    }
+
+    // Each side as the band it covers, in its own colour.
+    fn border(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        let left = layout.resolvedBorder(of: id, .Left)
+        let top = layout.resolvedBorder(of: id, .Top)
+        let right = layout.resolvedBorder(of: id, .Right)
+        let bottom = layout.resolvedBorder(of: id, .Bottom)
+        if left > 0 {
+            recorder.fill(rect: RectF(x: box.x, y: box.y, width: left, height: box.height), with: Paint.Solid(element.paint.borderLeft))
+        }
+        if top > 0 {
+            recorder.fill(rect: RectF(x: box.x, y: box.y, width: box.width, height: top), with: Paint.Solid(element.paint.borderTop))
+        }
+        if right > 0 {
+            recorder.fill(rect: RectF(x: box.x + box.width - right, y: box.y, width: right, height: box.height), with: Paint.Solid(element.paint.borderRight))
+        }
+        if bottom > 0 {
+            recorder.fill(rect: RectF(x: box.x, y: box.y + box.height - bottom, width: box.width, height: bottom), with: Paint.Solid(element.paint.borderBottom))
+        }
+    }
+
+    // What the draw pass will read of an element, from the style it was
+    // given and the layout style made from it.
+    fn paintOf(_ style: ComputedStyle, _ laid: LayoutStyle) -> PaintStyle {
+        var made = PaintStyle()
+        made.skipped = laid.display == .None
+        made.clips = laid.overflowX != .Visible || laid.overflowY != .Visible
+        made.opacity = paintNumber(style, paintIds.opacity) ?? 1
+        if let word = paintKeyword(style, paintIds.visibility) {
+            let spelled = styles.properties.nameOf(word)
+            made.hiddenByStyle = spelled == "hidden" || spelled == "collapse"
+        }
+        let ink = colour(style, paintIds.color) ?? Color.black
+        made.ink = ink
+        if let fill = colour(style, paintIds.backgroundColor) {
+            made.hasBackground = true
+            made.background = fill
+        }
+        made.radius = paintLength(style, paintIds.radius) ?? 0
+        made.borderLeft = colour(style, paintIds.borderColors[0]) ?? ink
+        made.borderTop = colour(style, paintIds.borderColors[1]) ?? ink
+        made.borderRight = colour(style, paintIds.borderColors[2]) ?? ink
+        made.borderBottom = colour(style, paintIds.borderColors[3]) ?? ink
+        return made
+    }
+
+    // The text's glyphs, one run per font, at the content box's origin.
+    fn text(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ ink: Color) {
+        guard let laid = element.paragraph else {
+            return
+        }
+        let x = box.x + layout.resolvedBorder(of: id, .Left) + layout.resolvedPadding(of: id, .Left)
+        let y = box.y + layout.resolvedBorder(of: id, .Top) + layout.resolvedPadding(of: id, .Top)
+        let size = laid.shaped.size
+        var line = 0
+        while line < laid.lines.count {
+            let glyphs = laid.glyphs(ofLine: line)
+            var at = 0
+            while at < glyphs.count {
+                let font = glyphs[at].font
+                glyphBuffer.removeAll(keepingCapacity: true)
+                while at < glyphs.count && glyphs[at].font == font {
+                    glyphBuffer.append(PositionedGlyph(
+                        id: U32(glyphs[at].glyph.value),
+                        at: PointF(x: x + glyphs[at].position.x, y: y + glyphs[at].position.y)
+                    ))
+                    at += 1
+                }
+                recorder.drawGlyphs(glyphBuffer, font: FontHandle(U64(font + 1)), size: size, with: Paint.Solid(ink))
+            }
+            line += 1
+        }
+    }
+
+    fn paintValue(_ style: ComputedStyle, _ property: Int) -> StyleValue? {
+        guard let id = style.value(of: property) else {
+            return none
+        }
+        return styles.parser.parse(id)
+    }
+
+    fn paintNumber(_ style: ComputedStyle, _ property: Int) -> F32? {
+        guard let value = paintValue(style, property) else {
+            return none
+        }
+        return match value {
+            case .Number(let number)           => number
+            case .Length(let number, let unit) => unit == .Percent ? number / 100 : none
+            default                            => none
+        }
+    }
+
+    fn paintLength(_ style: ComputedStyle, _ property: Int) -> F32? {
+        guard let value = paintValue(style, property) else {
+            return none
+        }
+        return match value {
+            case .Length(let number, let unit) => unit == .Pixels ? number : none
+            default                            => none
+        }
+    }
+
+    fn paintKeyword(_ style: ComputedStyle, _ property: Int) -> Int? {
+        guard let value = paintValue(style, property) else {
+            return none
+        }
+        return value.keyword
+    }
+
+    // A colour as written, or the element's `color` for `currentcolor`;
+    // none for anything this cannot read, a system colour among them.
+    fn colour(_ style: ComputedStyle, _ property: Int) -> Color? {
+        guard let value = paintValue(style, property) else {
+            return none
+        }
+        if let read = value.colour {
+            return read
+        }
+        if let word = value.keyword {
+            if word == paintIds.currentColor && property != paintIds.color {
+                return colour(style, paintIds.color)
+            }
+        }
+        return none
+    }
+
+    // ---- Every pass ------------------------------------------------------------
+
+    /// Runs the passes that are owed, in order — style, measure, arrange,
+    /// draw — and says which ran. With nothing owed, nothing runs.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// document.root.append(Element("panel"))
+    /// assert(document.update() == [.Style, .Measure, .Arrange, .Draw])
+    /// assert(document.update() == .None)
+    /// ```
+    public fn update() -> Invalidation {
+        var ran = Invalidation.None
+        if owedPasses.contains(.Style) {
+            _ = style()
+            ran = ran | .Style
+        }
+        if owedPasses.contains(.Measure) {
+            _ = measure()
+            ran = ran | .Measure
+        }
+        if owedPasses.contains(.Arrange) {
+            _ = arrange()
+            ran = ran | .Arrange
+        }
+        if owedPasses.contains(.Draw) {
+            _ = draw()
+            ran = ran | .Draw
+        }
+        return ran
+    }
+
+    // ---- From a style to layout -------------------------------------------------
+
+    // Brings every element's layout style, font size and measuring up to
+    // date with what the cascade resolved, parents first (slot order); how
+    // many it rebuilt. An element whose style, parent's font size and root's
+    // font size are all what they were is passed over.
+    fn apply(force: Bool) -> Int {
+        var rebuilt = 0
+        var at = 0
+        while at < bySlot.count {
+            if let element = bySlot[at] {
+                if refresh(element, force: force) {
+                    rebuilt += 1
+                }
+            }
+            at += 1
+        }
+        return rebuilt
+    }
+
+    // Brings up to date the elements the cascade resolved since the last
+    // time (`StyleUpdater.resolved`), and below one whose font size moved
+    // the elements that measure against it; after a cold pass, every
+    // element. How many it rebuilt.
+    fn applyResolved() -> Int {
+        let updater = styles.updater
+        if lastWasCold || updater.resolved.count >= bySlot.count {
+            updater.forgetResolved()
+            return apply(force: false)
+        }
+        var rebuilt = 0
+        var at = 0
+        while at < updater.resolved.count {
+            if let element = element(at: updater.resolved[at]) {
+                let font = element.computedFontSize
+                if refresh(element, force: false) {
+                    rebuilt += 1
+                }
+                if element.computedFontSize != font {
+                    if element === root {
+                        // `rem` anywhere may have moved.
+                        rebuilt += apply(force: false)
+                    } else {
+                        rebuilt += refreshBelow(element)
+                    }
+                }
+            }
+            at += 1
+        }
+        updater.forgetResolved()
+        return rebuilt
+    }
+
+    fn refreshBelow(_ element: Element) -> Int {
+        var rebuilt = 0
+        var stack: Element[>..] = []
+        var child = element.childCount - 1
+        while child >= 0 {
+            stack.append(element.child(at: child))
+            child -= 1
+        }
+        while !stack.isEmpty {
+            let next = stack.removeLast()
+            if refresh(next, force: false) {
+                rebuilt += 1
+            }
+            var below = next.childCount - 1
+            while below >= 0 {
+                stack.append(next.child(at: below))
+                below -= 1
+            }
+        }
+        return rebuilt
+    }
+
+    @discardable
+    fn refresh(_ element: Element, force: Bool) -> Bool {
+        let style = styles.updater.style(of: element.node)
+        var parentFont = Document.initialFontSize
+        if let owner = element.parentLink {
+            parentFont = owner.computedFontSize
+        }
+        let rootFont = element === root ? Document.initialFontSize : root.computedFontSize
+        var restyled = true
+        if let before = element.applied {
+            restyled = !(before === style)
+        }
+        if !force && !restyled && parentFont == element.appliedParentFont && rootFont == element.appliedRootFont {
+            return false
+        }
+        element.applied = style
+        element.appliedParentFont = parentFont
+        element.appliedRootFont = rootFont
+        var context = LengthContext(
+            fontSize: parentFont,
+            rootFontSize: rootFont,
+            viewportWidth: surfaceWidth,
+            viewportHeight: surfaceHeight,
+            containersOf: element.node,
+            in: styles
+        )
+        let fontSize = builder.fontSize(style, parent: parentFont, context)
+        let fontMoved = fontSize != element.computedFontSize
+        element.computedFontSize = fontSize
+        context.fontSize = fontSize
+        context.lineHeight = fontSize * 1.2
+        var built = builder.build(style, context)
+        if element.visibility == .Collapsed {
+            built.display = .None
+        }
+        if element === root {
+            // The root is the surface: what it does not size itself is the
+            // surface's size, padding and border included.
+            if !built.size(.Width).isResolvable {
+                built.setSize(.Width, StyleLength.points(surfaceWidth))
+                built.boxSizing = .BorderBox
+            }
+            if !built.size(.Height).isResolvable {
+                built.setSize(.Height, StyleLength.points(surfaceHeight))
+                built.boxSizing = .BorderBox
+            }
+        }
+        element.paint = paintOf(style, built)
+        let id = element.layoutId
+        var layoutMoved = false
+        if built != layout.style(of: id) {
+            layout.setStyle(id, built)
+            layoutMoved = true
+        }
+        if let grid = builder.gridStyle(style) {
+            if layout.gridStyle(of: id) != grid {
+                layout.setGridStyle(id, grid)
+                layoutMoved = true
+            }
+            element.gridded = true
+        } else if element.gridded {
+            layout.setGridStyle(id, GridStyle())
+            element.gridded = false
+            layoutMoved = true
+        }
+        if style.holds(paintIds.containerType) || style.holds(paintIds.containerName) {
+            hasContainers = true
+        }
+        let textMoved = measureText(element, built.display != .None)
+        if layoutMoved || fontMoved || textMoved {
+            element.invalidate(.Measure)
+        } else if restyled {
+            element.invalidate(.Draw)
+        }
+        element.layoutStale = false
+        return true
+    }
+
+    // Gives a leaf with text a measure callback, or takes it away; whether
+    // what it measures may have moved.
+    fn measureText(_ element: Element, _ displayed: Bool) -> Bool {
+        let wants = displayed && element.childCount == 0 && !element.text.isEmpty
+        let id = element.layoutId
+        if wants != element.measuring {
+            element.measuring = wants
+            if wants {
+                layout.setMeasureFunction(id, [weak element] (request: MeasureRequest) => {
+                    guard let element else {
+                        return LayoutSize.zero
+                    }
+                    return element.measureText(request)
+                })
+            } else {
+                layout.setMeasureFunction(id, none)
+                element.paragraph = none
+            }
+            return true
+        }
+        if wants && (element.shapedFor != element.text || element.shapedAt != element.computedFontSize) {
+            layout.markDirty(id)
+            return true
+        }
+        return false
     }
 
     // ---- The tree's bookkeeping ---------------------------------------------
@@ -218,13 +888,28 @@ public final class Document {
             fatalError("an element with a parent")
         }
         let arriving = !holds(element)
+        if owner.measuring {
+            // A leaf that measured its text is a leaf no more.
+            layout.setMeasureFunction(owner.layoutId, none)
+            owner.measuring = false
+            owner.paragraph = none
+        }
         var stack: Element[>..] = [element]
-        var parents: StyleNodeId[>..] = [owner.node]
+        var parents: Element[>..] = [owner]
         var made: Element[>..] = []
         while !stack.isEmpty {
             let next = stack.removeLast()
             let parent = parents.removeLast()
-            next.node = styles.tree.createElement(next.tag, parent: parent, id: next.id, classes: next.classList)
+            next.node = styles.tree.createElement(next.tag, parent: parent.node, id: next.id, classes: next.classList)
+            next.layoutId = layout.createNode()
+            if next === element {
+                layout.insertChild(parent.layoutId, next.layoutId, at: next.position)
+            } else {
+                layout.addChild(parent.layoutId, next.layoutId)
+            }
+            next.applied = none
+            next.measuring = false
+            next.gridded = false
             var at = 0
             while at < next.attributeNames.count {
                 styles.tree.setAttribute(next.node, next.attributeNames[at], next.attributeValues[at])
@@ -244,7 +929,7 @@ public final class Document {
             var child = next.childCount - 1
             while child >= 0 {
                 stack.append(next.child(at: child))
-                parents.append(next.node)
+                parents.append(next)
                 child -= 1
             }
         }
@@ -281,11 +966,17 @@ public final class Document {
         }
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
+            _ = layout.removeChild(owner.layoutId, element.layoutId)
         }
+        layout.destroyRecursive(element.layoutId)
         styles.tree.remove(element.node)
         for each in subtree {
             bySlot[each.node.index] = none
             each.node = StyleNodeId.invalid
+            each.layoutId = LayoutNodeId.invalid
+            each.measuring = false
+            each.applied = none
+            each.paragraph = none
             if leaving {
                 each.documentLink = none
             }
@@ -297,6 +988,8 @@ public final class Document {
         styles.tree.move(element.node, to: index)
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
+            _ = layout.removeChild(owner.layoutId, element.layoutId)
+            layout.insertChild(owner.layoutId, element.layoutId, at: index)
         }
         restructured()
     }
@@ -316,6 +1009,7 @@ public final class Document {
         return all
     }
 
+    // Unwrapped by hand: `===` takes no optional (Rikarin/Sable#447).
     fn holds(_ element: Element) -> Bool {
         if let owner = element.documentLink {
             return owner === self
@@ -343,7 +1037,7 @@ public final class Document {
     // pass resolves everything.
     fn restructured() {
         cold = true
-        changes.clear()
+        changes.removeAll(keepingCapacity: true)
         owedPasses = owedPasses | .Style
     }
 
@@ -352,6 +1046,27 @@ public final class Document {
         if !element.listed {
             element.listed = true
             owing.append(element)
+        }
+    }
+
+    // A pass ran: nothing owes it any more.
+    fn settle(_ pass: Invalidation) {
+        owedPasses = owedPasses & ~pass
+        var kept = 0
+        var at = 0
+        while at < owing.count {
+            let element = owing[at]
+            element.owedPasses = element.owedPasses & ~pass
+            if element.owedPasses.isEmpty || !holds(element) {
+                element.listed = false
+            } else {
+                owing[kept] = element
+                kept += 1
+            }
+            at += 1
+        }
+        while owing.count > kept {
+            _ = owing.removeLast()
         }
     }
 }
@@ -370,4 +1085,32 @@ struct StyleChange {
     var kind: StyleChangeKind
     var node: StyleNodeId
     var name: String
+}
+
+// The properties the draw pass reads, interned once.
+struct PaintProperties {
+    let color: Int
+    let backgroundColor: Int
+    let borderColors: Int[4]
+    let radius: Int
+    let opacity: Int
+    let visibility: Int
+    let containerType: Int
+    let containerName: Int
+    let currentColor: Int
+
+    init(_ names: NameTable) {
+        color = names.intern("color")
+        backgroundColor = names.intern("background-color")
+        borderColors = [
+            names.intern("border-left-color"), names.intern("border-top-color"),
+            names.intern("border-right-color"), names.intern("border-bottom-color"),
+        ]
+        radius = names.intern("border-top-left-radius")
+        opacity = names.intern("opacity")
+        visibility = names.intern("visibility")
+        containerType = names.intern("container-type")
+        containerName = names.intern("container-name")
+        currentColor = names.intern("currentcolor")
+    }
 }

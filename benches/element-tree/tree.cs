@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The C# this benchmark is ported from: the same 2,047-element tree, the same
-// sheet and the same two measurements, against Vixen.Ui's own UiDocument, so
+// sheets and the same four measurements, against Vixen.Ui's own UiDocument, so
 // the comparison is against Vixen rather than against a guess.
 //
 // It is not built by this repository — Anbu depends on nothing but the Sable
@@ -41,6 +41,16 @@ const string sheet = """
     row:nth-child(2n) cell { opacity: 0.5 }
     .card:has(.selected) { border-left-width: 1px }
     .picked .label { color: orange }
+    """;
+
+const string frameSheet = """
+    root { flex-direction: column }
+    panel { flex-direction: row; padding: 2px; background-color: #eeeeee }
+    row { flex-direction: column; margin: 1px }
+    cell { width: 6px; height: 4px; background-color: #3366ff }
+    label { width: 4px; height: 3px; border: 1px solid #333333 }
+    .picked { padding-left: 3px }
+    .card:has(.selected) { border-left-style: solid }
     """;
 
 var restyleMethod = typeof(UiDocument).GetMethod("Restyle", BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes)!;
@@ -127,5 +137,39 @@ Measure("buildingAndStylingADocument", () => {
             target.RemoveClass("picked");
         }
         return restyle();
+    });
+}
+
+// A whole frame is Vixen's own: Update() styles and lays out, Draw() records.
+Measure("buildingAndShowingADocument", () => {
+    using var document = new UiDocument(1280, 800);
+    document.Load(sheet);
+    document.Load(frameSheet);
+    var elements = Build(document);
+    document.Update();
+    document.Draw();
+    return (int)(elements[2046].AbsoluteLeft * 1000 + elements[2046].AbsoluteTop);
+});
+
+{
+    using var document = new UiDocument(1280, 800);
+    document.Load(sheet);
+    document.Load(frameSheet);
+    var elements = Build(document);
+    document.Update();
+    document.Draw();
+    var target = elements[37];
+    var on = false;
+
+    Measure("aFrameAfterOneClassChange", () => {
+        on = !on;
+        if (on) {
+            target.AddClass("picked");
+        } else {
+            target.RemoveClass("picked");
+        }
+        document.Update();
+        document.Draw();
+        return (int)elements[75].AbsoluteLeft;
     });
 }
