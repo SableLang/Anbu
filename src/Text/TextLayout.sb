@@ -38,38 +38,93 @@ public struct TextLayout {
     /// The width it was measured at.
     public let width: F32
 
-    /// The lines, in the order they are read.
+    /// How it was wrapped and placed.
+    public let style: ParagraphStyle
+
+    /// The lines, in the order they are read: under `style.maxLines`, the
+    /// ones kept.
     public let lines: TextLine[>..]
 
-    /// The shaped text measured at the width, in pixels: wrapped as `wrap`
-    /// says (`LineWrapper.wrap`), each line placed in the width as `align`
-    /// says (start and end by the paragraph's direction; `.Justify` is
-    /// placed as `.Start`, its spaces not stretched yet: #100). Where the width
+    /// Whether `style.maxLines` left lines out.
+    public let isClamped: Bool
+
+    // The hyphen and the ellipsis drawn at lines' ends, shaped in the
+    // paragraph's fonts where a line draws one.
+    let hyphen: ShapedText?
+    let ellipsis: ShapedText?
+
+    /// The shaped text measured at the width, in pixels: wrapped as the
+    /// style says (`LineWrapper.wrap`), each line placed in the width as
+    /// `style.align` says (start and end by the paragraph's direction), the
+    /// first line `style.indent` in from its start edge, a tab reaching to
+    /// its stop and a justified line's spaces stretched to fill the width
+    /// (but not the last line's, nor one the text ended). Where the width
     /// is not a positive finite number (the intrinsic probes), lines are
-    /// aligned in the widest of them.
-    public init(_ shaped: ShapedText, width: F32, wrap: TextWrap = .Word, align: TextAlign = .Start) {
+    /// aligned in the widest of them and none is elided.
+    ///
+    /// ```sable
+    /// let fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
+    /// let shaped = ShapedText("one two three four five", fonts: fonts, size: 16)
+    /// let justified = TextLayout(shaped, width: 120, style: ParagraphStyle(align: .Justify))
+    /// let first = justified.lines[0]
+    /// assert(first.clusters[first.clusters.count - 1].right > 119)
+    /// let indented = TextLayout(shaped, width: 120, style: ParagraphStyle(indent: 20))
+    /// assert(indented.lines[0].x == 20 && indented.lines[1].x == 0)
+    /// let clamped = TextLayout(shaped, width: 60, style: ParagraphStyle(maxLines: 2))
+    /// assert(clamped.lines.count == 2 && clamped.isClamped && clamped.lines[1].elidedFrom != none)
+    /// ```
+    public init(_ shaped: ShapedText, width: F32, style: ParagraphStyle = ParagraphStyle()) {
         self.shaped = shaped
         self.width = width
-        var wrapped = LineWrapper.wrap(shaped, width: width, wrap: wrap)
-        let end = String.Index(utf8Offset: shaped.text.utf8Count)
+        self.style = style
+        let text = shaped.text
+        var wrapped = LineWrapper.wrap(shaped, width: width, style: style)
+        let end = String.Index(utf8Offset: text.utf8Count)
         if wrapped.isEmpty || wrapped[wrapped.count - 1].isMandatory {
             wrapped.append(WrappedLine(range: end..<end, advance: 0, isMandatory: false))
         }
+        let total = wrapped.count
+        let kept = style.maxLines > 0 && style.maxLines < total ? style.maxLines : total
+        isClamped = kept < total
         var widest: F32 = 0
-        for line in wrapped {
-            if line.advance > widest {
-                widest = line.advance
+        var hyphenated = false
+        for k in 0..<kept {
+            let line = wrapped[k]
+            let reach = line.advance + (k == 0 ? style.indent : 0)
+            if reach > widest {
+                widest = reach
+            }
+            if LineWrapper.isHyphenated(line, in: text, style: style) {
+                hyphenated = true
             }
         }
-        let box = width.isFinite && width > 0 ? width : widest
+        let bounded = width.isFinite && width > 0
+        let box = bounded ? width : widest
+        let marker = style.overflow == .Ellipsis || isClamped ? ShapedText("\u{2026}", fonts: shaped.fonts, size: shaped.size) : none
+        let stop = text.contains(character: '\t') ? style.tabSize.stop(in: shaped) : 0
+        let hyphenMark = hyphenated ? LineWrapper.hyphen(for: shaped) : none
         var built: TextLine[>..] = []
         var top: F32 = 0
-        for line in wrapped {
-            let made = TextLayout.place(shaped, line, top, box, align)
+        for k in 0..<kept {
+            let line = wrapped[k]
+            let made = TextLayout.place(shaped, line, LineSetting(
+                index: k,
+                isLast: k == total - 1,
+                top: top,
+                box: box,
+                bounded: bounded,
+                style: style,
+                stop: stop,
+                hyphen: LineWrapper.isHyphenated(line, in: text, style: style) ? hyphenMark : none,
+                ellipsis: marker,
+                elides: (isClamped && k == kept - 1) || (bounded && style.overflow == .Ellipsis && line.advance + (k == 0 ? style.indent : 0) > width)
+            ))
             top = made.bottom
             built.append(made)
         }
         lines = built
+        hyphen = hyphenMark
+        ellipsis = marker
     }
 
     /// How tall the lines are together.
@@ -92,7 +147,11 @@ public struct TextLayout {
     // ── Glyphs ──────────────────────────────────────────────────────────
 
     /// The glyphs of the line, left to right, each at its place: what is
-    /// drawn, in the chain's fonts at `shaped.size`.
+    /// drawn, in the chain's fonts at `shaped.size`. A tab draws nothing (it
+    /// is the room to its stop); a line that ends at a soft hyphen draws a
+    /// hyphen there; an elided line draws its text up to `elidedFrom` and
+    /// then an ellipsis. Each glyph's `cluster` is the offset of the text it
+    /// draws, a hyphen's the soft hyphen's and an ellipsis's `elidedFrom`.
     ///
     /// ```sable
     /// let layout = TextLayout(ShapedText("ab", fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 100)
@@ -102,18 +161,56 @@ public struct TextLayout {
     /// ```
     public fn glyphs(ofLine index: Int) -> GlyphPlacement[>..] {
         let line = lines[index]
+        let bytes = shaped.text.utf8
+        let cut = line.elidedFrom?.utf8Offset ?? Int.max
+        // A soft hyphen is two bytes: where the hyphen a line ends at is.
+        let softHyphen = line.isHyphenated ? line.range.upperBound.utf8Offset - 2 : -1
         var placed: GlyphPlacement[>..] = []
+        // Each glyph is placed from its cluster's edge, which is where a tab
+        // stop or a justified space put it.
+        var span = -1
         for piece in line.runs {
             let run = shaped.runs[piece.run]
-            var pen = line.x + piece.x
+            var pen: F32 = 0
+            var cluster = -1
             for g in piece.glyphs {
                 let glyph = run.glyphs[g]
-                let at = PointF(x: pen + F32(glyph.xOffset) * run.scale, y: line.baseline - F32(glyph.yOffset) * run.scale)
-                placed.append(GlyphPlacement(glyph: glyph.glyph, font: run.font, cluster: glyph.cluster, position: at))
+                if glyph.cluster != cluster {
+                    span += 1
+                    cluster = glyph.cluster
+                    pen = line.x + line.clusters[span].x
+                    if cluster == softHyphen && cluster < cut {
+                        if let mark = hyphen {
+                            TextLayout.mark(mark, pen, line.baseline, cluster, &placed)
+                        }
+                    }
+                }
+                if bytes[cluster] != 0x09 && cluster < cut && cluster != softHyphen {
+                    let at = PointF(x: pen + F32(glyph.xOffset) * run.scale, y: line.baseline - F32(glyph.yOffset) * run.scale)
+                    placed.append(GlyphPlacement(glyph: glyph.glyph, font: run.font, cluster: glyph.cluster, position: at))
+                }
                 pen += F32(glyph.xAdvance) * run.scale
             }
         }
+        if let from = line.elidedFrom {
+            if let mark = ellipsis {
+                TextLayout.mark(mark, line.x + line.ellipsisX, line.baseline, from.utf8Offset, &placed)
+            }
+        }
         return placed
+    }
+
+    /// A mark's glyphs (a hyphen, an ellipsis) from the pen on the baseline,
+    /// each given the offset of the text it stands for.
+    static fn mark(_ mark: ShapedText, _ from: F32, _ baseline: F32, _ cluster: Int, _ placed: inout GlyphPlacement[>..]) {
+        var pen = from
+        for run in mark.runs {
+            for glyph in run.glyphs {
+                let at = PointF(x: pen + F32(glyph.xOffset) * run.scale, y: baseline - F32(glyph.yOffset) * run.scale)
+                placed.append(GlyphPlacement(glyph: glyph.glyph, font: run.font, cluster: cluster, position: at))
+                pen += F32(glyph.xAdvance) * run.scale
+            }
+        }
     }
 
     // ── The caret ───────────────────────────────────────────────────────
@@ -272,11 +369,31 @@ public struct TextLayout {
 
     // ── Building a line ─────────────────────────────────────────────────
 
-    /// The wrapped line placed: ordered, measured and aligned in the box.
-    static fn place(_ shaped: ShapedText, _ wrapped: WrappedLine, _ top: F32, _ box: F32, _ align: TextAlign) -> TextLine {
+    /// The wrapped line placed: ordered, measured, aligned in the box and,
+    /// where the setting says, elided.
+    static fn place(_ shaped: ShapedText, _ wrapped: WrappedLine, _ setting: LineSetting) -> TextLine {
         let text = shaped.text
+        let style = setting.style
         let start = wrapped.range.lowerBound.utf8Offset
         let visible = TextLayout.visibleEnd(text, start, wrapped.range.upperBound.utf8Offset)
+        let lead = setting.index == 0 ? style.indent : 0
+        let room = setting.box - lead
+        let content = wrapped.advance
+        // A justified line's spaces share what the line does not fill: not
+        // the last line's, nor one the text ended, nor the spaces that hang.
+        var stretch = LineStretch(origin: lead, stop: setting.stop, extra: 0, contentEnd: 0, softHyphen: -1, hyphen: 0)
+        let free = room - content
+        if style.align == .Justify && !setting.isLast && !wrapped.isMandatory && free > 0 {
+            stretch.contentEnd = TextLayout.contentEnd(text, start, visible)
+            let spaces = TextLayout.expansions(text, start, stretch.contentEnd)
+            if spaces > 0 {
+                stretch.extra = free / F32(spaces)
+            }
+        }
+        if let mark = setting.hyphen {
+            stretch.softHyphen = wrapped.range.upperBound.utf8Offset - 2
+            stretch.hyphen = mark.advance
+        }
         var runs: LineRun[>..] = []
         var clusters: ClusterSpan[>..] = []
         var pen: F32 = 0
@@ -294,7 +411,7 @@ public struct TextLayout {
             seen = true
             let order = paragraph.line(String.Index(utf8Offset: from)..<String.Index(utf8Offset: to))
             for piece in order.runs {
-                TextLayout.place(shaped, piece, &runs, &clusters, &pen)
+                TextLayout.place(shaped, piece, stretch, &runs, &clusters, &pen)
             }
         }
         // The line's height from the fonts on it, or, on a line with none,
@@ -318,23 +435,142 @@ public struct TextLayout {
             let r = shaped.runs[piece.run]
             TextLayout.measure(r.ascent, r.descent, r.lineHeight, &above, &below, &ascent, &descent)
         }
-        // Aligned by its content; what hangs (the white space at its end)
-        // is past the content's end edge, the left one right to left.
-        let content = wrapped.advance
-        let free = box - content
+        // Aligned by its content in the room the indent leaves; what hangs
+        // (the white space at its end) is past the content's end edge, the
+        // left one right to left. A justified line fills the room already,
+        // and one too wide for it starts at its start edge and overflows its
+        // end (CSS Text § 7.1).
+        let justified = stretch.extra > 0 ? free : 0
+        let filled = content + justified
+        let spread = room - filled > 0 ? room - filled : 0
+        var inset: F32 = 0
+        if style.align == .Center {
+            inset = spread / 2
+        } else if style.align == .End {
+            inset = spread
+        }
         let rightToLeft = direction == .RightToLeft
-        var x: F32 = 0
-        if align == .Center {
-            x = free / 2
-        } else if align == .End {
-            x = rightToLeft ? 0 : free
-        } else {
-            x = rightToLeft ? free : 0
+        let x = rightToLeft ? room - inset - pen : lead + inset
+        var elided: String.Index? = none
+        var ellipsisX: F32 = 0
+        if setting.elides {
+            if let mark = setting.ellipsis {
+                let fit = setting.bounded ? room - mark.advance : F32.infinity
+                let cut = TextLayout.elide(text, start, visible, clusters, fit)
+                elided = String.Index(utf8Offset: cut)
+                ellipsisX = TextLayout.ellipsisEdge(clusters, start, cut, rightToLeft, mark.advance, pen)
+            }
         }
-        if rightToLeft {
-            x -= pen - content
+        return TextLine(
+            range: wrapped.range,
+            isMandatory: wrapped.isMandatory,
+            direction: direction,
+            runs: runs,
+            clusters: clusters,
+            x: x,
+            advance: filled,
+            top: setting.top,
+            height: above + below,
+            baseline: setting.top + above,
+            ascent: ascent,
+            descent: descent,
+            isHyphenated: setting.hyphen != none,
+            elidedFrom: elided,
+            ellipsisX: ellipsisX
+        )
+    }
+
+    /// Where the text up to `visible` is cut so that what is drawn before
+    /// the ellipsis fits `room`: at a grapheme cluster, its white space at
+    /// the end left out (as browsers do, so "ab …" has no hole); at the
+    /// line's start where not one cluster fits, so the ellipsis alone says
+    /// something was left out.
+    static fn elide(_ text: String, _ start: Int, _ visible: Int, _ clusters: ClusterSpan[>..], _ room: F32) -> Int {
+        var kept = start
+        var width: F32 = 0
+        var at = start
+        while at < visible && room > 0 {
+            let next = text.graphemeEnd(from: String.Index(utf8Offset: at)).utf8Offset
+            for span in clusters {
+                let offset = span.range.lowerBound.utf8Offset
+                if offset >= at && offset < next {
+                    width += span.advance
+                }
+            }
+            if width > room {
+                break
+            }
+            kept = next
+            at = next
         }
-        return TextLine(range: wrapped.range, isMandatory: wrapped.isMandatory, direction: direction, runs: runs, clusters: clusters, x: x, advance: content, top: top, height: above + below, baseline: top + above, ascent: ascent, descent: descent)
+        var last = String.Index(utf8Offset: kept)
+        let first = String.Index(utf8Offset: start)
+        while last > first {
+            let before = text.index(before: last)
+            if !LineWrapper.hangs(text[before]) {
+                break
+            }
+            last = before
+        }
+        return last.utf8Offset
+    }
+
+    /// Where the ellipsis starts, from the line's left edge: after the
+    /// rightmost cluster drawn, or right to left before the leftmost.
+    static fn ellipsisEdge(_ clusters: ClusterSpan[>..], _ start: Int, _ cut: Int, _ rightToLeft: Bool, _ width: F32, _ pen: F32) -> F32 {
+        var left = pen
+        var right: F32 = 0
+        var found = false
+        for span in clusters {
+            let offset = span.range.lowerBound.utf8Offset
+            if offset >= start && offset < cut {
+                found = true
+                if span.x < left {
+                    left = span.x
+                }
+                if span.right > right {
+                    right = span.right
+                }
+            }
+        }
+        if !found {
+            return rightToLeft ? pen - width : 0
+        }
+        return rightToLeft ? left - width : right
+    }
+
+    /// Where a line's content ends: before the white space that hangs.
+    static fn contentEnd(_ text: String, _ start: Int, _ end: Int) -> Int {
+        var at = String.Index(utf8Offset: end)
+        let first = String.Index(utf8Offset: start)
+        while at > first {
+            let before = text.index(before: at)
+            if !LineWrapper.hangs(text[before]) {
+                break
+            }
+            at = before
+        }
+        return at.utf8Offset
+    }
+
+    /// How many of the text's characters stretch when a line is justified:
+    /// CSS Text § 7.1's word separators, the space and the no-break space.
+    static fn expansions(_ text: String, _ start: Int, _ end: Int) -> Int {
+        var count = 0
+        var at = String.Index(utf8Offset: start)
+        let stop = String.Index(utf8Offset: end)
+        while at < stop {
+            if TextLayout.stretches(text[at].codePoint) {
+                count += 1
+            }
+            at = text.index(after: at)
+        }
+        return count
+    }
+
+    /// Whether the character is a word separator a justified line stretches.
+    static fn stretches(_ code: Int) -> Bool {
+        return code == 0x20 || code == 0xA0 || code == 0x1361 || code == 0x10100 || code == 0x10101 || code == 0x1039F || code == 0x1091F
     }
 
     /// Takes a run's extent into the line's: CSS's `line-height: normal`,
@@ -375,8 +611,7 @@ public struct TextLayout {
         let first = String.Index(utf8Offset: start)
         while at > first {
             let before = text.index(before: at)
-            let code = text[before].codePoint
-            if !((code >= 0x0A && code <= 0x0D) || code == 0x85 || code == 0x2028 || code == 0x2029) {
+            if !BreakOpportunities.isSegmentBreak(text[before]) {
                 break
             }
             at = before
@@ -386,7 +621,7 @@ public struct TextLayout {
 
     /// The pieces of the shaped runs that draw the bidi run, placed at the
     /// pen in its direction, and their clusters.
-    static fn place(_ shaped: ShapedText, _ piece: BidiRun, _ runs: inout LineRun[>..], _ clusters: inout ClusterSpan[>..], _ pen: inout F32) {
+    static fn place(_ shaped: ShapedText, _ piece: BidiRun, _ stretch: LineStretch, _ runs: inout LineRun[>..], _ clusters: inout ClusterSpan[>..], _ pen: inout F32) {
         let low = piece.range.lowerBound.utf8Offset
         let high = piece.range.upperBound.utf8Offset
         let rightToLeft = piece.level % 2 == 1
@@ -401,7 +636,6 @@ public struct TextLayout {
             }
             var first = -1
             var last = -1
-            var advance: F32 = 0
             for g in 0..<run.glyphs.count {
                 let cluster = run.glyphs[g].cluster
                 if cluster >= from && cluster < to {
@@ -409,24 +643,26 @@ public struct TextLayout {
                         first = g
                     }
                     last = g
-                    advance += F32(run.glyphs[g].xAdvance) * run.scale
                 }
             }
             if first < 0 {
                 continue
             }
             let range = String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)
+            let advance = TextLayout.clustersOf(shaped.text, run, first, last + 1, to, pen, stretch, &clusters)
             runs.append(LineRun(run: k, glyphs: first..<(last + 1), range: range, x: pen, advance: advance, level: piece.level))
-            TextLayout.clustersOf(run, first, last + 1, to, pen, &clusters)
             pen += advance
         }
     }
 
     /// The shaping clusters of the run's glyphs, from the pen: each a
     /// group of neighbouring glyphs of one cluster, its text up to the next
-    /// cluster in reading order (or `end`).
-    static fn clustersOf(_ run: ShapedRun, _ first: Int, _ end: Int, _ textEnd: Int, _ pen: F32, _ clusters: inout ClusterSpan[>..]) {
+    /// cluster in reading order (or `end`), as wide as its glyphs, or as a
+    /// tab to its stop, a justified space with its share, a soft hyphen
+    /// drawn as a hyphen as the hyphen. How wide they are together.
+    static fn clustersOf(_ text: String, _ run: ShapedRun, _ first: Int, _ end: Int, _ textEnd: Int, _ pen: F32, _ stretch: LineStretch, _ clusters: inout ClusterSpan[>..]) -> F32 {
         let rightToLeft = run.level % 2 == 1
+        let bytes = text.utf8
         let begin = clusters.count
         var x = pen
         var g = first
@@ -437,6 +673,15 @@ public struct TextLayout {
             while h < end && run.glyphs[h].cluster == cluster {
                 width += F32(run.glyphs[h].xAdvance) * run.scale
                 h += 1
+            }
+            let byte = bytes[cluster]
+            if byte == 0x09 {
+                let at = stretch.origin + x
+                width = stretch.stop > 0 ? ((at / stretch.stop).floor() + 1) * stretch.stop - at : 0
+            } else if cluster == stretch.softHyphen {
+                width = stretch.hyphen
+            } else if stretch.extra > 0 && cluster < stretch.contentEnd && TextLayout.stretches(text[String.Index(utf8Offset: cluster)].codePoint) {
+                width += stretch.extra
             }
             let at = String.Index(utf8Offset: cluster)
             clusters.append(ClusterSpan(range: at..<at, x: x, advance: width, isRightToLeft: rightToLeft))
@@ -452,6 +697,7 @@ public struct TextLayout {
             let start = clusters[begin + k].range.lowerBound
             clusters[begin + k].range = start..<String.Index(utf8Offset: stop)
         }
+        return x - pen
     }
 
     /// The caret's distance from the line's left edge.
@@ -523,4 +769,31 @@ public struct TextLayout {
         }
         return TextHit(index: span.range.upperBound, affinity: .Upstream)
     }
+}
+
+// Where and how a wrapped line is placed: what TextLayout.place is given
+// for each line.
+struct LineSetting {
+    let index: Int
+    let isLast: Bool
+    let top: F32
+    let box: F32
+    let bounded: Bool
+    let style: ParagraphStyle
+    let stop: F32
+    let hyphen: ShapedText?
+    let ellipsis: ShapedText?
+    let elides: Bool
+}
+
+// What changes a cluster's width on a line: the tab stops measured from
+// `origin`, a justified line's extra for each space before `contentEnd`, and
+// the hyphen a soft hyphen at `softHyphen` draws.
+struct LineStretch {
+    var origin: F32
+    var stop: F32
+    var extra: F32
+    var contentEnd: Int
+    var softHyphen: Int
+    var hyphen: F32
 }
