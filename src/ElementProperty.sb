@@ -1,0 +1,203 @@
+module Anbu
+
+import Anbu.Reactive
+
+/// A property of an element: a value with a default, read through the tree
+/// when it inherits, coerced before it is stored, and announced when what an
+/// element shows of it changes.
+///
+/// Ported from Vixen's `[UiProperty]` and the code its generator wrote for
+/// one. A type declares each of its properties once, as a static key whose
+/// `owner` is the type, lists it in its `properties()` override after its
+/// base's, and gives it an accessor of its own that reads and writes through
+/// the key — `var level: F32 { get => Gauge.levelProperty.value(of: self)
+/// set => Gauge.levelProperty.set(newValue, on: self) }`. (The typed reads
+/// are the key's rather than the element's: a generic method of a class that
+/// has subclasses cannot be called in Sable 0.6.0: #106.)
+///
+/// ```sable
+/// let level = ElementProperty<F32>(
+///     "level", on: Element.self, defaultValue: 0, invalidates: .Draw,
+///     coerce: (value: F32) => value > 1 ? 1 : value)
+/// let gauge = Element("gauge")
+/// level.set(2, on: gauge)
+/// assert(level.value(of: gauge) == 1)
+/// assert(gauge.owed == Invalidation.Draw)
+/// ```
+///
+/// **The values live on the element, sparsely**: an element keeps the values
+/// it was given and nothing for the properties it was not, so a property
+/// nobody sets costs nothing per element. Vixen kept one field per property
+/// and said why — reads every frame, a dozen properties a control — and the
+/// reads that happen every frame here are of the computed style, not of
+/// these. A read of an unset property scans the element's few values and,
+/// if it inherits, its ancestors'.
+///
+/// **A change is what an element shows, not what was written.** Setting a
+/// value an element already shows — its own, an ancestor's or the default —
+/// is no change and announces nothing, and coercion runs before that test,
+/// so clamping to the value it already had is no change either. Setting an
+/// inheriting property announces the change on every descendant that shows
+/// it, down to those with values of their own.
+///
+/// An announcement is, in order: the property's `changed` callback with the
+/// old and new value, on the element that was written; the passes the
+/// property `invalidates`, owed to the element's document; the element's
+/// observing signal (`observe(_:in:)`), so whatever reads it through
+/// `Anbu.Reactive` is invalidated; and `Element.onPropertyChanged`.
+public final class ElementProperty<T: Equatable>: ElementPropertyKey {
+    /// What an element shows when neither it nor (for an inheriting
+    /// property) any ancestor has a value.
+    public let defaultValue: T
+
+    let coercion: ((T) -> T)?
+    let changedCallback: ((Element, T, T) -> Void)?
+
+    /// Declares a property.
+    ///
+    /// - `owner`: the type that declares it; it can be set on its instances
+    ///   only.
+    /// - `inherits`: whether an element with no value takes its nearest
+    ///   ancestor's.
+    /// - `invalidates`: the passes a change makes stale.
+    /// - `coerce`: what every written value is run through before it is
+    ///   stored and compared.
+    /// - `changed`: called with the old and the new value on the element that
+    ///   was written to, once per change.
+    public init(
+        _ name: String,
+        on owner: Type,
+        defaultValue: T,
+        inherits: Bool = false,
+        invalidates: Invalidation = .None,
+        coerce: ((T) -> T)? = none,
+        changed: ((Element, T, T) -> Void)? = none
+    ) {
+        self.defaultValue = defaultValue
+        coercion = coerce
+        changedCallback = changed
+        super.init(name: name, owner: owner, inherits: inherits, invalidates: invalidates)
+    }
+
+    /// What the element shows: its own value, else (if the property
+    /// inherits) its nearest ancestor's, else the default.
+    ///
+    /// ```sable
+    /// let outer = Element("panel")
+    /// let inner = Element("label")
+    /// outer.append(inner)
+    /// outer.visibility = .Hidden
+    /// assert(Element.visibilityProperty.value(of: inner) == Visibility.Hidden)
+    /// inner.visibility = .Visible
+    /// assert(Element.visibilityProperty.value(of: inner) == Visibility.Visible)
+    /// ```
+    public fn value(of element: Element) -> T {
+        var at: Element? = element
+        while let current = at {
+            let index = current.slot(of: id)
+            if index >= 0 {
+                return current.storedValue(at: index) as! T
+            }
+            if !inherits {
+                break
+            }
+            at = current.parent
+        }
+        return defaultValue
+    }
+
+    /// Gives the element a value of its own, coerced, and announces the
+    /// change if what it shows moved.
+    ///
+    /// ```sable
+    /// let label = Element("label")
+    /// let text = Element.textProperty.observe(label, in: ReactiveGraph())
+    /// label.text = "Hello"
+    /// assert(text.peek() == "Hello" && label.text == "Hello")
+    /// ```
+    public fn set(_ value: T, on element: Element) {
+        precondition(owner.isInstance(element), "a property of the element's own type")
+        var written = value
+        if let coerce = coercion {
+            written = coerce(value)
+        }
+        let before = self.value(of: element)
+        element.store(id, written)
+        if before != written {
+            announce(on: element, before, written)
+        }
+    }
+
+    /// Takes away the element's own value, so it shows its ancestor's or the
+    /// default again, and announces the change if that differs.
+    ///
+    /// ```sable
+    /// let outer = Element("panel")
+    /// let inner = Element("label")
+    /// outer.append(inner)
+    /// outer.visibility = .Hidden
+    /// inner.visibility = .Visible
+    /// Element.visibilityProperty.clear(on: inner)
+    /// assert(inner.visibility == Visibility.Hidden)
+    /// ```
+    public override fn clear(on element: Element) {
+        let index = element.slot(of: id)
+        if index < 0 {
+            return
+        }
+        let before = element.storedValue(at: index) as! T
+        element.unstore(at: index)
+        let after = self.value(of: element)
+        if before != after {
+            announce(on: element, before, after)
+        }
+    }
+
+    /// A signal that holds what the element shows of the property and
+    /// follows it: what a binding or an effect reads, so that a change
+    /// reaches them through `Anbu.Reactive` like any other.
+    ///
+    /// One signal per element and property, made on the first call and
+    /// kept by the element; a second call returns the same one. The graph is
+    /// the first call's.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let label = Element("label")
+    /// let text = Element.textProperty.observe(label, in: graph)
+    /// let shouted = Computed(in: graph) { text.value.uppercased() }
+    /// label.text = "hi"
+    /// assert(shouted.value == "HI")
+    /// ```
+    public fn observe(_ element: Element, in graph: ReactiveGraph = ReactiveGraph.shared) -> any ReadOnlySignal<T> {
+        if let made = element.observed[id] {
+            return made as! Signal<T>
+        }
+        let signal = Signal(value(of: element), in: graph)
+        element.observed[id] = signal
+        return signal
+    }
+
+    /// The value as `any Any`.
+    public override fn boxedValue(of element: Element) -> any Any => value(of: element)
+
+    /// Sets a value given as `any Any`; whether it was a `T`.
+    public override fn setBoxed(_ value: any Any, on element: Element) -> Bool {
+        guard let typed = value as? T else {
+            return false
+        }
+        self.set(typed, on: element)
+        return true
+    }
+
+    override fn refresh(_ signal: ReactiveNode, on element: Element) {
+        (signal as! Signal<T>).value = value(of: element)
+    }
+
+    fn announce(on element: Element, _ before: T, _ after: T) {
+        if let callback = changedCallback {
+            callback(element, before, after)
+        }
+        changed(on: element, notifyingDescendants: true)
+    }
+}

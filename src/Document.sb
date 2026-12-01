@@ -1,0 +1,373 @@
+module Anbu
+
+import Anbu.Reactive
+import Anbu.Styling
+
+/// An element tree with its stylesheets, and the passes that make it
+/// something to look at: style, measure, arrange and draw.
+///
+/// Ported from Vixen's `UiDocument`. A document has a root, which is always
+/// there and never moves; whatever is appended under it is in the document.
+/// It needs no window and no device: a test builds a tree, runs the passes it
+/// wants, one at a time, and reads what they produced.
+///
+/// ```sable
+/// let document = Document(width: 320, height: 200)
+/// _ = document.load(".row { color: blue } .row:hover { color: red }")
+/// let row = Element("row", classes: ["row"])
+/// document.root.append(row)
+/// assert(document.style() > 0)
+/// assert(document.styleText(of: row, "color") == "blue")
+/// // A pass with nothing owed does nothing.
+/// assert(document.style() == 0)
+/// row.state = [.Hover]
+/// assert(document.style() == 1)
+/// assert(document.styleText(of: row, "color") == "red")
+/// ```
+///
+/// **What a change owes is kept, and a pass pays it.** A class, attribute or
+/// state written to an element is replayed to the cascade at the next style
+/// pass, so that it restyles what the change can reach and nothing else
+/// (`StyleUpdater`); a change to the tree's shape — an element added, removed
+/// or moved, or a text crossing empty — makes the next pass cold, as Vixen's
+/// did, because what a sibling combinator or `:nth-child` can reach is the
+/// whole of the parent's children. A property says which passes it makes
+/// stale (`ElementPropertyKey.invalidates`); the element owes them
+/// (`Element.owed`) and so does the document (`owed`), until a pass runs.
+public final class Document {
+    /// The cascade: the names, the rules, the store the elements are
+    /// mirrored into, and the pass.
+    public let styles: StyleEngine
+
+    /// The graph the document's own signals are made in.
+    public let graph: ReactiveGraph
+
+    /// The element everything in the document is under. It has no parent and
+    /// cannot be moved or removed.
+    public let root: Element
+
+    var surfaceWidth: F32
+    var surfaceHeight: F32
+    var bySlot: Element?[>..] = []
+    var changes: StyleChange[>..] = []
+    var cold: Bool = true
+    var removing: Element[>..] = []
+    var owing: Element[>..] = []
+    var owedPasses: Invalidation = [.Style, .Measure, .Arrange, .Draw]
+    var resolvedLast: Int = 0
+    var lastWasCold: Bool = false
+
+    /// A document on a surface of a size, in device-independent pixels, with
+    /// nothing loaded and nothing under its root.
+    public init(width: F32 = 1280, height: F32 = 800, graph: ReactiveGraph = ReactiveGraph.shared) {
+        styles = StyleEngine()
+        self.graph = graph
+        surfaceWidth = width
+        surfaceHeight = height
+        root = Element("root")
+        styles.setMedia(MediaContext(width: width, height: height))
+        root.documentLink = self
+        root.node = styles.tree.createElement(root.tag)
+        register(root)
+    }
+
+    /// The width of the surface it is shown on.
+    public var width: F32 => surfaceWidth
+
+    /// The height of the surface it is shown on.
+    public var height: F32 => surfaceHeight
+
+    /// Says what size the surface is now: `@media` is answered again, and the
+    /// tree is measured again.
+    ///
+    /// ```sable
+    /// let document = Document(width: 800, height: 600)
+    /// _ = document.load("@media (max-width: 400px) { .card { color: red } }")
+    /// let card = Element("panel", classes: ["card"])
+    /// document.root.append(card)
+    /// _ = document.style()
+    /// assert(document.styleText(of: card, "color") == none)
+    /// document.resize(width: 320, height: 600)
+    /// _ = document.style()
+    /// assert(document.styleText(of: card, "color") == "red")
+    /// ```
+    public fn resize(width: F32, height: F32) {
+        if width == surfaceWidth && height == surfaceHeight {
+            return
+        }
+        surfaceWidth = width
+        surfaceHeight = height
+        styles.setMedia(MediaContext(width: width, height: height))
+        root.invalidate(.Measure)
+    }
+
+    // ---- Sheets -------------------------------------------------------------
+
+    /// Loads a stylesheet; its handle, for `replace` and `remove`. The next
+    /// style pass is cold: a new rule can reach anything.
+    public fn load(_ sheet: String, origin: StyleOrigin = .Author) -> Int {
+        let handle = styles.load(sheet, origin: origin)
+        restructured()
+        return handle
+    }
+
+    /// Replaces a stylesheet's text: what hot reload does.
+    public fn replace(_ sheet: Int, _ text: String) {
+        styles.replace(sheet, text)
+        restructured()
+    }
+
+    /// Takes a stylesheet out.
+    public fn remove(sheet: Int) {
+        styles.remove(sheet)
+        restructured()
+    }
+
+    // ---- Lookups ------------------------------------------------------------
+
+    /// The element a style node is, or none for a node of no element in this
+    /// document: what a selector query and a container query come back with.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let panel = Element("panel")
+    /// document.root.append(panel)
+    /// assert(document.element(at: panel.styleNode)! === panel)
+    /// assert(document.element(at: StyleNodeId.invalid) == none)
+    /// ```
+    public fn element(at node: StyleNodeId) -> Element? {
+        if node.index < 0 || node.index >= bySlot.count {
+            return none
+        }
+        return bySlot[node.index]
+    }
+
+    /// What the cascade resolved for an element, with whatever is animating
+    /// written over it, as of the last style pass.
+    public fn computedStyle(of element: Element) -> ComputedStyle {
+        precondition(holds(element), "an element of this document")
+        return styles.updater.style(of: element.node)
+    }
+
+    /// The text a property resolved to on an element, or none where nothing
+    /// set it.
+    public fn styleText(of element: Element, _ property: String) -> String? {
+        precondition(holds(element), "an element of this document")
+        return styles.text(of: element.node, property)
+    }
+
+    // ---- What is owed -------------------------------------------------------
+
+    /// The passes owed by any element, or by the document itself.
+    public var owed: Invalidation => owedPasses
+
+    /// How many elements the last style pass resolved: what a test counts
+    /// to say a change restyled what it had to and no more.
+    public var stylesResolved: Int => resolvedLast
+
+    /// Whether the last style pass resolved everything rather than replaying
+    /// the changes it was owed.
+    public var lastStyleWasCold: Bool => lastWasCold
+
+    // ---- The style pass ------------------------------------------------------
+
+    /// Runs the cascade for what is owed it; how many elements it resolved.
+    ///
+    /// Cold — every element, parents first — the first time, and after a
+    /// change to the tree's shape or to the sheets; otherwise each class,
+    /// attribute and state change since the last pass is replayed, one at a
+    /// time, each reaching what the invalidator says it can. Run again with
+    /// nothing changed, it resolves nothing and changes nothing.
+    public fn style() -> Int {
+        var resolved = 0
+        if cold {
+            styles.updater.resolveAll()
+            resolved = styles.updater.lastPassResolved
+            cold = false
+            lastWasCold = true
+        } else {
+            lastWasCold = false
+            var at = 0
+            while at < changes.count {
+                let node = changes[at].node
+                resolved += match changes[at].kind {
+                    case .Class     => styles.updater.classChanged(node, [changes[at].name])
+                    case .Attribute => styles.updater.attributeChanged(node, changes[at].name)
+                    case .State     => styles.updater.stateChanged(node)
+                    case .Element   => styles.updater.inlineChanged(node)
+                }
+                at += 1
+            }
+        }
+        changes.clear()
+        resolvedLast = resolved
+        // No element owes a restyle of its own (`Element.invalidate`), so
+        // there is nothing to walk.
+        owedPasses = owedPasses & ~Invalidation.Style
+        return resolved
+    }
+
+    // ---- The tree's bookkeeping ---------------------------------------------
+
+    // Makes nodes for an element just put under a parent in this document,
+    // and for everything inside it, parents first, which is the order the
+    // style store needs; then tells each it has arrived, unless it was only
+    // moved within this document.
+    fn attach(_ element: Element) {
+        guard let owner = element.parentLink else {
+            fatalError("an element with a parent")
+        }
+        let arriving = !holds(element)
+        var stack: Element[>..] = [element]
+        var parents: StyleNodeId[>..] = [owner.node]
+        var made: Element[>..] = []
+        while !stack.isEmpty {
+            let next = stack.removeLast()
+            let parent = parents.removeLast()
+            next.node = styles.tree.createElement(next.tag, parent: parent, id: next.id, classes: next.classList)
+            var at = 0
+            while at < next.attributeNames.count {
+                styles.tree.setAttribute(next.node, next.attributeNames[at], next.attributeValues[at])
+                at += 1
+            }
+            if next.currentState != ElementState.None {
+                styles.tree.setState(next.node, next.currentState)
+            }
+            if !next.text.isEmpty {
+                styles.tree.setHasText(next.node, true)
+            }
+            next.documentLink = self
+            register(next)
+            made.append(next)
+            // Pushed last first, so that they come off in order and each
+            // child is created after its elder siblings.
+            var child = next.childCount - 1
+            while child >= 0 {
+                stack.append(next.child(at: child))
+                parents.append(next.node)
+                child -= 1
+            }
+        }
+        if element.position < owner.childCount - 1 {
+            styles.tree.move(element.node, to: element.position)
+        }
+        restructured()
+        for each in made {
+            each.owedPasses = Invalidation.None
+            each.invalidate(.Measure)
+        }
+        owner.invalidate(.Measure)
+        if arriving {
+            for each in made {
+                each.onAttached()
+            }
+        }
+    }
+
+    // Takes the nodes of an element and everything inside it out of the
+    // style store. One that is leaving the document is told first, parents
+    // first, while it is still in it.
+    fn detach(_ element: Element, leaving: Bool) {
+        for underway in removing {
+            precondition(!element.contains(underway), "nothing an element being removed is inside")
+        }
+        let subtree = descendants(of: element)
+        if leaving {
+            removing.append(element)
+            for each in subtree {
+                each.onDetached()
+            }
+            _ = removing.removeLast()
+        }
+        if let owner = element.parentLink {
+            owner.invalidate(.Measure)
+        }
+        styles.tree.remove(element.node)
+        for each in subtree {
+            bySlot[each.node.index] = none
+            each.node = StyleNodeId.invalid
+            if leaving {
+                each.documentLink = none
+            }
+        }
+        restructured()
+    }
+
+    fn moved(_ element: Element, to index: Int) {
+        styles.tree.move(element.node, to: index)
+        if let owner = element.parentLink {
+            owner.invalidate(.Measure)
+        }
+        restructured()
+    }
+
+    fn descendants(of element: Element) -> Element[>..] {
+        var all: Element[>..] = []
+        var stack: Element[>..] = [element]
+        while !stack.isEmpty {
+            let next = stack.removeLast()
+            all.append(next)
+            var child = next.childCount - 1
+            while child >= 0 {
+                stack.append(next.child(at: child))
+                child -= 1
+            }
+        }
+        return all
+    }
+
+    fn holds(_ element: Element) -> Bool {
+        if let owner = element.documentLink {
+            return owner === self
+        }
+        return false
+    }
+
+    fn register(_ element: Element) {
+        while bySlot.count <= element.node.index {
+            bySlot.append(none)
+        }
+        bySlot[element.node.index] = element
+    }
+
+    // A change the cascade is replayed: kept until the next style pass,
+    // unless that pass is cold anyway.
+    fn restyle(_ element: Element, _ kind: StyleChangeKind, _ name: String) {
+        if !cold {
+            changes.append(StyleChange(kind: kind, node: element.node, name: name))
+        }
+        owedPasses = owedPasses | .Style
+    }
+
+    // A change to the shape of the tree or to the sheets: the next style
+    // pass resolves everything.
+    fn restructured() {
+        cold = true
+        changes.clear()
+        owedPasses = owedPasses | .Style
+    }
+
+    fn owe(_ element: Element, _ passes: Invalidation) {
+        owedPasses = owedPasses | passes
+        if !element.listed {
+            element.listed = true
+            owing.append(element)
+        }
+    }
+}
+
+// Which kind of change an element's node is replayed to the cascade as.
+enum StyleChangeKind {
+    Class
+    Attribute
+    State
+    // The element asked for its cascade to run again (`Element.invalidate`).
+    Element
+}
+
+// One change since the last style pass.
+struct StyleChange {
+    var kind: StyleChangeKind
+    var node: StyleNodeId
+    var name: String
+}
