@@ -71,22 +71,36 @@ public enum LineWrapper {
     /// assert(LineWrapper.wrap(shaped, width: 1000)[0].isMandatory)
     /// ```
     public static fn wrap(_ shaped: ShapedText, width: F32, style: ParagraphStyle = ParagraphStyle()) -> WrappedLine[>..] {
-        let text = shaped.text
-        if text.isEmpty {
+        if shaped.text.isEmpty {
             return []
         }
-        let measure = LineMeasure(shaped, style)
+        return LineWrapper.wrap(LineMeasure(shaped, style), width, style)
+    }
+
+    /// The lines of the measured paragraph: what `wrap` gives, for a caller
+    /// that keeps the measure.
+    static fn wrap(_ measure: LineMeasure, _ width: F32, _ style: ParagraphStyle) -> WrappedLine[>..] {
+        let text = measure.text
         // Sable.Text's UAX #14, not a second one: what it allocates (about 67
         // bytes a byte of text) is most of what wrapping does, which is
         // Rikarin/Sable#412.
-        var source = BreakOpportunities(text, style)
         if style.wrapStyle != .Balance && style.wrapStyle != .Pretty {
             var filler = LineFiller(measure, width, style)
-            while let at = source.next() {
-                filler.offer(at)
+            if BreakOpportunities.tailors(style) {
+                var source = BreakOpportunities(text, style)
+                while let at = source.next() {
+                    filler.offer(at)
+                }
+            } else {
+                // UAX #14's own opportunities, as they come.
+                for opportunity in text.lineBreaks {
+                    let at = opportunity.index.utf8Offset
+                    filler.offer(opportunity.isMandatory ? -1 - at : at)
+                }
             }
             return filler.finish()
         }
+        var source = BreakOpportunities(text, style)
         // Both better-break styles are a second pass over the greedy
         // answer, over the same opportunities: collected once.
         let opportunities = source.all()
@@ -125,8 +139,14 @@ public enum LineWrapper {
         var high = width
         for _ in 0..<LineWrapper.balanceAttempts {
             let middle = (low + high) / 2
-            let attempt = LineWrapper.greedy(measure, opportunities, middle, style)
-            if attempt.count <= target && LineWrapper.widest(attempt) <= widest {
+            // A trial is only counted and measured: no lines are kept.
+            var probe = LineFiller(measure, middle, style)
+            probe.records = false
+            for at in opportunities {
+                probe.offer(at)
+            }
+            _ = probe.finish()
+            if probe.count <= target && probe.widest <= widest {
                 accepted = middle
                 high = middle
             } else {
@@ -263,17 +283,21 @@ struct LineMeasure {
     let stop: F32
     let hyphen: F32
     let keepSpaces: Bool
+    // Whether the text has a tab, and a soft hyphen.
+    let tabbed: Bool
+    let soft: Bool
 
     init(_ shaped: ShapedText, _ style: ParagraphStyle) {
         text = shaped.text
         count = text.utf8Count
         keepSpaces = style.breakSpaces
-        let tabbed = text.contains(character: '\t')
         let bytes = text.utf8
+        // Searched as bytes (a substring search), not scalar by scalar.
+        tabbed = text.contains("\t")
+        soft = text.contains("\u{AD}")
         // Each cluster's width at its offset, then made a running total in
         // place: one array, not two.
         var at = F32[>..](repeating: 0, count: count + 1)
-        var found: Int[>..] = []
         for run in shaped.runs {
             for glyph in run.glyphs {
                 if tabbed && bytes[glyph.cluster] == 0x09 {
@@ -291,6 +315,7 @@ struct LineMeasure {
         at[count] = total
         pen = at
         stop = tabbed ? style.tabSize.stop(in: shaped) : 0
+        var found: Int[>..] = []
         if stop > 0 {
             for i in 0..<count {
                 if bytes[i] == 0x09 {
@@ -299,11 +324,7 @@ struct LineMeasure {
             }
         }
         tabs = found
-        if style.hyphens.breaksAtSoftHyphens && text.contains(character: '\u{AD}') {
-            hyphen = LineWrapper.hyphen(for: shaped).advance
-        } else {
-            hyphen = 0
-        }
+        hyphen = soft && style.hyphens.breaksAtSoftHyphens ? LineWrapper.hyphen(for: shaped).advance : 0
     }
 
     /// Where the range's content ends: before the white space at its end
@@ -327,7 +348,11 @@ struct LineMeasure {
     /// stops are measured from); with the hyphen it draws where it ends at
     /// a soft hyphen before the text's end.
     fn width(_ start: Int, _ end: Int, _ origin: F32) -> F32 {
-        let last = contentEnd(start, end)
+        return measured(start, contentEnd(start, end), end, origin)
+    }
+
+    /// `width` of a range whose content end, `last`, is already known.
+    fn measured(_ start: Int, _ last: Int, _ end: Int, _ origin: F32) -> F32 {
         var x = pen[last] - pen[start]
         if !tabs.isEmpty {
             var from = start
@@ -357,13 +382,24 @@ struct LineMeasure {
 struct LineFiller {
     let measure: LineMeasure
     let width: F32
-    let wrap: TextWrap
     let indent: F32
+    // What the TextWrap asks, settled once rather than at each opportunity:
+    // whether lines break, and whether an overlong word is broken here (not
+    // under .BreakWord in no room: the min-content size is the longest word).
+    let breaks: Bool
+    let forces: Bool
+    // Whether a range's width is its pens' difference: no tab, no hyphen.
+    let plain: Bool
     var lines: WrappedLine[>..] = []
-    // The line being filled: where it starts, whether it holds anything
-    // yet, and where the last opportunity was.
+    // Whether the lines are kept, or only counted and their widest measured.
+    var records: Bool = true
+    var count: Int = 0
+    var widest: F32 = 0
+    // The line being filled: where it starts, where what it holds ends with
+    // its hanging white space left out (-1: nothing yet), and where the last
+    // opportunity was.
     var start: Int = 0
-    var holds: Bool = false
+    var content: Int = -1
     var segment: Int = 0
     // What the line may hold, and where its content starts from its start
     // edge: the first line's are the indent's.
@@ -373,7 +409,9 @@ struct LineFiller {
     init(_ measure: LineMeasure, _ width: F32, _ style: ParagraphStyle) {
         self.measure = measure
         self.width = width
-        wrap = style.wrap
+        breaks = style.wrap.breaks
+        forces = style.wrap == .Anywhere || (style.wrap == .BreakWord && width > 0)
+        plain = measure.tabs.isEmpty && measure.hyphen == 0
         indent = style.indent
         room = width - style.indent
         origin = style.indent
@@ -384,49 +422,68 @@ struct LineFiller {
     mutating fn offer(_ encoded: Int) {
         let mandatory = encoded < 0
         let end = mandatory ? -1 - encoded : encoded
-        if end <= segment && !(end == 0 && mandatory) {
+        if end <= segment {
             return
         }
         let visible = measure.contentEnd(segment, end)
-        if holds && wrap.breaks && (visible > segment || width <= 0) {
-            if width <= 0 || measure.width(start, visible, origin) > room {
+        if content >= 0 && breaks && (visible > segment || width <= 0) {
+            if width <= 0 || fits(visible) > room {
                 emit(segment, false)
             }
         }
-        // Under .BreakWord in no room a word is not broken: the min-content
-        // size is the longest word.
-        if wrap.breaksWords && start == segment && (wrap == .Anywhere || width > 0) {
+        if forces && start == segment {
             // A word that does not fit a line of its own is broken between
             // its clusters.
-            while visible > start && (width <= 0 || measure.width(start, visible, origin) > room) {
+            while visible > start && (width <= 0 || fits(visible) > room) {
                 let cut = fill(visible)
                 if cut >= visible {
                     break
                 }
+                content = cut
                 emit(cut, false)
             }
         }
-        holds = true
+        if visible > segment || content < 0 {
+            content = visible > start ? visible : start
+        }
         if mandatory {
             emit(end, true)
         }
         segment = end
     }
 
+    /// How wide the line is from its start to `visible`, which is already
+    /// a content end.
+    fn fits(_ visible: Int) -> F32 {
+        if plain {
+            return measure.pen[visible] - measure.pen[start]
+        }
+        return measure.measured(start, visible, visible, origin)
+    }
+
     /// The lines, the last one ended.
     mutating fn finish() -> WrappedLine[>..] {
-        if holds {
+        if content >= 0 {
             emit(measure.count, false)
         }
         return lines
     }
 
-    /// Ends the line at the offset and starts the next there.
+    /// Ends the line at the offset, its content ending at `content`, and
+    /// starts the next there.
     mutating fn emit(_ end: Int, _ mandatory: Bool) {
         let range = String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)
-        lines.append(WrappedLine(range: range, advance: measure.width(start, end, origin), isMandatory: mandatory))
+        let reach = content < start ? start : content
+        let advance = measure.measured(start, reach, end, origin)
+        count += 1
+        if advance > widest {
+            widest = advance
+        }
+        if records {
+            lines.append(WrappedLine(range: range, advance: advance, isMandatory: mandatory))
+        }
         start = end
-        holds = false
+        content = -1
         room = width
         origin = 0
     }
