@@ -1,0 +1,253 @@
+module Anbu.Layout
+
+// CSS Sizing 3's content keywords — `min-content`, `max-content`,
+// `fit-content` and `fit-content(<length-percentage>)` — and Flexbox's
+// `flex-basis: content`, turned into the numbers the passes read.
+//
+// A content keyword is not a length: no containing block settles it, so
+// `StyleLength.resolve` answers NaN, which every reader takes for "no size
+// was written". It is settled where `stretch` is (#92), in the cold paths
+// the passes take only when `LayoutTree.hasSizingKeywords` says some node
+// writes one, so a tree without them pays nothing.
+//
+// There is no second measurer here. A box's min-content width is
+// `IntrinsicSizes.minContentSize`, the walk the flex pass already takes for
+// an item's automatic minimum (CSS Flexbox 1 § 4.5), which asks a text
+// measurer for its longest word and does not read the box's own width. Its
+// max-content width is what the pass answers when it lays the box out under
+// `SizingMode.MaxContent`: a probe that is `FlexPass.layoutImpl` itself, run
+// with the box's own size, minimum and maximum on the axis taken out of its
+// style for the length of the call and put back after — the content size
+// of a box is its content's, whatever it says about itself, and a keyword
+// left in place would ask the same question again from inside the probe.
+//
+// Vixen settled the keywords in a pre-pass over the whole tree, writing
+// each answer into the style as points (`LayoutTree.Intrinsic.cs`), because
+// a parent reads a child's size before the child is laid out. Settling them
+// where the parent reads them answers that as well, and lets `fit-content`
+// fit into the room the parent actually has rather than an estimate of it.
+//
+// The block axis has one content size, not two: CSS Sizing 3 § 3.1 makes
+// all three keywords the automatic size there, and they differ from `auto`
+// only in not being stretched. So `size` answers NaN for a height, the
+// passes size the box as `auto`, and `isUnstretchable` is what alignment
+// asks.
+//
+// The answers are kept per node for one run of the pass (`ContentSizeMemo`)
+// against the containing block they were asked under: a parent asks a
+// keyword child's width several times in one pass, and an unkept answer
+// would lay a nest of keyword boxes out once per ancestor's question.
+struct ContentSizing {
+    let pass: FlexPass
+    let tree: LayoutTree
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        self.tree = pass.tree
+    }
+
+    // The size `length` asks for on `dimension`, in the box's own
+    // `box-sizing` terms as a written length would be, or NaN where it is
+    // not a content keyword or asks for the automatic size. `reference` is
+    // the containing block on the axis, which `fit-content` fits into;
+    // `room` is what it fits into when the caller knows better than the
+    // stretch-fit size of `reference` (an absolute box's insets), and NaN
+    // otherwise.
+    fn size(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ length: StyleLength,
+        _ reference: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        if !length.isContentKeyword || dimension == .Height {
+            return F32.nan
+        }
+        let style = tree.styles[index]
+        let borderBox = match length.unit {
+            case .MinContent => minContentWidth(index, ownerWidth, ownerHeight, direction)
+            case .FitContent => fitContent(
+                index,
+                StyleResolution.withBoxSizing(
+                    style,
+                    StyleResolution.stretchFit(style, .Width, reference, ownerWidth, countsStart: true, countsEnd: true),
+                    .Width,
+                    ownerWidth,
+                    direction
+                ),
+                ownerWidth,
+                ownerHeight,
+                direction
+            )
+            case .FitContentPoint, .FitContentPercent => fitContent(
+                index,
+                StyleResolution.withBoxSizing(style, length.fitContentLimit(against: reference), .Width, ownerWidth, direction),
+                ownerWidth,
+                ownerHeight,
+                direction
+            )
+            case _ => maxContentWidth(index, ownerWidth, ownerHeight, direction)
+        }
+        return withoutBoxSizing(style, borderBox, .Width, ownerWidth, direction)
+    }
+
+    // A flex basis that is a content keyword, in the item's own
+    // `box-sizing` terms as a written basis would be. On a row it is the
+    // keyword's width, and `content` is the max-content width whatever the
+    // item's own width says (CSS Flexbox 1 § 7.2.3). On a column every
+    // keyword is the content height (CSS Sizing 3 § 3.1 makes them the
+    // automatic size on the block axis), measured at the width the column
+    // offers, `ownerWidth`, and whatever the item's own height says.
+    fn basis(
+        _ child: Int,
+        _ basis: StyleLength,
+        _ dimension: Dimension,
+        _ reference: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        let style = tree.styles[child]
+        if dimension == .Height {
+            let height = probe(
+                child,
+                .Height,
+                ownerWidth,
+                ownerWidth.isNaN ? SizingMode.MaxContent : SizingMode.FitContent,
+                F32.nan,
+                .MaxContent,
+                ownerWidth,
+                ownerHeight,
+                direction
+            )
+            return withoutBoxSizing(style, height, .Height, ownerWidth, direction)
+        }
+        if basis.unit == .Content {
+            return withoutBoxSizing(style, maxContentWidth(child, ownerWidth, ownerHeight, direction), .Width, ownerWidth, direction)
+        }
+        return size(child, dimension, basis, reference, ownerWidth, ownerHeight, direction)
+    }
+
+    // Whether a size that resolved to nothing is nevertheless not `auto`
+    // for alignment: a content keyword on either axis is a size, if on the
+    // block axis an automatic one, so `align-self: stretch` and
+    // `justify-self: stretch` leave it alone (CSS Box Alignment 3 § 6.1's
+    // "and the box's computed size is `auto`").
+    fn isUnstretchable(_ index: Int, _ dimension: Dimension) -> Bool {
+        return StyleResolution.processedDimension(tree.styles[index], dimension).isContentKeyword
+    }
+
+    // § 5.1's fit-content size against `room`, a border box: the
+    // max-content size, but not past the room and not below the
+    // min-content size. With no room it is the max-content size.
+    private fn fitContent(
+        _ index: Int,
+        _ room: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        let most = maxContentWidth(index, ownerWidth, ownerHeight, direction)
+        if room.isNaN {
+            return most
+        }
+        let least = minContentWidth(index, ownerWidth, ownerHeight, direction)
+        return LayoutMath.larger(least, LayoutMath.smaller(most, room))
+    }
+
+    // The box's max-content width as a border box, which is never less
+    // than its min-content width. The two probes can disagree that way: a
+    // negative margin takes room off a line laid out with all the room it
+    // wants and none off a line of one item, so a wrapping row of a
+    // 100-point item and an empty one with `margin-left: -10px` measures 90
+    // with all the room and 100 with none. Chrome answers 100
+    // (`taffy_issue_1151_negative_margin`), as its intrinsic widths take
+    // the larger of the two, and grid's contributions here do the same.
+    fn maxContentWidth(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32, _ direction: WritingDirection) -> F32 {
+        var memo = tree.contentSizeMemo(index, ownerWidth, ownerHeight)
+        if memo.maxContentWidth.isNaN {
+            let most = probe(index, .Width, F32.nan, .MaxContent, F32.nan, .MaxContent, ownerWidth, ownerHeight, direction)
+            let least = minContentWidth(index, ownerWidth, ownerHeight, direction)
+            memo = tree.contentSizeMemo(index, ownerWidth, ownerHeight)
+            memo.maxContentWidth = LayoutMath.larger(most, least)
+            tree.keepContentSizes(index, memo)
+        }
+        return memo.maxContentWidth
+    }
+
+    // Its min-content width, the same way.
+    fn minContentWidth(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32, _ direction: WritingDirection) -> F32 {
+        var memo = tree.contentSizeMemo(index, ownerWidth, ownerHeight)
+        if memo.minContentWidth.isNaN {
+            // `IntrinsicSizes` and not a probe at zero room: the pass
+            // clamps a container to the room it is offered, so a probe
+            // with none answers zero for anything that is not a leaf.
+            memo.minContentWidth =
+                IntrinsicSizes(pass).minContentSize(index, .Row, direction, ownerWidth, ownerHeight, ownerWidth, 0)
+            tree.keepContentSizes(index, memo)
+        }
+        return memo.minContentWidth
+    }
+
+    // Lays the box out with its own size, minimum and maximum on
+    // `dimension` taken out of its style, under the given offers (each a
+    // margin box, as a layout reads them), and answers what it measured as
+    // on `dimension`. The node's own result and its style are put back
+    // afterwards, so a probe asked in the middle of the node's own layout
+    // leaves nothing of itself behind; its children's answers stay cached,
+    // as any measurement's do.
+    @inline(never)
+    private fn probe(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ availableWidth: F32,
+        _ widthMode: SizingMode,
+        _ availableHeight: F32,
+        _ heightMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        let style = tree.styles[index]
+        let result = tree.results[index]
+        tree.styles[index].setSize(dimension, StyleLength.undefined)
+        tree.styles[index].setMinimumSize(dimension, StyleLength.undefined)
+        tree.styles[index].setMaximumSize(dimension, StyleLength.undefined)
+        pass.layoutImpl(
+            index,
+            availableWidth,
+            availableHeight,
+            direction,
+            widthMode,
+            heightMode,
+            ownerWidth,
+            ownerHeight,
+            false,
+            0
+        )
+        let size = tree.results[index].measuredDimensions[dimension.slot]
+        tree.styles[index] = style
+        tree.results[index] = result
+        return size.isNaN ? F32.nan : LayoutMath.larger(0, size)
+    }
+
+    // A border box in the box's own `box-sizing` terms, which is what the
+    // callers' `withBoxSizing` turns back into a border box.
+    private fn withoutBoxSizing(
+        _ style: LayoutStyle,
+        _ borderBox: F32,
+        _ dimension: Dimension,
+        _ ownerWidth: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        if borderBox.isNaN || style.boxSizing == .BorderBox {
+            return borderBox
+        }
+        return LayoutMath.larger(
+            0,
+            borderBox - StyleResolution.paddingAndBorderForDimension(style, dimension, direction, ownerWidth)
+        )
+    }
+}
