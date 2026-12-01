@@ -37,6 +37,6 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
 | `text-shape` | a paragraph of Latin, Cyrillic, Greek and Japanese shaped in a chain of two fonts: bidi, font fallback by grapheme cluster, and OpenType shaping |
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |
+| `text-layout` | a 7,000-byte paragraph of both directions laid out at a width: lines ordered by bidi, runs and clusters placed, heights, every glyph's place |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 
-Measuring a paragraph (lines placed, caret geometry) is next (#5).
