@@ -31,6 +31,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 |---|---|
 | `layout-deep-tree` | one flexbox pass over 2,047 boxes, eleven deep |
 | `block-margin-collapse` | one block pass over 2,047 boxes whose margins fold |
+| `inline-layout` | one inline formatting pass over a page of 48 paragraphs, 4,657 boxes: words, padded spans that fragment across lines, `inline-block` badges, `super` and `middle` alignment, struts, four `text-align` keywords, and figures that split a run into two anonymous block boxes |
 | `float-layout` | one block pass over 1,616 boxes with floats in every section: placement, boxes that keep clear of them, and `clear` |
 | `grid-track-sizing` | one grid pass over 1,345 boxes, three grids deep, whose tracks mix every class § 12 branches on |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
