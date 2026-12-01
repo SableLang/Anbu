@@ -1,0 +1,532 @@
+module Anbu
+
+import Anbu.Reactive
+import Anbu.Styling
+
+/// A node of the element tree: what a stylesheet matches, layout places and
+/// the draw pass records, and what an event is routed through.
+///
+/// Ported from Vixen's `UiElement`. An element is made on its own and put in
+/// a tree by appending it to a parent; it is in a document while its root is
+/// a document's root (`Document.root`), and only then is it styled, laid out
+/// and drawn. Everything that describes it — its tag, id, classes,
+/// attributes, state, text and property values — is its own and survives
+/// leaving a document and joining another.
+///
+/// ```sable
+/// let document = Document()
+/// _ = document.load(".card .title { color: red }")
+/// let card = Element("panel", classes: ["card"])
+/// let title = Element("label", classes: ["title"])
+/// title.text = "Hello"
+/// card.append(title)
+/// document.root.append(card)
+/// _ = document.style()
+/// assert(document.styleText(of: title, "color") == "red")
+/// assert(title.parent! === card && card.document! === document)
+/// ```
+///
+/// **The style store mirrors the tree.** A document's elements each have a
+/// node in its `StyleEngine`'s `StyleTree` — the store the cascade matches
+/// and resolves against (`StyleNodes`) — made when the element joins and
+/// removed when it leaves. A class, an attribute or a state written to an
+/// element in a document is written to its node at once and *replayed* to
+/// the cascade on the next style pass, which is Vixen's model: the tree is
+/// fully changed before any restyle runs, so the union of what the replays
+/// reach is what a cold pass would have produced.
+///
+/// **A parent does not keep its child's document alive, nor a child its
+/// parent**: a child holds its parent weakly, and an element its document.
+/// What keeps a tree alive is its root, and what keeps a document's root
+/// alive is the document.
+public open class Element {
+    /// Whether an element is drawn, and whether it keeps its room when it is
+    /// not (`Visibility`). Inherited, as CSS's `visibility` is: a hidden
+    /// panel hides whatever inside it says nothing, and a child may still say
+    /// `Visible` and be drawn. A move into or out of `Collapsed` is measured
+    /// again; any other is only drawn again.
+    public static let visibilityProperty = ElementProperty<Visibility>(
+        "visibility",
+        on: Element.self,
+        defaultValue: Visibility.Visible,
+        inherits: true,
+        invalidates: Invalidation.Draw,
+        changed: (element: Element, before: Visibility, after: Visibility) => {
+            if before.takesRoom != after.takesRoom {
+                element.invalidate(.Measure)
+            }
+        }
+    )
+
+    /// The text the element draws of its own. Empty is none, which is what
+    /// CSS's `:empty` asks after, so a move across empty is a restyle too.
+    public static let textProperty = ElementProperty<String>(
+        "text",
+        on: Element.self,
+        defaultValue: "",
+        invalidates: Invalidation.Measure,
+        changed: (element: Element, before: String, after: String) => {
+            if before.isEmpty != after.isEmpty {
+                element.textPresenceMoved(!after.isEmpty)
+            }
+        }
+    )
+
+    /// What a type selector matches: `button`, `row`, `label`.
+    public let tag: String
+
+    /// What an id selector matches; empty for none.
+    public let id: String
+
+    weak var parentLink: Element? = none
+    weak var documentLink: Document? = none
+    var childList: Element[>..] = []
+    var position: Int = 0
+    var classList: String[>..] = []
+    var attributeNames: String[>..] = []
+    var attributeValues: String[>..] = []
+    var currentState: ElementState = .None
+    var values: PropertyValue[>..] = []
+    var observed: [Int: ReactiveNode] = [:]
+    var owedPasses: Invalidation = .None
+    var listed: Bool = false
+    var node: StyleNodeId = StyleNodeId.invalid
+
+    /// An element with a tag, an id and classes, in no tree.
+    public init(_ tag: String, id: String = "", classes: String[:] = []) {
+        self.tag = tag
+        self.id = id
+        for name in classes {
+            if !classList.contains(name) {
+                classList.append(name)
+            }
+        }
+    }
+
+    // ---- The tree -----------------------------------------------------------
+
+    /// The element this one is a child of, or none for a root or an element
+    /// in no tree.
+    public var parent: Element? => parentLink
+
+    /// The document the element is in, or none.
+    public var document: Document? => documentLink
+
+    /// Whether the element is in a document, and so is styled, laid out and
+    /// drawn.
+    public var isAttached: Bool => documentLink != none
+
+    /// Its node in the document's style store, or `StyleNodeId.invalid`
+    /// while it is in no document. What `Anbu.Styling` knows it by.
+    public var styleNode: StyleNodeId => node
+
+    /// How many children it has.
+    public var childCount: Int => childList.count
+
+    /// One of its children, in order.
+    public fn child(at index: Int) -> Element => childList[index]
+
+    /// Its children, in order.
+    public var children: Element[>..] => childList
+
+    /// Where it sits among its parent's children, from zero; zero for a root.
+    public var indexInParent: Int => position
+
+    /// Whether `other` is this element or inside it.
+    ///
+    /// ```sable
+    /// let outer = Element("panel")
+    /// let inner = Element("label")
+    /// outer.append(inner)
+    /// assert(outer.contains(inner) && outer.contains(outer) && !inner.contains(outer))
+    /// ```
+    public fn contains(_ other: Element) -> Bool {
+        var at: Element? = other
+        while let current = at {
+            if current === self {
+                return true
+            }
+            at = current.parentLink
+        }
+        return false
+    }
+
+    /// Adds a child after the others. An element that has a parent already
+    /// is moved, keeping its identity, its children and everything it
+    /// carries.
+    public fn append(_ child: Element) {
+        insert(child, at: childList.count)
+    }
+
+    /// Adds a child at a position among the others; an element that has a
+    /// parent already is moved.
+    ///
+    /// ```sable
+    /// let list = Element("list")
+    /// let a = Element("item")
+    /// let b = Element("item")
+    /// list.append(a)
+    /// list.insert(b, at: 0)
+    /// assert(list.child(at: 0) === b && a.indexInParent == 1)
+    /// ```
+    public fn insert(_ child: Element, at index: Int) {
+        precondition(!child.contains(self), "an element is not put inside itself")
+        if let current = child.parentLink {
+            if current === self {
+                var target = index
+                if target > child.position {
+                    target -= 1
+                }
+                self.move(child, to: target)
+                return
+            }
+            current.detachChild(child, toJoin: documentLink)
+        } else if let other = child.documentLink {
+            // A document's root has no parent and is never moved.
+            precondition(!(other.root === child), "a document's root stays its root")
+        }
+        precondition(index >= 0 && index <= childList.count, "a position among the children")
+        insertChild(child, at: index)
+        child.parentLink = self
+        renumber(from: index)
+        if let document = documentLink {
+            document.attach(child)
+        }
+    }
+
+    /// Takes a child out of the tree, and with it everything inside it.
+    ///
+    /// ```sable
+    /// let list = Element("list")
+    /// let item = Element("item")
+    /// list.append(item)
+    /// list.remove(item)
+    /// assert(list.childCount == 0 && item.parent == none)
+    /// ```
+    public fn remove(_ child: Element) {
+        precondition(child.isChild(of: self), "a child of this element")
+        detachChild(child, toJoin: none)
+    }
+
+    /// Takes the element out of its parent; nothing happens to a root.
+    public fn removeFromParent() {
+        if let owner = parentLink {
+            owner.remove(self)
+        }
+    }
+
+    /// Moves a child to another position among its siblings: a reorder,
+    /// which keeps every node it has in the document.
+    ///
+    /// ```sable
+    /// let list = Element("list")
+    /// let a = Element("item")
+    /// let b = Element("item")
+    /// list.append(a)
+    /// list.append(b)
+    /// list.move(b, to: 0)
+    /// assert(list.child(at: 0) === b && list.child(at: 1) === a)
+    /// ```
+    public fn move(_ child: Element, to index: Int) {
+        precondition(child.isChild(of: self), "a child of this element")
+        precondition(index >= 0 && index < childList.count, "a position among the children")
+        let from = child.position
+        if from == index {
+            return
+        }
+        removeChild(at: from)
+        insertChild(child, at: index)
+        renumber(from: from < index ? from : index)
+        if let document = documentLink {
+            document.moved(child, to: index)
+        }
+    }
+
+    fn detachChild(_ child: Element, toJoin next: Document?) {
+        let at = child.position
+        if let document = documentLink {
+            var leaving = true
+            if let joining = next {
+                leaving = !(joining === document)
+            }
+            document.detach(child, leaving: leaving)
+        }
+        removeChild(at: at)
+        child.parentLink = none
+        child.position = 0
+        renumber(from: at)
+    }
+
+    fn isChild(of owner: Element) -> Bool {
+        if let current = parentLink {
+            return current === owner
+        }
+        return false
+    }
+
+    fn insertChild(_ child: Element, at index: Int) {
+        childList.append(child)
+        var at = childList.count - 1
+        while at > index {
+            childList[at] = childList[at - 1]
+            at -= 1
+        }
+        childList[index] = child
+    }
+
+    fn removeChild(at index: Int) {
+        var at = index
+        while at + 1 < childList.count {
+            childList[at] = childList[at + 1]
+            at += 1
+        }
+        _ = childList.removeLast()
+    }
+
+    fn renumber(from start: Int) {
+        var at = start
+        while at < childList.count {
+            childList[at].position = at
+            at += 1
+        }
+    }
+
+    // ---- What selectors match -----------------------------------------------
+
+    /// Its classes, in the order they were added.
+    public var classes: String[>..] => classList
+
+    /// Whether it carries a class.
+    public fn hasClass(_ name: String) -> Bool => classList.contains(name)
+
+    /// Adds a class; whether it was not there already.
+    ///
+    /// ```sable
+    /// let row = Element("row")
+    /// assert(row.addClass("selected") && !row.addClass("selected"))
+    /// assert(row.hasClass("selected"))
+    /// assert(row.removeClass("selected") && !row.removeClass("selected"))
+    /// ```
+    public fn addClass(_ name: String) -> Bool {
+        if classList.contains(name) {
+            return false
+        }
+        classList.append(name)
+        if let document = documentLink {
+            _ = document.styles.tree.addClass(node, name)
+            document.restyle(self, .Class, name)
+        }
+        return true
+    }
+
+    /// Takes a class away; whether it was there.
+    public fn removeClass(_ name: String) -> Bool {
+        guard let index = classList.firstIndex(of: name) else {
+            return false
+        }
+        var at = index
+        while at + 1 < classList.count {
+            classList[at] = classList[at + 1]
+            at += 1
+        }
+        _ = classList.removeLast()
+        if let document = documentLink {
+            _ = document.styles.tree.removeClass(node, name)
+            document.restyle(self, .Class, name)
+        }
+        return true
+    }
+
+    /// An attribute's value, or none where it was never set. An attribute
+    /// set to the empty string has a value.
+    ///
+    /// ```sable
+    /// let field = Element("field")
+    /// field.setAttribute("data-kind", "danger")
+    /// assert(field.attribute("data-kind") == "danger" && field.attribute("type") == none)
+    /// ```
+    public fn attribute(_ name: String) -> String? {
+        var at = 0
+        while at < attributeNames.count {
+            if attributeNames[at] == name {
+                return attributeValues[at]
+            }
+            at += 1
+        }
+        return none
+    }
+
+    /// Sets an attribute, or replaces its value.
+    public fn setAttribute(_ name: String, _ value: String) {
+        var at = 0
+        while at < attributeNames.count && attributeNames[at] != name {
+            at += 1
+        }
+        if at < attributeNames.count {
+            if attributeValues[at] == value {
+                return
+            }
+            attributeValues[at] = value
+        } else {
+            attributeNames.append(name)
+            attributeValues.append(value)
+        }
+        if let document = documentLink {
+            document.styles.tree.setAttribute(node, name, value)
+            document.restyle(self, .Attribute, name)
+        }
+    }
+
+    /// The transient conditions that hold of it — hovered, pressed, focused,
+    /// checked — which `:hover` and the rest match.
+    ///
+    /// ```sable
+    /// let box = Element("checkbox")
+    /// box.state = [.Checked]
+    /// assert(box.state.contains(.Checked))
+    /// ```
+    public var state: ElementState {
+        get => currentState
+        set {
+            if newValue == currentState {
+                return
+            }
+            currentState = newValue
+            if let document = documentLink {
+                document.styles.tree.setState(node, newValue)
+                document.restyle(self, .State, "")
+            }
+        }
+    }
+
+    // ---- Properties ---------------------------------------------------------
+
+    /// Whether it is drawn and whether it keeps its room
+    /// (`visibilityProperty`).
+    public var visibility: Visibility {
+        get => Element.visibilityProperty.value(of: self)
+        set => Element.visibilityProperty.set(newValue, on: self)
+    }
+
+    /// The text it draws of its own (`textProperty`).
+    public var text: String {
+        get => Element.textProperty.value(of: self)
+        set => Element.textProperty.set(newValue, on: self)
+    }
+
+    /// The properties its type declares, its bases' first: what
+    /// `ElementPropertyKey.find(_:on:)` looks a name up in. A type that
+    /// declares properties appends them to what its base returns.
+    public open fn properties() -> ElementPropertyKey[>..] {
+        return [Element.visibilityProperty, Element.textProperty]
+    }
+
+    /// Says that it owes passes (`Invalidation`), and those after them that
+    /// a stale box reaches. What a property's change does, and what a type
+    /// calls for a change of its own that the cascade cannot see.
+    ///
+    /// ```sable
+    /// let panel = Element("panel")
+    /// panel.invalidate(.Arrange)
+    /// assert(panel.owed == [.Arrange, .Draw])
+    /// // A restyle is a document's to owe, and this element is in none.
+    /// panel.invalidate(.Style)
+    /// assert(panel.owed == [.Arrange, .Draw])
+    /// ```
+    public fn invalidate(_ passes: Invalidation) {
+        var all = passes.through
+        if all.contains(.Style) {
+            // A restyle is the document's to keep, as a change it replays:
+            // what the cascade gives the element is known only once it has
+            // run, so the element itself owes the passes after it.
+            all = all & ~Invalidation.Style
+            if let document = documentLink {
+                document.restyle(self, .Element, "")
+            }
+        }
+        if all.isEmpty {
+            return
+        }
+        owedPasses = owedPasses | all
+        if let document = documentLink {
+            document.owe(self, all)
+        }
+    }
+
+    /// The passes it owes and that have not run since. Never `Style`: a
+    /// restyle the element asked for is owed by its document (`Document.owed`)
+    /// as a change the next style pass replays.
+    public var owed: Invalidation => owedPasses
+
+    // ---- What a type overrides ----------------------------------------------
+
+    /// Called once it is in a document, parents before children, after its
+    /// node is made. Not called for a move within one document.
+    public open fn onAttached() { }
+
+    /// Called as it leaves a document, parents before children, while it is
+    /// still in it. It may remove something else, but not itself again or
+    /// anything it is inside.
+    public open fn onDetached() { }
+
+    /// Called when what it shows of a property moved: written to it, or
+    /// inherited from an ancestor that was. How a base type hears of a
+    /// property a derived type declared.
+    public open fn onPropertyChanged(_ _property: ElementPropertyKey) { }
+
+    // ---- Storage ------------------------------------------------------------
+
+    fn slot(of id: Int) -> Int {
+        var at = 0
+        while at < values.count {
+            if values[at].id == id {
+                return at
+            }
+            at += 1
+        }
+        return -1
+    }
+
+    fn storedValue(at index: Int) -> any Any => values[index].value
+
+    fn store(_ id: Int, _ value: any Any) {
+        let index = slot(of: id)
+        if index >= 0 {
+            values[index].value = value
+        } else {
+            values.append(PropertyValue(id: id, value: value))
+        }
+    }
+
+    fn unstore(at index: Int) {
+        let last = values.count - 1
+        if index != last {
+            values[index].id = values[last].id
+            values[index].value = values[last].value
+        }
+        _ = values.removeLast()
+    }
+
+    fn propertyChanged(_ key: ElementPropertyKey) {
+        invalidate(key.invalidates)
+        if !observed.isEmpty {
+            if let signal = observed[key.id] {
+                key.refresh(signal, on: self)
+            }
+        }
+        onPropertyChanged(key)
+    }
+
+    fn textPresenceMoved(_ hasText: Bool) {
+        if let document = documentLink {
+            document.styles.tree.setHasText(node, hasText)
+            document.restructured()
+        }
+    }
+}
+
+// One value an element was given, filed under its property's number.
+struct PropertyValue {
+    var id: Int
+    var value: any Any
+}
