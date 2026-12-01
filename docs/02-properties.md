@@ -74,6 +74,5 @@ list and the accessor — two need no writing now, and the accessor is what is
 left. Taking it away needs Sable to let a library keep its interface while it
 has a generator: the generated files are ordinary source compiled with the
 library, so their declarations could be in the interface like any other
-file's. That is drafted for Sable as an issue (from #111); with it, a
-`@elementProperty` generator here would write the key and the accessor from
-one line.
+file's. That is Rikarin/Sable#471; once it is fixed, a `@elementProperty`
+generator here would write the key and the accessor from one line.
