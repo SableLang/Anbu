@@ -35,6 +35,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `float-layout` | one block pass over 1,616 boxes with floats in every section: placement, boxes that keep clear of them, and `clear` |
 | `grid-track-sizing` | one grid pass over 1,345 boxes, three grids deep, whose tracks mix every class § 12 branches on |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
+| `draw-text` | a screenful of text, 48 runs of 180 glyphs, played back in software from outlines read once, beside the same glyphs drawn with `Canvas.drawGlyphs` |
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
 | `text-shape` | a paragraph of Latin, Cyrillic, Greek and Japanese shaped in a chain of two fonts: bidi, font fallback by grapheme cluster, and OpenType shaping |
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |

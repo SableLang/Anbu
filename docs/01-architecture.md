@@ -58,7 +58,10 @@ reflection and its docking layout needs YAML.
 ## The formats
 
 - `.axml` — markup. Parsed into `Sable.Syntax`'s lossless trees, so a
-  reparse is incremental and the editor can see the trivia.
+  reparse is incremental and the editor can see the trivia. Read while the
+  program runs, not generated into code: a `MarkupTemplate` binds a
+  document's names against an `ElementTypes` registry once and builds it
+  into elements as often as wanted, which is also what hot reload needs.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):

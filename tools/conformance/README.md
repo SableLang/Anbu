@@ -60,8 +60,9 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 The goldens of the image comparisons are not a revision of anything: the nine
 PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
 (`SABLE_UPDATE_SNAPSHOTS=1`) is what moves them. A comparison that fails
-writes what it drew, the golden and a map of where they differ to
-`target/golden-failures/`, which the `images` job of
+attaches what it drew, the golden and a map of where they differ to the
+test (`Anbu.Testing`'s `GoldenImage` and `ImageComparison`), which `sable
+test` keeps in `target/test-attachments/` and the `images` job of
 `.github/workflows/conformance.yml` and the test job of `ci.yml` upload as
 artefacts — a log line about a pixel at (5, 7) is not a thing anyone can read.
 
@@ -119,3 +120,14 @@ inside a hole pairs its quotes the other way round and the scan for the
 `"\(x.format("0.###"))"`, which parses. The suite fails on any diagnostic
 that file does not enumerate, and on any row in it that has started to
 agree.
+
+⚠ **Most of the documents name controls Anbu does not have yet.**
+`MarkupTemplateTests` binds and builds all of them, without a trap, and
+`tests/VixenMarkupUnknownTypes.txt` enumerates every element type each one
+names that no registry here has (91 documents; Button, ScrollView, TextBox
+and the rest of #12, and components other documents declare). It fails on a
+name it does not list and on a row that has stopped being true, so a control
+that arrives takes its rows out. The 13 documents that name only intrinsic
+elements build into trees, the only diagnostics left being what needs the
+C# behind them: the `@code` body, expressions that are calls, `on:` and the
+other attributes only code carries out.
