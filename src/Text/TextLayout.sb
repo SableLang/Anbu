@@ -1,0 +1,526 @@
+module Anbu.Text
+
+import Sable.Drawing
+import Sable.Text
+
+/// A shaped paragraph measured at a width: its lines, each line's runs in
+/// the order they are drawn and its glyphs' places, where each line sits
+/// and how tall it is, and the caret and hit-testing geometry an editable
+/// text needs. What the layout pass (#32) and the element tree (#11) ask of
+/// text, and what the draw list draws.
+///
+/// Ported from Vixen's `TextLine` and `TextCaret`, and from the parts of
+/// its `LineWrapper` that place a line. Lines come from `LineWrapper.wrap`;
+/// each line is then ordered by UAX #9 for the line (`BidiParagraph.line`,
+/// L1 and L2), its runs' glyphs placed left to right, and its height taken
+/// from the fonts on it.
+///
+/// Every distance is in pixels from the layout's top left, y downwards. A
+/// text that ends with a line feed has an empty line after it, and an empty
+/// text has one empty line, so that a caret always has somewhere to be.
+///
+/// ```sable
+/// let sans = try! Font.load("tests/fonts/SableTestSans.ttf")
+/// let cjk = try! Font.load("tests/fonts/SableTestCid.otf")
+/// let text = "Latin, текст, κείμενο: 日本語の文字"
+/// let layout = TextLayout(ShapedText(text, fonts: FontChain([sans, cjk]), size: 16), width: 100)
+/// assert(layout.lines.count == 3)
+/// assert(text[layout.lines[0].range].toString() == "Latin, текст, ")
+/// assert(layout.lines[2].top == layout.lines[1].bottom && layout.height == layout.lines[2].bottom)
+/// assert(layout.contentWidth <= 100)
+/// let caret = layout.caret(at: layout.lines[1].range.lowerBound)
+/// assert(caret.line == 1 && caret.x == 0)
+/// ```
+public struct TextLayout {
+    /// The shaped text it lays out.
+    public let shaped: ShapedText
+
+    /// The width it was measured at.
+    public let width: F32
+
+    /// The lines, in the order they are read.
+    public let lines: TextLine[>..]
+
+    /// The shaped text measured at the width, in pixels: wrapped as `wrap`
+    /// says (`LineWrapper.wrap`), each line placed in the width as `align`
+    /// says (start and end by the paragraph's direction; `.Justify` is
+    /// placed as `.Start`, its spaces not stretched yet: #100). Where the width
+    /// is not a positive finite number (the intrinsic probes), lines are
+    /// aligned in the widest of them.
+    public init(_ shaped: ShapedText, width: F32, wrap: TextWrap = .Word, align: TextAlign = .Start) {
+        self.shaped = shaped
+        self.width = width
+        var wrapped = LineWrapper.wrap(shaped, width: width, wrap: wrap)
+        let end = String.Index(utf8Offset: shaped.text.utf8Count)
+        if wrapped.isEmpty || wrapped[wrapped.count - 1].isMandatory {
+            wrapped.append(WrappedLine(range: end..<end, advance: 0, isMandatory: false))
+        }
+        var widest: F32 = 0
+        for line in wrapped {
+            if line.advance > widest {
+                widest = line.advance
+            }
+        }
+        let box = width.isFinite && width > 0 ? width : widest
+        var built: TextLine[>..] = []
+        var top: F32 = 0
+        for line in wrapped {
+            let made = TextLayout.place(shaped, line, top, box, align)
+            top = made.bottom
+            built.append(made)
+        }
+        lines = built
+    }
+
+    /// How tall the lines are together.
+    public var height: F32 => lines[lines.count - 1].bottom
+
+    /// How wide the widest line's content is, the white space at the ends
+    /// of lines left out: the text's own width at this width.
+    public var contentWidth: F32 {
+        get {
+            var widest: F32 = 0
+            for line in lines {
+                if line.advance > widest {
+                    widest = line.advance
+                }
+            }
+            return widest
+        }
+    }
+
+    // ── Glyphs ──────────────────────────────────────────────────────────
+
+    /// The glyphs of the line, left to right, each at its place: what is
+    /// drawn, in the chain's fonts at `shaped.size`.
+    ///
+    /// ```sable
+    /// let layout = TextLayout(ShapedText("ab", fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 100)
+    /// let glyphs = layout.glyphs(ofLine: 0)
+    /// assert(glyphs.count == 2 && glyphs[0].position.x == 0)
+    /// assert(glyphs[1].position.x > 0 && glyphs[1].position.y == layout.lines[0].baseline)
+    /// ```
+    public fn glyphs(ofLine index: Int) -> GlyphPlacement[>..] {
+        let line = lines[index]
+        var placed: GlyphPlacement[>..] = []
+        for piece in line.runs {
+            let run = shaped.runs[piece.run]
+            var pen = line.x + piece.x
+            for g in piece.glyphs {
+                let glyph = run.glyphs[g]
+                let at = PointF(x: pen + F32(glyph.xOffset) * run.scale, y: line.baseline - F32(glyph.yOffset) * run.scale)
+                placed.append(GlyphPlacement(glyph: glyph.glyph, font: run.font, cluster: glyph.cluster, position: at))
+                pen += F32(glyph.xAdvance) * run.scale
+            }
+        }
+        return placed
+    }
+
+    // ── The caret ───────────────────────────────────────────────────────
+
+    /// The line the index is on: the one whose range holds it, or, for
+    /// `.Upstream` at the start of a line the width began, the line before,
+    /// which it ends.
+    ///
+    /// ```sable
+    /// let layout = TextLayout(ShapedText("one two", fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 30)
+    /// let start = layout.lines[1].range.lowerBound
+    /// assert(layout.line(containing: start) == 1)
+    /// assert(layout.line(containing: start, affinity: .Upstream) == 0)
+    /// ```
+    public fn line(containing index: String.Index, affinity: CaretAffinity = .Downstream) -> Int {
+        let at = index.utf8Offset
+        for k in 0..<lines.count {
+            let start = lines[k].range.lowerBound.utf8Offset
+            let end = lines[k].range.upperBound.utf8Offset
+            if affinity == .Upstream && at == start && k > 0 && !lines[k - 1].isMandatory {
+                return k - 1
+            }
+            if at >= start && (at < end || k == lines.count - 1) {
+                return k
+            }
+        }
+        return lines.count - 1
+    }
+
+    /// Where the caret at the index is drawn: its line, and its distance
+    /// from the layout's left edge.
+    ///
+    /// By grapheme cluster: a caret inside a shaping cluster that holds
+    /// several (a ligature) is placed that far across it, and in a
+    /// right-to-left cluster from its right edge. The affinity says which
+    /// character the caret is drawn by where the two either side of the
+    /// index are apart: at a change of direction, and at a wrapped line's
+    /// end.
+    ///
+    /// ```sable
+    /// let text = "abc אבג"
+    /// let layout = TextLayout(ShapedText(text, fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 1000)
+    /// let boundary = String.Index(utf8Offset: 4)
+    /// // After the space, before the Hebrew: the space's trailing edge, or
+    /// // the right edge of the Hebrew run, which reads from there.
+    /// let upstream = layout.caret(at: boundary, affinity: .Upstream)
+    /// let downstream = layout.caret(at: boundary, affinity: .Downstream)
+    /// assert(downstream.x > upstream.x)
+    /// assert(downstream.x == layout.lines[0].advance)
+    /// ```
+    public fn caret(at index: String.Index, affinity: CaretAffinity = .Downstream) -> CaretPlacement {
+        let k = line(containing: index, affinity: affinity)
+        let line = lines[k]
+        return CaretPlacement(line: k, x: line.x + TextLayout.caretX(shaped.text, line, index.utf8Offset, affinity))
+    }
+
+    /// The grapheme boundary nearest the point, and which side of it the
+    /// point is on: the line whose band holds the point's y (the first or
+    /// last for a point above or below them all), then the cluster under
+    /// its x, cut into its grapheme clusters. `caret(at:affinity:)` of
+    /// what it gives is where the point is, to half a grapheme.
+    ///
+    /// ```sable
+    /// let text = "one two"
+    /// let layout = TextLayout(ShapedText(text, fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 1000)
+    /// assert(layout.hit(PointF(x: -5, y: 5)).index.utf8Offset == 0)
+    /// assert(layout.hit(PointF(x: 5000, y: 5)).index.utf8Offset == 7)
+    /// let caret = layout.caret(at: String.Index(utf8Offset: 4))
+    /// assert(layout.hit(PointF(x: caret.x + 1, y: 5)).index.utf8Offset == 4)
+    /// ```
+    public fn hit(_ point: PointF) -> TextHit {
+        var k = lines.count - 1
+        for j in 0..<lines.count {
+            if point.y < lines[j].bottom {
+                k = j
+                break
+            }
+        }
+        let line = lines[k]
+        let text = shaped.text
+        if line.clusters.isEmpty {
+            return TextHit(index: line.range.lowerBound, affinity: .Downstream)
+        }
+        let x = point.x - line.x
+        let first = line.clusters[0]
+        let last = line.clusters[line.clusters.count - 1]
+        if x < first.x {
+            return TextLayout.edge(first, left: true)
+        }
+        if x >= last.right {
+            return TextLayout.edge(last, left: false)
+        }
+        for span in line.clusters {
+            if x < span.x || x >= span.right {
+                continue
+            }
+            let bounds = TextLayout.graphemeBounds(text, span)
+            let n = bounds.count - 1
+            let across = span.advance > 0 ? (x - span.x) / span.advance * F32(n) : 0
+            var nearest = Int(across.rounded())
+            if nearest > n {
+                nearest = n
+            }
+            if span.isRightToLeft {
+                nearest = n - nearest
+            }
+            let index = String.Index(utf8Offset: bounds[nearest])
+            return TextHit(index: index, affinity: nearest == n ? .Upstream : .Downstream)
+        }
+        return TextLayout.edge(last, left: false)
+    }
+
+    /// The caret index after the index: the end of the grapheme cluster it
+    /// starts, or the text's end.
+    ///
+    /// ```sable
+    /// let text = "e\u{301}x"
+    /// let layout = TextLayout(ShapedText(text, fonts: FontChain(try! Font.load("tests/fonts/SableTestSans.ttf")), size: 16), width: 100)
+    /// assert(layout.caretIndex(after: text.startIndex).utf8Offset == 3)
+    /// assert(layout.caretIndex(before: String.Index(utf8Offset: 3)).utf8Offset == 0)
+    /// ```
+    public fn caretIndex(after index: String.Index) -> String.Index {
+        let text = shaped.text
+        if index.utf8Offset >= text.utf8Count {
+            return text.endIndex
+        }
+        return text.graphemeEnd(from: index)
+    }
+
+    /// The caret index before the index: the start of the grapheme cluster
+    /// that ends there (or that it is inside), or the text's start.
+    public fn caretIndex(before index: String.Index) -> String.Index {
+        let text = shaped.text
+        let at = index.utf8Offset
+        if at <= 0 {
+            return text.startIndex
+        }
+        // A line starts at a grapheme boundary: read on from the last one
+        // before the index.
+        var from = 0
+        for line in lines {
+            let start = line.range.lowerBound.utf8Offset
+            if start >= at {
+                break
+            }
+            from = start
+        }
+        while true {
+            let next = text.graphemeEnd(from: String.Index(utf8Offset: from)).utf8Offset
+            if next >= at {
+                return String.Index(utf8Offset: from)
+            }
+            from = next
+        }
+    }
+
+    // ── Building a line ─────────────────────────────────────────────────
+
+    /// The wrapped line placed: ordered, measured and aligned in the box.
+    static fn place(_ shaped: ShapedText, _ wrapped: WrappedLine, _ top: F32, _ box: F32, _ align: TextAlign) -> TextLine {
+        let text = shaped.text
+        let start = wrapped.range.lowerBound.utf8Offset
+        let visible = TextLayout.visibleEnd(text, start, wrapped.range.upperBound.utf8Offset)
+        var runs: LineRun[>..] = []
+        var clusters: ClusterSpan[>..] = []
+        var pen: F32 = 0
+        var direction = shaped.direction ?? TextDirection.LeftToRight
+        var seen = false
+        for paragraph in shaped.paragraphs {
+            let from = start > paragraph.range.lowerBound.utf8Offset ? start : paragraph.range.lowerBound.utf8Offset
+            let to = visible < paragraph.range.upperBound.utf8Offset ? visible : paragraph.range.upperBound.utf8Offset
+            if !seen && start >= paragraph.range.lowerBound.utf8Offset {
+                direction = paragraph.direction
+            }
+            if from >= to {
+                continue
+            }
+            seen = true
+            let order = paragraph.line(String.Index(utf8Offset: from)..<String.Index(utf8Offset: to))
+            for piece in order.runs {
+                TextLayout.place(shaped, piece, &runs, &clusters, &pen)
+            }
+        }
+        // The line's height from the fonts on it, or, on a line with none,
+        // from the font of the text before it.
+        var above: F32 = 0
+        var below: F32 = 0
+        var ascent: F32 = 0
+        var descent: F32 = 0
+        if runs.isEmpty {
+            let run = TextLayout.runAt(shaped, start)
+            if run >= 0 {
+                let r = shaped.runs[run]
+                TextLayout.measure(r.ascent, r.descent, r.lineHeight, &above, &below, &ascent, &descent)
+            } else {
+                let metrics = shaped.fonts[0].metrics
+                let scale = shaped.size / F32(metrics.unitsPerEm)
+                TextLayout.measure(F32(metrics.ascender) * scale, F32(-metrics.descender) * scale, F32(metrics.lineHeight) * scale, &above, &below, &ascent, &descent)
+            }
+        }
+        for piece in runs {
+            let r = shaped.runs[piece.run]
+            TextLayout.measure(r.ascent, r.descent, r.lineHeight, &above, &below, &ascent, &descent)
+        }
+        // Aligned by its content; what hangs (the white space at its end)
+        // is past the content's end edge, the left one right to left.
+        let content = wrapped.advance
+        let free = box - content
+        let rightToLeft = direction == .RightToLeft
+        var x: F32 = 0
+        if align == .Center {
+            x = free / 2
+        } else if align == .End {
+            x = rightToLeft ? 0 : free
+        } else {
+            x = rightToLeft ? free : 0
+        }
+        if rightToLeft {
+            x -= pen - content
+        }
+        return TextLine(range: wrapped.range, isMandatory: wrapped.isMandatory, direction: direction, runs: runs, clusters: clusters, x: x, advance: content, top: top, height: above + below, baseline: top + above, ascent: ascent, descent: descent)
+    }
+
+    /// Takes a run's extent into the line's: CSS's `line-height: normal`,
+    /// the font's line gap split above and below.
+    static fn measure(_ runAscent: F32, _ runDescent: F32, _ runHeight: F32, _ above: inout F32, _ below: inout F32, _ ascent: inout F32, _ descent: inout F32) {
+        let half = (runHeight - runAscent - runDescent) / 2
+        if runAscent + half > above {
+            above = runAscent + half
+        }
+        if runDescent + half > below {
+            below = runDescent + half
+        }
+        if runAscent > ascent {
+            ascent = runAscent
+        }
+        if runDescent > descent {
+            descent = runDescent
+        }
+    }
+
+    /// The shaped run that draws the byte before the offset (or at it, at
+    /// the start), or -1 where there is none.
+    static fn runAt(_ shaped: ShapedText, _ offset: Int) -> Int {
+        let at = offset > 0 ? offset - 1 : 0
+        for k in 0..<shaped.runs.count {
+            let range = shaped.runs[k].range
+            if at >= range.lowerBound.utf8Offset && at < range.upperBound.utf8Offset {
+                return k
+            }
+        }
+        return shaped.runs.isEmpty ? -1 : shaped.runs.count - 1
+    }
+
+    /// Where a line's drawn text ends: before what ends it (a line feed,
+    /// CR LF, a paragraph or line separator), which is not drawn.
+    static fn visibleEnd(_ text: String, _ start: Int, _ end: Int) -> Int {
+        var at = String.Index(utf8Offset: end)
+        let first = String.Index(utf8Offset: start)
+        while at > first {
+            let before = text.index(before: at)
+            let code = text[before].codePoint
+            if !((code >= 0x0A && code <= 0x0D) || code == 0x85 || code == 0x2028 || code == 0x2029) {
+                break
+            }
+            at = before
+        }
+        return at.utf8Offset
+    }
+
+    /// The pieces of the shaped runs that draw the bidi run, placed at the
+    /// pen in its direction, and their clusters.
+    static fn place(_ shaped: ShapedText, _ piece: BidiRun, _ runs: inout LineRun[>..], _ clusters: inout ClusterSpan[>..], _ pen: inout F32) {
+        let low = piece.range.lowerBound.utf8Offset
+        let high = piece.range.upperBound.utf8Offset
+        let rightToLeft = piece.level % 2 == 1
+        let count = shaped.runs.count
+        for step in 0..<count {
+            let k = rightToLeft ? count - 1 - step : step
+            let run = shaped.runs[k]
+            let from = run.range.lowerBound.utf8Offset > low ? run.range.lowerBound.utf8Offset : low
+            let to = run.range.upperBound.utf8Offset < high ? run.range.upperBound.utf8Offset : high
+            if from >= to {
+                continue
+            }
+            var first = -1
+            var last = -1
+            var advance: F32 = 0
+            for g in 0..<run.glyphs.count {
+                let cluster = run.glyphs[g].cluster
+                if cluster >= from && cluster < to {
+                    if first < 0 {
+                        first = g
+                    }
+                    last = g
+                    advance += F32(run.glyphs[g].xAdvance) * run.scale
+                }
+            }
+            if first < 0 {
+                continue
+            }
+            let range = String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)
+            runs.append(LineRun(run: k, glyphs: first..<(last + 1), range: range, x: pen, advance: advance, level: piece.level))
+            TextLayout.clustersOf(run, first, last + 1, to, pen, &clusters)
+            pen += advance
+        }
+    }
+
+    /// The shaping clusters of the run's glyphs, from the pen: each a
+    /// group of neighbouring glyphs of one cluster, its text up to the next
+    /// cluster in reading order (or `end`).
+    static fn clustersOf(_ run: ShapedRun, _ first: Int, _ end: Int, _ textEnd: Int, _ pen: F32, _ clusters: inout ClusterSpan[>..]) {
+        let rightToLeft = run.level % 2 == 1
+        let begin = clusters.count
+        var x = pen
+        var g = first
+        while g < end {
+            let cluster = run.glyphs[g].cluster
+            var width: F32 = 0
+            var h = g
+            while h < end && run.glyphs[h].cluster == cluster {
+                width += F32(run.glyphs[h].xAdvance) * run.scale
+                h += 1
+            }
+            let at = String.Index(utf8Offset: cluster)
+            clusters.append(ClusterSpan(range: at..<at, x: x, advance: width, isRightToLeft: rightToLeft))
+            x += width
+            g = h
+        }
+        // Each ends where the next in reading order starts: the one to its
+        // right left to right, to its left right to left.
+        let made = clusters.count - begin
+        for k in 0..<made {
+            let next = rightToLeft ? k - 1 : k + 1
+            let stop = next >= 0 && next < made ? clusters[begin + next].range.lowerBound.utf8Offset : textEnd
+            let start = clusters[begin + k].range.lowerBound
+            clusters[begin + k].range = start..<String.Index(utf8Offset: stop)
+        }
+    }
+
+    /// The caret's distance from the line's left edge.
+    static fn caretX(_ text: String, _ line: TextLine, _ at: Int, _ affinity: CaretAffinity) -> F32 {
+        if line.clusters.isEmpty {
+            return 0
+        }
+        if affinity == .Upstream {
+            for span in line.clusters {
+                if at > span.range.lowerBound.utf8Offset && at <= span.range.upperBound.utf8Offset {
+                    return TextLayout.across(text, span, at)
+                }
+            }
+        }
+        for span in line.clusters {
+            if at >= span.range.lowerBound.utf8Offset && at < span.range.upperBound.utf8Offset {
+                return TextLayout.across(text, span, at)
+            }
+        }
+        // At the line's end, or past what is drawn of it: the trailing edge
+        // of the cluster it ends.
+        var lastSpan = line.clusters[0]
+        for span in line.clusters {
+            if at > span.range.lowerBound.utf8Offset && at <= span.range.upperBound.utf8Offset {
+                return TextLayout.across(text, span, at)
+            }
+            if span.range.upperBound > lastSpan.range.upperBound {
+                lastSpan = span
+            }
+        }
+        return TextLayout.across(text, lastSpan, at < lastSpan.range.lowerBound.utf8Offset ? lastSpan.range.lowerBound.utf8Offset : lastSpan.range.upperBound.utf8Offset)
+    }
+
+    /// How far across the span the caret at the offset is: by grapheme
+    /// clusters, from the edge its text starts at.
+    static fn across(_ text: String, _ span: ClusterSpan, _ at: Int) -> F32 {
+        let bounds = TextLayout.graphemeBounds(text, span)
+        let n = bounds.count - 1
+        var before = 0
+        for k in 1..<bounds.count {
+            if bounds[k] <= at {
+                before = k
+            }
+        }
+        let fraction = n > 0 ? F32(before) / F32(n) : 0
+        return span.isRightToLeft ? span.right - fraction * span.advance : span.x + fraction * span.advance
+    }
+
+    /// The span's grapheme boundaries, its start and its end included.
+    static fn graphemeBounds(_ text: String, _ span: ClusterSpan) -> Int[>..] {
+        let end = span.range.upperBound.utf8Offset
+        var bounds: Int[>..] = [span.range.lowerBound.utf8Offset]
+        var at = span.range.lowerBound
+        while at.utf8Offset < end {
+            var next = text.graphemeEnd(from: at)
+            if next.utf8Offset > end {
+                next = span.range.upperBound
+            }
+            bounds.append(next.utf8Offset)
+            at = next
+        }
+        return bounds
+    }
+
+    /// The hit at the span's left or right edge.
+    static fn edge(_ span: ClusterSpan, left: Bool) -> TextHit {
+        if left != span.isRightToLeft {
+            return TextHit(index: span.range.lowerBound, affinity: .Downstream)
+        }
+        return TextHit(index: span.range.upperBound, affinity: .Upstream)
+    }
+}
