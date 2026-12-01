@@ -50,6 +50,7 @@ const string frameSheet = """
     cell { width: 6px; height: 4px; background-color: #3366ff }
     label { width: 4px; height: 3px; border: 1px solid #333333 }
     .picked { padding-left: 3px }
+    .card:has(.selected) { border-left-style: solid }
     """;
 
 var restyleMethod = typeof(UiDocument).GetMethod("Restyle", BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes)!;
