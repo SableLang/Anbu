@@ -119,3 +119,14 @@ inside a hole pairs its quotes the other way round and the scan for the
 `"\(x.format("0.###"))"`, which parses. The suite fails on any diagnostic
 that file does not enumerate, and on any row in it that has started to
 agree.
+
+⚠ **Most of the documents name controls Anbu does not have yet.**
+`MarkupTemplateTests` binds and builds all of them, without a trap, and
+`tests/VixenMarkupUnknownTypes.txt` enumerates every element type each one
+names that no registry here has (91 documents; Button, ScrollView, TextBox
+and the rest of #12, and components other documents declare). It fails on a
+name it does not list and on a row that has stopped being true, so a control
+that arrives takes its rows out. The 13 documents that name only intrinsic
+elements build into trees, the only diagnostics left being what needs the
+C# behind them: the `@code` body, expressions that are calls, `on:` and the
+other attributes only code carries out.
