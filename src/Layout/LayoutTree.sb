@@ -127,6 +127,43 @@ public final class LayoutTree {
     // time a tree with a float in it is laid out; see `FloatContext`.
     private var floatContext: FloatContext? = none
 
+    // How many live nodes have an inline-level `display`, kept exactly for
+    // `floatCount`'s reason: with none in the tree, no block container
+    // looks for an inline formatting context or a run of inline-level
+    // children, and the passes pay one test per container for the fact
+    // that inline formatting exists.
+    private var inlineLevelCount = 0
+
+    // Each node's strut (`setStrut`), allocated only once a node is given
+    // one: a tree with no text in it pays nothing for the fact that fonts
+    // exist.
+    var struts: StrutMetrics[>..] = []
+
+    // Each node's `vertical-align`, allocated only once a node is given one
+    // that is not `baseline` (`setVerticalAlign`).
+    var verticalAligns: VerticalAlign[>..] = []
+
+    // The inline pass's working storage, made the first time a line is
+    // walked; see `InlineScratch`.
+    private var inlineScratch: InlineScratch? = none
+
+    // The boxes of the nodes that were laid out as more than one, made the
+    // first time a box fragments; see `FragmentArena`.
+    var fragmentArena: FragmentArena? = none
+
+    // Where each node's first and last line boxes put their baselines, two
+    // to a node, and the two that came back with each of its nine cached
+    // answers (eight measurements and a layout), eighteen to a node: CSS
+    // 2.1 § 10.8.1 hangs an `inline-block` on its LAST line box, and CSS
+    // Box Alignment 3 aligns a block container in a flex or grid line by
+    // its FIRST, and neither can be reconstructed afterwards. Kept apart
+    // from `LayoutResult` and the cache entries, and made only once the
+    // tree has an inline-level box: in `LayoutResult` they cost every node
+    // of every tree eighty bytes and `block-margin-collapse` 5% of its
+    // instructions, for line boxes it does not have.
+    private var lineBaselines: F32[>..] = []
+    private var cachedLineBaselines: F32[>..] = []
+
     public init() {
         grow(LayoutTree.initialCapacity)
     }
@@ -166,6 +203,9 @@ public final class LayoutTree {
         if LayoutTree.writesSizingKeyword(styles[index]) {
             sizingKeywordCount -= 1
         }
+        if styles[index].display.isInlineLevel {
+            inlineLevelCount -= 1
+        }
         styles[index] = LayoutStyle()
         results[index] = LayoutResult()
         links[index] = LayoutLinks()
@@ -180,6 +220,15 @@ public final class LayoutTree {
         }
         if !gridStyles.isEmpty {
             gridStyles[index] = GridStyle()
+        }
+        if !struts.isEmpty {
+            struts[index] = StrutMetrics.zero
+        }
+        if !verticalAligns.isEmpty {
+            verticalAligns[index] = VerticalAlign.Baseline
+        }
+        if !lineBaselines.isEmpty {
+            setLineBaselines(index, F32.nan, F32.nan)
         }
         return LayoutNodeId(index)
     }
@@ -216,9 +265,21 @@ public final class LayoutTree {
         if LayoutTree.writesSizingKeyword(styles[index]) {
             sizingKeywordCount -= 1
         }
+        if styles[index].display.isInlineLevel {
+            inlineLevelCount -= 1
+        }
         styles[index] = LayoutStyle()
         if !gridStyles.isEmpty {
             gridStyles[index] = GridStyle()
+        }
+        if !struts.isEmpty {
+            struts[index] = StrutMetrics.zero
+        }
+        if !verticalAligns.isEmpty {
+            verticalAligns[index] = VerticalAlign.Baseline
+        }
+        if let arena = fragmentArena {
+            arena.release(index)
         }
         links[index] = LayoutLinks()
         flags[index] = .None
@@ -370,6 +431,16 @@ public final class LayoutTree {
         if LayoutTree.writesSizingKeyword(style) {
             sizingKeywordCount += 1
         }
+        if styles[index].display.isInlineLevel {
+            inlineLevelCount -= 1
+        }
+        if style.display.isInlineLevel {
+            inlineLevelCount += 1
+            if lineBaselines.isEmpty {
+                lineBaselines.append(repeating: F32.nan, count: capacity * 2)
+                cachedLineBaselines.append(repeating: F32.nan, count: capacity * LayoutTree.baselineSlots * 2)
+            }
+        }
         if styles[index].order != style.order {
             invalidateChildOrder(links[index].parent, style.order)
         }
@@ -380,6 +451,267 @@ public final class LayoutTree {
         // already — so starting it here would stop on this one and the
         // ancestors would never hear about the change.
         markDirtyAndPropagate(links[index].parent)
+    }
+
+    /// The strut a node was given, or `StrutMetrics.zero`.
+    public fn strut(of node: LayoutNodeId) -> StrutMetrics {
+        let index = validated(node)
+        return struts.isEmpty ? StrutMetrics.zero : struts[index]
+    }
+
+    /// Gives a node the metrics of its own font and `line-height`, which
+    /// is CSS 2.1 § 10.8's strut: the line boxes of a block container
+    /// start from its strut, a non-atomic inline box's own strut is the
+    /// inline box it puts on each of its lines, and `vertical-align`'s
+    /// font-relative keywords are measured against the parent's. The
+    /// layer that owns the fonts writes it, as it writes a resolved
+    /// `font-size`; `Anbu.Layout` has no font of its own.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var rootStyle = LayoutStyle()
+    /// rootStyle.display = .Block
+    /// rootStyle.setSize(.Width, .points(200))
+    /// let root = tree.createNode()
+    /// tree.setStyle(root, rootStyle)
+    /// var itemStyle = LayoutStyle()
+    /// itemStyle.display = .InlineBlock
+    /// itemStyle.setSize(.Width, .points(20))
+    /// itemStyle.setSize(.Height, .points(10))
+    /// let item = tree.createNode()
+    /// tree.setStyle(item, itemStyle)
+    /// tree.addChild(root, item)
+    ///
+    /// // A 10-point box alone is a 10-point line; the strut makes it 24.
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: root).height == 10)
+    /// tree.setStrut(root, StrutMetrics.of(ascent: 12, descent: 4, lineHeight: 24))
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: root).height == 24)
+    /// // The box sits on the baseline, 16 points down.
+    /// assert(tree.layout(of: item).top == 6)
+    /// ```
+    public fn setStrut(_ node: LayoutNodeId, _ strut: StrutMetrics) {
+        let index = validated(node)
+        if struts.isEmpty {
+            if !strut.hasFont {
+                return
+            }
+            struts.append(repeating: StrutMetrics.zero, count: capacity)
+        }
+        if struts[index] == strut {
+            return
+        }
+        struts[index] = strut
+        markSubtreeDirty(index)
+        markDirtyAndPropagate(links[index].parent)
+    }
+
+    /// Where a node sits on its line, which `Baseline` is unless
+    /// `setVerticalAlign` said otherwise.
+    public fn verticalAlign(of node: LayoutNodeId) -> VerticalAlign => verticalAlignAt(validated(node))
+
+    /// Says where a node sits on its line when it is inline-level: CSS 2.1
+    /// § 10.8.1's `vertical-align` (see `VerticalAlign`). Kept beside the
+    /// style rather than on it, since only the inline pass reads it and
+    /// every pass copies a style; read by nothing else.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var rootStyle = LayoutStyle()
+    /// rootStyle.display = .Block
+    /// let root = tree.createNode()
+    /// tree.setStyle(root, rootStyle)
+    /// var boxStyle = LayoutStyle()
+    /// boxStyle.display = .InlineBlock
+    /// boxStyle.setSize(.Width, .points(10))
+    /// boxStyle.setSize(.Height, .points(30))
+    /// let tall = tree.createNode()
+    /// tree.setStyle(tall, boxStyle)
+    /// tree.addChild(root, tall)
+    /// boxStyle.setSize(.Height, .points(10))
+    /// let short = tree.createNode()
+    /// tree.setStyle(short, boxStyle)
+    /// tree.addChild(root, short)
+    ///
+    /// // On the baseline, the short box hangs from the tall one's bottom.
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: short).top == 20)
+    /// // At the line's top, it is pinned there.
+    /// tree.setVerticalAlign(short, .Top)
+    /// assert(tree.verticalAlign(of: short) == VerticalAlign.Top)
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: short).top == 0)
+    /// ```
+    public fn setVerticalAlign(_ node: LayoutNodeId, _ alignment: VerticalAlign) {
+        let index = validated(node)
+        if verticalAligns.isEmpty {
+            if alignment == VerticalAlign.Baseline {
+                return
+            }
+            verticalAligns.append(repeating: VerticalAlign.Baseline, count: capacity)
+        }
+        if verticalAligns[index] == alignment {
+            return
+        }
+        verticalAligns[index] = alignment
+        markSubtreeDirty(index)
+        markDirtyAndPropagate(links[index].parent)
+    }
+
+    fn verticalAlignAt(_ index: Int) -> VerticalAlign =>
+        verticalAligns.isEmpty ? VerticalAlign.Baseline : verticalAligns[index]
+
+    // The strut of the node at `index`, without the checks.
+    fn strutAt(_ index: Int) -> StrutMetrics => struts.isEmpty ? StrutMetrics.zero : struts[index]
+
+    /// How many boxes a node was laid out as: one, or one per line for a
+    /// non-atomic inline box that crossed a line break (CSS Display 3
+    /// § 2.2). Never zero, so that a caller has one shape of loop.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var rootStyle = LayoutStyle()
+    /// rootStyle.display = .Block
+    /// rootStyle.setSize(.Width, .points(100))
+    /// let root = tree.createNode()
+    /// tree.setStyle(root, rootStyle)
+    /// var spanStyle = LayoutStyle()
+    /// spanStyle.display = .Inline
+    /// spanStyle.setPadding(.Left, .points(5))
+    /// spanStyle.setPadding(.Right, .points(5))
+    /// let span = tree.createNode()
+    /// tree.setStyle(span, spanStyle)
+    /// tree.addChild(root, span)
+    /// var itemStyle = LayoutStyle()
+    /// itemStyle.display = .InlineBlock
+    /// itemStyle.setSize(.Width, .points(40))
+    /// itemStyle.setSize(.Height, .points(20))
+    /// for _ in 0..<3 {
+    ///     let item = tree.createNode()
+    ///     tree.setStyle(item, itemStyle)
+    ///     tree.addChild(span, item)
+    /// }
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    ///
+    /// // Two items fit the first line and the third wraps, so the span
+    /// // is two boxes: its start padding on the first, its end on the
+    /// // second.
+    /// assert(tree.fragmentCount(of: span) == 2)
+    /// let first = tree.fragment(of: span, at: 0)
+    /// let second = tree.fragment(of: span, at: 1)
+    /// assert(first == LayoutFragment(left: 0, top: 0, width: 85, height: 20, carriesStart: true, carriesEnd: false))
+    /// assert(second == LayoutFragment(left: 0, top: 20, width: 45, height: 20, carriesStart: false, carriesEnd: true))
+    /// // And the span's own box is the union of the two.
+    /// assert(tree.layout(of: span) == LayoutBox(left: 0, top: 0, width: 85, height: 40))
+    /// ```
+    public fn fragmentCount(of node: LayoutNodeId) -> Int {
+        let index = validated(node)
+        guard let arena = fragmentArena else {
+            return 1
+        }
+        let count = arena.count(index)
+        return count == 0 ? 1 : count
+    }
+
+    /// One of the boxes a node was laid out as, on whole pixels, from the
+    /// node's own border-box origin: `at` runs from zero to
+    /// `fragmentCount(of:)`. A node that did not fragment is one fragment,
+    /// at (0, 0), as big as its box and carrying both ends.
+    public fn fragment(of node: LayoutNodeId, at position: Int) -> LayoutFragment {
+        return fragmentAt(validated(node), position, true)
+    }
+
+    /// The same fragment before it was put on the pixel grid.
+    public fn unroundedFragment(of node: LayoutNodeId, at position: Int) -> LayoutFragment {
+        return fragmentAt(validated(node), position, false)
+    }
+
+    private fn fragmentAt(_ index: Int, _ position: Int, _ isRounded: Bool) -> LayoutFragment {
+        let count = fragmentArena == none ? 0 : fragmentArena!.count(index)
+        if count == 0 {
+            precondition(position == 0, "fragment \(position) of a node laid out as one box")
+            let slot = isRounded ? results[index].roundedDimensions : results[index].dimensions
+            return LayoutFragment(
+                left: 0,
+                top: 0,
+                width: slot[Dimension.Width.slot],
+                height: slot[Dimension.Height.slot],
+                carriesStart: true,
+                carriesEnd: true
+            )
+        }
+        precondition(position >= 0 && position < count, "fragment \(position) of a node laid out as \(count)")
+        let arena = fragmentArena!
+        let at = arena.offsets[index] + position
+        return isRounded ? arena.rounded[at] : arena.raw[at]
+    }
+
+    // The fragment store, made on first use.
+    fn fragmentStore() -> FragmentArena {
+        if let arena = fragmentArena {
+            return arena
+        }
+        let made = FragmentArena()
+        fragmentArena = made
+        return made
+    }
+
+    // How many cached answers a node keeps line baselines for: the
+    // measurements, and the layout after them.
+    static let baselineSlots: Int = LayoutLimits.maximumCachedMeasurements + 1
+
+    // The baseline of a node's first line box, from its border-box top,
+    // or NaN where it laid out none.
+    fn firstLineBaseline(_ index: Int) -> F32 =>
+        inlineLevelCount == 0 || lineBaselines.isEmpty ? F32.nan : lineBaselines[index * 2]
+
+    // The baseline of its last line box, or NaN.
+    fn lastLineBaseline(_ index: Int) -> F32 =>
+        inlineLevelCount == 0 || lineBaselines.isEmpty ? F32.nan : lineBaselines[index * 2 + 1]
+
+    // Records where a node's line boxes put their baselines. Nothing is
+    // kept in a tree that has never had an inline-level box, where every
+    // answer is NaN.
+    fn setLineBaselines(_ index: Int, _ first: F32, _ last: F32) {
+        if lineBaselines.isEmpty {
+            return
+        }
+        lineBaselines[index * 2] = first
+        lineBaselines[index * 2 + 1] = last
+    }
+
+    // Keeps a node's line baselines beside the cached answer in `slot`
+    // (the measurement's place, or `maximumCachedMeasurements` for the
+    // layout), and puts them back when that answer is replayed: a cache
+    // hit that restored the size and not these would hang an
+    // `inline-block` from the baselines of its last layout at another
+    // width.
+    fn cacheLineBaselines(_ index: Int, _ slot: Int) {
+        if lineBaselines.isEmpty {
+            return
+        }
+        let at = (index * LayoutTree.baselineSlots + slot) * 2
+        cachedLineBaselines[at] = lineBaselines[index * 2]
+        cachedLineBaselines[at + 1] = lineBaselines[index * 2 + 1]
+    }
+
+    fn replayLineBaselines(_ index: Int, _ slot: Int) {
+        if lineBaselines.isEmpty {
+            return
+        }
+        let at = (index * LayoutTree.baselineSlots + slot) * 2
+        lineBaselines[index * 2] = cachedLineBaselines[at]
+        lineBaselines[index * 2 + 1] = cachedLineBaselines[at + 1]
+    }
+
+    // Forgets a node's fragments, where it had any.
+    fn clearFragments(_ index: Int) {
+        if let arena = fragmentArena {
+            if arena.count(index) > 0 {
+                arena.release(index)
+            }
+        }
     }
 
     /// The grid properties a node was given, or the initial ones.
@@ -779,6 +1111,10 @@ public final class LayoutTree {
     // passes is behind this, so a tree with neither pays for none of them.
     var hasFloats: Bool => floatCount > 0
 
+    // Whether any live node is inline-level. Every inline path in the
+    // passes is behind this, so a tree with none pays for none of them.
+    var hasInlineLevel: Bool => inlineLevelCount > 0
+
     // Whether a style is one `floatCount` counts.
     private static fn takesPartInFloats(_ style: LayoutStyle) -> Bool =>
         style.float != .None || style.clear != .None
@@ -838,6 +1174,15 @@ public final class LayoutTree {
     // Grid's per-pass working storage. A grid can contain a grid, so what
     // this hands out is shared and the pass takes a watermark on the way
     // in; see `GridScratch`.
+    fn inlineWorkspace() -> InlineScratch {
+        if let scratch = inlineScratch {
+            return scratch
+        }
+        let made = InlineScratch()
+        inlineScratch = made
+        return made
+    }
+
     fn gridWorkspace() -> GridScratch {
         if let scratch = gridScratch {
             return scratch
@@ -1185,6 +1530,16 @@ public final class LayoutTree {
         }
         if !gridStyles.isEmpty {
             gridStyles.append(repeating: GridStyle(), count: added)
+        }
+        if !struts.isEmpty {
+            struts.append(repeating: StrutMetrics.zero, count: added)
+        }
+        if !verticalAligns.isEmpty {
+            verticalAligns.append(repeating: VerticalAlign.Baseline, count: added)
+        }
+        if !lineBaselines.isEmpty {
+            lineBaselines.append(repeating: F32.nan, count: added * 2)
+            cachedLineBaselines.append(repeating: F32.nan, count: added * LayoutTree.baselineSlots * 2)
         }
         capacity = next
     }
