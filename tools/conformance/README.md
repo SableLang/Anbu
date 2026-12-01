@@ -60,8 +60,9 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 The goldens of the image comparisons are not a revision of anything: the nine
 PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
 (`SABLE_UPDATE_SNAPSHOTS=1`) is what moves them. A comparison that fails
-writes what it drew, the golden and a map of where they differ to
-`target/golden-failures/`, which the `images` job of
+attaches what it drew, the golden and a map of where they differ to the
+test (`Anbu.Testing`'s `GoldenImage` and `ImageComparison`), which `sable
+test` keeps in `target/test-attachments/` and the `images` job of
 `.github/workflows/conformance.yml` and the test job of `ci.yml` upload as
 artefacts — a log line about a pixel at (5, 7) is not a thing anyone can read.
 

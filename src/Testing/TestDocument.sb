@@ -1,0 +1,492 @@
+module Anbu.Testing
+
+import Anbu
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Styling
+import Sable.Drawing
+import Sable.Testing
+import Sable.Time
+
+/// A document under test: a tree mounted with no window and no device, a
+/// clock the test holds, a pointer and a keyboard it speaks through, and a
+/// camera that draws what the tree recorded.
+///
+/// Ported from Vixen's `UiTest`. It owns a real `Document` — not a stub —
+/// so a test drives the same cascade, the same layout, the same routing and
+/// the same draw list an application does. What it adds is what a test has
+/// that an application does not.
+///
+/// **Nothing waits, and nothing runs that the test did not ask for.**
+/// Vixen's commands ran frames until what they waited for turned up; here
+/// a test says which pass to run (`run(_:)`, `TestPass`), and an input
+/// method raises its event at the tree as it stands and returns. A pointer
+/// is aimed by the boxes the last arrange pass placed and a capture is of
+/// what the last draw pass recorded, so a test that changed something runs
+/// the pass that makes it visible first. Time is the `TestClock`'s, which
+/// stamps every event, and moves only when the test moves it.
+///
+/// ```sable
+/// let ui = TestDocument(width: 200, height: 100, sheet: "button { width: 60px; height: 20px }")
+/// let save = Element("button", id: "save")
+/// save.focusable = true
+/// ui.mount(save)
+/// _ = ui.run(.Layout)
+/// var clicks = 0
+/// _ = EventRouter.addHandler(PointerEvent.self, on: save) { (element: Element, event: RoutedEvent<PointerEvent>) in
+///     if event.args.phase == .Up {
+///         clicks += 1
+///     }
+/// }
+/// ui.query("#save").click()
+/// assert(clicks == 1 && ui.document.focused! === save)
+/// ```
+public final class TestDocument {
+    /// The document under test.
+    public let document: Document
+
+    /// The time every event is stamped with.
+    public let clock: TestClock
+
+    /// What a capture is drawn over: white, which is what a golden is
+    /// looked at against.
+    public var background: Color = Color.white
+
+    /// The modifiers held for the input that follows (`hold(_:)`).
+    public internal(set) var modifiers: KeyModifiers = .None
+
+    /// Where the pointer is, in document space.
+    public internal(set) var pointerX: F32 = 0
+
+    /// Ditto.
+    public internal(set) var pointerY: F32 = 0
+
+    /// Where what a query, an action or an expectation finds wrong goes:
+    /// the running test's failures (`recordFailure`), by default. A test of
+    /// something built on this collects them instead, to say that a failure
+    /// is reported and what it says.
+    ///
+    /// ```sable
+    /// let ui = TestDocument()
+    /// var said: String[>..] = []
+    /// ui.reportFailure = { (message: String, file: String, line: Int) in
+    ///     said.append(message)
+    /// }
+    /// ui.query("row").expectCount(1)
+    /// assert(said == ["'row' matched 0 elements, not 1"])
+    /// ```
+    public var reportFailure: (String, String, Int) -> Void = { (message: String, file: String, line: Int) in
+        recordFailure(message, file: file, line: line)
+    }
+
+    var selectorTexts: String[>..] = []
+    var selectorLists: CompiledSelector[>..][>..] = []
+    var selectorRefusals: String[>..] = []
+
+    /// Mounts an empty tree on a surface of a size, with a stylesheet when
+    /// one is given.
+    public init(width: F32 = 800, height: F32 = 600, sheet: String = "", clock: TestClock = TestClock()) {
+        document = Document(width: width, height: height)
+        self.clock = clock
+        if !sheet.isEmpty {
+            _ = document.load(sheet)
+        }
+    }
+
+    /// Drives a document somebody else built.
+    ///
+    /// ```sable
+    /// let built = Document(width: 100, height: 50)
+    /// let ui = TestDocument(adopting: built)
+    /// assert(ui.document === built && ui.root === built.root)
+    /// ```
+    public init(adopting document: Document, clock: TestClock = TestClock()) {
+        self.document = document
+        self.clock = clock
+    }
+
+    /// The element everything is mounted under.
+    public var root: Element => document.root
+
+    /// Appends an element under the root; the element.
+    @discardable
+    public fn mount(_ element: Element) -> Element {
+        document.root.append(element)
+        return element
+    }
+
+    /// Adds a stylesheet; its number, as `Document.load` gives it.
+    @discardable
+    public fn load(_ sheet: String) -> Int => document.load(sheet)
+
+    /// Runs the passes `pass` needs that are owed, in order, and says which
+    /// ran: `.Style` the cascade, `.Layout` that and measure and arrange,
+    /// `.Draw` all four. A pass nothing is owed to does not run.
+    ///
+    /// ```sable
+    /// let ui = TestDocument(width: 100, height: 100)
+    /// ui.mount(Element("panel"))
+    /// assert(ui.run(.Style) == .Style)
+    /// assert(ui.run(.Draw) == [.Measure, .Arrange, .Draw])
+    /// assert(ui.run(.Draw) == .None)
+    /// ```
+    @discardable
+    public fn run(_ pass: TestPass) -> Invalidation {
+        var ran = Invalidation.None
+        let owed = document.owed
+        if owed.contains(.Style) {
+            _ = document.style()
+            ran = ran | .Style
+        }
+        if pass == .Style {
+            return ran
+        }
+        if document.owed.contains(.Measure) {
+            _ = document.measure()
+            ran = ran | .Measure
+        }
+        if document.owed.contains(.Arrange) {
+            _ = document.arrange()
+            ran = ran | .Arrange
+        }
+        if pass == .Layout {
+            return ran
+        }
+        if document.owed.contains(.Draw) {
+            _ = document.draw()
+            ran = ran | .Draw
+        }
+        return ran
+    }
+
+    /// Moves the clock on by that many seconds.
+    public fn advance(by seconds: F64) {
+        clock.advance(by: seconds)
+    }
+
+    /// What time the clock says, as an event's timestamp.
+    public var now: Duration => Duration.seconds(clock.seconds)
+
+    // ---- Querying ------------------------------------------------------------
+
+    /// Everything in the document a selector matches, root included, in
+    /// document order: matched by the cascade's own compiler and matcher, so
+    /// that a selector means here exactly what it means in a stylesheet. A
+    /// selector the cascade refuses fails the test and matches nothing.
+    ///
+    /// The style tree a selector is matched against is kept up to date as
+    /// the elements change, so a query needs no pass to have run, `:hover`
+    /// and the rest included.
+    ///
+    /// ```sable
+    /// let ui = TestDocument()
+    /// let list = ui.mount(Element("list"))
+    /// list.append(Element("row", classes: ["even"]))
+    /// list.append(Element("row"))
+    /// assert(ui.query("row").count == 2)
+    /// assert(ui.query("list > .even").count == 1)
+    /// assert(ui.query("row:nth-child(2)").single() === list.child(at: 1))
+    /// ```
+    public fn query(_ selector: String, file: String = #file, line: Int = #line) -> TestSelection {
+        let compiled = compile(selector, file: file, line: line)
+        var found: Element[>..] = []
+        walk(root, compiled, StyleNodeId.invalid, &found)
+        return TestSelection(self, found, "'\(selector)'")
+    }
+
+    /// Everything whose own text contains `text`, in document order: what a
+    /// person reads, which outlives a renamed class.
+    ///
+    /// ```sable
+    /// let ui = TestDocument()
+    /// let label = ui.mount(Element("label"))
+    /// label.text = "Save changes"
+    /// assert(ui.containing(text: "Save").single() === label)
+    /// ```
+    public fn containing(text: String) -> TestSelection {
+        return TestSelection(self, all.elements, "everything").containing(text: text)
+    }
+
+    /// Whatever a pointer at a point would land on, or nothing.
+    ///
+    /// ```sable
+    /// let ui = TestDocument(width: 100, height: 100)
+    /// _ = ui.run(.Layout)
+    /// assert(ui.at(x: 5, y: 5).single() === ui.root)
+    /// assert(ui.at(x: 500, y: 5).isEmpty)
+    /// ```
+    public fn at(x: F32, y: F32) -> TestSelection {
+        var found: Element[>..] = []
+        if let hit = document.hitTest(x: x, y: y) {
+            found.append(hit)
+        }
+        return TestSelection(self, found, "at (\(x), \(y))")
+    }
+
+    /// Everything in the document, root first, in document order.
+    public var all: TestSelection {
+        get {
+            var found: Element[>..] = []
+            TestDocument.collect(root, &found)
+            return TestSelection(self, found, "everything")
+        }
+    }
+
+    /// What the cascade resolved a property to on an element, as text.
+    public fn styleText(of element: Element, _ property: String) -> String? => document.styleText(of: element, property)
+
+    // The selector compiled into the cascade's own tables once, its
+    // refusal taken back out of the compiler's diagnostics so that it is
+    // not reported as the stylesheets', and remembered so that every use of
+    // it is reported without compiling it again.
+    fn compile(_ selector: String, file: String, line: Int) -> CompiledSelector[>..] {
+        var at = 0
+        while at < selectorTexts.count && selectorTexts[at] != selector {
+            at += 1
+        }
+        if at == selectorTexts.count {
+            let compiler = document.styles.rules.compiler
+            let before = compiler.diagnostics.count
+            let compiled = compiler.compile(selector)
+            var refusal = ""
+            if compiler.diagnostics.count > before {
+                refusal = compiler.diagnostics[before].message
+            } else if compiled.isEmpty {
+                refusal = "the cascade refuses it"
+            }
+            while compiler.diagnostics.count > before {
+                _ = compiler.diagnostics.removeLast()
+            }
+            selectorTexts.append(selector)
+            selectorLists.append(refusal.isEmpty ? compiled : [])
+            selectorRefusals.append(refusal)
+        }
+        if !selectorRefusals[at].isEmpty {
+            fail("'\(selector)' is not a selector: \(selectorRefusals[at])", file, line)
+        }
+        return selectorLists[at]
+    }
+
+    fn fail(_ message: String, _ file: String, _ line: Int) {
+        reportFailure(message, file, line)
+    }
+
+    // Whether any of the selectors matches the element, within a scope.
+    fn matches(_ element: Element, _ selectors: CompiledSelector[:], _ scope: StyleNodeId) -> Bool {
+        let matcher = document.styles.resolver.matcher
+        for selector in selectors {
+            if matcher.matches(document.styles.tree, element.styleNode, selector, scope: scope) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // The element and everything under it that matches, in document order.
+    fn walk(_ element: Element, _ selectors: CompiledSelector[:], _ scope: StyleNodeId, _ found: inout Element[>..]) {
+        if selectors.isEmpty {
+            return
+        }
+        if matches(element, selectors, scope) {
+            found.append(element)
+        }
+        var at = 0
+        while at < element.childCount {
+            walk(element.child(at: at), selectors, scope, &found)
+            at += 1
+        }
+    }
+
+    static fn collect(_ element: Element, _ found: inout Element[>..]) {
+        found.append(element)
+        var at = 0
+        while at < element.childCount {
+            TestDocument.collect(element.child(at: at), &found)
+            at += 1
+        }
+    }
+
+    // ---- The pointer -----------------------------------------------------------
+
+    /// Holds modifiers down for the input that follows; `.None` lets go.
+    @discardable
+    public fn hold(_ modifiers: KeyModifiers) -> TestDocument {
+        self.modifiers = modifiers
+        return self
+    }
+
+    /// Moves the pointer, pressing nothing; the element it went to.
+    @discardable
+    public fn movePointer(x: F32, y: F32) -> Element? {
+        pointerX = x
+        pointerY = y
+        return pointer(.Move, none)
+    }
+
+    /// Presses a button where the pointer is; the element it went to.
+    @discardable
+    public fn press(_ button: PointerButton = .Primary) -> Element? => pointer(.Down, button)
+
+    /// Lets a button go where the pointer is; the element it went to.
+    @discardable
+    public fn release(_ button: PointerButton = .Primary) -> Element? => pointer(.Up, button)
+
+    /// Moves the pointer to a point and presses and releases a button
+    /// there; the element the press went to.
+    ///
+    /// ```sable
+    /// let ui = TestDocument(width: 100, height: 100)
+    /// _ = ui.run(.Layout)
+    /// assert(ui.click(x: 10, y: 10)! === ui.root)
+    /// assert(ui.click(x: 300, y: 10) == none)
+    /// ```
+    @discardable
+    public fn click(x: F32, y: F32, button: PointerButton = .Primary) -> Element? {
+        _ = movePointer(x: x, y: y)
+        let target = press(button)
+        _ = release(button)
+        return target
+    }
+
+    /// Presses at one point, moves to another in `steps` moves, and lets go
+    /// there; the element the press went to. Broken into steps because a
+    /// press, one jump and a release is a click somewhere else to anything
+    /// that follows the pointer.
+    @discardable
+    public fn drag(fromX: F32, fromY: F32, toX: F32, toY: F32, steps: Int = 8) -> Element? {
+        precondition(steps > 0, "a drag takes at least one move")
+        _ = movePointer(x: fromX, y: fromY)
+        let target = press()
+        var step = 1
+        while step <= steps {
+            let t = F32(step) / F32(steps)
+            _ = movePointer(x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t)
+            step += 1
+        }
+        _ = release()
+        return target
+    }
+
+    /// Turns the wheel where the pointer is, in pixels; the element it went
+    /// to.
+    @discardable
+    public fn scroll(deltaX: F32 = 0, deltaY: F32) -> Element? {
+        var event = ScrollEvent(x: pointerX, y: pointerY, deltaX: deltaX, deltaY: deltaY)
+        event.modifiers = modifiers
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    fn pointer(_ phase: PointerPhase, _ button: PointerButton?) -> Element? {
+        var event = PointerEvent(phase: phase, x: pointerX, y: pointerY, button: button)
+        event.device = .Mouse
+        event.modifiers = modifiers
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    // ---- The keyboard ----------------------------------------------------------
+
+    /// Puts a key down, with what `hold(_:)` holds; the event as its
+    /// handlers left it.
+    @discardable
+    public fn keyDown(_ key: KeyCode, isRepeat: Bool = false) -> RoutedEvent<KeyEvent> {
+        var event = KeyEvent(key: key, phase: .Down)
+        event.modifiers = modifiers
+        event.isRepeat = isRepeat
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    /// Lets a key up.
+    @discardable
+    public fn keyUp(_ key: KeyCode) -> RoutedEvent<KeyEvent> {
+        var event = KeyEvent(key: key, phase: .Up)
+        event.modifiers = modifiers
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    /// Puts a key down and lets it up; the down event as its handlers left
+    /// it.
+    ///
+    /// ```sable
+    /// let ui = TestDocument()
+    /// let a = ui.mount(Element("a"))
+    /// a.focusable = true
+    /// assert(ui.pressKey(.Tab).handled && ui.document.focused! === a)
+    /// ```
+    @discardable
+    public fn pressKey(_ key: KeyCode) -> RoutedEvent<KeyEvent> {
+        let down = keyDown(key)
+        _ = keyUp(key)
+        return down
+    }
+
+    /// Sends text, as a keyboard's layout or an input method commits it, to
+    /// whatever has the focus. Text and not keys: on an AZERTY keyboard the
+    /// key that types `a` is `Q`.
+    @discardable
+    public fn type(_ text: String) -> RoutedEvent<TextInputEvent> {
+        var event = TextInputEvent(text: text)
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    /// Sends an input method's provisional text, its caret at `caret`
+    /// (Unicode scalars into it) or at its end; empty text abandons the
+    /// composition.
+    @discardable
+    public fn compose(_ text: String, caret: Int = -1) -> RoutedEvent<TextCompositionEvent> {
+        var event = TextCompositionEvent(text: text)
+        event.caretStart = caret < 0 ? text.scalars.count : caret
+        event.timestamp = now
+        return document.dispatch(event)
+    }
+
+    /// Presses Tab, or Shift-Tab, as a keyboard does; whether the focus
+    /// moved.
+    @discardable
+    public fn tab(backwards: Bool = false) -> Bool {
+        let before = document.focused
+        let held = modifiers
+        modifiers = backwards ? held | .Shift : held
+        _ = pressKey(.Tab)
+        modifiers = held
+        if let after = document.focused {
+            if let was = before {
+                return !(after === was)
+            }
+            return true
+        }
+        return before != none
+    }
+
+    // ---- Drawing ---------------------------------------------------------------
+
+    /// What the last draw pass recorded, drawn by the software back end at
+    /// the surface's size over `background`, with the document's fonts: no
+    /// device and no window.
+    ///
+    /// ```sable
+    /// let ui = TestDocument(width: 4, height: 2, sheet: "root { background-color: red }")
+    /// _ = ui.run(.Draw)
+    /// let image = ui.capture()
+    /// assert(image.width == 4 && image.height == 2 && image[0, 0] == Rgba8(r: 255, g: 0, b: 0))
+    /// ```
+    public fn capture() -> Image<Rgba8> {
+        var back = SoftwareBackEnd()
+        back.fonts = document.fonts?.fonts ?? []
+        let width = Int(document.width.rounded())
+        let height = Int(document.height.rounded())
+        return back.render(document.drawing, width: width, height: height, background: background)
+    }
+
+    /// Fails the test unless the capture is within `tolerance` of the golden
+    /// named, under `tests/golden/` (`GoldenImage`), attaching the expected,
+    /// actual and difference images when it is not; whether it was.
+    @discardable
+    public fn expectImage(_ golden: String, tolerance: ImageTolerance = .rounding, file: String = #file, line: Int = #line) -> Bool {
+        return GoldenImage(golden).verify(capture(), tolerance: tolerance, file: file, line: line)
+    }
+}
