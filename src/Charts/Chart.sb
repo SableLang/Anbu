@@ -50,6 +50,10 @@ public final class Chart: Element {
     var laidOut = ChartLayout()
     var bindings: Effect[>..] = []
     var linked: ChartData[>..] = []
+    var grids: CartesianGrid[>..] = []
+    var axesAreStale = true
+    var axesNeedLayout = true
+    var reserved: [String: F32] = [:]
 
     // The markup elements it was last given its options by, and whether
     // their options are being applied (so that a change does not mark the
@@ -126,20 +130,27 @@ public final class Chart: Element {
         next.color = reset ? options.color : (options.color ?? before.color)
         next.backgroundColor = reset ? options.backgroundColor : (options.backgroundColor ?? before.backgroundColor)
         next.dataset = reset ? (options.dataset ?? []) : (options.dataset ?? before.dataset)
+        next.inverted = reset ? options.inverted : (options.inverted ?? before.inverted)
         let namesBefore = seriesNames()
         var changed = mergeSeries(options.series, mode, &next)
         current = next
         recolour()
         let reread = resolveData()
 
+        // Bounds alone (an axis's min and max: a pan, a zoom) move the axes,
+        // not the chart's layout: they are laid out again in the room they
+        // have, as a change of data is.
         let moved = next.title! != before.title! || next.legend! != before.legend! || next.grid! != before.grid!
-            || next.xAxis! != before.xAxis! || next.yAxis! != before.yAxis! || seriesNames() != namesBefore
+            || !Chart.sameApartFromBounds(next.xAxis!, before.xAxis!) || !Chart.sameApartFromBounds(next.yAxis!, before.yAxis!)
+            || seriesNames() != namesBefore || next.inverted != before.inverted
         if moved {
             layoutIsStale = true
         }
-        changed = changed || moved || reread || next.tooltip! != before.tooltip! || next.dataZoom! != before.dataZoom!
+        changed = changed || moved || reread || next.xAxis! != before.xAxis! || next.yAxis! != before.yAxis! || next.tooltip! != before.tooltip! || next.dataZoom! != before.dataZoom!
             || next.color != before.color || next.backgroundColor != before.backgroundColor
         if changed {
+            axesAreStale = true
+            axesNeedLayout = true
             markForDraw()
         }
     }
@@ -219,15 +230,6 @@ public final class Chart: Element {
 
     public override fn onDraw(_ recorder: inout DrawRecorder, _ bounds: RectF) {
         syncParts()
-        if layoutIsStale || bounds != laidOut.bounds {
-            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize)
-            layoutIsStale = false
-            layoutCount += 1
-        }
-        recordCount += 1
-        if let background = current.backgroundColor {
-            recorder.fill(rect: bounds, with: Paint.Solid(background))
-        }
         // Data a chain makes is worked out now, once, for every series that
         // reads it; what that refill says is not a new change.
         quiet = true
@@ -238,18 +240,103 @@ public final class Chart: Element {
         for series in seriesList {
             series.prepare()
         }
+        let metrics = labelMetrics
+        if layoutIsStale || bounds != laidOut.bounds {
+            // Laid out twice: once with the axes' room estimated, then with
+            // the room their labels were measured to take.
+            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize)
+            grids = layAxes(metrics)
+            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: room())
+            grids = layAxes(metrics)
+            reserved = room()
+            layoutIsStale = false
+            axesAreStale = false
+            axesNeedLayout = false
+            layoutCount += 1
+        } else if axesAreStale || axesNeedLayout {
+            // The data moved the axes: where each keeps its ticks, its scale
+            // and its labels move in place, allocating nothing; otherwise
+            // they are laid out again in the room they have, and the plot
+            // moves only if one needs more.
+            var inPlace = !axesNeedLayout
+            if inPlace {
+                for index in 0..<grids.count {
+                    if !grids[index].refresh(series: seriesList) {
+                        inPlace = false
+                        break
+                    }
+                }
+            }
+            if !inPlace {
+                grids = layAxes(metrics)
+                let needed = room()
+                if outgrows(needed) {
+                    for (id, extent) in needed {
+                        let had = reserved[id] ?? 0
+                        reserved[id] = extent > had ? extent : had
+                    }
+                    laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: reserved)
+                    grids = layAxes(metrics)
+                    layoutCount += 1
+                }
+            }
+            axesAreStale = false
+            axesNeedLayout = false
+        }
+        recordCount += 1
+        if let background = current.backgroundColor {
+            recorder.fill(rect: bounds, with: Paint.Solid(background))
+        }
+        for grid in grids {
+            grid.record(into: &recorder, ink: color, metrics: metrics)
+        }
         let xAxes = current.xAxis!
         for series in seriesList {
             guard let kind = kinds.kind(named: series.options.kind) else {
                 continue
             }
             let axis = series.options.xAxisIndex ?? 0
-            let grid = axis < xAxes.count ? xAxes[axis].grid : 0
-            let plot = laidOut.plot(at: grid)
-            recorder.pushClip(rect: plot)
-            kind.record(series, in: plot, into: &recorder)
+            let index = axis < xAxes.count ? xAxes[axis].grid : 0
+            let context = index < grids.count ? grids[index].context(for: series) : SeriesContext(plot: laidOut.plot(at: index), x: .Linear(LinearScale(domain: (0, 1), range: (0, 1))), y: .Linear(LinearScale(domain: (0, 1), range: (0, 1))))
+            recorder.pushClip(rect: context.plot)
+            kind.record(series, in: context, into: &recorder)
             recorder.popClip()
         }
+    }
+
+    /// How its axis labels are measured: in its document's fonts at three
+    /// quarters of its font size (ECharts' 12 pixels to a 16-pixel text), or
+    /// estimated outside a document or without fonts.
+    public var labelMetrics: LabelMetrics => LabelMetrics(fonts: document?.fonts, size: fontSize * 0.75)
+
+    /// Its grids as the last draw laid them out.
+    public var cartesianGrids: CartesianGrid[>..] => grids
+
+    fn layAxes(_ metrics: LabelMetrics) -> CartesianGrid[>..] {
+        var made: CartesianGrid[>..] = []
+        for index in 0..<laidOut.plots.count {
+            made.append(CartesianGrid(index: index, plot: laidOut.plot(at: index), options: current, series: seriesList, metrics: metrics))
+        }
+        return made
+    }
+
+    fn room() -> [String: F32] {
+        var all: [String: F32] = [:]
+        for grid in grids {
+            for (id, extent) in grid.room {
+                all[id] = extent
+            }
+        }
+        return all
+    }
+
+    fn outgrows(_ needed: [String: F32]) -> Bool {
+        for (id, extent) in needed {
+            if extent > (reserved[id] ?? 0) + 0.5 {
+                return true
+            }
+        }
+        return false
     }
 
     // ---- Markup -------------------------------------------------------------
@@ -336,6 +423,7 @@ public final class Chart: Element {
 
     // Data a series reads changed: drawn again, nothing laid out.
     fn dataChanged() {
+        axesAreStale = true
         markForDraw()
     }
 
@@ -378,6 +466,24 @@ public final class Chart: Element {
         }
         linked = used
         return moved
+    }
+
+    static fn sameApartFromBounds(_ a: AxisOptions[>..], _ b: AxisOptions[>..]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+        for index in 0..<a.count {
+            var left = a[index]
+            var right = b[index]
+            left.min = none
+            left.max = none
+            right.min = none
+            right.max = none
+            if left != right {
+                return false
+            }
+        }
+        return true
     }
 
     static fn holds(_ list: ChartData[>..], _ data: ChartData) -> Bool {

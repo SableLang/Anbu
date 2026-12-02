@@ -48,13 +48,39 @@ public final class ChartSeries {
     /// infinity for none.
     public internal(set) var maximum: F64 = -F64.infinity
 
+    /// Its least x that is a number, as last prepared.
+    public internal(set) var xMinimum: F64 = F64.infinity
+
+    /// Its greatest x that is a number, as last prepared.
+    public internal(set) var xMaximum: F64 = -F64.infinity
+
     // The column its x and y are in, or -1: x is then the row's sequence
     // number, and y is missing.
     var xColumn = -1
     var yColumn = -1
 
+    // The columns themselves, held so a hot loop does not look them up
+    // through the data a row at a time.
+    var xData: DataColumn? = none
+    var yData: DataColumn? = none
+
     // Its own store, kept while it reads a dataset in case it goes back.
     var own: ChartData
+
+    /// The least and greatest of its y column over any run of rows, kept
+    /// in step as it is prepared: what M4 and a sliding window read a long
+    /// series through. Made for a long ring at once, for other data when a
+    /// reduction asks (`ensurePyramid`).
+    public internal(set) var pyramid: MinMaxPyramid? = none
+
+    // A large scatter's bins, kept while its data does not change.
+    var density: DensityIndex? = none
+
+    // M4's buckets for a streaming series, kept between frames.
+    var buckets: M4Buckets? = none
+
+    /// How many rows a series needs before it keeps a pyramid.
+    public static let pyramidThreshold = 4096
 
     weak var chart: Chart? = none
     var isRemoved = false
@@ -73,6 +99,7 @@ public final class ChartSeries {
         _ = own.addColumn("y", type: .Number)
         data = own
         yColumn = 0
+        yData = own.column(at: 0)
     }
 
     /// How many rows it has.
@@ -82,11 +109,21 @@ public final class ChartSeries {
     public var ownsData: Bool => data === own
 
     /// A row's y value; NaN for a missing one.
-    public fn value(at row: Int) -> F64 => yColumn < 0 ? F64.nan : data.column(at: yColumn).number(at: row)
+    public fn value(at row: Int) -> F64 {
+        guard let column = yData else {
+            return F64.nan
+        }
+        return column.number(at: row)
+    }
 
     /// A row's x value: its x column's, or the row's sequence number
     /// (`ChartData.firstSequence` plus its position) where it has none.
-    public fn x(at row: Int) -> F64 => xColumn < 0 ? F64(data.firstSequence + row) : data.column(at: xColumn).number(at: row)
+    public fn x(at row: Int) -> F64 {
+        guard let column = xData else {
+            return F64(data.firstSequence + row)
+        }
+        return column.number(at: row)
+    }
 
     /// Its y values, copied out.
     public var values: F64[>..] {
@@ -138,14 +175,42 @@ public final class ChartSeries {
         if !needsPrepare {
             return
         }
+        if preparedReset != data.resetCount {
+            // Rewritten data may hold new columns (a chain's refill).
+            xData = xColumn < 0 || xColumn >= data.columnCount ? none : data.column(at: xColumn)
+            yData = yColumn < 0 || yColumn >= data.columnCount ? none : data.column(at: yColumn)
+        }
         var from = 0
-        if preparedFirst == data.firstSequence && preparedReset == data.resetCount && preparedEnd >= data.firstSequence {
+        let continues = preparedFirst == data.firstSequence && preparedReset == data.resetCount && preparedEnd >= data.firstSequence
+        let slides = !continues && preparedReset == data.resetCount && data.ringCapacity > 0 && preparedEnd >= data.firstSequence && preparedFirst <= data.firstSequence
+        if continues || slides {
             from = preparedEnd - data.firstSequence
+        }
+        keepPyramid(from: continues || slides ? from : -1)
+        if continues {
+            // Only the new rows are folded in.
+        } else if slides && pyramid != none {
+            // A full ring dropped rows from its front: the y extent is the
+            // pyramid's, in O(log n); x is sorted or the sequence.
+            let (low, high) = pyramid!.extent(rows: 0..<count)
+            minimum = low
+            maximum = high
+            xMinimum = F64.infinity
+            xMaximum = -F64.infinity
+            foldX(0, from)
         } else {
             minimum = F64.infinity
             maximum = -F64.infinity
+            xMinimum = F64.infinity
+            xMaximum = -F64.infinity
+            from = 0
         }
         for row in from..<count {
+            let along = x(at: row)
+            if !along.isNaN {
+                xMinimum = along < xMinimum ? along : xMinimum
+                xMaximum = along > xMaximum ? along : xMaximum
+            }
             let value = self.value(at: row)
             if value.isNaN {
                 continue
@@ -163,6 +228,64 @@ public final class ChartSeries {
         prepareCount += 1
     }
 
+    // x's extent over rows that are already there, after a slide: the ends
+    // where x is sorted, every row where it is not.
+    fn foldX(_ start: Int, _ end: Int) {
+        if end <= start {
+            return
+        }
+        let sorted = xColumn < 0 || data.column(at: xColumn).isSorted
+        if sorted {
+            let a = x(at: start)
+            let b = x(at: end - 1)
+            xMinimum = a < b ? a : b
+            xMaximum = a < b ? b : a
+            return
+        }
+        for row in start..<end {
+            let along = x(at: row)
+            if !along.isNaN {
+                xMinimum = along < xMinimum ? along : xMinimum
+                xMaximum = along > xMaximum ? along : xMaximum
+            }
+        }
+    }
+
+    /// Its pyramid, made now if it is long enough to want one and has none:
+    /// what M4 asks for before it reads a long series through it.
+    @discardable
+    public fn ensurePyramid() -> MinMaxPyramid? {
+        if pyramid == none && yColumn >= 0 && count >= ChartSeries.pyramidThreshold {
+            pyramid = MinMaxPyramid(data.column(at: yColumn))
+        }
+        return pyramid
+    }
+
+    // The pyramid kept in step: the new rows' slots taken in, or, where the
+    // rows were rewritten, built again; made once the series is long.
+    fn keepPyramid(from: Int) {
+        if yColumn < 0 {
+            pyramid = none
+            return
+        }
+        let column = data.column(at: yColumn)
+        guard let kept = pyramid else {
+            // A ring keeps one from the start, for its sliding extent; other
+            // data only once a reduction asks (`ensurePyramid`).
+            if count >= ChartSeries.pyramidThreshold && data.ringCapacity > 0 {
+                pyramid = MinMaxPyramid(column)
+            }
+            return
+        }
+        if !(kept.column === column) || from < 0 {
+            pyramid = count >= ChartSeries.pyramidThreshold ? MinMaxPyramid(column) : none
+            return
+        }
+        for row in from..<count {
+            kept.update(slot: column.slot(row))
+        }
+    }
+
     // Reads `source` through `encode`.
     fn read(_ source: ChartData, _ encode: Encode) {
         let moved = !(source === data)
@@ -174,6 +297,8 @@ public final class ChartSeries {
             yColumn = y
             preparedEnd = -1
         }
+        xData = x < 0 ? none : source.column(at: x)
+        yData = y < 0 ? none : source.column(at: y)
     }
 
     fn replaceValues(_ newValues: F64[:]) {
