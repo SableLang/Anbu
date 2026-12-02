@@ -44,7 +44,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Markup` | core | AXML documents, the element-type registry, and the interpreter that builds a document into elements | `Vixen.Ui.Markup` (+ generators, 26.1k) |
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, lists, menus, scroll views | `Vixen.Ui.Controls` (49.9k) |
-| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, rich text, chart | `Vixen.Ui.Controls.Advanced` (35.1k) |
+| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, rich text | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup and stylesheets | `Vixen.Ui.HotReload` (1.2k) |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
