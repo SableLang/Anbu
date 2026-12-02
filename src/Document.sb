@@ -78,6 +78,10 @@ public final class Document: ContainerBoxes {
     // array made per change (#108).
     var changedClass: String[>..] = []
     var cold: Bool = true
+    // How many elements attached since the last style pass have no layout
+    // node yet: what the layout tree grows by when they are made
+    // (`placeLayout`).
+    var unplacedCount: Int = 0
     var removing: Element[>..] = []
     var owing: Element[>..] = []
     var owedPasses: Invalidation = [.Style, .Measure, .Arrange, .Draw]
@@ -168,7 +172,9 @@ public final class Document: ContainerBoxes {
             var at = 0
             while at < bySlot.count {
                 if let element = bySlot[at] {
-                    layout.setStrut(element.layoutId, strutOf(element.computedFontSize))
+                    if element.layoutId.isValid {
+                        layout.setStrut(element.layoutId, strutOf(element.computedFontSize))
+                    }
                     element.shaped = none
                     element.paragraph = none
                     if element.measuring {
@@ -489,6 +495,7 @@ public final class Document: ContainerBoxes {
     /// assert(panel.bounds.width == 120 && panel.bounds.height == 300)
     /// ```
     public fn measure() -> Bool {
+        placeLayout()
         if reapplyAll {
             reapplyAll = false
             _ = apply(force: true)
@@ -584,6 +591,9 @@ public final class Document: ContainerBoxes {
             return none
         }
         let id = element.layoutId
+        if !id.isValid {
+            return none
+        }
         let laid = layout.layout(of: id)
         let width = laid.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
             - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
@@ -608,6 +618,11 @@ public final class Document: ContainerBoxes {
         var stack: Element[>..] = [root]
         while !stack.isEmpty {
             let element = stack.removeLast()
+            if !element.layoutId.isValid {
+                // Attached since the last style pass: nothing in it has
+                // been laid out yet (`placeLayout`).
+                continue
+            }
             var originX: F32 = 0
             var originY: F32 = 0
             if let owner = element.parentLink {
@@ -712,7 +727,9 @@ public final class Document: ContainerBoxes {
     // `inherited` is what the parent showed of `visibility`, passed down so
     // that an element with no value of its own does not climb for it.
     fn record(_ element: Element, _ inherited: Visibility) {
-        if element.paint.skipped {
+        // One attached since the last style pass has not been laid out, and
+        // nor has anything inside it (`placeLayout`).
+        if element.paint.skipped || !element.layoutId.isValid {
             return
         }
         var visibility = inherited
@@ -1509,6 +1526,7 @@ public final class Document: ContainerBoxes {
     // the elements that measure against it; after a cold pass, every
     // element. How many it rebuilt.
     fn applyResolved() -> Int {
+        placeLayout()
         let updater = styles.updater
         if lastWasCold || updater.resolved.count >= bySlot.count {
             updater.forgetResolved()
@@ -1772,12 +1790,9 @@ public final class Document: ContainerBoxes {
             let next = stack.removeLast()
             let parent = parents.removeLast()
             next.node = styles.tree.createElement(next.tag, parent: parent.node, id: next.id, classes: next.classList)
-            next.layoutId = layout.createNode()
-            if next === element {
-                layout.insertChild(parent.layoutId, next.layoutId, at: next.position)
-            } else {
-                layout.addChild(parent.layoutId, next.layoutId)
-            }
+            // Its layout node is made by the next style pass, with every
+            // other element attached before it (`placeLayout`).
+            next.layoutId = LayoutNodeId.invalid
             next.applied = none
             let inline = next.slot(of: Element.inlineSlot)
             if inline >= 0 {
@@ -1815,6 +1830,7 @@ public final class Document: ContainerBoxes {
         if element.position < owner.childCount - 1 {
             styles.tree.move(element.node, to: element.position)
         }
+        unplacedCount += made.count
         restructured()
         for each in made {
             each.owedPasses = Invalidation.None
@@ -1844,13 +1860,20 @@ public final class Document: ContainerBoxes {
             }
             _ = removing.removeLast()
         }
+        if element.layoutId.isValid {
+            if let owner = element.parentLink {
+                _ = layout.removeChild(owner.layoutId, element.layoutId)
+            }
+            layout.destroyRecursive(element.layoutId)
+        }
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
-            _ = layout.removeChild(owner.layoutId, element.layoutId)
         }
-        layout.destroyRecursive(element.layoutId)
         styles.tree.remove(element.node)
         for each in subtree {
+            if !each.layoutId.isValid {
+                unplacedCount -= 1
+            }
             bySlot[each.node.index] = none
             each.node = StyleNodeId.invalid
             each.layoutId = LayoutNodeId.invalid
@@ -1868,8 +1891,10 @@ public final class Document: ContainerBoxes {
         styles.tree.move(element.node, to: index)
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
-            _ = layout.removeChild(owner.layoutId, element.layoutId)
-            layout.insertChild(owner.layoutId, element.layoutId, at: index)
+            if element.layoutId.isValid {
+                _ = layout.removeChild(owner.layoutId, element.layoutId)
+                layout.insertChild(owner.layoutId, element.layoutId, at: layoutIndex(of: element))
+            }
         }
         restructured()
     }
@@ -1917,6 +1942,79 @@ public final class Document: ContainerBoxes {
         changedClass.removeAll(keepingCapacity: true)
         changedClass.append(name)
         return styles.updater.classChanged(node, changedClass)
+    }
+
+    // Makes the layout nodes of the elements attached since the last time:
+    // counted as they were attached, so the tree grows once by exactly that
+    // many rather than doubling its way there one attachment at a time —
+    // each node is over a kilobyte — then made parents first, each where it
+    // sits among its siblings. The walk is the whole tree, which is what the
+    // cold style pass that any attachment owes walks anyway.
+    fn placeLayout() {
+        if unplacedCount == 0 {
+            return
+        }
+        layout.reserve(unplacedCount)
+        placeChildren(of: root)
+        unplacedCount = 0
+    }
+
+    // Every element's children given the nodes they lack, in order, parents
+    // first: a walk in document order that climbs by each element's parent
+    // and place among its siblings, so it needs no stack and so neither
+    // allocates nor runs out of one on a deep tree.
+    fn placeChildren(of top: Element) {
+        var element = top
+        while true {
+            var at = 0
+            while at < element.childCount {
+                let child = element.child(at: at)
+                if !child.layoutId.isValid {
+                    child.layoutId = layout.createNode()
+                    layout.insertChild(element.layoutId, child.layoutId, at: at)
+                }
+                at += 1
+            }
+            if element.childCount > 0 {
+                element = element.child(at: 0)
+                continue
+            }
+            // The next sibling of it or of the nearest ancestor that has
+            // one, below `top`.
+            var climbing = true
+            while climbing {
+                if element === top {
+                    return
+                }
+                guard let owner = element.parentLink else {
+                    return
+                }
+                if element.position + 1 < owner.childCount {
+                    element = owner.child(at: element.position + 1)
+                    climbing = false
+                } else {
+                    element = owner
+                }
+            }
+        }
+    }
+
+    // Where an element goes among its parent's layout children: after the
+    // siblings before it that have nodes, since one attached later may not
+    // have its own yet.
+    fn layoutIndex(of element: Element) -> Int {
+        guard let owner = element.parentLink else {
+            return 0
+        }
+        var index = 0
+        var at = 0
+        while at < element.position {
+            if owner.child(at: at).layoutId.isValid {
+                index += 1
+            }
+            at += 1
+        }
+        return index
     }
 
     // A change to the shape of the tree or to the sheets: the next style
