@@ -1,0 +1,544 @@
+module Anbu.Charts
+
+import Anbu
+import Anbu.Draw
+import Anbu.Reactive
+import Sable.Drawing
+
+/// A chart: an element that holds one typed option tree (`ChartOptions`),
+/// lays out its parts (`ChartLayout`) and records its series through the
+/// kinds it knows (`SeriesKinds`).
+///
+/// It is changed three ways, which come to the same thing:
+///
+/// - **`apply(_:merge:)`** puts new options together with the chart's, in
+///   one of ECharts' three modes (`MergeMode`).
+/// - **Live handles** (`series(id:)`, `SeriesHandle`) append, shift,
+///   replace and update a series' values without rebuilding any option.
+/// - **Reactive bindings** (`bind(series:to:on:)`, `bind(_:merge:on:_:)`)
+///   apply a signal's value whenever it changes; a change reaches only what
+///   reads it.
+///
+/// None of them draws. Each marks the chart to be drawn again, and the next
+/// draw pass draws every change since the last at once: the layout is
+/// worked out at most once a pass (`layoutCount`), and only when something
+/// that moves it changed; the chart is recorded once (`recordCount`); and
+/// only a series whose values moved is prepared again
+/// (`ChartSeries.prepareCount`). There is no `redraw` argument and no lazy
+/// mode, as there are in Highcharts and ECharts: batching is the pass's.
+///
+/// ```sable
+/// let chart = Chart(ChartOptions(
+///     xAxis: [AxisOptions(type: .Category)],
+///     yAxis: [AxisOptions()],
+///     series: [BasicSeriesOptions(kind: "line", id: "cpu", name: "CPU", data: [1, 2, 3])]
+/// ))
+/// chart.series(id: "cpu")!.append(4)
+/// chart.apply(ChartOptions(series: [BasicSeriesOptions(kind: "line", id: "mem", data: [5])]))
+/// assert(chart.seriesCount == 2 && chart.series(at: 0)!.values == [1, 2, 3, 4])
+/// chart.apply(ChartOptions(series: [BasicSeriesOptions(kind: "line", id: "mem")]), merge: .Replace(of: [.Series]))
+/// assert(chart.seriesCount == 1 && chart.series(at: 0)!.id == "mem")
+/// ```
+public final class Chart: Element {
+    /// The series kinds it can draw.
+    public let kinds: SeriesKinds
+
+    var current: ChartOptions
+    var seriesList: ChartSeries[>..] = []
+    var nextIds: [ChartComponent: Int] = [:]
+    var layoutIsStale = true
+    var laidOut = ChartLayout()
+    var bindings: Effect[>..] = []
+
+    // The markup elements it was last given its options by, and whether
+    // their options are being applied (so that a change does not mark the
+    // chart again from inside its own draw).
+    var parts: Element[>..] = []
+    var quiet = false
+
+    /// How many times its layout was worked out.
+    public private(set) var layoutCount = 0
+
+    /// How many times it was recorded.
+    public private(set) var recordCount = 0
+
+    /// A chart with options, drawing the kinds in a registry.
+    public init(_ options: ChartOptions = ChartOptions(), kinds: SeriesKinds = SeriesKinds(), id: String = "", classes: String[:] = []) {
+        self.kinds = kinds
+        current = Chart.empty()
+        super.init("chart", id: id, classes: classes)
+        apply(options, merge: .Merge)
+    }
+
+    /// Its options, with every list given: what was applied, merged. A
+    /// series' values are its own (`ChartSeries.values`), not in here.
+    public var options: ChartOptions => current
+
+    /// Its layout, as the last draw worked it out.
+    public var layout: ChartLayout => laidOut
+
+    /// How many series it has.
+    public var seriesCount: Int => seriesList.count
+
+    /// A live handle on the series with an id, or none.
+    public fn series(id: String) -> SeriesHandle? {
+        for series in seriesList {
+            if series.id == id {
+                return SeriesHandle(series)
+            }
+        }
+        return none
+    }
+
+    /// A live handle on the series at a position, or none.
+    public fn series(at index: Int) -> SeriesHandle? {
+        if index < 0 || index >= seriesList.count {
+            return none
+        }
+        return SeriesHandle(seriesList[index])
+    }
+
+    /// Puts new options together with its own (`MergeMode`), and marks it
+    /// to be drawn again if anything changed. Its layout is worked out
+    /// again only if a component that moves it changed: a title, a legend,
+    /// a grid, an axis, or the names of its series.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", name: "a", data: [1])]))
+    /// // Matched by name: merged, keeping its values.
+    /// chart.apply(ChartOptions(series: [BasicSeriesOptions(kind: "line", name: "a", color: Color.red)]))
+    /// assert(chart.seriesCount == 1 && chart.series(at: 0)!.series.color == Color.red)
+    /// chart.apply(ChartOptions(), merge: .Reset)
+    /// assert(chart.seriesCount == 0)
+    /// ```
+    public fn apply(_ options: ChartOptions, merge mode: MergeMode = .Merge) {
+        let reset = mode == MergeMode.Reset
+        let before = current
+        var next = Chart.empty()
+        next.title = merged(before.title!, options.title, mode, .Title)
+        next.legend = merged(before.legend!, options.legend, mode, .Legend)
+        next.tooltip = merged(before.tooltip!, options.tooltip, mode, .Tooltip)
+        next.grid = merged(before.grid!, options.grid, mode, .Grid)
+        next.xAxis = merged(before.xAxis!, options.xAxis, mode, .XAxis)
+        next.yAxis = merged(before.yAxis!, options.yAxis, mode, .YAxis)
+        next.dataZoom = merged(before.dataZoom!, options.dataZoom, mode, .DataZoom)
+        next.color = reset ? options.color : (options.color ?? before.color)
+        next.backgroundColor = reset ? options.backgroundColor : (options.backgroundColor ?? before.backgroundColor)
+        let namesBefore = seriesNames()
+        var changed = mergeSeries(options.series, mode, &next)
+        current = next
+        recolour()
+
+        let moved = next.title! != before.title! || next.legend! != before.legend! || next.grid! != before.grid!
+            || next.xAxis! != before.xAxis! || next.yAxis! != before.yAxis! || seriesNames() != namesBefore
+        if moved {
+            layoutIsStale = true
+        }
+        changed = changed || moved || next.tooltip! != before.tooltip! || next.dataZoom! != before.dataZoom!
+            || next.color != before.color || next.backgroundColor != before.backgroundColor
+        if changed {
+            markForDraw()
+        }
+    }
+
+    /// Applies a series' values from a signal now and whenever it changes,
+    /// through `scheduler`: only that series is prepared again, and nothing
+    /// else in the chart is worked out again. The binding is the chart's
+    /// until `unbindAll()`, and is returned to be disposed of sooner.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let values = Signal<F64[>..]>([1, 2], in: graph)
+    /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", id: "cpu")]))
+    /// chart.bind(series: "cpu", to: values, on: scheduler)
+    /// _ = scheduler.flush()
+    /// values.value = [3, 4, 5]
+    /// _ = scheduler.flush()
+    /// assert(chart.series(id: "cpu")!.values == [3, 4, 5])
+    /// ```
+    @discardable
+    public fn bind(series id: String, to source: any ReadOnlySignal<F64[>..]>, on scheduler: EffectScheduler = EffectScheduler.shared) -> Effect {
+        let binding = Effect(on: scheduler, [weak self] () -> Void => {
+            let values = source.value
+            guard let chart = self else {
+                return
+            }
+            chart.series(id: id)?.setData(values)
+        })
+        bindings.append(binding)
+        return binding
+    }
+
+    /// Applies options made from a signal's value now and whenever it
+    /// changes, through `scheduler`, in a merge mode: what the new options
+    /// leave as they were is not worked out again.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let heading = Signal("Load", in: graph)
+    /// let chart = Chart()
+    /// chart.bind(heading, on: scheduler) { text in ChartOptions(title: [TitleOptions(text: text)]) }
+    /// _ = scheduler.flush()
+    /// heading.value = "Memory"
+    /// _ = scheduler.flush()
+    /// assert(chart.options.title![0].text == "Memory")
+    /// ```
+    @discardable
+    public fn bind<T, S: ReadOnlySignal<T>>(_ source: S, merge mode: MergeMode = .Merge, on scheduler: EffectScheduler = EffectScheduler.shared, _ options: @escaping (T) -> ChartOptions) -> Effect {
+        let binding = Effect(on: scheduler, [weak self] () -> Void => {
+            let value = source.value
+            guard let chart = self else {
+                return
+            }
+            chart.apply(options(value), merge: mode)
+        })
+        bindings.append(binding)
+        return binding
+    }
+
+    /// Disposes of every binding it was given.
+    public fn unbindAll() {
+        for binding in bindings {
+            binding.dispose()
+        }
+        bindings = []
+    }
+
+    // ---- Drawing ----------------------------------------------------------
+
+    public override var observesSize: Bool => true
+
+    public override fn onResized() {
+        layoutIsStale = true
+    }
+
+    public override fn onDraw(_ recorder: inout DrawRecorder, _ bounds: RectF) {
+        syncParts()
+        if layoutIsStale || bounds != laidOut.bounds {
+            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize)
+            layoutIsStale = false
+            layoutCount += 1
+        }
+        recordCount += 1
+        if let background = current.backgroundColor {
+            recorder.fill(rect: bounds, with: Paint.Solid(background))
+        }
+        for series in seriesList {
+            series.prepare()
+        }
+        let xAxes = current.xAxis!
+        for series in seriesList {
+            guard let kind = kinds.kind(named: series.options.kind) else {
+                continue
+            }
+            let axis = series.options.xAxisIndex ?? 0
+            let grid = axis < xAxes.count ? xAxes[axis].grid : 0
+            let plot = laidOut.plot(at: grid)
+            recorder.pushClip(rect: plot)
+            kind.record(series, in: plot, into: &recorder)
+            recorder.popClip()
+        }
+    }
+
+    // ---- Markup -------------------------------------------------------------
+
+    public override fn onChildAdded(_ child: Element) {
+        if ChartPart.isPart(child) {
+            partsChanged()
+        }
+    }
+
+    // What its markup children say, applied: the series, axes and legends
+    // they describe replace the chart's, matched by id, so a series keeps
+    // its values and its handles across a change to its markup — a hot
+    // reload — and one taken out of the markup is taken out of the chart.
+    // A part with no id is given one, once, and keeps it.
+    fn partsChanged() {
+        var found: Element[>..] = []
+        var series: (any SeriesOptions)[>..] = []
+        var xAxes: AxisOptions[>..] = []
+        var yAxes: AxisOptions[>..] = []
+        var legends: LegendOptions[>..] = []
+        var fresh: SeriesElement[>..] = []
+        var taken: String[>..] = []
+        for child in children {
+            if let part = child as? SeriesElement {
+                if part.seriesId.isEmpty {
+                    part.givenId = freshId(.Series, &taken)
+                }
+                taken.append(part.seriesId)
+                found.append(part)
+                let options = kinds.kind(named: part.kind)?.makeOptions(id: part.seriesId, name: part.seriesName, data: none)
+                    ?? BasicSeriesOptions(kind: part.kind, id: part.seriesId, name: part.seriesName)
+                series.append(options)
+                if self.series(id: part.seriesId) == none {
+                    fresh.append(part)
+                }
+            } else if let part = child as? AxisElement {
+                if ChartPart.id(of: part, part.givenId).isEmpty {
+                    part.givenId = freshId(part.isVertical ? .YAxis : .XAxis, &taken)
+                }
+                found.append(part)
+                if part.isVertical {
+                    yAxes.append(part.options)
+                } else {
+                    xAxes.append(part.options)
+                }
+            } else if let part = child as? LegendElement {
+                if ChartPart.id(of: part, part.givenId).isEmpty {
+                    part.givenId = freshId(.Legend, &taken)
+                }
+                found.append(part)
+                legends.append(part.options)
+            }
+        }
+        parts = found
+        apply(ChartOptions(legend: legends, xAxis: xAxes, yAxis: yAxes, series: series), merge: .Replace(of: [.Series, .XAxis, .YAxis, .Legend]))
+        for part in fresh {
+            self.series(id: part.seriesId)?.setData(part.data)
+        }
+    }
+
+    // A markup child was taken out since the parts were last applied: the
+    // tree tells a parent of a child added, not of one removed.
+    fn syncParts() {
+        var count = 0
+        var same = true
+        for child in children {
+            if ChartPart.isPart(child) {
+                if count >= parts.count || !(parts[count] === child) {
+                    same = false
+                }
+                count += 1
+            }
+        }
+        if same && count == parts.count {
+            return
+        }
+        quiet = true
+        partsChanged()
+        quiet = false
+    }
+
+    // ---- Changes ------------------------------------------------------------
+
+    fn seriesChanged() {
+        markForDraw()
+    }
+
+    fn removeSeries(_ series: ChartSeries) {
+        var kept: ChartSeries[>..] = []
+        var options: (any SeriesOptions)[>..] = []
+        for each in seriesList {
+            if each === series {
+                continue
+            }
+            each.index = kept.count
+            kept.append(each)
+            options.append(each.options)
+        }
+        series.isRemoved = true
+        series.chart = none
+        seriesList = kept
+        current.series = options
+        recolour()
+        layoutIsStale = true
+        markForDraw()
+    }
+
+    fn markForDraw() {
+        if !quiet {
+            invalidate(.Draw)
+        }
+    }
+
+    fn seriesNames() -> String[>..] {
+        var names: String[>..] = []
+        for series in seriesList {
+            names.append(series.options.name ?? series.id)
+        }
+        return names
+    }
+
+    // ---- Merging ------------------------------------------------------------
+
+    static fn empty() -> ChartOptions {
+        return ChartOptions(title: [], legend: [], tooltip: [], grid: [], xAxis: [], yAxis: [], dataZoom: [], series: [])
+    }
+
+    fn merged<C: ComponentOptions>(_ existing: C[>..], _ incoming: C[>..]?, _ mode: MergeMode, _ kind: ChartComponent) -> C[>..] {
+        guard let given = incoming else {
+            return mode.replaces(kind) ? [] : existing
+        }
+        var existingIds: String[>..] = []
+        var existingNames: String?[>..] = []
+        if mode != MergeMode.Reset {
+            for component in existing {
+                existingIds.append(component.id ?? "")
+                existingNames.append(component.name)
+            }
+        }
+        var incomingIds: String?[>..] = []
+        var incomingNames: String?[>..] = []
+        for component in given {
+            incomingIds.append(component.id)
+            incomingNames.append(component.name)
+        }
+        let plan = ComponentMatch.plan(
+            existingIds: existingIds, existingNames: existingNames,
+            incomingIds: incomingIds, incomingNames: incomingNames,
+            replace: mode.replaces(kind)
+        )
+        var result: C[>..] = []
+        var taken = existingIds
+        for slot in 0..<plan.count {
+            if plan.isDropped(slot) {
+                continue
+            }
+            let index = plan.incoming[slot]
+            if plan.keepsExisting(slot) {
+                result.append(index < 0 ? existing[plan.existing[slot]] : existing[plan.existing[slot]].merged(with: given[index]))
+                continue
+            }
+            var made = given[index]
+            if made.id == none {
+                let id = freshId(kind, &taken)
+                made.id = id
+            }
+            taken.append(made.id!)
+            result.append(made)
+        }
+        return result
+    }
+
+    // Merges the series, keeping each matched one's store, and says
+    // whether anything about them changed.
+    fn mergeSeries(_ incoming: (any SeriesOptions)[>..]?, _ mode: MergeMode, _ next: inout ChartOptions) -> Bool {
+        guard let given = incoming else {
+            if !mode.replaces(.Series) {
+                next.series = current.series
+                return false
+            }
+            let changed = !seriesList.isEmpty
+            for series in seriesList {
+                series.isRemoved = true
+                series.chart = none
+            }
+            seriesList = []
+            next.series = []
+            return changed
+        }
+        var existingIds: String[>..] = []
+        var existingNames: String?[>..] = []
+        if mode != MergeMode.Reset {
+            for series in seriesList {
+                existingIds.append(series.id)
+                existingNames.append(series.options.name)
+            }
+        }
+        var incomingIds: String?[>..] = []
+        var incomingNames: String?[>..] = []
+        for options in given {
+            incomingIds.append(options.id)
+            incomingNames.append(options.name)
+        }
+        let plan = ComponentMatch.plan(
+            existingIds: existingIds, existingNames: existingNames,
+            incomingIds: incomingIds, incomingNames: incomingNames,
+            replace: mode.replaces(.Series)
+        )
+        var changed = false
+        var kept: ChartSeries[>..] = []
+        var keptOld: Bool[>..] = []
+        for _ in 0..<seriesList.count {
+            keptOld.append(false)
+        }
+        var taken = existingIds
+        for slot in 0..<plan.count {
+            if plan.isDropped(slot) {
+                continue
+            }
+            let index = plan.incoming[slot]
+            if plan.keepsExisting(slot) {
+                let series = seriesList[plan.existing[slot]]
+                keptOld[plan.existing[slot]] = true
+                if index >= 0 {
+                    var options = series.options.merged(with: given[index])
+                    options.id = series.id
+                    let data = options.data
+                    options.data = none
+                    if !options.isSame(as: series.options) {
+                        series.options = options
+                        changed = true
+                    }
+                    if let values = data {
+                        series.replaceValues(values)
+                        changed = true
+                    }
+                }
+                series.index = kept.count
+                kept.append(series)
+                continue
+            }
+            var options = given[index]
+            if options.id == none {
+                options.id = freshId(.Series, &taken)
+            }
+            taken.append(options.id!)
+            let data = options.data
+            options.data = none
+            let series = ChartSeries(id: options.id!, index: kept.count, options: options)
+            series.chart = self
+            if let values = data {
+                series.replaceValues(values)
+            }
+            kept.append(series)
+            changed = true
+        }
+        for index in 0..<seriesList.count {
+            if !keptOld[index] {
+                seriesList[index].isRemoved = true
+                seriesList[index].chart = none
+                changed = true
+            }
+        }
+        if kept.count != seriesList.count {
+            changed = true
+        } else {
+            for index in 0..<kept.count {
+                if !(kept[index] === seriesList[index]) {
+                    changed = true
+                }
+            }
+        }
+        seriesList = kept
+        var options: (any SeriesOptions)[>..] = []
+        for series in kept {
+            options.append(series.options)
+        }
+        next.series = options
+        return changed
+    }
+
+    fn recolour() {
+        let palette = current.color ?? ChartOptions.palette
+        for series in seriesList {
+            series.color = series.options.color ?? (palette.isEmpty ? Color.black : palette[series.index % palette.count])
+        }
+    }
+
+    // An id for a component that was given none, which no component of its
+    // kind has: the kind's name and a number.
+    fn freshId(_ kind: ChartComponent, _ taken: inout String[>..]) -> String {
+        while true {
+            let number = nextIds[kind] ?? 0
+            nextIds[kind] = number + 1
+            let id = "\(kind.name)-\(number)"
+            if !taken.contains(id) {
+                return id
+            }
+        }
+    }
+}
