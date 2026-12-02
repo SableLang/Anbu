@@ -1,0 +1,497 @@
+module Anbu.Draw
+
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Text
+
+/// Plays a draw list back as SVG: the second back end over the list, beside
+/// `SoftwareBackEnd`, for a picture that stays sharp at any size.
+///
+/// Each command is one SVG element, in the order the list gives them, so
+/// the document can be read beside the list:
+///
+/// - A **fill** is a `<path>` with its fill rule, a **stroke** a `<path>`
+///   with `fill="none"` and the stroke's width, caps, joins, miter limit,
+///   dashes and dash offset.
+/// - A **solid paint** is a colour and an opacity; a **linear** or
+///   **radial gradient** a `<linearGradient>` or `<radialGradient>` in user
+///   space, with its stops, its spread and its transform, written just
+///   before what it paints. SVG has no conic gradient and no image pattern
+///   paint: what such a paint covers is rasterised (`paintResolution`
+///   pixels to a unit) into an `<image>` cut to the path.
+/// - A **clip** is a `<clipPath>` and a `<g clip-path>` around what follows
+///   up to its pop; a **layer** a `<g>` with its opacity and its blend mode
+///   as `mix-blend-mode` (the Porter–Duff modes SVG has no word for are drawn
+///   as source-over); a **transform** a `<g transform="matrix(…)">`.
+/// - An **image** is an `<image>` of its source rectangle, as a PNG in a
+///   `data:` URL.
+/// - A **glyph run** is its glyphs' outlines, read from `fonts` as the
+///   software back end reads them and filled as one `<path>`. A draw list
+///   holds glyph ids, not text, so the SVG has no `<text>`: it looks the same
+///   everywhere, and a reader that wants the words needs them from elsewhere
+///   (a chart's data table, an element's accessible name). A run whose font
+///   is not in `fonts` is counted in `skippedGlyphRuns` and left out.
+///
+/// Numbers are written to `precision` decimal places, the ids it makes
+/// start with `idPrefix`, so that two documents put in one page do not
+/// share them.
+///
+/// ```sable
+/// var recorder = DrawRecorder()
+/// recorder.fill(rect: RectF(x: 1, y: 1, width: 2, height: 2), with: .Solid(Color.red))
+/// var back = SvgBackEnd()
+/// let svg = back.render(recorder.list, width: 4, height: 4)
+/// assert(svg.hasPrefix("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\" viewBox=\"0 0 4 4\">"))
+/// assert(svg.contains("<path d=\"M1 1L3 1L3 3L1 3Z\" fill=\"#ff0000\"/>") && svg.hasSuffix("</svg>"))
+/// ```
+public struct SvgBackEnd {
+    /// How many decimal places a coordinate is written to.
+    public var precision: Int = 3
+
+    /// What the ids of its gradients and clips start with.
+    public var idPrefix: String = "d"
+
+    /// How many pixels to a unit a paint SVG cannot say — a conic gradient,
+    /// an image pattern — is rasterised at.
+    public var paintResolution: F32 = 2
+
+    /// How many glyph runs it has been given whose font it does not have.
+    public var skippedGlyphRuns: Int = 0
+
+    /// The fonts glyph runs are drawn in: handle `n` names `fonts[n - 1]`,
+    /// as `SoftwareBackEnd.fonts` does. Setting them forgets every outline
+    /// read from the ones before.
+    ///
+    /// ```sable
+    /// let font = try! Font.load("tests/fonts/SableTestSans.ttf")
+    /// var recorder = DrawRecorder()
+    /// let glyph = PositionedGlyph(id: U32(font.glyph(for: 'H')!.value), at: PointF(x: 2, y: 14))
+    /// recorder.drawGlyphs([glyph], font: FontHandle(1), size: 16, with: .Solid(Color.black))
+    /// var back = SvgBackEnd()
+    /// _ = back.render(recorder.list, width: 16, height: 16)
+    /// assert(back.skippedGlyphRuns == 1)
+    /// back.fonts = [font]
+    /// assert(back.render(recorder.list, width: 16, height: 16).contains("<path d=\"M"))
+    /// ```
+    public var fonts: Font[>..] {
+        get => known
+        set {
+            known = newValue
+            outlines.removeAll()
+        }
+    }
+
+    var known: Font[>..] = []
+    var outlines: [U64: Path2D] = [:]
+    var nextId = 0
+
+    /// A back end that has written nothing yet.
+    public init() { }
+
+    /// The list as an SVG document of a size, in the coordinates it was
+    /// recorded in, over a background where one is given.
+    public mutating fn render(_ list: DrawList, width: F32, height: F32, background: Color? = none) -> String {
+        var sink = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(number(width))\" height=\"\(number(height))\" viewBox=\"0 0 \(number(width)) \(number(height))\">"
+        if let colour = background {
+            let painted = solid(colour, "fill")
+            sink += "<rect width=\"\(number(width))\" height=\"\(number(height))\"\(painted)/>"
+        }
+        write(list, into: &sink)
+        sink += "</svg>"
+        return sink
+    }
+
+    /// The list's commands as SVG elements, appended to `out`: what goes
+    /// inside an `<svg>` (or a `<g>` of one) whose user space is the one
+    /// the list was recorded in.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.pushTransform(Matrix3x2(translation: Vector2(5, 0)))
+    /// recorder.stroke(line: PointF(x: 0, y: 0), to: PointF(x: 4, y: 0), Stroke(width: 2, cap: .Round, dash: [1, 2]), with: .Solid(Color.blue))
+    /// recorder.popTransform()
+    /// var sink = ""
+    /// var back = SvgBackEnd()
+    /// back.write(recorder.list, into: &sink)
+    /// assert(sink == "<g transform=\"matrix(1 0 0 1 5 0)\"><path d=\"M0 0L4 0\" fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-dasharray=\"1 2\"/></g>")
+    /// ```
+    public mutating fn write(_ list: DrawList, into sink: inout String) {
+        precondition(list.isBalanced, "a list whose pushes and pops do not pair up cannot be played back")
+        for index in 0..<list.count {
+            one(list.command(at: index), list, &sink)
+        }
+    }
+
+    mutating fn one(_ command: DrawCommand, _ list: DrawList, _ sink: inout String) {
+        match command {
+            case .FillPath(let path, let paint, let rule) => {
+                fill(list.geometry.path(path), list.paint(at: paint), rule, &sink)
+            }
+            case .StrokePath(let path, let paint, let stroke) => {
+                strokePath(list.geometry.path(path), list.stroke(at: stroke), list.paint(at: paint), &sink)
+            }
+            case .DrawGlyphs(let run, let font, let size, let paint) => {
+                glyphs(run, font, size, list.paint(at: paint), list, &sink)
+            }
+            case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
+                drawImage(list.image(at: image), source, destination, opacity, filter, &sink)
+            }
+            case .PushClip(let path, let rule) => {
+                let id = clipPath(list.geometry.path(path), rule, &sink)
+                sink += "<g clip-path=\"url(#\(id))\">"
+            }
+            case .PushLayer(let opacity, let blend) => {
+                sink += "<g"
+                if opacity < 1 {
+                    sink += " opacity=\"\(number(opacity))\""
+                }
+                if let mode = SvgBackEnd.blendName(blend) {
+                    sink += " style=\"mix-blend-mode:\(mode)\""
+                }
+                sink += ">"
+            }
+            case .PushTransform(let m) => {
+                sink += "<g transform=\"matrix(\(number(m.m11)) \(number(m.m12)) \(number(m.m21)) \(number(m.m22)) \(number(m.m31)) \(number(m.m32)))\">"
+            }
+            case .PopClip, .PopLayer, .PopTransform => { sink += "</g>" }
+        }
+    }
+
+    // ---- Paths and paints ------------------------------------------------------
+
+    mutating fn fill(_ path: Path2D, _ paint: Paint, _ rule: FillRule, _ sink: inout String) {
+        if path.isEmpty {
+            return
+        }
+        var ruled = ""
+        if rule == .EvenOdd {
+            ruled = " fill-rule=\"evenodd\""
+        }
+        guard let painted = paintAttributes(paint, "fill", &sink) else {
+            rasterised(path, rule, paint, &sink)
+            return
+        }
+        sink += "<path d=\"\(pathData(path))\"\(painted)\(ruled)/>"
+    }
+
+    mutating fn strokePath(_ path: Path2D, _ stroke: Stroke, _ paint: Paint, _ sink: inout String) {
+        if path.isEmpty {
+            return
+        }
+        guard let painted = paintAttributes(paint, "stroke", &sink) else {
+            rasterised(path.stroked(stroke), .NonZero, paint, &sink)
+            return
+        }
+        sink += "<path d=\"\(pathData(path))\" fill=\"none\"\(painted)\(strokeAttributes(stroke))/>"
+    }
+
+    /// The stroke's attributes, each left out where it is SVG's default.
+    fn strokeAttributes(_ stroke: Stroke) -> String {
+        var text = ""
+        if stroke.width != 1 {
+            text += " stroke-width=\"\(number(stroke.width))\""
+        }
+        match stroke.cap {
+            case .Butt   => { }
+            case .Round  => { text += " stroke-linecap=\"round\"" }
+            case .Square => { text += " stroke-linecap=\"square\"" }
+        }
+        match stroke.join {
+            case .Miter => { }
+            case .Round => { text += " stroke-linejoin=\"round\"" }
+            case .Bevel => { text += " stroke-linejoin=\"bevel\"" }
+        }
+        if stroke.miterLimit != 4 {
+            text += " stroke-miterlimit=\"\(number(stroke.miterLimit))\""
+        }
+        if !stroke.dash.isEmpty {
+            var parts: String[>..] = []
+            for length in stroke.dash {
+                parts.append(number(length))
+            }
+            let lengths = parts.joined(separator: " ")
+            text += " stroke-dasharray=\"\(lengths)\""
+            if stroke.dashOffset != 0 {
+                text += " stroke-dashoffset=\"\(number(stroke.dashOffset))\""
+            }
+        }
+        return text
+    }
+
+    /// The attributes that paint with `paint` as `property` (`fill` or
+    /// `stroke`), with a gradient's definition written to `sink` first; none
+    /// for a paint SVG cannot say.
+    mutating fn paintAttributes(_ paint: Paint, _ property: String, _ sink: inout String) -> String? {
+        match paint {
+            case .Solid(let colour) => return solid(colour, property)
+            case .Linear(let gradient) => {
+                let id = fresh()
+                sink += "<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(number(gradient.start.x))\" y1=\"\(number(gradient.start.y))\" x2=\"\(number(gradient.end.x))\" y2=\"\(number(gradient.end.y))\"\(spread(gradient.spread))\(gradientTransform(gradient.transform))>"
+                stops(gradient.stops, &sink)
+                sink += "</linearGradient>"
+                return " \(property)=\"url(#\(id))\""
+            }
+            case .Radial(let gradient) => {
+                let id = fresh()
+                sink += "<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(number(gradient.center.x))\" cy=\"\(number(gradient.center.y))\" r=\"\(number(gradient.radius))\""
+                if gradient.focus != gradient.center {
+                    sink += " fx=\"\(number(gradient.focus.x))\" fy=\"\(number(gradient.focus.y))\""
+                }
+                if gradient.focalRadius != 0 {
+                    sink += " fr=\"\(number(gradient.focalRadius))\""
+                }
+                sink += "\(spread(gradient.spread))\(gradientTransform(gradient.transform))>"
+                stops(gradient.stops, &sink)
+                sink += "</radialGradient>"
+                return " \(property)=\"url(#\(id))\""
+            }
+            case _ => return none
+        }
+    }
+
+    fn solid(_ colour: Color, _ property: String) -> String {
+        let text = " \(property)=\"\(SvgBackEnd.hex(colour))\""
+        if colour.a >= 1 {
+            return text
+        }
+        return text + " \(property)-opacity=\"\(number(colour.a < 0 ? 0 : colour.a))\""
+    }
+
+    fn stops(_ stops: GradientStop[>..], _ sink: inout String) {
+        for stop in stops {
+            sink += "<stop offset=\"\(number(stop.offset))\" stop-color=\"\(SvgBackEnd.hex(stop.color))\""
+            if stop.color.a < 1 {
+                sink += " stop-opacity=\"\(number(stop.color.a))\""
+            }
+            sink += "/>"
+        }
+    }
+
+    fn spread(_ spread: Spread) -> String {
+        match spread {
+            case .Pad     => return ""
+            case .Repeat  => return " spreadMethod=\"repeat\""
+            case .Reflect => return " spreadMethod=\"reflect\""
+        }
+    }
+
+    fn gradientTransform(_ m: Matrix3x2) -> String {
+        if m == Matrix3x2.identity {
+            return ""
+        }
+        return " gradientTransform=\"matrix(\(number(m.m11)) \(number(m.m12)) \(number(m.m21)) \(number(m.m22)) \(number(m.m31)) \(number(m.m32)))\""
+    }
+
+    /// What the paint puts on the path's box, drawn by the canvas into an
+    /// image and cut to the path: for the paints SVG has no word for.
+    mutating fn rasterised(_ path: Path2D, _ rule: FillRule, _ paint: Paint, _ sink: inout String) {
+        let box = path.bounds
+        if box.isEmpty {
+            return
+        }
+        let left = box.x.floor()
+        let top = box.y.floor()
+        let width = (box.x + box.width).ceiling() - left
+        let height = (box.y + box.height).ceiling() - top
+        let pixelsWide = Int((width * paintResolution).ceiling())
+        let pixelsHigh = Int((height * paintResolution).ceiling())
+        if pixelsWide <= 0 || pixelsHigh <= 0 {
+            return
+        }
+        var canvas = Canvas(width: pixelsWide, height: pixelsHigh, background: Color(r: 0, g: 0, b: 0, a: 0))
+        canvas.transform = Matrix3x2(translation: Vector2(-left, -top)) * Matrix3x2(scale: Vector2(paintResolution, paintResolution))
+        canvas.fill(Path2D.rect(RectF(x: left, y: top, width: width, height: height)), with: paint)
+        let id = clipPath(path, rule, &sink)
+        sink += "<image clip-path=\"url(#\(id))\" x=\"\(number(left))\" y=\"\(number(top))\" width=\"\(number(width))\" height=\"\(number(height))\" preserveAspectRatio=\"none\" href=\"\(SvgBackEnd.dataUrl(canvas.image))\"/>"
+    }
+
+    /// A `<clipPath>` of the path written to `sink`; its id.
+    mutating fn clipPath(_ path: Path2D, _ rule: FillRule, _ sink: inout String) -> String {
+        let id = fresh()
+        sink += "<clipPath id=\"\(id)\"><path d=\"\(pathData(path))\""
+        if rule == .EvenOdd {
+            sink += " clip-rule=\"evenodd\""
+        }
+        sink += "/></clipPath>"
+        return id
+    }
+
+    /// SVG path data for the path: absolute commands, no repeats.
+    ///
+    /// ```sable
+    /// var path = Path2D()
+    /// path.moveTo(PointF(x: 0, y: 0.5))
+    /// path.quadTo(PointF(x: 1, y: -1), PointF(x: 2.25, y: 0))
+    /// path.cubicTo(PointF(x: 3, y: 0), PointF(x: 4, y: 1), PointF(x: 1.0 / 3.0, y: 2))
+    /// path.close()
+    /// assert(SvgBackEnd().pathData(path) == "M0 0.5Q1 -1 2.25 0C3 0 4 1 0.333 2Z")
+    /// ```
+    public fn pathData(_ path: Path2D) -> String {
+        var text = ""
+        for step in path.steps {
+            match step {
+                case .MoveTo(let p)                  => { text += "M\(point(p))" }
+                case .LineTo(let p)                  => { text += "L\(point(p))" }
+                case .QuadTo(let c, let p)           => { text += "Q\(point(c)) \(point(p))" }
+                case .CubicTo(let c1, let c2, let p) => { text += "C\(point(c1)) \(point(c2)) \(point(p))" }
+                case .Close                          => { text += "Z" }
+            }
+        }
+        return text
+    }
+
+    fn point(_ p: PointF) -> String => "\(number(p.x)) \(number(p.y))"
+
+    /// A number as it is written: to `precision` places, with no zeros at
+    /// the end of its fraction, no point with nothing after it, and no
+    /// minus on a zero.
+    ///
+    /// ```sable
+    /// let back = SvgBackEnd()
+    /// assert(back.number(2) == "2" && back.number(-0.5) == "-0.5" && back.number(-0.0001) == "0")
+    /// assert(back.number(1.0 / 3.0) == "0.333")
+    /// ```
+    public fn number(_ value: F32) -> String {
+        if !value.isFinite {
+            return "0"
+        }
+        var text = value.toFixedString(precision)
+        if text.contains(".") {
+            text = text.trimmedEnd(where: { (c: Char) in c == '0' })
+            text = text.trimmedEnd(where: { (c: Char) in c == '.' })
+        }
+        if text == "-0" {
+            return "0"
+        }
+        return text
+    }
+
+    mutating fn fresh() -> String {
+        nextId += 1
+        return "\(idPrefix)\(nextId)"
+    }
+
+    // ---- Glyphs and images ------------------------------------------------------
+
+    /// The run's glyphs' outlines, each scaled to the size and put at its
+    /// position, filled as one path.
+    mutating fn glyphs(_ run: DrawSlice, _ handle: FontHandle, _ size: F32, _ paint: Paint, _ list: DrawList, _ sink: inout String) {
+        let place = Int(handle.id) - 1
+        if place < 0 || place >= known.count {
+            skippedGlyphRuns += 1
+            return
+        }
+        if run.isEmpty || !(size > 0) {
+            return
+        }
+        let scale = known[place].metrics.scale(forSize: size)
+        var path = Path2D()
+        for index in run.first..<run.end {
+            let glyph = list.glyph(at: index)
+            let key = (U64(place) << 32) | U64(glyph.id)
+            if outlines[key] == none {
+                outlines[key] = SvgBackEnd.outline(of: glyph.id, in: known[place])
+            }
+            SvgBackEnd.append(outlines[key]!, scale, glyph.position, &path)
+        }
+        fill(path, paint, .NonZero, &sink)
+    }
+
+    static fn outline(of id: U32, in font: Font) -> Path2D {
+        if id >= U32(font.glyphCount) {
+            return Path2D()
+        }
+        do {
+            return try font.outline(of: GlyphID(U16(id)))
+        } catch {
+            return Path2D()
+        }
+    }
+
+    // The outline, in font units with y up, appended in pixels with y down.
+    static fn append(_ outline: Path2D, _ scale: F32, _ origin: PointF, _ path: inout Path2D) {
+        for step in outline.steps {
+            match step {
+                case .MoveTo(let p)                  => path.moveTo(place(p, scale, origin))
+                case .LineTo(let p)                  => path.lineTo(place(p, scale, origin))
+                case .QuadTo(let c, let p)           => path.quadTo(place(c, scale, origin), place(p, scale, origin))
+                case .CubicTo(let c1, let c2, let p) => path.cubicTo(place(c1, scale, origin), place(c2, scale, origin), place(p, scale, origin))
+                case .Close                          => path.close()
+            }
+        }
+    }
+
+    static fn place(_ p: PointF, _ scale: F32, _ origin: PointF) -> PointF => PointF(x: origin.x + p.x * scale, y: origin.y - p.y * scale)
+
+    fn drawImage(_ image: Image<Rgba8>, _ source: Rect, _ destination: RectF, _ opacity: F32, _ filter: SamplingFilter, _ sink: inout String) {
+        if source.isEmpty || destination.isEmpty || !(opacity > 0) {
+            return
+        }
+        let whole = Rect(x: 0, y: 0, width: image.width, height: image.height)
+        guard let cut = source.intersection(whole) else {
+            return
+        }
+        let pixels = cut == whole ? image : image.cropped(cut)
+        sink += "<image x=\"\(number(destination.x))\" y=\"\(number(destination.y))\" width=\"\(number(destination.width))\" height=\"\(number(destination.height))\" preserveAspectRatio=\"none\""
+        if opacity < 1 {
+            sink += " opacity=\"\(number(opacity))\""
+        }
+        if filter == .Nearest {
+            sink += " style=\"image-rendering:pixelated\""
+        }
+        sink += " href=\"\(SvgBackEnd.dataUrl(pixels))\"/>"
+    }
+
+    /// The image as a PNG in a `data:` URL.
+    ///
+    /// ```sable
+    /// let dot = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0))
+    /// assert(SvgBackEnd.dataUrl(dot).hasPrefix("data:image/png;base64,iVBORw0KGgo"))
+    /// ```
+    public static fn dataUrl(_ image: Image<Rgba8>) -> String {
+        var encoder = Base64Encoder()
+        let bytes = Png.encode(image)
+        let text = encoder.encode(bytes)
+        return "data:image/png;base64,\(text)\(encoder.finish())"
+    }
+
+    /// A colour as `#rrggbb`, its alpha left to an opacity.
+    ///
+    /// ```sable
+    /// assert(SvgBackEnd.hex(Color.rgb(hex: 0x1A2B3C)) == "#1a2b3c")
+    /// ```
+    public static fn hex(_ colour: Color) -> String {
+        let pixel = colour.rgba8
+        return "#\(SvgBackEnd.hexByte(pixel.r))\(SvgBackEnd.hexByte(pixel.g))\(SvgBackEnd.hexByte(pixel.b))"
+    }
+
+    static fn hexByte(_ value: U8) -> String {
+        let digits = "0123456789abcdef"
+        return "\(digits.at(index: Int(value >> 4)))\(digits.at(index: Int(value & 15)))"
+    }
+
+    /// The CSS `mix-blend-mode` a blend mode is, or none for source-over
+    /// and the Porter–Duff modes CSS has no word for.
+    ///
+    /// ```sable
+    /// assert(SvgBackEnd.blendName(.Multiply) == "multiply" && SvgBackEnd.blendName(.ColorDodge) == "color-dodge")
+    /// assert(SvgBackEnd.blendName(.SourceOver) == none && SvgBackEnd.blendName(.Xor) == none)
+    /// ```
+    public static fn blendName(_ mode: BlendMode) -> String? {
+        match mode {
+            case .Multiply   => return "multiply"
+            case .Screen     => return "screen"
+            case .Overlay    => return "overlay"
+            case .Darken     => return "darken"
+            case .Lighten    => return "lighten"
+            case .ColorDodge => return "color-dodge"
+            case .ColorBurn  => return "color-burn"
+            case .HardLight  => return "hard-light"
+            case .SoftLight  => return "soft-light"
+            case .Difference => return "difference"
+            case .Exclusion  => return "exclusion"
+            case .Lighter    => return "plus-lighter"
+            case _           => return none
+        }
+    }
+}
