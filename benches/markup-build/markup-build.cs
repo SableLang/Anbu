@@ -14,6 +14,10 @@
 //     BuildContext's regions and effects as well, so this is Vixen's floor,
 //     not its cost — and it is the same code as the third.
 //   - buildingTheSameTreeByHand: that again, named as the Sable one is.
+//   - buildingABoundDocument: the same elements with an Effect of Vixen's per
+//     binding — each quest's title and each objective's tally, 100 — as
+//     BuildContext.Bind makes one, run once by a flush and then disposed.
+//   - updatingABoundDocument: every tally's signal written, and the flush.
 //
 // It is not built by this repository — Anbu depends on nothing but the Sable
 // toolchain — and is run against a Release build of Vixen:
@@ -36,6 +40,7 @@ using System.Diagnostics;
 using Vixen.Ui;
 using Vixen.Ui.Markup.Binding;
 using Vixen.Ui.Markup.Syntax;
+using Vixen.Ui.Reactive;
 
 const string text = """
     @component QuestTracker
@@ -97,6 +102,39 @@ int ByHand(UiDocument document) {
     return count;
 }
 
+// The tree again, its moving text set by effects reading signals.
+int BoundByHand(UiDocument document, Signal<string>[] titles, Signal<int>[] haves, List<Effect> effects) {
+    var head = document.Create("tracker-head", document.Root, null, "text-sm", "font-semibold", "text-ink-200", "px-2");
+    Text(document, head, "Quests");
+    for (var at = 0; at < 20; at++) {
+        var rowClasses = (at % 4 == 0 ? "quest ready flex flex-col gap-1 px-2 py-1" : "quest flex flex-col gap-1 px-2 py-1").Split(' ');
+        var row = document.Create("quest-row", document.Root, null, rowClasses);
+        var title = document.Create("quest-title", row, null, "text-sm", "font-medium", "text-parchment");
+        var titleSignal = titles[at];
+        var titleText = Text(document, title, titleSignal.Value);
+        effects.Add(new Effect(() => titleText.Text = titleSignal.Value, document.Effects));
+        var stage = document.Create("quest-stage", row, null, "text-xs", "text-ink-300");
+        Text(document, stage, $"Stage {at % 3}");
+        for (var step = 0; step < 4; step++) {
+            var classes = (step == 0 ? "text-xs text-done" : "text-xs text-ink-200").Split(' ');
+            var objective = document.Create("objective-row", row, null, "flex", "items-center", "justify-between", "gap-2");
+            var label = document.Create("objective-text", objective, null, classes);
+            Text(document, label, $"Objective {step}");
+            var tally = document.Create("objective-count", objective, null, classes);
+            var have = haves[at * 4 + step];
+            var haveText = Text(document, tally, $"{have.Value}");
+            effects.Add(new Effect(() => haveText.Text = $"{have.Value}", document.Effects));
+            Text(document, tally, " / ");
+            Text(document, tally, "4");
+        }
+    }
+    return effects.Count;
+}
+
+Signal<string>[] Titles() => Enumerable.Range(0, 20).Select(at => new Signal<string>($"Quest {at}")).ToArray();
+
+Signal<int>[] Haves() => Enumerable.Range(0, 80).Select(at => new Signal<int>(at % 4)).ToArray();
+
 void Measure(string name, Func<string> body) {
     for (var warm = 0; warm < 50; warm++) {
         body();
@@ -156,4 +194,32 @@ Measure("buildingADocumentIntoATree", () => {
 Measure("buildingTheSameTreeByHand", () => {
     using var document = new UiDocument(1280, 800);
     return $"{ByHand(document)}";
+});
+
+var boundTitles = Titles();
+var boundHaves = Haves();
+
+Measure("buildingABoundDocument", () => {
+    using var document = new UiDocument(1280, 800);
+    var effects = new List<Effect>();
+    var bindings = BoundByHand(document, boundTitles, boundHaves, effects);
+    document.Effects.Flush();
+    foreach (var effect in effects) {
+        effect.Dispose();
+    }
+    return $"{bindings}";
+});
+
+var updateDocument = new UiDocument(1280, 800);
+var updateHaves = Haves();
+BoundByHand(updateDocument, Titles(), updateHaves, []);
+updateDocument.Effects.Flush();
+var turn = 0;
+
+Measure("updatingABoundDocument", () => {
+    turn++;
+    foreach (var have in updateHaves) {
+        have.Value = turn;
+    }
+    return $"{updateDocument.Effects.Flush()}";
 });
