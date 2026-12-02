@@ -23,6 +23,15 @@ final class MarkupBuilder: MarkupBuild {
     // Whether the elements made, and their keys, are handed back
     // (`MarkupTemplate.build(_:recording:on:)`).
     var recording: Bool = false
+    // Whether the build keeps what `redirect(_:to:)` needs: a recording
+    // build, which is what hot reload makes, and only that.
+    var rebindable: Bool = false
+    // What it needs: how each bound element was wired, and the pieces.
+    var rebinds: MarkupRebind[>..]? = none
+    var pieces: MarkupRegion[>..]? = none
+    // Whether an element is being wired again on the element kept in its
+    // place (`retarget`): only what reads a signal is written again.
+    var rewiring: Bool = false
 
     init(tree: SyntaxTree, types: ElementTypes, scheduler: EffectScheduler) {
         self.tree = tree
@@ -111,6 +120,13 @@ final class MarkupBuilder: MarkupBuild {
     // waits for what comes after.
     fn opening(in parent: Element?, _ level: inout MarkupLevel) -> MarkupRegion {
         let piece = MarkupRegion(container: parent, outer: level.piece, parentOwner: currentOwner())
+        if rebindable {
+            if pieces == none {
+                pieces = [piece]
+            } else {
+                pieces!.append(piece)
+            }
+        }
         if let around = level.piece {
             around.items.append(MarkupRegionItem(element: none, piece: piece))
         }
@@ -222,6 +238,34 @@ final class MarkupBuilder: MarkupBuild {
         if recording {
             record(element, key(of: node, scope))
         }
+        if rebindable {
+            rebindably(element) { (target: Element) in
+                self.wire(node, on: target, scope)
+            }
+        } else {
+            wire(node, on: element, scope)
+        }
+        if !node.refName.isEmpty {
+            scope.hold(node.refName, element)
+        }
+        fill(element, node, scope)
+        if let wiring = node.wiring {
+            if wiring.hasRows {
+                if rebindable {
+                    rebindably(element) { (target: Element) in
+                        self.pools(node, on: target, scope)
+                    }
+                } else {
+                    pools(node, on: element, scope)
+                }
+            }
+        }
+        return element
+    }
+
+    // What an element's attributes set and bind: its classes, properties
+    // and selector attributes, its handlers and its watches.
+    fn wire(_ node: MarkupNode, on element: Element, _ scope: MarkupScope) {
         for value in node.classValues {
             classes(value, of: node, on: element, scope)
         }
@@ -242,20 +286,105 @@ final class MarkupBuilder: MarkupBuild {
                 watch(change, on: element, scope)
             }
         }
-        if !node.refName.isEmpty {
-            scope.hold(node.refName, element)
+    }
+
+    // The '@rows' written in an element, over it.
+    fn pools(_ node: MarkupNode, on element: Element, _ scope: MarkupScope) {
+        for rows in node.children {
+            if rows.kind == .Rows {
+                pool(rows, of: node, on: element, scope)
+            }
         }
-        fill(element, node, scope)
-        if let wiring = node.wiring {
-            if wiring.hasRows {
-                for rows in node.children {
-                    if rows.kind == .Rows {
-                        pool(rows, of: node, on: element, scope)
+    }
+
+    // Wires an element under an owner of its own, and keeps how, where the
+    // wiring bound anything: so that `redirect(_:to:)` can end it and wire
+    // the element that is kept in its place instead.
+    fn rebindably(_ element: Element, _ wire: @escaping (Element) -> Void) {
+        let parentOwner = currentOwner()
+        let own = parentOwner.makeChild()
+        let before = handles?.count ?? 0
+        let watched = watches?.count ?? 0
+        within(own) {
+            wire(element)
+        }
+        if own.effectCount == 0 && (handles?.count ?? 0) == before && (watches?.count ?? 0) == watched {
+            own.dispose()
+            return
+        }
+        let rebind = MarkupRebind(element: element, parentOwner: parentOwner, owner: own, wire: wire)
+        if rebinds == none {
+            rebinds = [rebind]
+        } else {
+            rebinds!.append(rebind)
+        }
+    }
+
+    // Keeps a handler the build added, so that disposing the build takes it
+    // off again: in a rebindable build only, whose elements outlive it.
+    fn held(_ id: Int, on element: Element) {
+        if !rebindable {
+            return
+        }
+        let handle = MarkupHandle(element: element, id: id)
+        if handles == none {
+            handles = [handle]
+        } else {
+            handles!.append(handle)
+        }
+    }
+
+    // Moves everything the build bound to `made` over to `kept`.
+    fn retarget(_ made: Element, to kept: Element) {
+        if disposed {
+            return
+        }
+        if let all = rebinds {
+            for rebind in all {
+                if rebind.element === made {
+                    rebind.owner.dispose()
+                    rebind.owner = rebind.parentOwner.makeChild()
+                    rebind.element = kept
+                    rewiring = true
+                    within(rebind.owner) {
+                        rebind.wire(kept)
                     }
+                    rewiring = false
                 }
             }
         }
-        return element
+        if let all = handles {
+            var left: MarkupHandle[>..] = []
+            for handle in all {
+                if handle.element === made {
+                    _ = EventRouter.removeHandler(handle.id, from: made)
+                } else {
+                    left.append(handle)
+                }
+            }
+            handles = left
+        }
+        if let all = watches {
+            var left: MarkupWatch[>..] = []
+            for watch in all {
+                if watch.element !== made {
+                    left.append(watch)
+                }
+            }
+            watches = left
+        }
+        if let all = pieces {
+            for piece in all {
+                piece.retarget(made, to: kept)
+            }
+        }
+        var at = 0
+        while at < roots.count {
+            if roots[at] === made {
+                roots[at] = kept
+            }
+            at += 1
+        }
     }
 
     // An element's children: into its content host, and those that name a
@@ -307,6 +436,9 @@ final class MarkupBuilder: MarkupBuild {
     fn classes(_ value: MarkupValue, of node: MarkupNode, on element: Element, _ scope: MarkupScope) {
         var reads = false
         let read = text(of: value, scope, &reads)
+        if rewiring && !reads {
+            return
+        }
         if !reads {
             if let words = read {
                 for word in words.splitWhitespace() {
@@ -318,7 +450,9 @@ final class MarkupBuilder: MarkupBuild {
         var added: String[>..] = []
         if let words = read {
             for word in words.splitWhitespace() {
-                if element.addClass(word) {
+                // Moved to a kept element, the classes are the binding's own
+                // already, and stay its to take away.
+                if element.addClass(word) || (rewiring && !node.classes.contains(word)) {
                     added.append(word)
                 }
             }
@@ -356,7 +490,11 @@ final class MarkupBuilder: MarkupBuild {
 
     fn attribute(_ attribute: MarkupAttribute, on element: Element, _ scope: MarkupScope) {
         var reads = false
-        if let text = self.text(of: attribute.value, scope, &reads) {
+        let read = self.text(of: attribute.value, scope, &reads)
+        if rewiring && !reads {
+            return
+        }
+        if let text = read {
             element.setAttribute(attribute.name, text)
         }
         if !reads {
@@ -371,6 +509,14 @@ final class MarkupBuilder: MarkupBuild {
     }
 
     fn apply(_ setting: MarkupSetting, to element: Element, _ scope: MarkupScope) {
+        if rewiring {
+            // Moved to a kept element: what reads no signal was written
+            // there already, and what the program wrote since stays.
+            var probe = false
+            if setting.constant != none || settingValue(setting, scope, &probe) == none || !probe {
+                return
+            }
+        }
         if let constant = setting.constant {
             if !setting.key.setBoxed(constant, on: element) {
                 report(AxmlDiagnostics.wrongValue, setting.span, [setting.value.constantText, type(of: constant).name, setting.key.name])
@@ -491,7 +637,7 @@ final class MarkupBuilder: MarkupBuild {
             target = part
         }
         var spent = false
-        _ = listener.event.subscribe(target, listener.strategy, listener.handledToo) { (event: any Any, source: Element) in
+        let id = listener.event.subscribe(target, listener.strategy, listener.handledToo) { (event: any Any, source: Element) in
             if spent || (listener.onlySelf && source !== target) {
                 return false
             }
@@ -499,6 +645,7 @@ final class MarkupBuilder: MarkupBuild {
             action.call(event)
             return listener.stop
         }
+        held(id, on: target)
     }
 
     // A property watched for changes the element makes itself: a control
@@ -545,10 +692,11 @@ final class MarkupBuilder: MarkupBuild {
             return
         }
         for commit in twoWay.commits {
-            _ = commit.subscribe(element, .Bubble, false) { (_: any Any, _: Element) in
+            let id = commit.subscribe(element, .Bubble, false) { (_: any Any, _: Element) in
                 _ = write(key.boxedValue(of: element))
                 return false
             }
+            held(id, on: element)
         }
     }
 
@@ -578,6 +726,16 @@ final class MarkupBuilder: MarkupBuild {
         if !reads {
             return
         }
+        if rebindable {
+            rebindably(element) { (target: Element) in
+                self.followText(expression, on: target, scope)
+            }
+        } else {
+            followText(expression, on: element, scope)
+        }
+    }
+
+    fn followText(_ expression: MarkupExpression, on element: Element, _ scope: MarkupScope) {
         follow {
             var again = false
             if let now = self.shownText(expression, scope, &again) {
@@ -641,7 +799,7 @@ final class MarkupBuilder: MarkupBuild {
             piece.arm = now
             self.rebuild(piece) { (inner: inout MarkupLevel) in
                 if now >= 0 {
-                    self.build(now == 0 ? node.children : node.otherwise, into: parent, scope, &inner)
+                    self.build(now == 0 ? node.children : node.otherwise, into: piece.container, scope, &inner)
                 }
             }
         }
@@ -738,7 +896,7 @@ final class MarkupBuilder: MarkupBuild {
             }
             piece.rows = now
             self.rebuild(piece) { (inner: inout MarkupLevel) in
-                self.rowsOf(node, now, into: parent, scope, &inner)
+                self.rowsOf(node, now, into: piece.container, scope, &inner)
             }
         }
     }
@@ -792,7 +950,7 @@ final class MarkupBuilder: MarkupBuild {
             piece.arm = now
             self.rebuild(piece) { (inner: inout MarkupLevel) in
                 if now >= 0 {
-                    self.build(node.sections[now].nodes, into: parent, scope, &inner)
+                    self.build(node.sections[now].nodes, into: piece.container, scope, &inner)
                 }
             }
         }
@@ -969,5 +1127,21 @@ final class MarkupWatch {
         self.element = element
         self.key = key
         self.seen = seen
+    }
+}
+
+// How an element a rebindable build made was wired, so that the wiring can be
+// ended and done again on the element kept in its place.
+final class MarkupRebind {
+    var element: Element
+    let parentOwner: Owner
+    var owner: Owner
+    let wire: (Element) -> Void
+
+    init(element: Element, parentOwner: Owner, owner: Owner, wire: @escaping (Element) -> Void) {
+        self.element = element
+        self.parentOwner = parentOwner
+        self.owner = owner
+        self.wire = wire
     }
 }
