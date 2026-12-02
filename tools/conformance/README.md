@@ -97,10 +97,15 @@ disagreements are enumerated one by one, with reasons, in
 suite, and so does a row there that has started to agree. Every row is Anbu
 taking a selector a browser refuses — nothing a browser takes is refused.
 
-⚠ **WPT has no parse data for `@media`, `@supports` or `@container`.** Those
-are tested there through CSSOM — `CSS.supports(…)`, `matchMedia(…)`, a style
-element a browser has already parsed — which is behaviour and not cases a
-parser can be held to. `AcssParserTests` covers their parsing instead.
+⚠ **WPT has no parse data for `@media`.** It is tested there through CSSOM
+— `matchMedia(…)`, a style element a browser has already parsed — which is
+behaviour and not cases a parser can be held to; `AcssParserTests` covers
+its parsing instead. `@container` and `@supports` have data after all: a
+container case is a string handed to a helper whose assertion its name says
+(`container-queries.tsv`), and a `CSS.supports(…)` case is string literals
+compared with a literal `true` or `false` (`supports.tsv`, 94 cases). Every
+declaration case agrees; the selector and font cases that do not are
+enumerated with reasons in `tests/WptSupportsDifferences.txt`.
 
 ⚠ **The markup census is of the headers, and only of the headers.** Nothing
 that is not a parser can count the elements of a document: a `@code` body's
