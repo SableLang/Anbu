@@ -47,6 +47,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, rich text | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup and stylesheets | `Vixen.Ui.HotReload` (1.2k) |
+| `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 
 Two things replace a dependency Vixen had rather than being ported:
 
