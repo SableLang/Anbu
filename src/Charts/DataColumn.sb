@@ -1,0 +1,427 @@
+module Anbu.Charts
+
+import Sable.Time
+
+/// One column of a `ChartData`: its values in one contiguous buffer, never
+/// an object a value. Numbers and instants take 8 bytes a row, categories
+/// 4, and nothing else is kept per row.
+///
+/// In a ring (`ChartData.ring(capacity:)`) the buffer has a fixed size and
+/// a row appended to a full column overwrites the oldest: no allocation,
+/// and no moving. Row 0 is always the oldest row still held.
+///
+/// Whether the values never go down is tracked as they are appended
+/// (`isSorted`), so a look-up by value on a sorted column — the visible
+/// window of a time series — is a binary search (`lowerBound(of:)`).
+///
+/// ```sable
+/// let data = ChartData()
+/// let x = data.addColumn("x", type: .Number)
+/// data.append(1)
+/// data.append(4)
+/// data.append(9)
+/// let column = data.column(at: x)
+/// assert(column.count == 3 && column.number(at: 1) == 4 && column.isSorted)
+/// assert(column.lowerBound(of: 5) == 2 && column.lowerBound(of: 0) == 0 && column.lowerBound(of: 10) == 3)
+/// ```
+public final class DataColumn {
+    /// Its name, what an encoding names it by.
+    public let name: String
+
+    /// What it holds.
+    public let type: DimensionType
+
+    var floats: F64[>..] = []
+    var integers: I64[>..] = []
+    var codes: U32[>..] = []
+    var names: String[>..] = []
+    var codeOf: [String: U32] = [:]
+
+    // The ring: a fixed capacity, or 0 for a column that grows, and where
+    // row 0 is in the buffer.
+    var capacity: Int
+    var start = 0
+    var held = 0
+
+    // The last value appended that was not missing, for `isSorted`.
+    var lastValue: F64 = F64.nan
+
+    /// Whether no value is less than the one before it (missing values
+    /// aside), as tracked by every write.
+    public internal(set) var isSorted = true
+
+    init(name: String, type: DimensionType, capacity: Int) {
+        self.name = name
+        self.type = type
+        self.capacity = capacity
+        if capacity > 0 {
+            reserve(capacity, filling: true)
+        }
+    }
+
+    /// How many rows it holds.
+    public var count: Int => held
+
+    /// How many rows it can hold before it overwrites its oldest, or 0 for
+    /// a column that grows.
+    public var ringCapacity: Int => capacity
+
+    /// How many bytes its values take: the buffer, not counting the names
+    /// of a category column.
+    public var byteCount: Int {
+        get {
+            match type {
+                case .Number   => return floats.capacity * 8
+                case .Category => return codes.capacity * 4
+                case _         => return integers.capacity * 8
+            }
+        }
+    }
+
+    /// A row's value as a number: a float as it is, an integer converted,
+    /// an instant as milliseconds since 1970, a category as its code; NaN
+    /// for a missing one. What a scale maps.
+    public fn number(at row: Int) -> F64 {
+        let slot = self.slot(row)
+        match type {
+            case .Number => return floats[slot]
+            case .Category => {
+                let code = codes[slot]
+                return code == U32.max ? F64.nan : F64(code)
+            }
+            case .Time => {
+                let nanoseconds = integers[slot]
+                return nanoseconds == I64.min ? F64.nan : F64(nanoseconds) / 1000000
+            }
+            case .Integer => {
+                let value = integers[slot]
+                return value == I64.min ? F64.nan : F64(value)
+            }
+        }
+    }
+
+    /// A row's whole number, or an instant's nanoseconds; `I64.min` for a
+    /// missing one, and a float truncated.
+    public fn integer(at row: Int) -> I64 {
+        let slot = self.slot(row)
+        if type == .Number {
+            let value = floats[slot]
+            return value.isNaN ? I64.min : I64(value)
+        }
+        if type == .Category {
+            let code = codes[slot]
+            return code == U32.max ? I64.min : I64(code)
+        }
+        return integers[slot]
+    }
+
+    /// A row's instant, for a time column; none for a missing one.
+    public fn instant(at row: Int) -> UtcDateTime? {
+        let nanoseconds = integer(at: row)
+        if nanoseconds == I64.min {
+            return none
+        }
+        var seconds = nanoseconds / 1000000000
+        var rest = nanoseconds % 1000000000
+        if rest < 0 {
+            seconds -= 1
+            rest += 1000000000
+        }
+        var moment = UtcDateTime.fromUnix(Int(seconds))
+        moment.nanosecond = Int(rest)
+        return moment
+    }
+
+    /// A row's name, for a category column; none for a missing one, and
+    /// the value written out for another column.
+    public fn category(at row: Int) -> String? {
+        if type != .Category {
+            let value = number(at: row)
+            return value.isNaN ? none : "\(value)"
+        }
+        let code = codes[slot(row)]
+        return code == U32.max ? none : names[Int(code)]
+    }
+
+    /// Whether a row has no value.
+    public fn isMissing(at row: Int) -> Bool {
+        let slot = self.slot(row)
+        match type {
+            case .Number   => return floats[slot].isNaN
+            case .Category => return codes[slot] == U32.max
+            case _         => return integers[slot] == I64.min
+        }
+    }
+
+    /// The names a category column has codes for, by code.
+    public var categories: String[>..] => names
+
+    /// The code of a name, or none where the column has none for it.
+    public fn code(of name: String) -> U32? => codeOf[name]
+
+    /// The first row whose value is not less than `value`: on a sorted
+    /// column, a binary search; on another, the first such row by a walk.
+    /// `count` where there is none.
+    public fn lowerBound(of value: F64) -> Int {
+        if !isSorted {
+            for row in 0..<held {
+                if number(at: row) >= value {
+                    return row
+                }
+            }
+            return held
+        }
+        var low = 0
+        var high = held
+        while low < high {
+            let middle = (low + high) / 2
+            let here = number(at: middle)
+            // A missing value counts as less, so it never ends a search.
+            if here.isNaN || here < value {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return low
+    }
+
+    // ---- Writing --------------------------------------------------------------
+
+    fn slot(_ row: Int) -> Int {
+        if capacity == 0 {
+            return row
+        }
+        let at = start + row
+        return at < capacity ? at : at - capacity
+    }
+
+    fn reserve(_ rows: Int, filling: Bool = false) {
+        match type {
+            case .Number => {
+                floats.reserveCapacity(rows)
+                if filling {
+                    for _ in 0..<rows {
+                        floats.append(F64.nan)
+                    }
+                }
+            }
+            case .Category => {
+                codes.reserveCapacity(rows)
+                if filling {
+                    for _ in 0..<rows {
+                        codes.append(U32.max)
+                    }
+                }
+            }
+            case _ => {
+                integers.reserveCapacity(rows)
+                if filling {
+                    for _ in 0..<rows {
+                        integers.append(I64.min)
+                    }
+                }
+            }
+        }
+    }
+
+    // Where the next row goes: the end of a growing column, the oldest
+    // slot of a full ring (whose row is then dropped).
+    fn nextSlot() -> Int {
+        if capacity == 0 {
+            held += 1
+            return -1
+        }
+        if held < capacity {
+            held += 1
+            return slot(held - 1)
+        }
+        let at = start
+        start = start + 1 == capacity ? 0 : start + 1
+        return at
+    }
+
+    // Keeps `isSorted` as a value is appended. A ring that was out of
+    // order stays marked so after the rows that were go: it is a hint for
+    // the search, and a walk is always right.
+    fn track(_ value: F64) {
+        if value.isNaN {
+            return
+        }
+        if isSorted && !lastValue.isNaN && value < lastValue {
+            isSorted = false
+        }
+        lastValue = value
+    }
+
+    fn appendNumber(_ value: F64) {
+        match type {
+            case .Number => {
+                track(value)
+                let at = nextSlot()
+                if at < 0 {
+                    floats.append(value)
+                } else {
+                    floats[at] = value
+                }
+            }
+            case .Category => appendCode(value.isNaN ? U32.max : U32(value))
+            case _         => appendInteger(value.isNaN ? I64.min : I64(value))
+        }
+    }
+
+    fn appendInteger(_ value: I64) {
+        if type == .Number {
+            appendNumber(value == I64.min ? F64.nan : F64(value))
+            return
+        }
+        if type == .Category {
+            appendCode(value == I64.min ? U32.max : U32(value))
+            return
+        }
+        track(value == I64.min ? F64.nan : F64(value))
+        let at = nextSlot()
+        if at < 0 {
+            integers.append(value)
+        } else {
+            integers[at] = value
+        }
+    }
+
+    fn appendCode(_ code: U32) {
+        if type != .Category {
+            appendNumber(code == U32.max ? F64.nan : F64(code))
+            return
+        }
+        track(code == U32.max ? F64.nan : F64(code))
+        let at = nextSlot()
+        if at < 0 {
+            codes.append(code)
+        } else {
+            codes[at] = code
+        }
+    }
+
+    // A name's code, made the first time it is seen.
+    fn intern(_ name: String) -> U32 {
+        if let known = codeOf[name] {
+            return known
+        }
+        let code = U32(names.count)
+        names.append(name)
+        codeOf[name] = code
+        return code
+    }
+
+    fn appendValue(_ value: DataValue) {
+        match value {
+            case .Missing          => appendNumber(F64.nan)
+            case .Number(let n)    => appendNumber(n)
+            case .Integer(let n)   => appendInteger(n)
+            case .Time(let moment) => appendInteger(DataValue.nanoseconds(moment))
+            case .Text(let text) => {
+                if type == .Category {
+                    appendCode(intern(text))
+                } else {
+                    appendNumber(value.number)
+                }
+            }
+        }
+    }
+
+    fn write(_ value: F64, at row: Int) {
+        let at = slot(row)
+        if type == .Number {
+            floats[at] = value
+        } else if type == .Category {
+            codes[at] = value.isNaN ? U32.max : U32(value)
+        } else {
+            integers[at] = value.isNaN ? I64.min : I64(value)
+        }
+        // Still in order when it sits between its neighbours: the common
+        // case, a live chart rewriting its last point, costs nothing more.
+        if !isSorted || value.isNaN {
+            return
+        }
+        let before = row > 0 ? number(at: row - 1) : -F64.infinity
+        let after = row + 1 < held ? number(at: row + 1) : F64.infinity
+        if before.isNaN || after.isNaN {
+            recheckSorted()
+        } else if value < before || value > after {
+            isSorted = false
+        }
+        if row == held - 1 && isSorted {
+            lastValue = value
+        }
+    }
+
+    fn recheckSorted() {
+        isSorted = true
+        lastValue = F64.nan
+        var last = F64.nan
+        for row in 0..<held {
+            let value = number(at: row)
+            if value.isNaN {
+                continue
+            }
+            if !last.isNaN && value < last {
+                isSorted = false
+                return
+            }
+            last = value
+        }
+        lastValue = last
+    }
+
+    fn dropFirst(_ rows: Int) {
+        let dropped = rows < held ? rows : held
+        if dropped <= 0 {
+            return
+        }
+        if capacity > 0 {
+            start = slot(dropped)
+            held -= dropped
+            return
+        }
+        let kept = held - dropped
+        match type {
+            case .Number => {
+                for row in 0..<kept {
+                    floats[row] = floats[row + dropped]
+                }
+                for _ in 0..<dropped {
+                    _ = floats.removeLast()
+                }
+            }
+            case .Category => {
+                for row in 0..<kept {
+                    codes[row] = codes[row + dropped]
+                }
+                for _ in 0..<dropped {
+                    _ = codes.removeLast()
+                }
+            }
+            case _ => {
+                for row in 0..<kept {
+                    integers[row] = integers[row + dropped]
+                }
+                for _ in 0..<dropped {
+                    _ = integers.removeLast()
+                }
+            }
+        }
+        held = kept
+    }
+
+    fn removeAll() {
+        held = 0
+        start = 0
+        isSorted = true
+        lastValue = F64.nan
+        if capacity == 0 {
+            floats.removeAll(keepingCapacity: true)
+            integers.removeAll(keepingCapacity: true)
+            codes.removeAll(keepingCapacity: true)
+        }
+    }
+}
