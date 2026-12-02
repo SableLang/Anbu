@@ -1,6 +1,8 @@
 module Anbu.Markup
 
 import Anbu
+import Anbu.Input
+import Anbu.Reactive
 import Sable.Syntax
 
 /// A markup document with its names resolved: which element type each tag
@@ -48,8 +50,11 @@ import Sable.Syntax
 ///   - `ref="@name"` hands the element back to the scope it is built in
 ///     (`MarkupScope.element(named:)`). Not inside an `@for` (`M308`): there
 ///     would be one name for many elements.
-///   - `key` is the identity a reconciler matches rows on, and a build makes
-///     every element afresh, so it is read and set nowhere.
+///   - `key` is the identity a reconciler matches rows on. A build makes
+///     every element afresh, so it sets it nowhere; a build that is
+///     `recording` hands back what each element's key was
+///     (`MarkupBuild.keys`), which is what hot reload (#15) matches an
+///     element of the new document to one of the old by.
 ///   - A property of the element's type, by its name, gets the value written,
 ///     converted to the property's type (`ElementTypes.convert(_:to:)`) when
 ///     it is literal text — once, here — and when it is built otherwise.
@@ -59,17 +64,76 @@ import Sable.Syntax
 ///     property, so it is an error on a registered type (`M302`); on an
 ///     intrinsic element it is a warning and kept as an attribute (`M303`),
 ///     Vixen's `VXML2020`.
-///   - What only code could carry out — `on:`, `bind:`, `change:`, `use`,
-///     `refs`, `help`, `context-menu`, `slot`, `tag` and an inline `style` —
-///     is a warning (`M307`) and is not applied.
+///   - `on:name.modifiers="@handler"` calls the handler the scope names
+///     (`MarkupScope.on`) for the event `ElementTypes` registers under the
+///     name (`M312` for one it does not), routed through `EventRouter`.
+///     The modifiers are Vixen's: `stop` marks it handled, `capture` hears
+///     it on the way down, `self` only where it was raised, `once` the first
+///     time only, `handled` even after another handler handled it, and
+///     `slot-header` on the element's part of that name (`Element.namedHost`)
+///     rather than on the element (`M313` for any other).
+///   - `bind:property="@path"` sets the property from the path, as writing
+///     it plainly would, and writes what the element changes it to back to
+///     the `Signal` at the path: at every change, or — with event names
+///     after it, `bind:text.blur` — only when one of those is raised.
+///   - `change:property="@handler"` calls the handler with the property's
+///     new value when the element changes it: a control a user moved, not a
+///     binding's write.
+///   - `slot="name"` puts the element in the part of its parent that the
+///     name names (`Element.namedHost`) rather than in its content
+///     (`Element.contentHost`); `M403` when the parent has none.
+///   - What only code could carry out — `use`, `refs`, `help`,
+///     `context-menu`, `tag` and an inline `style` — is a warning (`M307`)
+///     and is not applied.
+///
+/// A handler and a `bind:` are paths (`M314` otherwise), and whatever a
+/// handler is given must be what it takes (`M405`).
 ///
 /// **What an expression is.** The interpreter cannot compile Sable, so an
 /// expression is a path into the scope or a literal (`MarkupScope` says
 /// which), checked here; anything else is `M306`. `@if`, `@for` (with its
-/// index and `@empty`) and `@switch` are built from what they read. `@rows`
-/// is a virtualizing panel's and is not built (`M311`); an `@code` body is
-/// not run (`M310`); a `<style>` body is collected into `styleSheets`, for
-/// whoever owns the document the elements join to load.
+/// index and `@empty`) and `@switch` are built from what they read. An
+/// `@code` body is not run (`M310`); a `<style>` body is collected into
+/// `styleSheets`, for whoever owns the document the elements join to load.
+///
+/// **Bindings.** An expression that reads a signal or a computed value
+/// (`MarkupScope.set(_:signal:)`) is a binding: what it set — a property,
+/// text, a class, an attribute — is set again when the signal changes, at
+/// the scheduler's next flush, by an `Effect` the build owns
+/// (`MarkupBuild.dispose()`). An `@if`, `@switch` or `@for` that reads one
+/// builds what it chose again in place, before whatever follows it, and
+/// ends the bindings of what it took out. An `@for` builds every row afresh
+/// when its rows change: there is no reconciler, and `key` matches nothing.
+///
+/// **`@rows (var index in count) { <row/> }`** fills the element it is
+/// written directly in (`M317` elsewhere), which must be a `RowPool`
+/// (`M404`): the pool is told how many items there are, makes a row from
+/// the one element of the body (`M315` otherwise) when it needs one, and
+/// says which item a row shows by writing `index`, a signal its bindings
+/// follow — so a row is built once and rebound, never rebuilt.
+///
+/// ```sable
+/// let graph = ReactiveGraph()
+/// let scheduler = EffectScheduler(in: graph)
+/// let done = Signal(1, in: graph)
+/// let scope = MarkupScope()
+/// scope.set("done", signal: done)
+/// var resets = 0
+/// scope.on("reset") { resets += 1 }
+/// let built = MarkupTemplate.parse("""
+///     <panel>
+///         <tally>@done of 4</tally>
+///         <button on:tap="@reset"/>
+///     </panel>
+///     """, types: ElementTypes()).build(scope, on: scheduler)
+/// let panel = built.roots[0]
+/// assert(panel.child(at: 0).child(at: 0).text == "1")
+/// done.value = 4
+/// _ = scheduler.flush()
+/// assert(panel.child(at: 0).child(at: 0).text == "4")
+/// _ = EventRouter.raise(TapEvent(count: 1, x: 0, y: 0), at: panel.child(at: 1))
+/// assert(resets == 1)
+/// ```
 public final class MarkupTemplate {
     /// The parsed document.
     public let tree: SyntaxTree
@@ -153,10 +217,26 @@ public final class MarkupTemplate {
     /// scope.set("quests", MarkupScope[>..]())
     /// assert(template.build(scope).roots[0].tag == "note")
     /// ```
-    public fn build(_ scope: MarkupScope = MarkupScope()) -> MarkupBuild {
-        let builder = MarkupBuilder(tree: tree, types: types)
-        builder.build(nodes, into: none, scope)
-        return MarkupBuild(roots: builder.roots, diagnostics: builder.diagnostics)
+    ///
+    /// `recording` also hands back every element it made, in document order,
+    /// with the key each was given (`MarkupBuild.elements`, `keys`): what a
+    /// reload needs to tell which element of the new document is which of
+    /// the old. Without it those are empty and cost nothing.
+    ///
+    /// ```sable
+    /// let template = MarkupTemplate.parse("<list><item key=\"a\"/><item/></list>", types: ElementTypes())
+    /// let built = template.build(MarkupScope(), recording: true)
+    /// assert(built.elements.count == 3 && built.elements[1] === built.roots[0].child(at: 0))
+    /// assert((built.keys[1] as? String) == "a" && built.keys[2] == none)
+    /// assert(template.build().elements.isEmpty)
+    /// ```
+    public fn build(_ scope: MarkupScope = MarkupScope(), recording: Bool = false, on scheduler: EffectScheduler = EffectScheduler.shared) -> MarkupBuild {
+        let builder = MarkupBuilder(tree: tree, types: types, scheduler: scheduler)
+        builder.recording = recording
+        var level = MarkupLevel()
+        builder.build(nodes, into: none, scope, &level)
+        builder.recording = false
+        return builder
     }
 }
 
@@ -175,6 +255,8 @@ enum MarkupNodeKind {
     For
 
     Switch
+
+    Rows
 }
 
 // One node of a bound document. A class with the fields of every kind rather
@@ -192,6 +274,7 @@ final class MarkupNode {
     var settings: MarkupSetting[>..] = []
     var attributes: MarkupAttribute[>..] = []
     var refName: String = ""
+    var key: MarkupValue? = none
     var children: MarkupNode[>..] = []
     // Text, or an interpolation's, if's, for's or switch's expression.
     var text: String = ""
@@ -200,6 +283,24 @@ final class MarkupNode {
     var item: String = ""
     var index: String = ""
     var sections: MarkupSection[>..] = []
+    // Whether any of an element's children name a slot, and what few
+    // elements have — 'on:', 'bind:', 'change:', 'slot', '@rows' — made
+    // only for those that do.
+    var hasSlotted: Bool = false
+    var wiring: MarkupWiring? = none
+
+    // The slot an element goes in, or empty for its parent's content.
+    var slot: String => wiring?.slot ?? ""
+
+    // What the few elements have, made the first time one is asked for.
+    fn wired() -> MarkupWiring {
+        if let made = wiring {
+            return made
+        }
+        let made = MarkupWiring()
+        wiring = made
+        return made
+    }
 
     init(_ kind: MarkupNodeKind, _ span: TextSpan) {
         self.kind = kind
@@ -223,6 +324,51 @@ struct MarkupSetting {
     var span: TextSpan
 }
 
+// An element's 'on:', 'bind:' and 'change:' attributes, the slot it goes in,
+// and whether an '@rows' is written in it.
+final class MarkupWiring {
+    var listeners: MarkupListener[>..] = []
+    var twoWays: MarkupTwoWay[>..] = []
+    var changes: MarkupChange[>..] = []
+    var slot: String = ""
+    var slotSpan: TextSpan = TextSpan(start: 0, length: 0)
+    // Whether an '@rows' is among the children; building passes over it.
+    var hasRows: Bool = false
+}
+
+// An 'on:' attribute: the event, how it is heard, and the handler's path.
+struct MarkupListener {
+    var event: MarkupEvent
+    var written: String
+    var strategy: RoutingStrategy
+    var handledToo: Bool
+    var stop: Bool
+    var onlySelf: Bool
+    var once: Bool
+    // The part of the element it listens on ('slot-header'), or empty.
+    var slot: String
+    var span: TextSpan
+    var action: MarkupExpression
+}
+
+// A 'bind:' attribute's way back: the property, the path of the signal it
+// writes, and the events that commit the write (none: every change).
+struct MarkupTwoWay {
+    var key: ElementPropertyKey
+    var valueType: Type
+    var source: MarkupExpression
+    var commits: MarkupEvent[>..]
+    var written: String
+}
+
+// A 'change:' attribute: the property and the handler's path.
+struct MarkupChange {
+    var key: ElementPropertyKey
+    var valueType: Type
+    var action: MarkupExpression
+    var written: String
+}
+
 // A selector attribute an element is given.
 struct MarkupAttribute {
     var name: String
@@ -233,6 +379,8 @@ struct MarkupAttribute {
 struct MarkupValue {
     var parts: MarkupPart[>..] = []
     var span: TextSpan = TextSpan(start: 0, length: 0)
+    // Whether an expression in it could not be read, and was reported.
+    var dropped: Bool = false
 
     // Whether it is literal text, with no expression in it.
     var isConstant: Bool {
@@ -385,7 +533,7 @@ struct MarkupBinder {
         diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
     }
 
-    mutating fn content(_ list: SyntaxList<ContentSyntax>) -> MarkupNode[>..] {
+    mutating fn content(_ list: SyntaxList<ContentSyntax>, inElement: Bool = false) -> MarkupNode[>..] {
         var nodes: MarkupNode[>..] = []
         for item in list {
             if let element = item.asElement {
@@ -413,7 +561,11 @@ struct MarkupBinder {
                     nodes.append(node)
                 }
             } else if let rows = item.asRows {
-                report(AxmlDiagnostics.rowsNotBuilt, rows.keyword.span)
+                if !inElement {
+                    report(AxmlDiagnostics.rowsNotInElement, rows.keyword.span)
+                } else if let node = self.rows(rows) {
+                    nodes.append(node)
+                }
             } else if let code = item.asCodeBlock {
                 report(AxmlDiagnostics.codeNotRun, code.keyword.span)
             } else if let style = item.asStyleBlock {
@@ -457,7 +609,14 @@ struct MarkupBinder {
                 self.attribute(attribute, of: node, kind)
             }
         }
-        node.children = content(syntax.content)
+        node.children = content(syntax.content, inElement: true)
+        for child in node.children {
+            if child.kind == .Rows {
+                node.wired().hasRows = true
+            } else if !child.slot.isEmpty {
+                node.hasSlotted = true
+            }
+        }
         return node
     }
 
@@ -466,10 +625,12 @@ struct MarkupBinder {
 
     // The names only code can carry out.
     static fn needsCode(_ name: String) -> Bool {
-        if name.hasPrefix("on:") || name.hasPrefix("bind:") || name.hasPrefix("change:") {
-            return true
-        }
-        return name == "use" || name == "refs" || name == "help" || name == "context-menu" || name == "slot" || name == "tag" || name == "style"
+        return name == "use" || name == "refs" || name == "help" || name == "context-menu" || name == "tag" || name == "style"
+    }
+
+    // The modifiers an 'on:' attribute can have.
+    static fn isModifier(_ name: String) -> Bool {
+        return name == "stop" || name == "capture" || name == "self" || name == "once" || name == "handled"
     }
 
     mutating fn attribute(_ syntax: AttributeSyntax, of node: MarkupNode, _ kind: ElementType) {
@@ -503,6 +664,25 @@ struct MarkupBinder {
             return
         }
         if name == "key" {
+            node.key = value
+            return
+        }
+        if name == "slot" {
+            if !value.isConstant {
+                report(AxmlDiagnostics.slotNotText, value.span, [value.single?.text ?? ""])
+                return
+            }
+            let text = value.constantText.trimmed()
+            node.wired().slot = text.isEmpty ? "default" : text
+            node.wired().slotSpan = value.span
+            return
+        }
+        if name.hasPrefix("on:") {
+            listener(syntax, value, of: node)
+            return
+        }
+        if name.hasPrefix("bind:") || name.hasPrefix("change:") {
+            watcher(syntax, value, of: node, kind)
             return
         }
         if MarkupBinder.needsCode(name) {
@@ -537,6 +717,150 @@ struct MarkupBinder {
         }
     }
 
+    // What a handler or a 'bind:' names: a path, neither negated nor a
+    // literal; none with a diagnostic otherwise.
+    mutating fn path(_ value: MarkupValue, for name: String) -> MarkupExpression? {
+        if value.dropped {
+            // An expression that is code: 'M306' said so already.
+            return none
+        }
+        guard let single = value.single else {
+            report(AxmlDiagnostics.notAPath, value.span, [value.constantText, name])
+            return none
+        }
+        if single.literal != none || single.negated {
+            report(AxmlDiagnostics.notAPath, single.span, [single.text, name])
+            return none
+        }
+        return single
+    }
+
+    // The words after the prefix: 'on:keydown.stop' is ['keydown', 'stop'].
+    static fn words(of name: String, after lead: String) -> String[>..] {
+        var words: String[>..] = []
+        for word in name.trimmingPrefix(lead).split(separator: '.') {
+            words.append(word)
+        }
+        return words
+    }
+
+    mutating fn listener(_ syntax: AttributeSyntax, _ value: MarkupValue, of node: MarkupNode) {
+        let name = syntax.name.text
+        let words = MarkupBinder.words(of: name, after: "on:")
+        if words.isEmpty {
+            report(AxmlDiagnostics.unknownEvent, syntax.name.span, [""])
+            return
+        }
+        guard let event = types.event(named: words[0]) else {
+            report(AxmlDiagnostics.unknownEvent, syntax.name.span, [words[0]])
+            return
+        }
+        var listener = MarkupListener(event: event, written: name, strategy: .Bubble, handledToo: false, stop: false, onlySelf: false, once: false, slot: "", span: syntax.name.span, action: MarkupExpression(text: "", span: value.span))
+        var at = 1
+        while at < words.count {
+            let modifier = words[at]
+            if modifier == "stop" {
+                listener.stop = true
+            } else if modifier == "capture" {
+                listener.strategy = .Tunnel
+            } else if modifier == "self" {
+                listener.onlySelf = true
+            } else if modifier == "once" {
+                listener.once = true
+            } else if modifier == "handled" {
+                listener.handledToo = true
+            } else if modifier.hasPrefix("slot-") && modifier.utf8Count > 5 {
+                listener.slot = modifier.trimmingPrefix("slot-")
+            } else {
+                report(AxmlDiagnostics.unknownModifier, syntax.name.span, [modifier, words[0]])
+                return
+            }
+            at += 1
+        }
+        guard let action = path(value, for: name) else {
+            return
+        }
+        listener.action = action
+        node.wired().listeners.append(listener)
+    }
+
+    // A 'bind:' (both ways) or a 'change:' (the way back only).
+    mutating fn watcher(_ syntax: AttributeSyntax, _ value: MarkupValue, of node: MarkupNode, _ kind: ElementType) {
+        let name = syntax.name.text
+        if node.refused {
+            // What the element would have been is unknown, and 'M301' said
+            // so; its properties cannot be told.
+            return
+        }
+        let twoWay = name.hasPrefix("bind:")
+        let words = MarkupBinder.words(of: name, after: twoWay ? "bind:" : "change:")
+        let property = words.isEmpty ? "" : words[0]
+        guard let key = kind.property(named: property) else {
+            report(AxmlDiagnostics.unknownProperty, syntax.name.span, [node.tag, property])
+            return
+        }
+        let valueType = kind.valueType(of: key)
+        if !twoWay && words.count > 1 {
+            report(AxmlDiagnostics.unknownModifier, syntax.name.span, [words[1], name])
+            return
+        }
+        var commits: MarkupEvent[>..] = []
+        var at = 1
+        while at < words.count {
+            guard let commit = types.event(named: words[at]) else {
+                report(AxmlDiagnostics.unknownEvent, syntax.name.span, [words[at]])
+                return
+            }
+            commits.append(commit)
+            at += 1
+        }
+        guard let expression = path(value, for: name) else {
+            return
+        }
+        if !twoWay {
+            node.wired().changes.append(MarkupChange(key: key, valueType: valueType, action: expression, written: name))
+            return
+        }
+        // The way in is an ordinary setting from the expression.
+        node.settings.append(MarkupSetting(key: key, valueType: valueType, constant: none, value: value, span: value.span))
+        node.wired().twoWays.append(MarkupTwoWay(key: key, valueType: valueType, source: expression, commits: commits, written: name))
+    }
+
+    // An '@rows': its count, its index's name and its one row.
+    mutating fn rows(_ syntax: RowsSyntax) -> MarkupNode? {
+        guard let count = expression(syntax.count) else {
+            return none
+        }
+        loops += 1
+        let body = content(syntax.body.content)
+        loops -= 1
+        var row: MarkupNode? = none
+        var extra = false
+        for child in body {
+            if child.kind == .Text && child.text.trimmed().isEmpty {
+                continue
+            }
+            if child.kind == .Element && row == none {
+                row = child
+            } else {
+                extra = true
+            }
+        }
+        guard let only = row else {
+            report(AxmlDiagnostics.rowNotOneElement, syntax.keyword.span)
+            return none
+        }
+        if extra {
+            report(AxmlDiagnostics.rowNotOneElement, syntax.keyword.span)
+            return none
+        }
+        let node = MarkupNode(.Rows, syntax.node.span)
+        node.expression = count
+        node.index = syntax.identifier.isMissing ? "" : syntax.identifier.text
+        node.children = [only]
+        return node
+    }
+
     mutating fn value(_ syntax: AttributeSyntax) -> MarkupValue {
         var value = MarkupValue()
         guard let written = syntax.value else {
@@ -551,12 +875,16 @@ struct MarkupBinder {
                 } else if let interpolation = item.asInterpolation {
                     if let expression = self.expression(interpolation.expression) {
                         value.parts.append(MarkupPart(text: "", expression: expression))
+                    } else {
+                        value.dropped = true
                     }
                 }
             }
         } else if let bare = written.asExpressionAttributeValue {
             if let expression = self.expression(bare.interpolation.expression) {
                 value.parts.append(MarkupPart(text: "", expression: expression))
+            } else {
+                value.dropped = true
             }
         }
         return value
@@ -619,292 +947,5 @@ struct MarkupBinder {
             node.sections.append(MarkupSection(pattern: pattern, nodes: content(section.content)))
         }
         return node
-    }
-}
-
-// ---- Building ---------------------------------------------------------------
-
-// Makes the elements of a bound document, once.
-final class MarkupBuilder {
-    let tree: SyntaxTree
-    let types: ElementTypes
-    var roots: Element[>..] = []
-    var diagnostics: Diagnostic[>..] = []
-
-    init(tree: SyntaxTree, types: ElementTypes) {
-        self.tree = tree
-        self.types = types
-    }
-
-    fn report(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ arguments: String[:]) {
-        diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
-    }
-
-    fn place(_ element: Element, in parent: Element?) {
-        if let owner = parent {
-            owner.append(element)
-        } else {
-            roots.append(element)
-        }
-    }
-
-    fn build(_ nodes: MarkupNode[:], into parent: Element?, _ scope: MarkupScope) {
-        for node in nodes {
-            match node.kind {
-                case .Element       => element(node, into: parent, scope)
-                case .Text          => text(node.text, into: parent)
-                case .Interpolation => interpolation(node, into: parent, scope)
-                case .If            => branch(node, into: parent, scope)
-                case .For           => loop(node, into: parent, scope)
-                case .Switch        => choice(node, into: parent, scope)
-            }
-        }
-    }
-
-    fn text(_ content: String, into parent: Element?) {
-        let element = Element("text")
-        element.text = content
-        place(element, in: parent)
-    }
-
-    fn element(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope) {
-        if node.refused {
-            return
-        }
-        var element: Element
-        if let type = node.type {
-            element = type.make()
-            for name in node.classes {
-                _ = element.addClass(name)
-            }
-        } else {
-            element = Element(node.tag, classes: node.classes)
-        }
-        for value in node.classValues {
-            if let text = self.text(of: value, scope) {
-                for word in text.splitWhitespace() {
-                    _ = element.addClass(word)
-                }
-            }
-        }
-        for setting in node.settings {
-            apply(setting, to: element, scope)
-        }
-        for attribute in node.attributes {
-            if let text = self.text(of: attribute.value, scope) {
-                element.setAttribute(attribute.name, text)
-            }
-        }
-        if !node.refName.isEmpty {
-            scope.hold(node.refName, element)
-        }
-        build(node.children, into: element, scope)
-        place(element, in: parent)
-    }
-
-    fn apply(_ setting: MarkupSetting, to element: Element, _ scope: MarkupScope) {
-        if let constant = setting.constant {
-            if !setting.key.setBoxed(constant, on: element) {
-                report(AxmlDiagnostics.wrongValue, setting.span, [setting.value.constantText, type(of: constant).name, setting.key.name])
-            }
-            return
-        }
-        if let single = setting.value.single {
-            guard let value = evaluate(single, scope) else {
-                return
-            }
-            if setting.key.setBoxed(value, on: element) {
-                return
-            }
-            guard let written = value as? String else {
-                report(AxmlDiagnostics.wrongValue, single.span, [single.text, type(of: value).name, setting.key.name])
-                return
-            }
-            convert(written, setting, on: element)
-            return
-        }
-        guard let written = text(of: setting.value, scope) else {
-            return
-        }
-        convert(written, setting, on: element)
-    }
-
-    fn convert(_ written: String, _ setting: MarkupSetting, on element: Element) {
-        guard let converted = types.convert(written, to: setting.valueType) else {
-            report(AxmlDiagnostics.badValue, setting.span, [written, setting.valueType.name, setting.key.name])
-            return
-        }
-        _ = setting.key.setBoxed(converted, on: element)
-    }
-
-    fn interpolation(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope) {
-        guard let expression = node.expression else {
-            return
-        }
-        guard let value = evaluate(expression, scope) else {
-            return
-        }
-        guard let written = format(value) else {
-            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "text"])
-            return
-        }
-        text(written, into: parent)
-    }
-
-    fn branch(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope) {
-        guard let condition = node.expression else {
-            return
-        }
-        guard let value = evaluate(condition, scope) else {
-            return
-        }
-        guard let holds = value as? Bool else {
-            report(AxmlDiagnostics.wrongValue, condition.span, [condition.text, type(of: value).name, "@if"])
-            return
-        }
-        build(holds ? node.children : node.otherwise, into: parent, scope)
-    }
-
-    fn loop(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope) {
-        guard let sequence = node.expression else {
-            return
-        }
-        guard let value = evaluate(sequence, scope) else {
-            return
-        }
-        var items: (any Any)[>..] = []
-        if let rows = value as? MarkupScope[>..] {
-            for row in rows {
-                items.append(row)
-            }
-        } else if let words = value as? String[>..] {
-            for word in words {
-                items.append(word)
-            }
-        } else {
-            report(AxmlDiagnostics.wrongValue, sequence.span, [sequence.text, type(of: value).name, "@for"])
-            return
-        }
-        if items.isEmpty {
-            build(node.otherwise, into: parent, scope)
-            return
-        }
-        var at = 0
-        while at < items.count {
-            let row = MarkupScope(parent: scope)
-            row.set(node.item, items[at])
-            if !node.index.isEmpty {
-                row.set(node.index, at)
-            }
-            build(node.children, into: parent, row)
-            at += 1
-        }
-    }
-
-    fn choice(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope) {
-        guard let subject = node.expression else {
-            return
-        }
-        guard let value = evaluate(subject, scope) else {
-            return
-        }
-        for section in node.sections {
-            guard let pattern = section.pattern else {
-                build(section.nodes, into: parent, scope)
-                return
-            }
-            guard let wanted = evaluate(pattern, scope) else {
-                continue
-            }
-            if MarkupBuilder.same(value, wanted) {
-                build(section.nodes, into: parent, scope)
-                return
-            }
-        }
-    }
-
-    // Whether a switch's subject is what a case says.
-    static fn same(_ a: any Any, _ b: any Any) -> Bool {
-        if let x = a as? String {
-            if let y = b as? String {
-                return x == y
-            }
-            return false
-        }
-        if let x = a as? Int {
-            if let y = b as? Int {
-                return x == y
-            }
-            return false
-        }
-        if let x = a as? Bool {
-            if let y = b as? Bool {
-                return x == y
-            }
-        }
-        return false
-    }
-
-    // What an expression reads, or none with a diagnostic.
-    fn evaluate(_ expression: MarkupExpression, _ scope: MarkupScope) -> (any Any)? {
-        var value: any Any
-        if let literal = expression.literal {
-            value = literal
-        } else {
-            guard let found = scope.resolve(expression.path) else {
-                report(AxmlDiagnostics.notInScope, expression.span, [expression.text])
-                return none
-            }
-            value = found
-        }
-        if !expression.negated {
-            return value
-        }
-        guard let holds = value as? Bool else {
-            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "!"])
-            return none
-        }
-        return !holds
-    }
-
-    // A value as text: what an interpolation among the children shows.
-    fn format(_ value: any Any) -> String? {
-        if let text = value as? String {
-            return text
-        }
-        if let whole = value as? Int {
-            return "\(whole)"
-        }
-        if let flag = value as? Bool {
-            return flag ? "true" : "false"
-        }
-        if let real = value as? F64 {
-            return "\(real)"
-        }
-        if let real = value as? F32 {
-            return "\(real)"
-        }
-        return none
-    }
-
-    // An attribute's value as text, its expressions evaluated; none where one
-    // could not be.
-    fn text(of value: MarkupValue, _ scope: MarkupScope) -> String? {
-        var text = ""
-        for part in value.parts {
-            guard let expression = part.expression else {
-                text += part.text
-                continue
-            }
-            guard let found = evaluate(expression, scope) else {
-                return none
-            }
-            guard let written = format(found) else {
-                report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: found).name, "text"])
-                return none
-            }
-            text += written
-        }
-        return text
     }
 }

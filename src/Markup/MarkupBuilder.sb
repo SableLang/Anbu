@@ -1,0 +1,973 @@
+module Anbu.Markup
+
+import Anbu
+import Anbu.Reactive
+import Sable.Syntax
+
+// Makes the elements of a bound document, once, and keeps the bindings of
+// what read a signal (`MarkupScope.set(_:signal:)`) for as long as the build
+// lives: every such expression is evaluated now, and an effect owned by the
+// build evaluates it again whenever what it read changes.
+//
+// It is the build it makes, so that a build is one object.
+final class MarkupBuilder: MarkupBuild {
+    let tree: SyntaxTree
+    let types: ElementTypes
+    let scheduler: EffectScheduler
+    // What the effects being made belong to: the build's own owner, or the
+    // owner of the piece being built. None until the first.
+    var building: Owner? = none
+    // The property watches ('bind:', 'change:') of the build, so that a
+    // binding's own write is not reported back as a change.
+    var watches: MarkupWatch[>..]? = none
+    // Whether the elements made, and their keys, are handed back
+    // (`MarkupTemplate.build(_:recording:on:)`).
+    var recording: Bool = false
+
+    init(tree: SyntaxTree, types: ElementTypes, scheduler: EffectScheduler) {
+        self.tree = tree
+        self.types = types
+        self.scheduler = scheduler
+        super.init()
+    }
+
+    fn report(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ arguments: String[:]) {
+        diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
+    }
+
+    // ---- Effects ----------------------------------------------------------
+
+    // The owner new effects go to: the piece's being built, or the build's.
+    fn currentOwner() -> Owner {
+        if let current = building {
+            return current
+        }
+        if let root = owner {
+            building = root
+            return root
+        }
+        let root = Owner(in: scheduler.graph)
+        owner = root
+        building = root
+        return root
+    }
+
+    // Runs `action` again whenever what it reads changes, for as long as the
+    // build and the owner being built into live. Its first run is at the next
+    // flush, and finds what it sets already set.
+    fn follow(_ action: @escaping () -> Void) {
+        if disposed {
+            return
+        }
+        let runner = currentOwner().run { Effect(on: scheduler) { action() } }
+        keep(runner)
+    }
+
+    // Builds with another owner taking the effects.
+    fn within(_ piece: Owner, _ body: () -> Void) {
+        let previous = building
+        building = piece
+        body()
+        building = previous
+    }
+
+    // ---- Placing ----------------------------------------------------------
+
+    fn place(_ element: Element, in parent: Element?, _ level: inout MarkupLevel) {
+        if level.inserting {
+            if let container = parent {
+                if let next = level.before {
+                    container.insert(element, at: next.indexInParent)
+                } else {
+                    container.append(element)
+                }
+            } else {
+                insertRoot(element, before: level.before)
+                if let next = level.before {
+                    if let mount = next.parent {
+                        mount.insert(element, at: next.indexInParent)
+                    }
+                } else if let mount = level.mount {
+                    mount.append(element)
+                }
+            }
+        } else if let container = parent {
+            container.append(element)
+        } else {
+            roots.append(element)
+        }
+        if let piece = level.piece {
+            piece.items.append(MarkupRegionItem(element: element, piece: none))
+        }
+        for waiting in level.waiting {
+            waiting.follower = element
+        }
+        if !level.waiting.isEmpty {
+            level.waiting = []
+        }
+    }
+
+    // A piece opened where the level is: it follows what is before it and
+    // waits for what comes after.
+    fn opening(in parent: Element?, _ level: inout MarkupLevel) -> MarkupRegion {
+        let piece = MarkupRegion(container: parent, outer: level.piece, parentOwner: currentOwner())
+        if let around = level.piece {
+            around.items.append(MarkupRegionItem(element: none, piece: piece))
+        }
+        for waiting in level.waiting {
+            waiting.followerRegion = piece
+        }
+        level.waiting = [piece]
+        return piece
+    }
+
+    // Builds a piece's content again in place: out with what it holds, in
+    // with what `fill` builds, before whatever follows it.
+    fn rebuild(_ piece: MarkupRegion, _ fill: (inout MarkupLevel) -> Void) {
+        // Where a piece at the top is mounted, found before it is emptied.
+        var mount: Element? = none
+        if piece.container == none {
+            if let first = piece.firstElement() {
+                mount = first.parent
+            }
+            if mount == none {
+                for root in roots {
+                    if let parent = root.parent {
+                        mount = parent
+                        break
+                    }
+                }
+            }
+        }
+        piece.clear(from: self)
+        var level = MarkupLevel()
+        level.piece = piece
+        level.inserting = true
+        level.before = piece.nextElement()
+        level.mount = mount
+        within(piece.owner) {
+            fill(&level)
+        }
+    }
+
+    // ---- Nodes ------------------------------------------------------------
+
+    fn build(_ nodes: MarkupNode[:], into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        for node in nodes {
+            match node.kind {
+                case .Element       => element(node, into: parent, scope, &level)
+                case .Text          => text(node.text, into: parent, &level)
+                case .Interpolation => interpolation(node, into: parent, scope, &level)
+                case .If            => branch(node, into: parent, scope, &level)
+                case .For           => loop(node, into: parent, scope, &level)
+                case .Switch        => choice(node, into: parent, scope, &level)
+                // Its element fills its pool ('pool').
+                case .Rows => { }
+            }
+        }
+    }
+
+    fn text(_ content: String, into parent: Element?, _ level: inout MarkupLevel) {
+        let element = Element("text")
+        record(element, none)
+        element.text = content
+        place(element, in: parent, &level)
+    }
+
+    fn element(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        guard let element = make(node, scope) else {
+            return
+        }
+        place(element, in: parent, &level)
+    }
+
+    // Keeps what a recording build hands back: the element, and its key.
+    fn record(_ element: Element, _ key: (any Any)?) {
+        if recording {
+            elements.append(element)
+            keys.append(key)
+        }
+    }
+
+    // What an element's 'key' attribute says: the value of its one
+    // expression, else its text; none where it has none.
+    fn key(of node: MarkupNode, _ scope: MarkupScope) -> (any Any)? {
+        guard let written = node.key else {
+            return none
+        }
+        var reads = false
+        if let single = written.single {
+            return evaluate(single, scope, &reads)
+        }
+        if let joined = text(of: written, scope, &reads) {
+            return joined
+        }
+        return none
+    }
+
+    // Makes an element and everything inside it, in no tree.
+    fn make(_ node: MarkupNode, _ scope: MarkupScope) -> Element? {
+        if node.refused {
+            return none
+        }
+        var element: Element
+        if let type = node.type {
+            element = type.make()
+            for name in node.classes {
+                _ = element.addClass(name)
+            }
+        } else {
+            element = Element(node.tag, classes: node.classes)
+        }
+        if recording {
+            record(element, key(of: node, scope))
+        }
+        for value in node.classValues {
+            classes(value, of: node, on: element, scope)
+        }
+        for setting in node.settings {
+            apply(setting, to: element, scope)
+        }
+        for attribute in node.attributes {
+            self.attribute(attribute, on: element, scope)
+        }
+        if let wiring = node.wiring {
+            for listener in wiring.listeners {
+                listen(listener, on: element, scope)
+            }
+            for twoWay in wiring.twoWays {
+                writeBack(twoWay, on: element, scope)
+            }
+            for change in wiring.changes {
+                watch(change, on: element, scope)
+            }
+        }
+        if !node.refName.isEmpty {
+            scope.hold(node.refName, element)
+        }
+        fill(element, node, scope)
+        if let wiring = node.wiring {
+            if wiring.hasRows {
+                for rows in node.children {
+                    if rows.kind == .Rows {
+                        pool(rows, of: node, on: element, scope)
+                    }
+                }
+            }
+        }
+        return element
+    }
+
+    // An element's children: into its content host, and those that name a
+    // slot into the part it names — the unnamed first, then each slot's in
+    // the order the slots are first named, each in the order written.
+    fn fill(_ element: Element, _ node: MarkupNode, _ scope: MarkupScope) {
+        if node.children.isEmpty {
+            return
+        }
+        if !node.hasSlotted {
+            var level = MarkupLevel()
+            build(node.children, into: element.contentHost, scope, &level)
+            return
+        }
+        var unnamed: MarkupNode[>..] = []
+        var slots: String[>..] = []
+        for child in node.children {
+            if child.slot.isEmpty {
+                unnamed.append(child)
+            } else if !slots.contains(child.slot) {
+                slots.append(child.slot)
+            }
+        }
+        if !unnamed.isEmpty {
+            var level = MarkupLevel()
+            build(unnamed, into: element.contentHost, scope, &level)
+        }
+        for slot in slots {
+            var group: MarkupNode[>..] = []
+            for child in node.children {
+                if child.slot == slot {
+                    group.append(child)
+                }
+            }
+            guard let host = slot == "default" ? element.contentHost : element.namedHost(slot) else {
+                report(AxmlDiagnostics.noSuchSlot, group[0].wired().slotSpan, [node.tag, slot])
+                continue
+            }
+            var level = MarkupLevel()
+            build(group, into: host, scope, &level)
+        }
+    }
+
+    // ---- Attributes -------------------------------------------------------
+
+    // Classes an expression gives: added now, and changed when it changes.
+    // A class the markup also wrote as text stays whatever the expression
+    // says.
+    fn classes(_ value: MarkupValue, of node: MarkupNode, on element: Element, _ scope: MarkupScope) {
+        var reads = false
+        let read = text(of: value, scope, &reads)
+        if !reads {
+            if let words = read {
+                for word in words.splitWhitespace() {
+                    _ = element.addClass(word)
+                }
+            }
+            return
+        }
+        var added: String[>..] = []
+        if let words = read {
+            for word in words.splitWhitespace() {
+                if element.addClass(word) {
+                    added.append(word)
+                }
+            }
+        }
+        followClasses(value, of: node, on: element, scope, added)
+    }
+
+    // Kept apart from `classes` so that what the binding remembers is made
+    // only for a binding.
+    fn followClasses(_ value: MarkupValue, of node: MarkupNode, on element: Element, _ scope: MarkupScope, _ first: String[>..]) {
+        var added = first
+        follow {
+            var again = false
+            guard let words = self.text(of: value, scope, &again) else {
+                return
+            }
+            var now: String[>..] = []
+            for word in words.splitWhitespace() {
+                now.append(word)
+            }
+            for old in added {
+                if !now.contains(old) && !node.classes.contains(old) {
+                    _ = element.removeClass(old)
+                }
+            }
+            var kept: String[>..] = []
+            for word in now {
+                if element.addClass(word) || added.contains(word) {
+                    kept.append(word)
+                }
+            }
+            added = kept
+        }
+    }
+
+    fn attribute(_ attribute: MarkupAttribute, on element: Element, _ scope: MarkupScope) {
+        var reads = false
+        if let text = self.text(of: attribute.value, scope, &reads) {
+            element.setAttribute(attribute.name, text)
+        }
+        if !reads {
+            return
+        }
+        follow {
+            var again = false
+            if let text = self.text(of: attribute.value, scope, &again) {
+                element.setAttribute(attribute.name, text)
+            }
+        }
+    }
+
+    fn apply(_ setting: MarkupSetting, to element: Element, _ scope: MarkupScope) {
+        if let constant = setting.constant {
+            if !setting.key.setBoxed(constant, on: element) {
+                report(AxmlDiagnostics.wrongValue, setting.span, [setting.value.constantText, type(of: constant).name, setting.key.name])
+            }
+            return
+        }
+        var written: (any Any)? = none
+        if assign(setting, to: element, scope, &written) {
+            followSetting(setting, to: element, scope, written)
+        }
+    }
+
+    // Kept apart from `apply` so that what the binding remembers is made
+    // only for a binding.
+    fn followSetting(_ setting: MarkupSetting, to element: Element, _ scope: MarkupScope, _ first: (any Any)?) {
+        var last = first
+        follow {
+            _ = self.assign(setting, to: element, scope, &last)
+        }
+    }
+
+    // Works a setting's value out and writes it, unless it is what the
+    // binding wrote last — so a value the element was changed to since (a
+    // control the user moved) stays until the model moves. Whether it read
+    // a signal.
+    fn assign(_ setting: MarkupSetting, to element: Element, _ scope: MarkupScope, _ last: inout (any Any)?) -> Bool {
+        var reads = false
+        guard let value = settingValue(setting, scope, &reads) else {
+            return reads
+        }
+        if let previous = last {
+            if setting.key.same(previous, value) {
+                return reads
+            }
+        }
+        if write(setting.key, value, on: element) {
+            last = value
+        } else if let single = setting.value.single {
+            report(AxmlDiagnostics.wrongValue, single.span, [single.text, type(of: value).name, setting.key.name])
+        }
+        return reads
+    }
+
+    // What a setting that is not literal text says now, as a value of the
+    // property's type where it is text; none with a diagnostic where it
+    // cannot be read.
+    fn settingValue(_ setting: MarkupSetting, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)? {
+        var written: String
+        if let single = setting.value.single {
+            guard let value = evaluate(single, scope, &reads) else {
+                return none
+            }
+            guard let text = value as? String else {
+                return value
+            }
+            if setting.valueType == String.self {
+                return text
+            }
+            written = text
+        } else {
+            guard let text = text(of: setting.value, scope, &reads) else {
+                return none
+            }
+            written = text
+        }
+        guard let converted = types.convert(written, to: setting.valueType) else {
+            report(AxmlDiagnostics.badValue, setting.span, [written, setting.valueType.name, setting.key.name])
+            return none
+        }
+        return converted
+    }
+
+    // Writes a property as a binding does, telling the watches of it that
+    // the value is the binding's and not the element's own change.
+    fn write(_ key: ElementPropertyKey, _ value: any Any, on element: Element) -> Bool {
+        if !key.setBoxed(value, on: element) {
+            return false
+        }
+        if let all = watches {
+            for watch in all {
+                if watch.element === element && watch.key === key {
+                    watch.seen = key.boxedValue(of: element)
+                }
+            }
+        }
+        return true
+    }
+
+    // ---- Events and the way back -------------------------------------------
+
+    // The handler a path names, checked against what it will be given.
+    fn lookUp(_ expression: MarkupExpression, for written: String, given payload: Type, _ scope: MarkupScope) -> MarkupHandler? {
+        var reads = false
+        guard let value = evaluate(expression, scope, &reads) else {
+            return none
+        }
+        guard let action = value as? MarkupHandler else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, written])
+            return none
+        }
+        if !action.takes(payload) {
+            report(AxmlDiagnostics.wrongHandler, expression.span, [expression.text, action.payload!.name, written, payload.name])
+            return none
+        }
+        return action
+    }
+
+    fn listen(_ listener: MarkupListener, on element: Element, _ scope: MarkupScope) {
+        guard let action = lookUp(listener.action, for: listener.written, given: listener.event.payload, scope) else {
+            return
+        }
+        var target = element
+        if !listener.slot.isEmpty {
+            guard let part = element.namedHost(listener.slot) else {
+                report(AxmlDiagnostics.noSuchSlot, listener.span, [element.tag, listener.slot])
+                return
+            }
+            target = part
+        }
+        var spent = false
+        _ = listener.event.subscribe(target, listener.strategy, listener.handledToo) { (event: any Any, source: Element) in
+            if spent || (listener.onlySelf && source !== target) {
+                return false
+            }
+            spent = listener.once
+            action.call(event)
+            return listener.stop
+        }
+    }
+
+    // A property watched for changes the element makes itself: a control
+    // the user moved. What a binding writes is not one.
+    fn watching(_ key: ElementPropertyKey, on element: Element, _ react: @escaping (any Any) -> Void) {
+        let watch = MarkupWatch(element: element, key: key, seen: key.boxedValue(of: element))
+        if watches == none {
+            watches = [watch]
+        } else {
+            watches!.append(watch)
+        }
+        let graph = scheduler.graph
+        follow {
+            let now = key.observedValue(of: element, in: graph)
+            if key.same(now, watch.seen) {
+                return
+            }
+            watch.seen = now
+            react(now)
+        }
+    }
+
+    fn writeBack(_ twoWay: MarkupTwoWay, on element: Element, _ scope: MarkupScope) {
+        guard let signal = scope.signal(at: twoWay.source.path) else {
+            var reads = false
+            if let value = evaluate(twoWay.source, scope, &reads) {
+                report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, type(of: value).name, twoWay.written])
+            }
+            return
+        }
+        guard let write = signal.write else {
+            report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, "computed value", twoWay.written])
+            return
+        }
+        if signal.valueType != twoWay.valueType {
+            report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, signal.valueType.name, twoWay.written])
+            return
+        }
+        let key = twoWay.key
+        if twoWay.commits.isEmpty {
+            watching(key, on: element) { (now: any Any) in
+                _ = write(now)
+            }
+            return
+        }
+        for commit in twoWay.commits {
+            _ = commit.subscribe(element, .Bubble, false) { (_: any Any, _: Element) in
+                _ = write(key.boxedValue(of: element))
+                return false
+            }
+        }
+    }
+
+    fn watch(_ change: MarkupChange, on element: Element, _ scope: MarkupScope) {
+        guard let action = lookUp(change.action, for: change.written, given: change.valueType, scope) else {
+            return
+        }
+        watching(change.key, on: element) { (now: any Any) in
+            action.call(now)
+        }
+    }
+
+    // ---- Content ----------------------------------------------------------
+
+    fn interpolation(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        guard let expression = node.expression else {
+            return
+        }
+        var reads = false
+        guard let shown = shownText(expression, scope, &reads) else {
+            return
+        }
+        let element = Element("text")
+        record(element, none)
+        element.text = shown
+        place(element, in: parent, &level)
+        if !reads {
+            return
+        }
+        follow {
+            var again = false
+            if let now = self.shownText(expression, scope, &again) {
+                element.text = now
+            }
+        }
+    }
+
+    fn shownText(_ expression: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> String? {
+        guard let value = evaluate(expression, scope, &reads) else {
+            return none
+        }
+        guard let written = format(value) else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "text"])
+            return none
+        }
+        return written
+    }
+
+    // ---- Structure --------------------------------------------------------
+
+    // Which arm of an '@if' holds: 0 its body, 1 its 'else', -1 neither
+    // (the condition could not be read).
+    fn arm(of node: MarkupNode, _ scope: MarkupScope, _ reads: inout Bool) -> Int {
+        guard let condition = node.expression else {
+            return -1
+        }
+        guard let value = evaluate(condition, scope, &reads) else {
+            return -1
+        }
+        guard let holds = value as? Bool else {
+            report(AxmlDiagnostics.wrongValue, condition.span, [condition.text, type(of: value).name, "@if"])
+            return -1
+        }
+        return holds ? 0 : 1
+    }
+
+    fn branch(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        var reads = false
+        let chosen = arm(of: node, scope, &reads)
+        if !reads {
+            if chosen >= 0 {
+                build(chosen == 0 ? node.children : node.otherwise, into: parent, scope, &level)
+            }
+            return
+        }
+        let piece = opening(in: parent, &level)
+        piece.arm = chosen
+        if chosen >= 0 {
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                build(chosen == 0 ? node.children : node.otherwise, into: parent, scope, &inner)
+            }
+        }
+        follow {
+            var again = false
+            let now = self.arm(of: node, scope, &again)
+            if now == piece.arm {
+                return
+            }
+            piece.arm = now
+            self.rebuild(piece) { (inner: inout MarkupLevel) in
+                if now >= 0 {
+                    self.build(now == 0 ? node.children : node.otherwise, into: parent, scope, &inner)
+                }
+            }
+        }
+    }
+
+    // What an '@for' reads, as its rows: none where it could not be read.
+    fn items(of node: MarkupNode, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)[>..]? {
+        guard let sequence = node.expression else {
+            return none
+        }
+        guard let value = evaluate(sequence, scope, &reads) else {
+            return none
+        }
+        var items: (any Any)[>..] = []
+        if let rows = value as? MarkupScope[>..] {
+            for row in rows {
+                items.append(row)
+            }
+        } else if let words = value as? String[>..] {
+            for word in words {
+                items.append(word)
+            }
+        } else {
+            report(AxmlDiagnostics.wrongValue, sequence.span, [sequence.text, type(of: value).name, "@for"])
+            return none
+        }
+        return items
+    }
+
+    fn rowsOf(_ node: MarkupNode, _ items: (any Any)[:], into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        if items.isEmpty {
+            build(node.otherwise, into: parent, scope, &level)
+            return
+        }
+        var at = 0
+        while at < items.count {
+            let row = MarkupScope(parent: scope)
+            row.set(node.item, items[at])
+            if !node.index.isEmpty {
+                row.set(node.index, at)
+            }
+            build(node.children, into: parent, row, &level)
+            at += 1
+        }
+    }
+
+    // Whether two '@for' reads are the same rows: the same scopes, or the
+    // same text, in the same order.
+    static fn sameRows(_ a: (any Any)[:], _ b: (any Any)[:]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+        var at = 0
+        while at < a.count {
+            if let x = a[at] as? MarkupScope {
+                guard let y = b[at] as? MarkupScope else {
+                    return false
+                }
+                if x !== y {
+                    return false
+                }
+            } else if !MarkupBuilder.same(a[at], b[at]) {
+                return false
+            }
+            at += 1
+        }
+        return true
+    }
+
+    fn loop(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        var reads = false
+        let read = items(of: node, scope, &reads)
+        if !reads {
+            if let items = read {
+                rowsOf(node, items, into: parent, scope, &level)
+            }
+            return
+        }
+        let piece = opening(in: parent, &level)
+        if let items = read {
+            piece.rows = items
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                rowsOf(node, items, into: parent, scope, &inner)
+            }
+        }
+        follow {
+            var again = false
+            guard let now = self.items(of: node, scope, &again) else {
+                return
+            }
+            if MarkupBuilder.sameRows(now, piece.rows) {
+                return
+            }
+            piece.rows = now
+            self.rebuild(piece) { (inner: inout MarkupLevel) in
+                self.rowsOf(node, now, into: parent, scope, &inner)
+            }
+        }
+    }
+
+    // Which section of an '@switch' matches: its index, or -1 for none.
+    fn section(of node: MarkupNode, _ scope: MarkupScope, _ reads: inout Bool) -> Int {
+        guard let subject = node.expression else {
+            return -1
+        }
+        guard let value = evaluate(subject, scope, &reads) else {
+            return -1
+        }
+        var at = 0
+        while at < node.sections.count {
+            guard let pattern = node.sections[at].pattern else {
+                return at
+            }
+            if let wanted = evaluate(pattern, scope, &reads) {
+                if MarkupBuilder.same(value, wanted) {
+                    return at
+                }
+            }
+            at += 1
+        }
+        return -1
+    }
+
+    fn choice(_ node: MarkupNode, into parent: Element?, _ scope: MarkupScope, _ level: inout MarkupLevel) {
+        var reads = false
+        let chosen = section(of: node, scope, &reads)
+        if !reads {
+            if chosen >= 0 {
+                build(node.sections[chosen].nodes, into: parent, scope, &level)
+            }
+            return
+        }
+        let piece = opening(in: parent, &level)
+        piece.arm = chosen
+        if chosen >= 0 {
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                build(node.sections[chosen].nodes, into: parent, scope, &inner)
+            }
+        }
+        follow {
+            var again = false
+            let now = self.section(of: node, scope, &again)
+            if now == piece.arm {
+                return
+            }
+            piece.arm = now
+            self.rebuild(piece) { (inner: inout MarkupLevel) in
+                if now >= 0 {
+                    self.build(node.sections[now].nodes, into: parent, scope, &inner)
+                }
+            }
+        }
+    }
+
+    // An '@rows' over the element it is written in: the pool makes a row
+    // when it needs one, each row built once with its index a signal the
+    // pool writes when the row shows another item.
+    fn pool(_ node: MarkupNode, of host: MarkupNode, on element: Element, _ scope: MarkupScope) {
+        guard var pool = element as? any RowPool else {
+            report(AxmlDiagnostics.notARowPool, node.span, [host.tag])
+            return
+        }
+        guard let count = node.expression else {
+            return
+        }
+        let row = node.children[0]
+        let graph = scheduler.graph
+        let rowsOwner = currentOwner()
+        var slots: Element[>..] = []
+        var showing: Signal<Int>[>..] = []
+        pool.makeRow = () => {
+            let index = Signal(-1, in: graph)
+            let rowScope = MarkupScope(parent: scope)
+            if !node.index.isEmpty {
+                rowScope.set(node.index, signal: index)
+            }
+            var built: Element? = none
+            self.within(rowsOwner.makeChild()) {
+                built = self.make(row, rowScope)
+            }
+            // A row binding refused is a bare element, so the pool still has
+            // a row to place.
+            let slot = built ?? Element(row.tag)
+            slots.append(slot)
+            showing.append(index)
+            return slot
+        }
+        pool.bindRow = (slot: Element, item: Int) => {
+            var at = 0
+            while at < slots.count {
+                if slots[at] === slot {
+                    showing[at].value = item
+                    return
+                }
+                at += 1
+            }
+        }
+        var reads = false
+        if let n = rowCount(count, scope, &reads) {
+            pool.rowCount = n
+        }
+        if !reads {
+            return
+        }
+        follow {
+            var again = false
+            if let n = self.rowCount(count, scope, &again) {
+                if var target = element as? any RowPool {
+                    target.rowCount = n
+                }
+            }
+        }
+    }
+
+    fn rowCount(_ count: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> Int? {
+        guard let value = evaluate(count, scope, &reads) else {
+            return none
+        }
+        guard let n = value as? Int else {
+            report(AxmlDiagnostics.wrongValue, count.span, [count.text, type(of: value).name, "@rows"])
+            return none
+        }
+        return n
+    }
+
+    // ---- Values -----------------------------------------------------------
+
+    // Whether a switch's subject is what a case says.
+    static fn same(_ a: any Any, _ b: any Any) -> Bool {
+        if let x = a as? String {
+            if let y = b as? String {
+                return x == y
+            }
+            return false
+        }
+        if let x = a as? Int {
+            if let y = b as? Int {
+                return x == y
+            }
+            return false
+        }
+        if let x = a as? Bool {
+            if let y = b as? Bool {
+                return x == y
+            }
+        }
+        return false
+    }
+
+    // What an expression reads, or none with a diagnostic; `reads` is set
+    // where it read a signal.
+    fn evaluate(_ expression: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)? {
+        var value: any Any
+        if let literal = expression.literal {
+            value = literal
+        } else {
+            guard let found = scope.resolve(expression.path, reads: &reads) else {
+                report(AxmlDiagnostics.notInScope, expression.span, [expression.text])
+                return none
+            }
+            value = found
+        }
+        if !expression.negated {
+            return value
+        }
+        guard let holds = value as? Bool else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "!"])
+            return none
+        }
+        return !holds
+    }
+
+    // A value as text: what an interpolation among the children shows.
+    fn format(_ value: any Any) -> String? {
+        if let text = value as? String {
+            return text
+        }
+        if let whole = value as? Int {
+            return "\(whole)"
+        }
+        if let flag = value as? Bool {
+            return flag ? "true" : "false"
+        }
+        if let real = value as? F64 {
+            return "\(real)"
+        }
+        if let real = value as? F32 {
+            return "\(real)"
+        }
+        return none
+    }
+
+    // An attribute's value as text, its expressions evaluated; none where one
+    // could not be.
+    fn text(of value: MarkupValue, _ scope: MarkupScope, _ reads: inout Bool) -> String? {
+        var text = ""
+        for part in value.parts {
+            guard let expression = part.expression else {
+                text += part.text
+                continue
+            }
+            guard let found = evaluate(expression, scope, &reads) else {
+                return none
+            }
+            guard let written = format(found) else {
+                report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: found).name, "text"])
+                return none
+            }
+            text += written
+        }
+        return text
+    }
+}
+
+// A property a 'bind:' or 'change:' watches on an element, and the value it
+// last saw or a binding last wrote.
+final class MarkupWatch {
+    let element: Element
+    let key: ElementPropertyKey
+    var seen: any Any
+
+    init(element: Element, key: ElementPropertyKey, seen: any Any) {
+        self.element = element
+        self.key = key
+        self.seen = seen
+    }
+}
