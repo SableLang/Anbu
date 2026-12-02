@@ -1,0 +1,591 @@
+module CascadeConformanceTests
+
+// The cascade against Vixen's own (#7): every stylesheet of Vixen's editor,
+// samples and tests, on its own and in the three stacks Vixen installs them
+// in, resolved over the same document by both, element by element and
+// property by property.
+//
+// tools/conformance/styling/collect.sh makes the documents and runs Vixen's
+// UiDocument over them (VixenCascade.cs, beside it, says how a document is
+// made from a sheet's selectors). This builds each one again from the tree it
+// wrote, under a 'Document' holding the same sheets with the same origins,
+// styles it, and compares every element's resolved style with what Vixen's
+// pass resolved — both with the root plain and with the root '.dark'.
+//
+// The data is a Vixen checkout on the machine, which CI has none of, so the
+// cases skip there with the reason.
+//
+// ⚠ **Values are compared, not spellings.** Vixen's sheets reach its cascade
+// through ExCSS, which respells what it expands — `0px` as `0`, `#c4453c` as
+// `rgb(196, 69, 60)`, a corner's `4px` as `4px 4px` — where Anbu keeps what
+// the sheet wrote. So two texts that differ are first read with Anbu's own
+// value parser, and they agree when they are the same value by one of four
+// rules, each counted and printed with the case so that none hides a
+// difference in bulk:
+//
+// - **same value**: they parse to the same `StyleValue`.
+// - **colour**: two colours with the same 8-bit red, green and blue, and an
+//   alpha that agrees to two decimals — the precision ExCSS writes one with.
+// - **zero**: a unitless `0` against a zero length (CSS Values 4 § 6.1: a
+//   zero length may drop its unit). A zero *percentage* is not this rule.
+// - **corner pair**: a `*-radius` written as two equal radii against the one
+//   (CSS Backgrounds 3 § 5.1: the second radius left out is the first).
+// - **initial**: Vixen's `initial`, which it keeps as text where a shorthand
+//   left a longhand out, against Anbu's absence, which is how Anbu's resolver
+//   holds `initial` (`ShorthandExpansion`, CSS Cascade 5 § 1.2).
+//
+// A difference is either fixed or a row of
+// tests/VixenCascadeDifferences.txt, which names the case, the property, and
+// what each side resolved (`*` standing for any run of characters, `-` for
+// "not set"), with the reason and the CSS clause. A difference no row covers
+// fails its case; a row that no longer covers anything in the case it names
+// fails too, so that it is taken out.
+//
+// With CASCADE_DIFFERENCES=<file> set, every difference is also written to
+// that file, a line each — case, variant, element, tag, property, Vixen's
+// value, Anbu's — which is how the rows were sorted out.
+
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+import Anbu
+import Anbu.Styling
+
+let dataRoot = "tools/conformance/data/styling"
+
+let noDataName = "(no cases: run tools/conformance/styling/collect.sh)"
+
+let differenceFile = "tests/VixenCascadeDifferences.txt"
+
+// One case of the INDEX: its name and its sheets, each with its origin.
+struct CascadeCase {
+    var name: String
+    var sheets: String[>..]
+    var origins: StyleOrigin[>..]
+}
+
+// One element of a written tree.
+struct TreeNode {
+    var parent: Int
+    var tag: String
+    var id: String
+    var classes: String[>..]
+    var attributes: String[>..]
+    var values: String[>..]
+    var state: U32
+}
+
+struct Suite {
+    var revision: String
+    var names: String[>..]
+    var cases: [String: CascadeCase]
+}
+
+let suite: Suite = loadSuite()
+
+fn loadSuite() -> Suite {
+    var loaded = Suite(revision: "", names: [], cases: [:])
+    let index = "\(dataRoot)/INDEX"
+    if !File.exists(index) {
+        loaded.names.append(noDataName)
+        return loaded
+    }
+    loaded.revision = (try File.read("\(dataRoot)/REVISION") catch { "" }).trimmed()
+    let lines: String[>..] = try File.readLines(index) catch { [] }
+    for line in lines {
+        if line.trimmed().isEmpty {
+            continue
+        }
+        let parts = line.split(separator: '\t')
+        var found = CascadeCase(name: parts[0].toString(), sheets: [], origins: [])
+        for sheet in parts[1].split(separator: ',') {
+            let text = sheet.toString()
+            if text.hasSuffix("@Author") {
+                found.sheets.append(text.split(separator: '@')[0].toString())
+                found.origins.append(.Author)
+            } else {
+                found.sheets.append(text)
+                found.origins.append(.UserAgent)
+            }
+        }
+        loaded.names.append(found.name)
+        loaded.cases[found.name] = found
+    }
+    if loaded.names.isEmpty {
+        loaded.names.append(noDataName)
+    }
+    return loaded
+}
+
+fn readTree(_ path: String) throws -> TreeNode[>..] {
+    var nodes: TreeNode[>..] = []
+    for line in try File.readLines(path) {
+        if line.isEmpty {
+            continue
+        }
+        let parts = line.split(separator: '\t')
+        var node = TreeNode(
+            parent: try Int.parse(parts[1].toString()),
+            tag: parts[2].toString(),
+            id: parts[3].toString(),
+            classes: [],
+            attributes: [],
+            values: [],
+            state: try U32.parse(parts[6].toString())
+        )
+        if !parts[4].isEmpty {
+            for name in parts[4].split(separator: ' ') {
+                node.classes.append(name.toString())
+            }
+        }
+        if !parts[5].isEmpty {
+            for pair in parts[5].split(separator: '\u{1F}') {
+                let (attribute, value) = pair.toString().splitOnce("=")!
+                node.attributes.append(attribute)
+                node.values.append(value)
+            }
+        }
+        nodes.append(node)
+    }
+    return nodes
+}
+
+// Vixen's escaping undone: `\t`, `\n`, `\r`, `\\`.
+fn unescape(_ text: String) -> String {
+    if !text.contains("\\") {
+        return text
+    }
+    return text.replacing("\\\\", with: "\u{0}")
+        .replacing("\\t", with: "\t")
+        .replacing("\\n", with: "\n")
+        .replacing("\\r", with: "\r")
+        .replacing("\u{0}", with: "\\")
+}
+
+// What Vixen resolved for every element: the property table of each.
+fn readResolved(_ stem: String) throws -> [String: String][>..] {
+    var styles: [Int: [String: String]] = [:]
+    for line in try File.readLines("\(stem).styles") {
+        if line.isEmpty {
+            continue
+        }
+        let (head, value) = line.splitOnce("\t")!
+        let (number, rest) = (head, value)
+        let (property, text) = rest.splitOnce("\t")!
+        let id = try Int.parse(number)
+        if styles[id] == none {
+            let empty: [String: String] = [:]
+            styles[id] = empty
+        }
+        styles[id]![property] = unescape(text)
+    }
+    var resolved: [String: String][>..] = []
+    for line in try File.readLines("\(stem).resolved") {
+        if line.isEmpty {
+            continue
+        }
+        let parts = line.split(separator: '\t')
+        resolved.append(styles[try Int.parse(parts[1].toString())] ?? [:])
+    }
+    return resolved
+}
+
+// What Anbu resolves for the same document.
+// A case's document, built and styled once.
+struct Built {
+    var document: Document
+    var elements: Element[>..]
+}
+
+fn build(_ found: CascadeCase, _ nodes: TreeNode[>..], dark: Bool) throws -> Built {
+    let document = Document()
+    var at = 0
+    while at < found.sheets.count {
+        _ = document.load(try File.read("\(dataRoot)/sheets/\(found.sheets[at])"), origin: found.origins[at])
+        at += 1
+    }
+    var elements: Element[>..] = [document.root]
+    if dark {
+        _ = document.root.addClass("dark")
+    }
+    at = 1
+    while at < nodes.count {
+        let node = nodes[at]
+        let element = Element(node.tag, id: node.id, classes: node.classes)
+        elements[node.parent].append(element)
+        var attribute = 0
+        while attribute < node.attributes.count {
+            element.setAttribute(node.attributes[attribute], node.values[attribute])
+            attribute += 1
+        }
+        if node.state != 0 {
+            element.state = node.state as ElementState
+        }
+        elements.append(element)
+        at += 1
+    }
+    _ = document.style()
+    return Built(document: document, elements: elements)
+}
+
+// What Anbu resolves for the same document.
+fn resolve(_ found: CascadeCase, _ nodes: TreeNode[>..], dark: Bool) throws -> [String: String][>..] {
+    let built = try build(found, nodes, dark: dark)
+    let document = built.document
+    var resolved: [String: String][>..] = []
+    for element in built.elements {
+        let style = document.computedStyle(of: element)
+        var table: [String: String] = [:]
+        var index = 0
+        while index < style.count {
+            table[document.styles.properties.nameOf(style.property(at: index))] = document.styles.values.text(of: style.value(at: index))
+            index += 1
+        }
+        resolved.append(table)
+    }
+    return resolved
+}
+
+// ── Spellings of one value ──────────────────────────────────────────────
+
+// Which rule makes two different texts one value, or none where they are
+// different values. `-` is "not set".
+fn equivalence(_ property: String, _ theirs: String, _ ours: String, _ reader: Document) -> String? {
+    if theirs == "initial" && ours == "-" {
+        return "initial"
+    }
+    if theirs == "-" || ours == "-" {
+        return none
+    }
+    let styles = reader.styles
+    let a = styles.parser.parse(styles.values.intern(text: theirs))
+    let b = styles.parser.parse(styles.values.intern(text: ours))
+    if a.isUnknown || b.isUnknown {
+        return none
+    }
+    if a == b {
+        return "same value"
+    }
+    if sameColour(a, b) {
+        return "colour"
+    }
+    if sameZero(a, b) {
+        return "zero"
+    }
+    if property.hasSuffix("-radius") {
+        let halves = a.items
+        if halves.count == 2 && halves[0] == halves[1] && (halves[0] == b || sameZero(halves[0], b)) {
+            return "corner pair"
+        }
+    }
+    return none
+}
+
+fn sameColour(_ a: StyleValue, _ b: StyleValue) -> Bool {
+    if let x = a.colour {
+        if let y = b.colour {
+            let p = x.rgba8
+            let q = y.rgba8
+            return p.r == q.r && p.g == q.g && p.b == q.b && (x.a * 100).rounded() == (y.a * 100).rounded()
+        }
+    }
+    return false
+}
+
+// A unitless zero and a zero length, which are one value; a zero percentage
+// is not, since a percentage of an indefinite size is not zero.
+fn sameZero(_ a: StyleValue, _ b: StyleValue) -> Bool {
+    if a != StyleValue.Number(0) || !b.isZero {
+        return false
+    }
+    if let unit = b.unit {
+        return unit != .Percent
+    }
+    return false
+}
+
+// ── The enumerated differences ──────────────────────────────────────────
+
+struct Difference {
+    var line: Int
+    var caseName: String
+    var property: String
+    var vixen: String
+    var anbu: String
+    var reason: String
+}
+
+let differences: Difference[>..] = readDifferences()
+
+fn readDifferences() -> Difference[>..] {
+    var rows: Difference[>..] = []
+    let lines: String[>..] = try File.readLines(differenceFile) catch { [] }
+    var number = 0
+    for line in lines {
+        number += 1
+        if line.trimmed().isEmpty || line.hasPrefix("#") {
+            continue
+        }
+        let parts = line.split(separator: '\t')
+        rows.append(Difference(
+            line: number,
+            caseName: parts[0].toString(),
+            property: parts.count > 1 ? parts[1].toString() : "",
+            vixen: parts.count > 2 ? parts[2].toString() : "",
+            anbu: parts.count > 3 ? parts[3].toString() : "",
+            reason: parts.count > 4 ? parts[4].trimmed() : ""
+        ))
+    }
+    return rows
+}
+
+// A `*`-glob: `*` stands for any run of characters, nothing else is special.
+fn matches(_ text: String, _ pattern: String) -> Bool {
+    let p = characters(pattern)
+    let s = characters(text)
+    var i = 0
+    var j = 0
+    // Where the last '*' stands, and how much of the text it has eaten: a
+    // mismatch goes back to it and gives it one character more.
+    var star = -1
+    var eaten = 0
+    while j < s.count {
+        if i < p.count && p[i] == '*' {
+            star = i
+            i += 1
+            eaten = j
+        } else if i < p.count && p[i] == s[j] {
+            i += 1
+            j += 1
+        } else if star < 0 {
+            return false
+        } else {
+            i = star + 1
+            eaten += 1
+            j = eaten
+        }
+    }
+    while i < p.count && p[i] == '*' {
+        i += 1
+    }
+    return i == p.count
+}
+
+fn characters(_ text: String) -> Char[>..] {
+    var all: Char[>..] = []
+    for c in text {
+        all.append(c)
+    }
+    return all
+}
+
+// ── The suite ───────────────────────────────────────────────────────────
+
+@test(arguments: suite.names)
+fn cascadeCase(_ name: String) throws {
+    try skip(if: name == noDataName, "Vixen's cascade is not collected: run tools/conformance/styling/collect.sh")
+    let found = suite.cases[name]!
+    let nodes = try readTree("\(dataRoot)/cases/\(name).tree")
+    var rows: Difference[>..] = []
+    for row in differences {
+        if row.caseName == name {
+            rows.append(row)
+        }
+    }
+    var used: Bool[>..] = Bool[>..](repeating: false, count: rows.count)
+    var unlisted: String[>..] = []
+    var properties = 0
+    var listed = 0
+    var equivalent: [String: Int] = [:]
+    let reader = Document()
+    let dump = Runtime.environment("CASCADE_DIFFERENCES") ?? ""
+    var dumped: String[>..] = []
+    for variant in ["plain", "dark"] {
+        let vixen = try readResolved("\(dataRoot)/cases/\(name).\(variant)")
+        let anbu = try resolve(found, nodes, dark: variant == "dark")
+        require(vixen.count == anbu.count, "\(variant): Vixen styled \(vixen.count) elements, Anbu \(anbu.count)")
+        var at = 0
+        while at < anbu.count {
+            var keys = Set<String>()
+            for (property, _) in vixen[at] {
+                keys.insert(property)
+            }
+            for (property, _) in anbu[at] {
+                keys.insert(property)
+            }
+            for property in keys {
+                properties += 1
+                let theirs = vixen[at][property] ?? "-"
+                let ours = anbu[at][property] ?? "-"
+                if theirs == ours {
+                    continue
+                }
+                if let rule = equivalence(property, theirs, ours, reader) {
+                    equivalent[rule] = (equivalent[rule] ?? 0) + 1
+                    continue
+                }
+                if !dump.isEmpty {
+                    dumped.append("\(name)\t\(variant)\t\(at)\t\(nodes[at].tag)\t\(property)\t\(theirs)\t\(ours)")
+                }
+                var covered = false
+                var row = 0
+                while row < rows.count {
+                    if matches(property, rows[row].property) && matches(theirs, rows[row].vixen) && matches(ours, rows[row].anbu) {
+                        used[row] = true
+                        covered = true
+                    }
+                    row += 1
+                }
+                if covered {
+                    listed += 1
+                } else if unlisted.count < 40 {
+                    unlisted.append("\(variant) #\(at) <\(nodes[at].tag)> \(property): Vixen '\(theirs)', Anbu '\(ours)'")
+                }
+            }
+            at += 1
+        }
+    }
+    if !dump.isEmpty && !dumped.isEmpty {
+        try File.append(dump, dumped.joined(separator: "\n") + "\n")
+    }
+    var rules: String[>..] = []
+    for rule in ["same value", "colour", "zero", "corner pair", "initial"] {
+        if let count = equivalent[rule] {
+            rules.append("\(rule) \(count)")
+        }
+    }
+    print("\(name): \(nodes.count) elements, \(properties) properties compared, \(listed) enumerated differences; spelt differently but equal: \(rules.isEmpty ? "none" : rules.joined(separator: ", "))")
+    expect(unlisted.isEmpty, "\(name) differs from Vixen where \(differenceFile) says nothing:\n  " + unlisted.joined(separator: "\n  "))
+    var stale: String[>..] = []
+    var row = 0
+    while row < rows.count {
+        if !used[row] {
+            stale.append("line \(rows[row].line): \(rows[row].property) '\(rows[row].vixen)' / '\(rows[row].anbu)'")
+        }
+        row += 1
+    }
+    expect(stale.isEmpty, "rows of \(differenceFile) that \(name) no longer needs — delete them:\n  " + stale.joined(separator: "\n  "))
+}
+
+// Invalidation over Vixen's own sheets: every state the document was built
+// with is taken off and put back, and the root goes `.dark` and back, one
+// change and one pass at a time — and after each pass every element holds the
+// style a full pass gives it. A change the invalidator under-reaches leaves a
+// stale style here; one it over-reaches is the unit tests' business
+// (StyleInvalidatorTests, DocumentTests), which count what was resolved.
+@test(arguments: suite.names)
+fn everyChangeRestylesAsAFullPassWould(_ name: String) throws {
+    try skip(if: name == noDataName, "Vixen's cascade is not collected: run tools/conformance/styling/collect.sh")
+    let nodes = try readTree("\(dataRoot)/cases/\(name).tree")
+    let built = try build(suite.cases[name]!, nodes, dark: false)
+    let document = built.document
+    var stale: String[>..] = []
+    var changes = 0
+    var resolved = 0
+
+    fn check(_ change: String) {
+        changes += 1
+        resolved += document.style()
+        var incremental: ComputedStyle[>..] = []
+        for element in built.elements {
+            incremental.append(document.styles.updater.cascadedStyle(of: element.styleNode))
+        }
+        document.styles.updater.resolveAll()
+        var at = 0
+        while at < built.elements.count {
+            if !(incremental[at] === document.styles.updater.cascadedStyle(of: built.elements[at].styleNode)) && stale.count < 20 {
+                stale.append("after \(change): #\(at) <\(nodes[at].tag)> was left stale")
+            }
+            at += 1
+        }
+    }
+
+    var at = 1
+    while at < nodes.count {
+        if nodes[at].state != 0 {
+            built.elements[at].state = .None
+            check("#\(at) lost its state")
+            built.elements[at].state = nodes[at].state as ElementState
+            check("#\(at) got its state back")
+        }
+        at += 1
+    }
+    _ = document.root.addClass("dark")
+    check("the root became .dark")
+    _ = document.root.removeClass("dark")
+    check("the root stopped being .dark")
+    print("\(name): \(changes) changes, \(resolved) elements restyled, against \(changes * built.elements.count) for a full pass each")
+    expect(stale.isEmpty, "\(name): an incremental restyle disagrees with a full pass:\n  " + stale.joined(separator: "\n  "))
+}
+
+@test
+fn theCollectedCasesAreVixensSheetsAndStacks() throws {
+    try skip(if: suite.revision.isEmpty, "Vixen's cascade is not collected: run tools/conformance/styling/collect.sh")
+    expect(suite.names.count >= 20, "only \(suite.names.count) cases")
+    expect(suite.cases["stack-editor"] != none, "the editor's stack is missing")
+}
+
+@test
+fn theEnumeratedDifferencesAreARowEach() {
+    require(File.exists(differenceFile), "\(differenceFile) is committed and is not there")
+    var wrong: String[>..] = []
+    for row in differences {
+        if row.caseName.isEmpty || row.property.isEmpty || row.vixen.isEmpty || row.anbu.isEmpty {
+            wrong.append("line \(row.line) is not case<TAB>property<TAB>vixen<TAB>anbu<TAB>reason")
+        }
+        if row.reason.isEmpty {
+            wrong.append("line \(row.line) gives no reason")
+        }
+        if row.caseName.contains("*") {
+            wrong.append("line \(row.line) names its case with a pattern: a row names one case, so that it can tell when it agrees")
+        }
+    }
+    expect(wrong.isEmpty, "\(differenceFile):\n  " + wrong.joined(separator: "\n  "))
+}
+
+@test
+fn everyEnumeratedDifferenceNamesACase() throws {
+    try skip(if: suite.revision.isEmpty, "Vixen's cascade is not collected: run tools/conformance/styling/collect.sh")
+    var orphans: String[>..] = []
+    for row in differences {
+        if suite.cases[row.caseName] == none {
+            orphans.append("line \(row.line): \(row.caseName)")
+        }
+    }
+    expect(orphans.isEmpty, "rows of \(differenceFile) that name no case: \(orphans)")
+}
+
+@test
+fn aPatternIsAGlob() {
+    expect(matches("border-left-color", "border-*-color"))
+    expect(matches("color", "color"))
+    expect(!matches("background-color", "color"))
+    expect(matches("anything", "*"))
+    expect(matches("var(--x, 4px)", "var(*)"))
+    expect(!matches("4px", "*em"))
+}
+
+@test
+fn twoSpellingsOfOneValueAgreeByTheirRule() {
+    let reader = Document()
+    expect(equivalence("min-width", "0", "0px", reader) == "zero")
+    expect(equivalence("flex-basis", "0", "0%", reader) == none)
+    expect(equivalence("color", "rgb(196, 69, 60)", "#c4453c", reader) == "same value")
+    expect(equivalence("background-color", "rgba(59, 108, 240, 0.33)", "#3b6cf055", reader) == "colour")
+    expect(equivalence("background-color", "rgba(59, 108, 240, 0.3)", "#3b6cf055", reader) == none)
+    expect(equivalence("background-color", "rgba(0, 0, 0, 0)", "transparent", reader) == "same value")
+    expect(equivalence("border-top-left-radius", "4px 4px", "4px", reader) == "corner pair")
+    expect(equivalence("border-top-left-radius", "0 0", "0px", reader) == "corner pair")
+    expect(equivalence("border-top-left-radius", "4px 6px", "4px", reader) == none)
+    expect(equivalence("margin-top", "4px 4px", "4px", reader) == none)
+    expect(equivalence("transition-delay", "initial", "-", reader) == "initial")
+    expect(equivalence("color", "red", "-", reader) == none)
+    expect(equivalence("color", "red", "blue", reader) == none)
+}
+
+@test
+fn vixensEscapesAreUndone() {
+    expect(unescape("a\\tb") == "a\tb")
+    expect(unescape("a\\\\b") == "a\\b")
+    expect(unescape("plain") == "plain")
+}
