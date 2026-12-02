@@ -42,6 +42,7 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `text-balance` | sixteen headings, shaped once, wrapped with `text-wrap: balance`: their opportunities collected once each, greedy first fit, ten bisections of the width |
 | `text-layout` | a 7,000-byte paragraph of both directions laid out at a width: lines ordered by bidi, runs and clusters placed, heights, every glyph's place |
 | `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
+| `controls-screen` | a screenful of controls — sixty rows of a button, a toggle button, a check box, a switch, a radio group of three, a link and a separator — built, themed and shown, and the two frames after one check box is ticked and unticked |
 | `theme-switch` | the same 2,047 elements coloured through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 
