@@ -1,0 +1,279 @@
+module Anbu.Charts
+
+import Anbu.Draw
+import Sable.Drawing
+
+/// A line series reduced to what its plot can show (Jugel, Jerzak, Hackenbroich
+/// and Markl, "M4: A Visualization-Oriented Time Series Data Aggregation",
+/// VLDB 2014): for each pixel column, the first, least, greatest and last
+/// row in it. A polyline through them covers the pixels a polyline through
+/// every row covers, so at most four points a column are recorded however
+/// many rows there are.
+///
+/// Only the rows in the visible x window are read (`SeriesReduction.Crop`,
+/// a binary search on sorted x). Where a column covers many rows, its least
+/// and greatest come from the series' `MinMaxPyramid` in O(log n), so a
+/// frame costs the pixels, not the points. The points go into a buffer the
+/// decimator keeps, so a frame after the first allocates nothing.
+///
+/// ```sable
+/// var x: F64[>..] = []
+/// var y: F64[>..] = []
+/// for row in 0..<10000 {
+///     x.append(F64(row))
+///     y.append(F64(row % 7))
+/// }
+/// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", datasetIndex: 0)], dataset: [ChartData(columns: [("x", x), ("y", y)])]))
+/// let series = chart.series(at: 0)!.series
+/// series.prepare()
+/// let context = SeriesContext(plot: RectF(x: 0, y: 0, width: 100, height: 50),
+///                             x: .Linear(LinearScale(domain: (0, 10000), range: (0, 100))),
+///                             y: .Linear(LinearScale(domain: (0, 6), range: (50, 0))))
+/// var m4 = M4Decimator()
+/// let count = m4.decimate(series, in: context)
+/// assert(count <= 4 * 101 && m4.points[0] == PointF(x: 0, y: 50))
+/// ```
+public struct M4Decimator {
+    /// The points of the last decimation, in order; `count` of them are
+    /// this decimation's.
+    public internal(set) var points: PointF[>..] = []
+
+    /// How many points the last decimation made.
+    public internal(set) var count = 0
+
+    /// How many rows the last decimation read one by one: the measure of
+    /// its cost (the rest were read through the pyramid).
+    public internal(set) var rowsRead = 0
+
+    // The scales as offset and factor, where both are linear: points are
+    // mapped by arithmetic rather than a call through `any Scale` each.
+    var linear = false
+    var xOffset: F64 = 0
+    var xFactor: F64 = 0
+    var yOffset: F64 = 0
+    var yFactor: F64 = 0
+    var swapped = false
+
+    /// A decimator with an empty buffer.
+    public init() { }
+
+    mutating fn prepareMapping(_ context: SeriesContext) {
+        linear = false
+        swapped = context.inverted
+        if let (a, b) = context.x.affine {
+            if let (c, d) = context.y.affine {
+                xOffset = a
+                xFactor = b
+                yOffset = c
+                yFactor = d
+                linear = true
+            }
+        }
+    }
+
+    // A data point's place: by the offsets where the scales are linear.
+    fn place(_ context: SeriesContext, _ x: F64, _ y: F64) -> PointF {
+        if !linear {
+            return context.point(x: x, y: y)
+        }
+        let across = F32(xOffset + xFactor * x)
+        let down = F32(yOffset + yFactor * y)
+        return swapped ? PointF(x: down, y: across) : PointF(x: across, y: down)
+    }
+
+    /// Reduces a series whose x never goes down to at most four points a
+    /// pixel column of its plot, through the context's scales; how many.
+    /// A series whose x is out of order is not reduced: every row is kept.
+    public mutating fn decimate(_ series: ChartSeries, in context: SeriesContext) -> Int {
+        count = 0
+        rowsRead = 0
+        prepareMapping(context)
+        let rows = series.count
+        if rows == 0 {
+            return 0
+        }
+        let sorted = series.xColumn < 0 || series.data.column(at: series.xColumn).isSorted
+        if !sorted {
+            for row in 0..<rows {
+                put(context.point(x: series.x(at: row), y: series.value(at: row)))
+            }
+            rowsRead = rows
+            return count
+        }
+        // The visible window, one row past each edge so the line leaves it.
+        let low = context.x.invert(F64(context.plot.x))
+        let high = context.x.invert(F64(context.plot.maxX))
+        let least = low < high ? low : high
+        let most = low < high ? high : low
+        var first = lowerBound(series, least) - 1
+        var end = lowerBound(series, most) + 1
+        first = first < 0 ? 0 : first
+        end = end > rows ? rows : end
+        let width = Int(context.inverted ? context.plot.height : context.plot.width) + 2
+        if end - first > 16 * width && series.data.ringCapacity > 0 && end == rows {
+            // A streaming window: buckets kept between frames.
+            if streamColumns(series, context, least, most) {
+                return count
+            }
+        }
+        if end - first > 16 * width && series.ensurePyramid() != none {
+            pyramidColumns(series, context, first, end)
+        } else {
+            scanColumns(series, context, first, end)
+        }
+        return count
+    }
+
+    // The first row whose x is not less than `value`.
+    fn lowerBound(_ series: ChartSeries, _ value: F64) -> Int {
+        if series.xColumn >= 0 {
+            return series.data.column(at: series.xColumn).lowerBound(of: value)
+        }
+        // x is the sequence number: arithmetic, not a search.
+        let row = Int((value - F64(series.data.firstSequence)).ceiling())
+        return row < 0 ? 0 : (row > series.count ? series.count : row)
+    }
+
+    // Every visible row read once, M4's four kept a column.
+    mutating fn scanColumns(_ series: ChartSeries, _ context: SeriesContext, _ first: Int, _ end: Int) {
+        var column = Int.min
+        var firstAt = PointF.zero
+        var lastAt = PointF.zero
+        var lowAt = PointF.zero
+        var highAt = PointF.zero
+        var lowRow = 0
+        var highRow = 0
+        for row in first..<end {
+            let value = series.value(at: row)
+            if value.isNaN {
+                continue
+            }
+            let at = place(context, series.x(at: row), value)
+            let here = Int((context.inverted ? at.y : at.x).floor())
+            if here != column {
+                if column != Int.min {
+                    flush(firstAt, lowAt, highAt, lastAt, lowRow < highRow)
+                }
+                column = here
+                firstAt = at
+                lowAt = at
+                highAt = at
+                lowRow = row
+                highRow = row
+            }
+            // Drawn y runs down: the least value is the greatest y.
+            let lower = context.inverted ? at.x < lowAt.x : at.y > lowAt.y
+            let higher = context.inverted ? at.x > highAt.x : at.y < highAt.y
+            if lower {
+                lowAt = at
+                lowRow = row
+            }
+            if higher {
+                highAt = at
+                highRow = row
+            }
+            lastAt = at
+        }
+        if column != Int.min {
+            flush(firstAt, lowAt, highAt, lastAt, lowRow < highRow)
+        }
+        rowsRead = end - first
+    }
+
+    // A live ring's window, from buckets a pixel wide kept on the series:
+    // only the rows appended since the last frame are read.
+    mutating fn streamColumns(_ series: ChartSeries, _ context: SeriesContext, _ least: F64, _ most: F64) -> Bool {
+        let pixels = F64(context.inverted ? context.plot.height : context.plot.width)
+        if series.buckets == none {
+            series.buckets = M4Buckets()
+        }
+        let buckets = series.buckets!
+        if !buckets.follow(series, width: (most - least) / (pixels > 1 ? pixels : 1)) {
+            return false
+        }
+        // Buckets from one before the window's left edge on.
+        let edge = buckets.key(least) - 1
+        var index = buckets.start
+        while index < buckets.keys.count {
+            if buckets.keys[index] >= edge {
+                flush(
+                    place(context, buckets.firstX[index], buckets.firstY[index]),
+                    place(context, buckets.lowX[index], buckets.lowY[index]),
+                    place(context, buckets.highX[index], buckets.highY[index]),
+                    place(context, buckets.lastX[index], buckets.lastY[index]),
+                    buckets.lowFirst[index]
+                )
+            }
+            index += 1
+        }
+        rowsRead = 0
+        return true
+    }
+
+    // A column's rows found by binary search on x at its edges, its least
+    // and greatest by the pyramid: O(pixels · log rows).
+    mutating fn pyramidColumns(_ series: ChartSeries, _ context: SeriesContext, _ first: Int, _ end: Int) {
+        let pyramid = series.pyramid!
+        let start = Int(context.plot.x.floor())
+        let stop = Int(context.plot.maxX.ceiling())
+        var row = first
+        var pixel = start - 1
+        while pixel <= stop && row < end {
+            let edge = context.x.invert(F64(pixel + 1))
+            var next = lowerBound(series, edge)
+            next = next > end ? end : next
+            if next <= row {
+                pixel += 1
+                continue
+            }
+            let (least, most) = pyramid.extent(rows: row..<next)
+            let firstAt = context.point(x: series.x(at: row), y: series.value(at: row))
+            let lastAt = context.point(x: series.x(at: next - 1), y: series.value(at: next - 1))
+            let middle = (firstAt.x + lastAt.x) / 2
+            let lowAt = context.point(x: series.x(at: row), y: least)
+            let highAt = context.point(x: series.x(at: row), y: most)
+            flush(firstAt, PointF(x: middle, y: lowAt.y), PointF(x: middle, y: highAt.y), lastAt, true)
+            rowsRead += 2
+            row = next
+            pixel += 1
+        }
+    }
+
+    mutating fn flush(_ first: PointF, _ low: PointF, _ high: PointF, _ last: PointF, _ lowFirst: Bool) {
+        put(first)
+        if lowFirst {
+            put(low)
+            put(high)
+        } else {
+            put(high)
+            put(low)
+        }
+        put(last)
+    }
+
+    // A point appended, unless it is where the last one was.
+    mutating fn put(_ point: PointF) {
+        if count > 0 && points[count - 1] == point {
+            return
+        }
+        if count < points.count {
+            points[count] = point
+        } else {
+            points.append(point)
+        }
+        count += 1
+    }
+
+    /// Records the decimated line: a polyline through the points.
+    public fn record(into recorder: inout DrawRecorder, _ stroke: Stroke, with paint: Paint) {
+        if count < 2 {
+            return
+        }
+        recorder.beginShape()
+        recorder.moveTo(points[0])
+        for index in 1..<count {
+            recorder.lineTo(points[index])
+        }
+        recorder.stroke(recorder.endShape(), stroke, with: paint)
+    }
+}
