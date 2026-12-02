@@ -1,0 +1,822 @@
+module Anbu.HotReload
+
+import Anbu
+import Anbu.Markup
+import Anbu.Styling
+import Sable.IO
+import Sable.Syntax
+
+/// The stylesheets and markup documents a running document was built from,
+/// by the files they came from, and what reapplies a new version of one to
+/// the live tree.
+///
+/// Ported from Vixen's `HotReloadHost`. Vixen's markup channel re-ran a
+/// component's compiled `Build` once something else had recompiled it, and
+/// put the focus back by its path; here a document is interpreted
+/// (`MarkupTemplate`), so a new version is read while the program runs and
+/// the live elements are changed to match it in place.
+///
+/// ```sable
+/// let document = Document()
+/// let host = HotReloadHost(document: document)
+/// let sheet = FilePath("ui/panel.acss")
+/// _ = host.loadStyleSheet(sheet, "title { color: red }")
+/// let built = host.mount(FilePath("ui/panel.axml"), "<panel><title>Fuel</title></panel>", in: document.root)
+/// let title = built.roots[0].child(at: 0)
+/// _ = document.style()
+/// assert(document.styleText(of: title, "color") == "red")
+///
+/// let restyled = host.reload(sheet, "title { color: blue }")!
+/// assert(restyled.succeeded)
+/// _ = document.style()
+/// assert(document.styleText(of: title, "color") == "blue")
+///
+/// let rebuilt = host.reload(FilePath("ui/panel.axml"), "<panel class=\"wide\"><title>Fuel</title></panel>")!
+/// assert(rebuilt.succeeded && rebuilt.kept == 3 && rebuilt.made == 0)
+/// assert(document.root.child(at: 0).hasClass("wide") && document.root.child(at: 0).child(at: 0) === title)
+/// ```
+///
+/// **A stylesheet** is replaced in the document (`Document.replace`) and
+/// the cascade runs again over the same elements, so nothing is rebuilt and
+/// every element keeps all it has: its identity, its property values, its
+/// classes, its state (focus, hover, pressed), its handlers, the signals
+/// observing it and what is animating on it (`StyleEngine.reload` carries
+/// what is running). A version that does not parse is not applied, nor is
+/// one that makes the cascade refuse something it did not refuse before —
+/// a selector half typed would otherwise take a rule off everything it
+/// matched — and the previous text stays up (Vixen's rule: what counts is
+/// what this save *introduced*, not what the document already said).
+///
+/// **A markup document** is reparsed incrementally from its last tree
+/// (`AxmlParser.reparse`), bound again, and built afresh against the scope
+/// it was mounted with; then each live element is matched to an element of
+/// the new build, and kept:
+///
+///   - Siblings are matched among themselves, under a parent that was itself
+///     matched (or among a mount's top elements). An element with a `key`
+///     (else an `id` attribute) matches the old sibling with the same key; an
+///     element with neither matches the first old sibling with neither and
+///     the same tag that nothing has matched yet — so the third unkeyed
+///     `<row>` is the third, and an unkeyed row inserted at the top moves
+///     every row's state down by one, as an unkeyed list does anywhere.
+///   - Only an element of the same tag and the same type matches: one whose
+///     tag or element type the edit changed is made anew.
+///   - A kept element is changed by **what the document changed and nothing
+///     else**: a class, an attribute or a property value the new version
+///     says differently from the old is written, one the old said and the
+///     new does not is taken away, and one both say the same is left as the
+///     program has it now. So a value the program or the user changed since
+///     — a checkbox ticked, a field's text typed, a class a control added —
+///     survives a reload that does not touch it.
+///   - An element of the new version that matched nothing is put in; an
+///     old one that matched nothing is taken out, with everything inside
+///     it. What is inside an element that the document did not make — a
+///     control's own parts, a child the program appended — is left where
+///     it is, after the document's.
+///   - An element the program took out of the tree is not put back.
+///   - A `ref` names the kept element, not the one the build made.
+///
+/// What survives on a kept element is everything a stylesheet reload keeps.
+/// What does not survive is anything of an element made anew; where that
+/// element had the focus, the focus goes to whatever is now at the same
+/// place among the mount's elements, if that can take it.
+///
+/// A version that does not parse or bind is not applied: the last good
+/// tree stays up and the report carries the diagnostics. What only building
+/// can find — a path the scope has no value for — is reported and the rest
+/// applied, as a build always is.
+///
+/// **A `.sb` file** is reported as not reloaded: reloading Sable code waits
+/// on the compiler (Anbu #19, Rikarin/Sable#324).
+public final class HotReloadHost {
+    /// The document the files are reapplied to.
+    public let document: Document
+
+    /// What a markup document's capitalised tags are looked up in.
+    public let types: ElementTypes
+
+    /// Called with every report, applied or not, after the reload.
+    public var reloaded: ((ReloadReport) -> Void)? = none
+
+    var sheets: BoundSheet[>..] = []
+    var documents: BoundDocument[>..] = []
+
+    /// A host over a document, with the element types its markup names.
+    public init(document: Document, types: ElementTypes = ElementTypes()) {
+        self.document = document
+        self.types = types
+    }
+
+    // ---- What is watched -----------------------------------------------------
+
+    /// Loads a stylesheet into the document and remembers the file it came
+    /// from; its handle.
+    public fn loadStyleSheet(_ path: FilePath, _ text: String, origin: StyleOrigin = .Author) -> Int {
+        let sheet = document.load(text, origin: origin)
+        bindStyleSheet(path, sheet: sheet, text: text)
+        return sheet
+    }
+
+    /// Says that a sheet the document already holds was loaded from a file,
+    /// with this text, so that a change to the file replaces that sheet, at
+    /// its own origin, rather than loading another over it — a rule the file
+    /// takes away then stops applying.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let sheet = document.load(".a { color: red }", origin: .UserAgent)
+    /// let host = HotReloadHost(document: document)
+    /// host.bindStyleSheet(FilePath("theme.acss"), sheet: sheet, text: ".a { color: red }")
+    /// assert(host.watches(FilePath("theme.acss")))
+    /// assert(host.reload(FilePath("theme.acss"), ".a { color: blue }")!.applied)
+    /// assert(document.styles.sheetCount == 1)
+    /// ```
+    public fn bindStyleSheet(_ path: FilePath, sheet: Int, text: String) {
+        let key = HotReloadHost.normalized(path)
+        for bound in sheets {
+            if bound.path == key {
+                bound.sheet = sheet
+                bound.text = text
+                return
+            }
+        }
+        sheets.append(BoundSheet(path: key, sheet: sheet, text: text))
+    }
+
+    /// Builds a markup document into a parent, after what it holds, with its
+    /// expressions reading `scope`, and remembers the file it came from;
+    /// what the build made.
+    ///
+    /// A document may be mounted more than once, each with a scope of its
+    /// own; a reload reparses it once and changes every mount. Its `<style>`
+    /// blocks are loaded into the document once, as one sheet, and replaced
+    /// when they change.
+    public fn mount(_ path: FilePath, _ text: String, in parent: Element, scope: MarkupScope = MarkupScope()) -> MarkupBuild {
+        let key = HotReloadHost.normalized(path)
+        var found: BoundDocument? = none
+        for bound in documents {
+            if bound.path == key {
+                found = bound
+            }
+        }
+        if let bound = found {
+            if bound.text != text {
+                _ = reload(path, text)
+            }
+        } else {
+            let tree = AxmlParser.parse(text, path: HotReloadHost.display(path))
+            let made = BoundDocument(path: key, text: text, tree: tree, template: MarkupTemplate.bind(tree, types: types))
+            documents.append(made)
+            found = made
+        }
+        let bound = found!
+        let built = bound.template.build(scope, recording: true)
+        let records = MarkupRecord.read(built)
+        for root in built.roots {
+            parent.append(root)
+        }
+        bound.mounts.append(MarkupMount(parent: parent, scope: scope, records: records))
+        restyleDocument(bound, bound.template)
+        return built
+    }
+
+    /// Whether a change to the file has something here to reapply: a
+    /// stylesheet loaded or bound from it, or a markup document mounted from
+    /// it.
+    public fn watches(_ path: FilePath) -> Bool {
+        let key = HotReloadHost.normalized(path)
+        for bound in sheets {
+            if bound.path == key {
+                return true
+            }
+        }
+        for bound in documents {
+            if bound.path == key {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// The files it watches, under a directory: what a notice that
+    /// everything there is to be read again stands for.
+    public fn watched(under directory: FilePath) -> FilePath[>..] {
+        let key = HotReloadHost.normalized(directory)
+        var all: FilePath[>..] = []
+        for bound in sheets {
+            if bound.path.starts(with: key) {
+                all.append(bound.path)
+            }
+        }
+        for bound in documents {
+            if bound.path.starts(with: key) {
+                all.append(bound.path)
+            }
+        }
+        return all
+    }
+
+    // ---- Reloading ------------------------------------------------------------
+
+    /// Reapplies a file's new text; what happened, or none for a file nothing
+    /// here came from. A `.sb` file is never none: it is reported as code
+    /// that cannot be reloaded.
+    ///
+    /// ```sable
+    /// let host = HotReloadHost(document: Document())
+    /// let report = host.reload(FilePath("src/Panel.sb"), "struct Panel {}")!
+    /// assert(!report.applied && report.kind == ReloadKind.Code)
+    /// assert(report.message.contains("not supported"))
+    /// assert(host.reload(FilePath("ui/other.acss"), "") == none)
+    /// ```
+    public fn reload(_ path: FilePath, _ text: String) -> ReloadReport? {
+        guard let kind = ReloadKind.of(path) else {
+            return none
+        }
+        let key = HotReloadHost.normalized(path)
+        var report: ReloadReport? = none
+        if kind == .Code {
+            report = HotReloadHost.codeNotReloaded(path)
+        } else if kind == .Stylesheet {
+            for bound in sheets {
+                if bound.path == key {
+                    report = reloadSheet(bound, text, path)
+                    break
+                }
+            }
+        } else {
+            for bound in documents {
+                if bound.path == key {
+                    report = reloadDocument(bound, text, path)
+                    break
+                }
+            }
+        }
+        if let made = report {
+            if let tell = reloaded {
+                tell(made)
+            }
+        }
+        return report
+    }
+
+    /// What a changed `.sb` file is told.
+    static fn codeNotReloaded(_ path: FilePath) -> ReloadReport {
+        return ReloadReport(
+            path: path,
+            kind: .Code,
+            applied: false,
+            message: "'\(HotReloadHost.display(path))' changed, and reloading Sable code is not supported (Anbu #19, waiting on Rikarin/Sable#324): restart the program to run it"
+        )
+    }
+
+    fn reloadSheet(_ bound: BoundSheet, _ text: String, _ path: FilePath) -> ReloadReport {
+        let name = HotReloadHost.display(path)
+        if text == bound.text {
+            return ReloadReport(path: path, kind: .Stylesheet, applied: true, message: "'\(name)' is unchanged")
+        }
+        let tree = AcssParser.parse(text, path: name)
+        var errors = 0
+        for diagnostic in tree.diagnostics {
+            if diagnostic.isError {
+                errors += 1
+            }
+        }
+        if errors > 0 {
+            return ReloadReport(
+                path: path,
+                kind: .Stylesheet,
+                applied: false,
+                message: "'\(name)' has \(HotReloadHost.count(errors, "error")): the last version that read is kept",
+                diagnostics: tree.diagnostics.toArray()
+            )
+        }
+        let before = document.styles.diagnostics
+        document.replace(bound.sheet, text)
+        let introduced = HotReloadHost.introduced(before, document.styles.diagnostics)
+        if !introduced.isEmpty {
+            document.replace(bound.sheet, bound.text)
+            return ReloadReport(
+                path: path,
+                kind: .Stylesheet,
+                applied: false,
+                message: "'\(name)' asks for \(HotReloadHost.count(introduced.count, "thing")) the cascade refuses: the last version is kept",
+                diagnostics: tree.diagnostics.toArray(),
+                refusals: introduced
+            )
+        }
+        bound.text = text
+        return ReloadReport(path: path, kind: .Stylesheet, applied: true, message: "restyled from '\(name)'", diagnostics: tree.diagnostics.toArray())
+    }
+
+    // What is in the second list that the first did not already account for:
+    // a multiset difference, so that a save that doubles a refused rule is
+    // not let through for the first copy.
+    static fn introduced(_ before: StyleDiagnostic[:], _ after: StyleDiagnostic[:]) -> StyleDiagnostic[>..] {
+        var remaining: [StyleDiagnostic: Int] = [:]
+        for diagnostic in before {
+            remaining[diagnostic] = (remaining[diagnostic] ?? 0) + 1
+        }
+        var found: StyleDiagnostic[>..] = []
+        for diagnostic in after {
+            let left = remaining[diagnostic] ?? 0
+            if left > 0 {
+                remaining[diagnostic] = left - 1
+            } else {
+                found.append(diagnostic)
+            }
+        }
+        return found
+    }
+
+    fn reloadDocument(_ bound: BoundDocument, _ text: String, _ path: FilePath) -> ReloadReport {
+        let name = HotReloadHost.display(path)
+        if text == bound.text {
+            return ReloadReport(path: path, kind: .Markup, applied: true, message: "'\(name)' is unchanged")
+        }
+        // The newest text is what the next edit is reparsed from, whether
+        // or not it read: it is what the file holds.
+        let changes = SourceText(text).changes(since: bound.tree.text)
+        let (tree, _) = AxmlParser.reparse(bound.tree, changes)
+        bound.tree = tree
+        bound.text = text
+        let template = MarkupTemplate.bind(tree, types: types)
+        if !template.succeeded {
+            var errors = 0
+            for diagnostic in template.diagnostics {
+                if diagnostic.isError {
+                    errors += 1
+                }
+            }
+            return ReloadReport(
+                path: path,
+                kind: .Markup,
+                applied: false,
+                message: "'\(name)' has \(HotReloadHost.count(errors, "error")): the last version that read is kept",
+                diagnostics: template.diagnostics.toArray()
+            )
+        }
+        bound.template = template
+        var diagnostics: Diagnostic[>..] = template.diagnostics.toArray()
+        var tally = ReloadTally()
+        for mount in bound.mounts {
+            reconcile(mount, template, &diagnostics, &tally)
+        }
+        restyleDocument(bound, template)
+        return ReloadReport(
+            path: path,
+            kind: .Markup,
+            applied: true,
+            message: "rebuilt '\(name)': \(tally.kept) kept, \(tally.made) made, \(tally.removed) removed",
+            diagnostics: diagnostics,
+            kept: tally.kept,
+            made: tally.made,
+            removed: tally.removed,
+            focusKept: tally.focusKept
+        )
+    }
+
+    // The document's '<style>' blocks, as one sheet: loaded the first time
+    // there are any, replaced when they change.
+    fn restyleDocument(_ bound: BoundDocument, _ template: MarkupTemplate) {
+        var text = ""
+        for body in template.styleSheets {
+            if !text.isEmpty {
+                text += "\n"
+            }
+            text += body
+        }
+        if text == bound.styleText {
+            return
+        }
+        if bound.styleSheet >= 0 {
+            document.replace(bound.styleSheet, text)
+        } else {
+            bound.styleSheet = document.load(text)
+        }
+        bound.styleText = text
+    }
+
+    // ---- Matching a mount to a new build ---------------------------------------
+
+    fn reconcile(_ mount: MarkupMount, _ template: MarkupTemplate, _ diagnostics: inout Diagnostic[>..], _ tally: inout ReloadTally) {
+        let focused = document.focused
+        var focusPath: Int[>..]? = none
+        if let had = focused {
+            focusPath = HotReloadHost.path(from: mount.parent, to: had)
+        }
+        let built = template.build(mount.scope, recording: true)
+        for diagnostic in built.diagnostics {
+            diagnostics.append(diagnostic)
+        }
+        let fresh = MarkupRecord.read(built)
+        var replaced: MarkupRecord[>..] = []
+        mount.records = pair(mount.records, fresh, under: mount.parent, &tally, &replaced)
+        // A ref names the element that was kept, not the one the build made.
+        for name in mount.scope.elementNames {
+            guard let held = mount.scope.element(named: name) else {
+                continue
+            }
+            for record in replaced {
+                if record.made! === held {
+                    mount.scope.hold(name, record.element)
+                    break
+                }
+            }
+        }
+        // The elements the build made in place of kept ones are let go.
+        for record in replaced {
+            record.made = none
+        }
+        guard let had = focused else {
+            return
+        }
+        if let now = document.focused {
+            if now === had {
+                return
+            }
+        }
+        guard let steps = focusPath else {
+            return
+        }
+        // The element that had it is gone: whatever is at its place now.
+        var at = mount.parent
+        for step in steps {
+            if step >= at.childCount {
+                tally.focusKept = false
+                return
+            }
+            at = at.child(at: step)
+        }
+        if !document.focus(at) {
+            tally.focusKept = false
+        }
+    }
+
+    // The positions from an ancestor down to an element, or none where it is
+    // not inside it.
+    static fn path(from ancestor: Element, to element: Element) -> Int[>..]? {
+        var steps: Int[>..] = []
+        var at: Element? = element
+        while let current = at {
+            if current === ancestor {
+                steps.reverse()
+                return steps
+            }
+            steps.append(current.indexInParent)
+            at = current.parent
+        }
+        return none
+    }
+
+    // Matches the old records of one parent's children to the new, keeps
+    // and changes the old elements that match, puts the new ones in and takes
+    // the old ones out; the records of the children as they are now.
+    fn pair(_ old: MarkupRecord[:], _ new: MarkupRecord[>..], under parent: Element, _ tally: inout ReloadTally, _ replaced: inout MarkupRecord[>..]) -> MarkupRecord[>..] {
+        var taken: Bool[>..] = []
+        for _ in old {
+            taken.append(false)
+        }
+        // Where the document's children begin among the parent's: where its
+        // first old one still is, else after everything.
+        var anchor = parent.childCount
+        for record in old {
+            if record.isChild(of: parent) && record.element.indexInParent < anchor {
+                anchor = record.element.indexInParent
+            }
+        }
+        for record in new {
+            var found = -1
+            var at = 0
+            while at < old.count {
+                let candidate = old[at]
+                if !taken[at] && candidate.matches(record) {
+                    found = at
+                    break
+                }
+                at += 1
+            }
+            if found < 0 {
+                tally.made += record.count
+                continue
+            }
+            taken[found] = true
+            let kept = old[found]
+            kept.patch(to: record)
+            let made = record.element
+            record.made = made
+            record.element = kept.element
+            replaced.append(record)
+            tally.kept += 1
+            record.children = pair(kept.children, record.children, under: kept.element, &tally, &replaced)
+        }
+        var at = 0
+        while at < old.count {
+            if !taken[at] {
+                tally.removed += old[at].count
+                if old[at].isChild(of: parent) {
+                    parent.remove(old[at].element)
+                }
+            }
+            at += 1
+        }
+        if anchor > parent.childCount {
+            anchor = parent.childCount
+        }
+        // In the new order, from the anchor on; what the program took out
+        // stays out.
+        var cursor = anchor
+        for record in new {
+            let element = record.element
+            if record.made == none {
+                // Made by this build, and still inside what the build made
+                // around it, or at its top.
+                parent.insert(element, at: cursor)
+                cursor += 1
+            } else if record.isChild(of: parent) {
+                if element.indexInParent != cursor {
+                    parent.move(element, to: cursor)
+                }
+                cursor += 1
+            }
+        }
+        return new
+    }
+
+    // ---- Paths ------------------------------------------------------------------
+
+    // A path as the host files it: absolute, with '.' and '..' worked out, so
+    // that the same file named two ways is one.
+    static fn normalized(_ path: FilePath) -> FilePath {
+        return path.absolute().lexicallyNormalized()
+    }
+
+    // A path as a message shows it.
+    static fn display(_ path: FilePath) -> String {
+        return path.string ?? "\(path)"
+    }
+
+    static fn count(_ number: Int, _ noun: String) -> String {
+        return number == 1 ? "1 \(noun)" : "\(number) \(noun)s"
+    }
+}
+
+// What a markup reload counts as it goes.
+struct ReloadTally {
+    var kept: Int = 0
+    var made: Int = 0
+    var removed: Int = 0
+    var focusKept: Bool = true
+}
+
+// A stylesheet a file was loaded into, and the text it last applied.
+final class BoundSheet {
+    let path: FilePath
+    var sheet: Int
+    var text: String
+
+    init(path: FilePath, sheet: Int, text: String) {
+        self.path = path
+        self.sheet = sheet
+        self.text = text
+    }
+}
+
+// A markup document a file was mounted from: its newest text and tree, the
+// last template that bound, every place it is mounted, and the sheet its
+// '<style>' blocks are (-1 for none yet).
+final class BoundDocument {
+    let path: FilePath
+    var text: String
+    var tree: SyntaxTree
+    var template: MarkupTemplate
+    var mounts: MarkupMount[>..] = []
+    var styleSheet: Int = -1
+    var styleText: String = ""
+
+    init(path: FilePath, text: String, tree: SyntaxTree, template: MarkupTemplate) {
+        self.path = path
+        self.text = text
+        self.tree = tree
+        self.template = template
+    }
+}
+
+// One place a document is built: the parent, the scope, and the records of
+// the elements it put there.
+final class MarkupMount {
+    let parent: Element
+    let scope: MarkupScope
+    var records: MarkupRecord[>..]
+
+    init(parent: Element, scope: MarkupScope, records: MarkupRecord[>..]) {
+        self.parent = parent
+        self.scope = scope
+        self.records = records
+    }
+}
+
+// What the document said about one element when it was last built — its
+// tag, its type, its key, and the classes, attributes and property values
+// it was made with — and the live element it is. A reload changes a kept
+// element by the difference between two of these, so that what the program
+// changed since is left alone.
+final class MarkupRecord {
+    var element: Element
+    var made: Element? = none
+    let tag: String
+    let kind: Type
+    let key: (any Any)?
+    let classes: String[>..]
+    let attributeNames: String[>..]
+    let attributeValues: String[>..]
+    let properties: ElementPropertyKey[>..]
+    let values: (any Any)[>..]
+    var children: MarkupRecord[>..] = []
+
+    init(_ element: Element, key: (any Any)?) {
+        self.element = element
+        tag = element.tag
+        kind = type(of: element)
+        var identity = key
+        if identity == none {
+            if let id = element.attribute("id") {
+                identity = id
+            }
+        }
+        self.key = identity
+        classes = element.classes
+        attributeNames = element.attributeNames
+        var written: String[>..] = []
+        for name in attributeNames {
+            written.append(element.attribute(name) ?? "")
+        }
+        attributeValues = written
+        var keys: ElementPropertyKey[>..] = []
+        var boxed: (any Any)[>..] = []
+        for property in element.properties() {
+            if property.isSet(on: element) {
+                keys.append(property)
+                boxed.append(property.boxedValue(of: element))
+            }
+        }
+        properties = keys
+        values = boxed
+    }
+
+    // The records of what a recording build made, as trees under its roots.
+    static fn read(_ built: MarkupBuild) -> MarkupRecord[>..] {
+        var roots: MarkupRecord[>..] = []
+        var enclosing: MarkupRecord[>..] = []
+        var at = 0
+        while at < built.elements.count {
+            let element = built.elements[at]
+            let record = MarkupRecord(element, key: built.keys[at])
+            // The elements come each before what is inside it, so the record
+            // a new one belongs under is on the stack of those still enclosing.
+            while !enclosing.isEmpty && !enclosing[enclosing.count - 1].element.contains(element) {
+                _ = enclosing.removeLast()
+            }
+            if enclosing.isEmpty {
+                roots.append(record)
+            } else {
+                enclosing[enclosing.count - 1].children.append(record)
+            }
+            enclosing.append(record)
+            at += 1
+        }
+        return roots
+    }
+
+    // How many elements it stands for, itself and everything under it.
+    var count: Int {
+        get {
+            var total = 1
+            for child in children {
+                total += child.count
+            }
+            return total
+        }
+    }
+
+    fn isChild(of parent: Element) -> Bool {
+        if let owner = element.parent {
+            return owner === parent
+        }
+        return false
+    }
+
+    // Whether the new record is this element again: the same tag and type,
+    // and the same key, or neither has one.
+    fn matches(_ other: MarkupRecord) -> Bool {
+        if tag != other.tag || kind != other.kind {
+            return false
+        }
+        guard let mine = key else {
+            return other.key == none
+        }
+        guard let theirs = other.key else {
+            return false
+        }
+        return MarkupRecord.sameKey(mine, theirs)
+    }
+
+    // Two keys are the same row: the same scope, or the same text. A key of
+    // any other kind is the same as nothing.
+    static fn sameKey(_ a: any Any, _ b: any Any) -> Bool {
+        if let x = a as? MarkupScope {
+            if let y = b as? MarkupScope {
+                return x === y
+            }
+            return false
+        }
+        return MarkupRecord.text(of: a) == MarkupRecord.text(of: b)
+    }
+
+    // A key that is not a scope, as text: what a key written as text is,
+    // and how a number or a flag a key reads compares with it.
+    static fn text(of key: any Any) -> String? {
+        if let text = key as? String {
+            return text
+        }
+        if let whole = key as? Int {
+            return "\(whole)"
+        }
+        if let flag = key as? Bool {
+            return flag ? "true" : "false"
+        }
+        if let real = key as? F64 {
+            return "\(real)"
+        }
+        return none
+    }
+
+    // Changes this record's live element by what the new record says
+    // differently from this one.
+    fn patch(to new: MarkupRecord) {
+        let live = element
+        for name in classes {
+            if !new.classes.contains(name) {
+                _ = live.removeClass(name)
+            }
+        }
+        for name in new.classes {
+            if !classes.contains(name) {
+                _ = live.addClass(name)
+            }
+        }
+        var at = 0
+        while at < new.attributeNames.count {
+            let name = new.attributeNames[at]
+            let value = new.attributeValues[at]
+            if attributeValue(name) != value {
+                live.setAttribute(name, value)
+            }
+            at += 1
+        }
+        for name in attributeNames {
+            if !new.attributeNames.contains(name) {
+                _ = live.removeAttribute(name)
+            }
+        }
+        at = 0
+        while at < new.properties.count {
+            let property = new.properties[at]
+            if let was = value(of: property) {
+                if !property.same(was, new.values[at]) {
+                    _ = property.setBoxed(new.values[at], on: live)
+                }
+            } else {
+                _ = property.setBoxed(new.values[at], on: live)
+            }
+            at += 1
+        }
+        for property in properties {
+            if new.value(of: property) == none {
+                property.clear(on: live)
+            }
+        }
+    }
+
+    fn attributeValue(_ name: String) -> String? {
+        var at = 0
+        while at < attributeNames.count {
+            if attributeNames[at] == name {
+                return attributeValues[at]
+            }
+            at += 1
+        }
+        return none
+    }
+
+    fn value(of property: ElementPropertyKey) -> (any Any)? {
+        var at = 0
+        while at < properties.count {
+            if properties[at] === property {
+                return values[at]
+            }
+            at += 1
+        }
+        return none
+    }
+}
