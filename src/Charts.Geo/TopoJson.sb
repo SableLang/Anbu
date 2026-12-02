@@ -1,0 +1,202 @@
+module Anbu.Charts.Geo
+
+import Sable.Serialize
+
+/// Reads TopoJSON (the TopoJSON Format Specification, 1.0) into a map: the
+/// topology's arcs are decoded once — delta-decoded and scaled by its
+/// `transform` where it is quantized — and each geometry of one of its
+/// objects is stitched from them, an arc `~i` (a negative index) taken
+/// backwards. A shared border is held once in the text and twice in the
+/// map, once in each region.
+///
+/// ```sable
+/// let map = try! TopoJson.read("""
+///     {"type": "Topology", "arcs": [[[0, 0], [4, 0], [4, 4]], [[4, 4], [0, 4], [0, 0]]],
+///      "objects": {"shapes": {"type": "GeometryCollection", "geometries": [
+///        {"type": "Polygon", "arcs": [[0, 1]], "properties": {"name": "Square"}}]}}}
+///     """)
+/// assert(map.count == 1 && map.name(at: 0) == "Square")
+/// assert(map.features[0].geometry.polygons[0].outer.count == 4)
+/// ```
+public enum TopoJson {
+    /// The map an object of a TopoJSON text holds — the object named, or
+    /// its first — its features named by a property.
+    public static fn read(_ text: String, object name: String? = none, nameProperty: String = "name") throws(GeoError) -> GeoMap {
+        var document = JsonValue.Null
+        do {
+            document = try parse(text)
+        } catch {
+            throw GeoError.Json(error)
+        }
+        if asText(field(document, "type") ?? JsonValue.Null) != "Topology" {
+            throw GeoError.Invalid(reason: "a topology's type is not Topology")
+        }
+        let objects = membersOf(field(document, "objects") ?? JsonValue.Null)
+        if objects.isEmpty {
+            throw GeoError.Invalid(reason: "a topology has no objects")
+        }
+        var chosen = objects[0].value
+        if let wanted = name {
+            guard let found = field(field(document, "objects")!, wanted) else {
+                throw GeoError.Invalid(reason: "a topology has no object \"\(wanted)\"")
+            }
+            chosen = found
+        }
+        let transform = TopoJson.transform(document)
+        let arcs = try TopoJson.arcs(document, transform)
+        var features: GeoFeature[>..] = []
+        if asText(field(chosen, "type") ?? JsonValue.Null) == "GeometryCollection" {
+            for item in itemsOf(field(chosen, "geometries") ?? JsonValue.Null) {
+                features.append(try TopoJson.feature(item, arcs, transform))
+            }
+        } else {
+            features.append(try TopoJson.feature(chosen, arcs, transform))
+        }
+        return GeoMap(features: features, nameProperty: nameProperty)
+    }
+
+    // The transform's scale and translate: (1, 1, 0, 0) where there is none.
+    static fn transform(_ document: JsonValue) -> (F64, F64, F64, F64) {
+        guard let given = field(document, "transform") else {
+            return (1, 1, 0, 0)
+        }
+        let scale = itemsOf(field(given, "scale") ?? JsonValue.Null)
+        let translate = itemsOf(field(given, "translate") ?? JsonValue.Null)
+        if scale.count < 2 || translate.count < 2 {
+            return (1, 1, 0, 0)
+        }
+        return (asNumber(scale[0]) ?? 1, asNumber(scale[1]) ?? 1, asNumber(translate[0]) ?? 0, asNumber(translate[1]) ?? 0)
+    }
+
+    // Every arc, decoded to degrees.
+    static fn arcs(_ document: JsonValue, _ transform: (F64, F64, F64, F64)) throws(GeoError) -> GeoPath[>..] {
+        let quantized = field(document, "transform") != none
+        var decoded: GeoPath[>..] = []
+        for arc in itemsOf(field(document, "arcs") ?? JsonValue.Null) {
+            var path = GeoPath()
+            var x: F64 = 0
+            var y: F64 = 0
+            for point in itemsOf(arc) {
+                let items = itemsOf(point)
+                if items.count < 2 {
+                    throw GeoError.Invalid(reason: "an arc's position has fewer than two numbers")
+                }
+                guard let dx = asNumber(items[0]), let dy = asNumber(items[1]) else {
+                    throw GeoError.Invalid(reason: "an arc's position is not numbers")
+                }
+                if quantized {
+                    x += dx
+                    y += dy
+                } else {
+                    x = dx
+                    y = dy
+                }
+                path.append(longitude: x * transform.0 + transform.2, latitude: y * transform.1 + transform.3)
+            }
+            decoded.append(path)
+        }
+        return decoded
+    }
+
+    // One geometry object, as a feature.
+    static fn feature(_ value: JsonValue, _ arcs: GeoPath[>..], _ transform: (F64, F64, F64, F64)) throws(GeoError) -> GeoFeature {
+        let geometry = try TopoJson.geometry(value, arcs, transform)
+        return GeoFeature(id: GeoJson.id(of: value), geometry: geometry, properties: field(value, "properties") ?? JsonValue.Null)
+    }
+
+    static fn geometry(_ value: JsonValue, _ arcs: GeoPath[>..], _ transform: (F64, F64, F64, F64)) throws(GeoError) -> GeoGeometry {
+        let type = asText(field(value, "type") ?? JsonValue.Null) ?? ""
+        let refs = field(value, "arcs") ?? JsonValue.Null
+        match type {
+            case "GeometryCollection" => {
+                var parts: GeoGeometry[>..] = []
+                for part in itemsOf(field(value, "geometries") ?? JsonValue.Null) {
+                    parts.append(try TopoJson.geometry(part, arcs, transform))
+                }
+                return .Collection(parts)
+            }
+            case "Point"              => return .Point(TopoJson.point(field(value, "coordinates") ?? JsonValue.Null, transform, field(value, "coordinates") != none))
+            case "MultiPoint"         => {
+                var points = GeoPath()
+                for item in itemsOf(field(value, "coordinates") ?? JsonValue.Null) {
+                    let at = TopoJson.point(item, transform, true)
+                    points.append(longitude: at.longitude, latitude: at.latitude)
+                }
+                return .MultiPoint(points)
+            }
+            case "LineString"         => return .LineString(try TopoJson.stitch(refs, arcs, ring: false))
+            case "MultiLineString"    => {
+                var lines: GeoPath[>..] = []
+                for line in itemsOf(refs) {
+                    lines.append(try TopoJson.stitch(line, arcs, ring: false))
+                }
+                return .MultiLineString(lines)
+            }
+            case "Polygon"            => return .Polygon(try TopoJson.polygon(refs, arcs))
+            case "MultiPolygon"       => {
+                var polygons: GeoPolygon[>..] = []
+                for polygon in itemsOf(refs) {
+                    polygons.append(try TopoJson.polygon(polygon, arcs))
+                }
+                return .MultiPolygon(polygons)
+            }
+            case ""                   => return .Empty
+            case _                    => throw GeoError.Invalid(reason: "\"\(type)\" is not a geometry type")
+        }
+    }
+
+    // A point's position: quantized positions are scaled but not deltas.
+    static fn point(_ value: JsonValue, _ transform: (F64, F64, F64, F64), _ given: Bool) -> GeoPosition {
+        let items = itemsOf(value)
+        if !given || items.count < 2 {
+            return GeoPosition(longitude: F64.nan, latitude: F64.nan)
+        }
+        let x = asNumber(items[0]) ?? F64.nan
+        let y = asNumber(items[1]) ?? F64.nan
+        return GeoPosition(longitude: x * transform.0 + transform.2, latitude: y * transform.1 + transform.3)
+    }
+
+    static fn polygon(_ refs: JsonValue, _ arcs: GeoPath[>..]) throws(GeoError) -> GeoPolygon {
+        let rings = itemsOf(refs)
+        if rings.isEmpty {
+            throw GeoError.Invalid(reason: "a Polygon has no rings")
+        }
+        let outer = try TopoJson.stitch(rings[0], arcs, ring: true)
+        var holes: GeoPath[>..] = []
+        for index in 1..<rings.count {
+            holes.append(try TopoJson.stitch(rings[index], arcs, ring: true))
+        }
+        return GeoPolygon(outer: outer, holes: holes)
+    }
+
+    // A line or ring from arc indices: each arc after the first starts where
+    // the one before ended, so its first position is dropped.
+    static fn stitch(_ refs: JsonValue, _ arcs: GeoPath[>..], ring: Bool) throws(GeoError) -> GeoPath {
+        var made = GeoPath()
+        for item in itemsOf(refs) {
+            guard let number = asNumber(item) else {
+                throw GeoError.Invalid(reason: "an arc index is not a number")
+            }
+            let index = Int(number)
+            let reversed = index < 0
+            let at = reversed ? -index - 1 : index
+            if at >= arcs.count {
+                throw GeoError.Invalid(reason: "arc \(at) is not in the topology")
+            }
+            let arc = arcs[at]
+            let n = arc.count
+            let skip = made.isEmpty ? 0 : 1
+            if n <= skip {
+                continue
+            }
+            for step in skip..<n {
+                let k = reversed ? n - 1 - step : step
+                made.append(longitude: arc.longitudes[k], latitude: arc.latitudes[k])
+            }
+        }
+        if ring {
+            GeoJson.open(&made)
+        }
+        return made
+    }
+}
