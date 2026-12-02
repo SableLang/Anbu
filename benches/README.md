@@ -46,4 +46,5 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `theme-switch` | the same 2,047 elements coloured through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 | `charts-data` | a sample appended to a full ring of 100,000 rows (time, value, category), and a thousand values into a column's reserved room: neither allocates |
+| `data-grid` | a hundred thousand rows of fifty columns in an 800 by 600 view, built and shown, and the frames after it scrolls down a page and across a page: only the rows and the cells in view are built, both ways |
 
