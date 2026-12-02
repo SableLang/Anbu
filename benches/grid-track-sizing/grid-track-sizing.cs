@@ -36,22 +36,22 @@ const int OuterColumns = 4;
 const int InnerRows = 2;
 const int InnerColumns = 2;
 
-static readonly GridTrackSize[] WideColumns = [
+GridTrackSize[] WideColumns = [
     GridTrackSize.Single(GridSizingFunction.Points(40f)),
     GridTrackSize.Single(GridSizingFunction.Flex(1f)),
     GridTrackSize.MinMax(GridSizingFunction.Points(20f), GridSizingFunction.Auto),
     GridTrackSize.Single(GridSizingFunction.MaxContent)
 ];
 
-static readonly GridTrackSize[] NarrowColumns = [
+GridTrackSize[] NarrowColumns = [
     GridTrackSize.Single(GridSizingFunction.Flex(1f)),
     GridTrackSize.MinMax(GridSizingFunction.Points(10f), GridSizingFunction.MaxContent)
 ];
 
-static readonly GridTrackSize[] TwoAutoRows = [GridTrackSize.Auto, GridTrackSize.Auto];
-static readonly GridTrackSize[] OneAutoRow = [GridTrackSize.Auto];
+GridTrackSize[] TwoAutoRows = [GridTrackSize.Auto, GridTrackSize.Auto];
+GridTrackSize[] OneAutoRow = [GridTrackSize.Auto];
 
-static LayoutNodeId Leaf(LayoutTree tree, int ordinal) {
+LayoutNodeId Leaf(LayoutTree tree, int ordinal) {
     var node = tree.CreateNode();
     tree.SetDimension(node, Dimension.Width, StyleLength.Points(ordinal % 5 * 4f + 8f));
     tree.SetDimension(node, Dimension.Height, StyleLength.Points(ordinal % 3 * 5f + 6f));
@@ -63,7 +63,7 @@ static LayoutNodeId Leaf(LayoutTree tree, int ordinal) {
     return node;
 }
 
-static LayoutNodeId Grid(LayoutTree tree, int columns, int rows, int level) {
+LayoutNodeId Grid(LayoutTree tree, int columns, int rows, int level) {
     var node = tree.CreateNode();
     tree.SetDisplay(node, Display.Grid);
     tree.SetGridTemplateColumns(node, columns == 4 ? WideColumns : NarrowColumns);
@@ -78,7 +78,7 @@ static LayoutNodeId Grid(LayoutTree tree, int columns, int rows, int level) {
     return node;
 }
 
-static LayoutNodeId Build(LayoutTree tree) {
+LayoutNodeId Build(LayoutTree tree) {
     var root = Grid(tree, OuterColumns, 0, 0);
 
     for (var card = 0; card < OuterRows * OuterColumns; card++) {
@@ -102,7 +102,7 @@ static LayoutNodeId Build(LayoutTree tree) {
     return root;
 }
 
-static int Pass(LayoutTree tree, LayoutNodeId root) {
+int Pass(LayoutTree tree, LayoutNodeId root) {
     tree.Invalidate(root);
     tree.CalculateLayout(root, float.NaN, float.NaN, Direction.Ltr);
     return (int)tree.GetWidth(root) + (int)tree.GetHeight(root);
