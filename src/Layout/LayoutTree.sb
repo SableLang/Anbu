@@ -78,6 +78,20 @@ public final class LayoutTree {
     private var reorderQueue: Int[>..] = []
     private var orderScratch: Int[>..] = []
 
+    // The nodes of a subtree being marked, destroyed, settled or forgotten
+    // (`FlexPass`): a stack kept between calls, so that walking a deep
+    // subtree neither recurses nor, after the first, allocates.
+    var subtreeScratch: Int[>..] = []
+
+    // The absolute origin, left then top, each node on `subtreeScratch`
+    // is rounded from (`PixelGrid`).
+    var originScratch: F64[>..] = []
+
+    // The `display: contents` boxes a flattened count or lookup has still
+    // to look inside: kept apart from `subtreeScratch`, which a walk may
+    // hold open while it asks for one.
+    private var flattenScratch: Int[>..] = []
+
     // Which block the LAYOUT walk reads for each node: the node's sorted
     // children where it has them and its document list where it does
     // not. One dense array of offsets, kept in step by the mutations
@@ -243,13 +257,40 @@ public final class LayoutTree {
     /// Destroys a node and everything under it. The slots are reused by
     /// later nodes, so a handle to a destroyed node names another node and
     /// not nothing: a caller that keeps handles drops them here.
+    ///
+    /// The subtree is listed parents first and destroyed from the end of
+    /// the list, which is each node after everything under it and its
+    /// children last first, without recursing: a subtree as deep as a
+    /// generated document makes is not the machine stack's to hold.
     public fn destroyRecursive(_ node: LayoutNodeId) {
-        let index = validated(node)
-        var i = links[index].childCount - 1
-        while i >= 0 {
-            destroyRecursive(LayoutNodeId(documentChildAt(index, i)))
-            i -= 1
+        let top = validated(node)
+        if links[top].childCount == 0 {
+            destroy(top)
+            return
         }
+        let base = subtreeScratch.count
+        var listed = base
+        subtreeScratch.append(top)
+        while listed < subtreeScratch.count {
+            let index = subtreeScratch[listed]
+            listed += 1
+            var i = 0
+            while i < links[index].childCount {
+                subtreeScratch.append(documentChildAt(index, i))
+                i += 1
+            }
+        }
+        // Breadth first: every node is listed after its parent, and
+        // siblings in order, so the list read backwards is a node after
+        // its descendants, its later siblings before it.
+        while subtreeScratch.count > base {
+            destroy(subtreeScratch.removeLast())
+        }
+    }
+
+    // One node destroyed, its children gone already.
+    private fn destroy(_ index: Int) {
+        let node = LayoutNodeId(index)
         let parent = links[index].parent
         if parent >= 0 {
             _ = removeChild(LayoutNodeId(parent), node)
@@ -1311,35 +1352,62 @@ public final class LayoutTree {
     fn layoutChildAt(_ index: Int, _ at: Int) -> Int =>
         displayContentsCount == 0 ? childAt(index, at) : flattenedChildAt(index, at)
 
+    // The `contents` boxes still to look inside are on a kept stack, from
+    // where this call began, so that boxes nested deep are counted without
+    // recursing.
     private fn flattenedChildCount(_ index: Int) -> Int {
         var total = 0
-        var i = 0
-        while i < links[index].childCount {
-            let child = childAt(index, i)
-            i += 1
-            total += styles[child].display == .Contents ? flattenedChildCount(child) : 1
+        let base = flattenScratch.count
+        flattenScratch.append(index)
+        while flattenScratch.count > base {
+            let next = flattenScratch.removeLast()
+            var i = 0
+            while i < links[next].childCount {
+                let child = childAt(next, i)
+                i += 1
+                if styles[child].display == .Contents {
+                    flattenScratch.append(child)
+                } else {
+                    total += 1
+                }
+            }
         }
         return total
     }
 
+    // The children in order, into each `contents` box as it is met: a walk
+    // whose open boxes and where it is in each are on a kept stack, from
+    // where this call began, rather than the machine's, and which passes
+    // each box before the one asked for once rather than counting it and
+    // then walking into it.
     private fn flattenedChildAt(_ index: Int, _ at: Int) -> Int {
+        let base = flattenScratch.count
         var remaining = at
+        var node = index
         var i = 0
-        while i < links[index].childCount {
-            let child = childAt(index, i)
-            i += 1
-            if styles[child].display != .Contents {
-                if remaining == 0 {
+        while true {
+            if i < links[node].childCount {
+                let child = childAt(node, i)
+                i += 1
+                if styles[child].display == .Contents {
+                    flattenScratch.append(node)
+                    flattenScratch.append(i)
+                    node = child
+                    i = 0
+                } else if remaining == 0 {
+                    while flattenScratch.count > base {
+                        _ = flattenScratch.removeLast()
+                    }
                     return child
+                } else {
+                    remaining -= 1
                 }
-                remaining -= 1
-                continue
+            } else if flattenScratch.count > base {
+                i = flattenScratch.removeLast()
+                node = flattenScratch.removeLast()
+            } else {
+                break
             }
-            let inside = flattenedChildCount(child)
-            if remaining < inside {
-                return flattenedChildAt(child, remaining)
-            }
-            remaining -= inside
         }
         precondition(
             false,
@@ -1407,18 +1475,35 @@ public final class LayoutTree {
         }
     }
 
-    private fn markSubtreeDirty(_ index: Int) {
-        flags[index] = flags[index] | .Dirty
-        results[index].computedFlexBasis = F32.nan
-        results[index].clearMinContentSizes()
-        var i = 0
-        while i < links[index].childCount {
-            // The DOCUMENT's list: this runs on a mutation, which is
-            // before the pass has built the sorted blocks the mutation
-            // invalidated, so the sorted one may name a node that has
-            // just been taken out.
-            markSubtreeDirty(documentChildAt(index, i))
-            i += 1
+    // A walk of the subtree with a kept stack rather than the machine's,
+    // so that a deep tree is marked without recursing; a leaf, which is
+    // most of what is marked, never touches the stack.
+    private fn markSubtreeDirty(_ top: Int) {
+        flags[top] = flags[top] | .Dirty
+        results[top].computedFlexBasis = F32.nan
+        results[top].clearMinContentSizes()
+        if links[top].childCount == 0 {
+            return
+        }
+        let base = subtreeScratch.count
+        subtreeScratch.append(top)
+        while subtreeScratch.count > base {
+            let index = subtreeScratch.removeLast()
+            var i = 0
+            while i < links[index].childCount {
+                // The DOCUMENT's list: this runs on a mutation, which is
+                // before the pass has built the sorted blocks the mutation
+                // invalidated, so the sorted one may name a node that has
+                // just been taken out.
+                let child = documentChildAt(index, i)
+                flags[child] = flags[child] | .Dirty
+                results[child].computedFlexBasis = F32.nan
+                results[child].clearMinContentSizes()
+                if links[child].childCount > 0 {
+                    subtreeScratch.append(child)
+                }
+                i += 1
+            }
         }
     }
 
