@@ -14,17 +14,21 @@ module Anbu.Layout
 // which has no node, no style and no stored rectangle, and is a line walk
 // over a sub-range of the child list.
 //
-// TEXT IS NOT BROKEN HERE. A text leaf reaches this pass the way every
-// leaf reaches every pass: as a node with a measure function, which
-// `Anbu.Text` answers by shaping, breaking and measuring its paragraph.
-// To this pass it is one atomic item, sized by the question the measure
-// cache is keyed on, and its baseline is its first line's (the element
-// tree gives it a baseline function). A second line breaker here would
-// disagree with `Anbu.Text`'s about kerning, fallback and UAX #14 the
-// moment either changed. What that costs is stated rather than hidden: a
-// text leaf does not share its first line with the boxes before it on a
-// line box, nor its last with the boxes after it, because splitting it
-// would be fragmenting text.
+// TEXT IS NOT BROKEN HERE, but it is split here. An `inline` text leaf
+// with a text callback (`LayoutTree.setTextFunction`) is an inline box
+// around its text, which shares its line boxes with whatever is beside it:
+// the walk asks the callback for the next piece of the text that fits the
+// room its line box has left, and `Anbu.Text` answers with its own
+// shaping, widths and UAX #14 — a second line breaker here would disagree
+// with it about kerning, fallback and opportunities the moment either
+// changed. Each line the leaf crosses gets one of its fragments, which
+// records the piece it holds. Where an opportunity is is the text's to
+// say, at an element boundary too (`InlineTextPiece.breaksAfter`): a line
+// that cannot end where it overflows ends at the last opportunity before,
+// inside an earlier leaf if that is where it is. A text leaf without a
+// text callback — anywhere it is not on its parent's lines, or in a tree
+// that never gives one — is an atomic item sized by its measure function,
+// its baseline its first line's.
 //
 // The steady state allocates nothing. The flattened stream, the fragment
 // scratch and the open-box stack are `InlineScratch`'s watermarked
@@ -120,8 +124,8 @@ struct InlinePass {
     // whichever part of the run each line ended up with.
     //
     // Not a box with a measure function, which is a leaf: an inline box
-    // holding TEXT is one atomic item, and the only thing that breaks a
-    // string is `Anbu.Text`. Not an out-of-flow box, which is on no line.
+    // holding TEXT is split by `isTextLeaf` where it can be, and is one
+    // atomic item otherwise. Not an out-of-flow box, which is on no line.
     // And not a box with a floated child: a float is placed in the
     // CONTAINER's coordinates and a flattened box's children are rebased
     // into the box's own on the way out, so a float inside one would be
@@ -148,6 +152,19 @@ struct InlinePass {
             i += 1
         }
         return true
+    }
+
+    // Whether a leaf's text joins its parent's lines a piece at a time: an
+    // `inline`, in-flow leaf that measures itself and was given a text
+    // callback as well.
+    // The callback is looked for first: a tree that gives none pays for
+    // nothing else here.
+    fn isTextLeaf(_ index: Int) -> Bool {
+        if !tree.hasTextFunction(index) || !tree.flags[index].contains(.HasMeasureFunction) {
+            return false
+        }
+        let style = tree.styles[index]
+        return style.display == .Inline && style.positionType != .Absolute && style.float == .None
     }
 
     // ── The container ───────────────────────────────────────────────────
@@ -338,6 +355,8 @@ struct InlinePass {
     // is the whole of what § 9.2.1.1's anonymous block box costs.
     fn buildItems(_ index: Int, _ childStart: Int, _ childEnd: Int) -> Int {
         let start = scratch.itemTop
+        // Read once: a tree that gives no text callback asks no child.
+        let splitsText = tree.textFunctionCount > 0
         var i = childStart
         while i < childEnd {
             let child = tree.layoutChildAt(index, i)
@@ -357,6 +376,12 @@ struct InlinePass {
             // inline-level by its `display` and must still reach § 9.5.
             if style.float != .None {
                 scratch.appendItem(InlineItem(child, .Float))
+                continue
+            }
+            if splitsText && isTextLeaf(child) {
+                scratch.appendItem(InlineItem(child, .Open))
+                scratch.appendItem(InlineItem(child, .Text))
+                scratch.appendItem(InlineItem(child, .Close))
                 continue
             }
             if isNonAtomicInline(child) {
@@ -455,6 +480,9 @@ struct InlinePass {
         var firstBaseline = F32.nan
         var lastBaseline = F32.nan
         var cursor = streamBase
+        // Where in the text of the item at `cursor` the line starts: past
+        // zero only where a text leaf crossed the last line's end.
+        var offset = 0
         // A watermark over the stream: every float below it is in the
         // exclusion list. A line is re-broken up to five times and a
         // narrower band can move its end backwards, so "the floats on
@@ -472,11 +500,15 @@ struct InlinePass {
             var lineAvailable = innerWidth
             var lineEnd = lineStart
             var placed = 0
+            // Where in the text of the line's last item the next line
+            // starts, or zero where it starts at `lineEnd`.
+            var resume = 0
             var metrics = (ascent: F32(0), height: F32(0))
             var zeroHeight = false
             if !floatsActive {
-                let broken = breakLine(lineStart, streamEnd, direction, innerWidth, innerWidth)
+                let broken = breakLine(lineStart, offset, streamEnd, direction, innerWidth, innerWidth)
                 lineEnd = broken.end
+                resume = broken.resume
                 placed = broken.placed
                 if placed == 0 && !holdsInlineBox(lineStart, lineEnd) {
                     break
@@ -493,7 +525,7 @@ struct InlinePass {
                 // first probe is what sees a float whose top is exactly
                 // the line's: `band` leaves out a float that only touches
                 // the slice's top, so a taller probe would step over it.
-                let needed = firstChunkWidth(lineStart, streamEnd, direction, innerWidth)
+                let needed = firstChunkWidth(lineStart, offset, streamEnd, direction, innerWidth)
                 var probeHeight: F32 = 0
                 var attempt = 0
                 while attempt < 5 {
@@ -502,8 +534,9 @@ struct InlinePass {
                     let band = bandForLine(lineTop, probeHeight, innerWidth, insetLeft, direction)
                     lineStartInset = band.startInset
                     lineAvailable = band.available
-                    let broken = breakLine(lineStart, streamEnd, direction, innerWidth, band.available)
+                    let broken = breakLine(lineStart, offset, streamEnd, direction, innerWidth, band.available)
                     lineEnd = broken.end
+                    resume = broken.resume
                     placed = broken.placed
                     if placed == 0 {
                         break
@@ -560,7 +593,8 @@ struct InlinePass {
                         : measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
                 }
             }
-            cursor = lineEnd
+            cursor = resume > 0 ? lineEnd - 1 : lineEnd
+            offset = resume
             if performLayout {
                 placeLine(
                     index,
@@ -794,8 +828,10 @@ struct InlinePass {
             + StyleResolution.marginForAxis(tree.styles[child], .Row, LayoutMath.orZero(innerWidth))
     }
 
-    // Fills one line box from the stream: where it ends, and how many
-    // atomic items it took.
+    // Fills one line box from the stream, from `lineStart` — `startOffset`
+    // into its text where a text leaf crossed the last line's end: where it
+    // ends, where in the text of its last item the next line starts (zero
+    // where it starts at `end`), and how many items it took.
     //
     // `innerWidth` and `availableWidth` are two questions, and only the
     // second is one floats change: the first is the containing block's
@@ -804,20 +840,45 @@ struct InlinePass {
     //
     // The fit test is run against what the line will have spent by the
     // time the item's boxes close (`closingEdgesAfter`), not against what
-    // it has spent so far.
+    // it has spent so far. A text item takes the longest piece that fits,
+    // and where not even its first does, the line ends before it if a line
+    // may end there, and at the last opportunity before it otherwise
+    // (`backUp`). The white space a line's last piece ends with is taken
+    // off its width (`trimLineEnd`).
     private fn breakLine(
         _ lineStart: Int,
+        _ startOffset: Int,
         _ streamEnd: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32,
         _ availableWidth: F32
-    ) -> (end: Int, placed: Int) {
+    ) -> (end: Int, resume: Int, placed: Int) {
         var cursor = lineStart
         var lineWidth: F32 = 0
         var placed = 0
+        // Whether a line may end after what was placed last: at the line's
+        // start there is nothing to break from.
+        var breaksAfterLast = true
+        // The text item placed last, where nothing atomic followed it: the
+        // one whose white space at its end a line that ends now drops.
+        var trailing = -1
         while cursor < streamEnd {
             let item = scratch.items[cursor]
-            if item.kind != .Atomic {
+            if item.kind == .Atomic {
+                let advance = outerWidth(item.node, innerWidth)
+                let spent = lineWidth + advance + closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth)
+                if placed > 0 && spent > availableWidth + InlinePass.lineFitTolerance {
+                    // An atomic inline has an opportunity on either side.
+                    return finishLine(endBefore(cursor, lineStart), 0, placed, trailing)
+                }
+                lineWidth += advance
+                placed += 1
+                breaksAfterLast = true
+                trailing = -1
+                cursor += 1
+                continue
+            }
+            if item.kind != .Text {
                 // An edge is not a break opportunity and cannot start a
                 // line on its own; it costs its border, padding and margin
                 // wherever it falls. A float and an out-of-flow box cost
@@ -830,33 +891,155 @@ struct InlinePass {
                 cursor += 1
                 continue
             }
-            let advance = outerWidth(item.node, innerWidth)
-            let spent = lineWidth + advance + closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth)
-            if placed > 0 && spent > availableWidth + InlinePass.lineFitTolerance {
-                // The line ends BEFORE the boxes that opened just ahead of
-                // the item that did not fit: Chrome moves an opening tag
-                // down with what it opened, rather than leaving its start
-                // padding on a line holding none of its content.
-                while cursor > lineStart && scratch.items[cursor - 1].kind == .Open {
-                    cursor -= 1
-                }
-                break
+            // A text leaf's text, from where the line starts in it.
+            let start = cursor == lineStart ? startOffset : 0
+            let closing = closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth)
+            let room = availableWidth + InlinePass.lineFitTolerance - lineWidth
+            var piece = takePiece(cursor, start, room, closing, placed == 0)
+            if start >= piece.length {
+                // Nothing to draw: an empty inline box, as an empty span is.
+                cursor += 1
+                continue
             }
-            lineWidth += advance
+            if !piece.fits(from: start) {
+                // Nothing of it fits beside what the line holds.
+                if breaksAfterLast || piece.breaksBefore {
+                    return finishLine(endBefore(cursor, lineStart), 0, placed, trailing)
+                }
+                let back = backUp(cursor, lineStart, startOffset)
+                if back.end >= 0 {
+                    return finishLine(back.end, back.resume, placed, back.trailing)
+                }
+                // No opportunity anywhere on the line: it overflows with
+                // the first piece the text can end, as an atomic box does.
+                piece = takePiece(cursor, start, room, closing, true)
+            }
             placed += 1
+            lineWidth += piece.advance
+            trailing = cursor
+            if !piece.endsText {
+                return finishLine(cursor + 1, piece.end, placed, trailing)
+            }
             cursor += 1
+            if piece.isMandatory {
+                // The text ends the line after it: the boxes it closes end
+                // here too.
+                while cursor < streamEnd && scratch.items[cursor].kind == .Close {
+                    cursor += 1
+                }
+                return finishLine(cursor, 0, placed, trailing)
+            }
+            breaksAfterLast = piece.breaksAfter
         }
-        return (end: cursor, placed: placed)
+        return finishLine(cursor, 0, placed, trailing)
+    }
+
+    // Where a line that does not take the item at `cursor` ends: before
+    // the boxes that opened just ahead of it, since Chrome moves an opening
+    // tag down with what it opened rather than leaving its start padding on
+    // a line holding none of its content.
+    private fn endBefore(_ cursor: Int, _ lineStart: Int) -> Int {
+        var end = cursor
+        while end > lineStart && scratch.items[end - 1].kind == .Open {
+            end -= 1
+        }
+        return end
+    }
+
+    // Asks a text item for its next piece and keeps it on the item for the
+    // measuring and placing that follow.
+    private fn takePiece(_ cursor: Int, _ start: Int, _ room: F32, _ closing: F32, _ force: Bool) -> InlineTextPiece {
+        let node = scratch.items[cursor].node
+        let piece = tree.textPiece(node, InlineTextRequest(start: start, room: room, closing: closing, force: force))
+        keepPiece(cursor, start, piece)
+        return piece
+    }
+
+    private fn keepPiece(_ cursor: Int, _ start: Int, _ piece: InlineTextPiece) {
+        var kept = InlinePiece()
+        kept.start = start
+        kept.end = piece.end > start ? piece.end : start
+        kept.advance = piece.end > start ? piece.advance : 0
+        kept.hanging = piece.end > start ? piece.hanging : 0
+        kept.ascent = piece.ascent
+        kept.descent = piece.descent
+        kept.length = piece.length
+        kept.breaksBefore = piece.breaksBefore
+        kept.breaksAfter = piece.breaksAfter
+        scratch.setPiece(cursor, kept)
+    }
+
+    // The last opportunity on the line before the text item at `cursor`,
+    // whose first piece does not fit and may not start a line: the boundary
+    // before an earlier item where a line may end there, or inside an
+    // earlier text leaf, which is asked again for a piece a little
+    // narrower than the one it gave. Where the line ends then, and where
+    // the next starts in the text of its last item; -1 where there is no
+    // opportunity on the line at all.
+    private fn backUp(_ cursor: Int, _ lineStart: Int, _ startOffset: Int) -> (end: Int, resume: Int, trailing: Int) {
+        var at = cursor
+        while true {
+            // The content item before `at` on this line: an atomic box, or
+            // a piece of text that is not empty. Everything on the line
+            // before `at` was taken whole.
+            var before = at - 1
+            while before >= lineStart && !holdsContent(before) {
+                before -= 1
+            }
+            if before < lineStart {
+                return (end: -1, resume: 0, trailing: -1)
+            }
+            let previousIsText = scratch.items[before].kind == .Text
+            let nextIsText = scratch.items[at].kind == .Text
+            if !previousIsText || !nextIsText || scratch.pieces[before].breaksAfter || scratch.pieces[at].breaksBefore {
+                return (end: endBefore(at, lineStart), resume: 0, trailing: previousIsText ? before : -1)
+            }
+            let previous = scratch.pieces[before]
+            if previousIsText {
+                let start = before == lineStart ? startOffset : 0
+                let width = previous.advance - previous.hanging
+                let shorter = tree.textPiece(
+                    scratch.items[before].node,
+                    InlineTextRequest(start: start, room: width - InlinePass.lineFitTolerance, closing: 0, force: false)
+                )
+                if shorter.fits(from: start) && shorter.end < previous.end {
+                    keepPiece(before, start, shorter)
+                    return (end: before + 1, resume: shorter.end, trailing: before)
+                }
+            }
+            at = before
+        }
+    }
+
+    // Whether an item takes room on a line as content: an atomic box, or a
+    // piece of text that is not empty.
+    fn holdsContent(_ at: Int) -> Bool {
+        let kind = scratch.items[at].kind
+        return kind == .Atomic || (kind == .Text && scratch.pieces[at].holdsText)
+    }
+
+    // A line's end, with the white space its last piece of text ends with
+    // taken off its width: it hangs, or is removed, at the end of a line
+    // box (CSS Text 3 § 4.1.3), wherever the text was going to go next.
+    // `trailing` is that piece's item, or -1 where an atomic box or nothing
+    // ends the line, which costs nothing.
+    private fn finishLine(_ end: Int, _ resume: Int, _ placed: Int, _ trailing: Int) -> (end: Int, resume: Int, placed: Int) {
+        if trailing >= 0 {
+            scratch.pieces[trailing].advance -= scratch.pieces[trailing].hanging
+            scratch.pieces[trailing].hanging = 0
+        }
+        return (end: end, resume: resume, placed: placed)
     }
 
     // How much room a line box needs before it can hold anything: the
-    // edges that open before the first atomic item, the item, and the
-    // edges that close straight after it. Chrome, in a 200-wide box with a
-    // 60-wide left float: a 130-wide item in a span padded 30 at its end
-    // drops below the float, and the same item in a span padded 5 stays
-    // beside it.
+    // edges that open before the first atomic item or piece of text, the
+    // item, and the edges that close straight after it. Chrome, in a
+    // 200-wide box with a 60-wide left float: a 130-wide item in a span
+    // padded 30 at its end drops below the float, and the same item in a
+    // span padded 5 stays beside it.
     private fn firstChunkWidth(
         _ lineStart: Int,
+        _ startOffset: Int,
         _ streamEnd: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32
@@ -872,6 +1055,14 @@ struct InlinePass {
                 width += endEdge(item.node, direction, innerWidth)
             } else if item.kind == .Atomic {
                 return width + outerWidth(item.node, innerWidth) + closingEdgesAfter(i, streamEnd, direction, innerWidth)
+            } else if item.kind == .Text {
+                let start = i - 1 == lineStart ? startOffset : 0
+                let piece = tree.textPiece(item.node, InlineTextRequest(start: start, room: 0, closing: 0, force: true))
+                if start >= piece.length {
+                    continue
+                }
+                let first = width + piece.content
+                return piece.endsText ? first + closingEdgesAfter(i, streamEnd, direction, innerWidth) : first
             }
         }
         return width
@@ -1047,7 +1238,7 @@ struct InlinePass {
                     descent = grown.descent
                 }
             }
-            if item.kind != .Atomic && item.kind != .Open && item.kind != .Close {
+            if item.kind == .Float || item.kind == .OutOfFlow {
                 continue
             }
             // Every span this item is inside, for the continuation's sake:
@@ -1106,7 +1297,7 @@ struct InlinePass {
         while i < lineEnd {
             let item = scratch.items[i]
             i += 1
-            if item.kind != .Atomic && item.kind != .Open && item.kind != .Close {
+            if item.kind == .Float || item.kind == .OutOfFlow {
                 continue
             }
             // Every span with a fragment on this line is an inline box ON
@@ -1133,8 +1324,20 @@ struct InlinePass {
             }
             // An inline box's own edges are horizontal, and § 10.8 is
             // explicit that a non-replaced inline box's vertical padding
-            // and border do not affect the line box's height.
+            // and border do not affect the line box's height. A piece of
+            // text is its glyphs' inline box, on its leaf's baseline: the
+            // fonts on it may reach further than the leaf's own strut.
             if item.kind != .Atomic {
+                if item.kind == .Text {
+                    let piece = scratch.pieces[i - 1]
+                    if piece.holdsText {
+                        let anchor = textAnchor(item.node, container, strut)
+                        if anchor.node == root {
+                            ascent = LayoutMath.larger(ascent, piece.ascent - anchor.shift)
+                            descent = LayoutMath.larger(descent, piece.descent + anchor.shift)
+                        }
+                    }
+                }
                 continue
             }
             let child = item.node
@@ -1175,6 +1378,18 @@ struct InlinePass {
             span = tree.layoutParent(span)
         }
         return (shift: shift, node: container)
+    }
+
+    // The aligned subtree a text leaf's glyphs hang from, and how far the
+    // leaf's baseline sits below that subtree root's: the leaf itself where
+    // it is `top` or `bottom`, else wherever the leaf is anchored, moved by
+    // the leaf's own shift.
+    private fn textAnchor(_ leaf: Int, _ container: Int, _ strut: StrutMetrics) -> (shift: F32, node: Int) {
+        if spanVerticalAlign(leaf, container, strut).isEdge {
+            return (shift: 0, node: leaf)
+        }
+        let anchor = inlineAnchor(leaf, container, strut)
+        return (shift: anchor.shift + spanOwnShift(leaf, container, strut), node: anchor.node)
     }
 
     // The `vertical-align` a flattened span is laid out with, against its
@@ -1383,6 +1598,7 @@ struct InlinePass {
                 case .Open   => startEdge(item.node, direction, innerWidth)
                 case .Close  => endEdge(item.node, direction, innerWidth)
                 case .Atomic => outerWidth(item.node, innerWidth)
+                case .Text   => scratch.pieces[i - 1].advance
                 default      => F32(0)
             }
         }
@@ -1425,6 +1641,49 @@ struct InlinePass {
         while i < lineEnd {
             let item = scratch.items[i]
             i += 1
+            if item.kind == .Atomic {
+                // The commonest item first, so that it pays for no other.
+                let child = item.node
+                let style = tree.styles[child]
+                let margins = verticalMargins(child, direction, innerWidth)
+                let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
+                let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
+                let width = tree.results[child].measuredDimensions[Dimension.Width.slot]
+                let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
+                let parent = parentStrut(child, container, strut)
+                let alignment = effectiveVerticalAlign(child, parent)
+                var top: F32 = 0
+                if alignment == .Top {
+                    top = lineTop + margins.top
+                } else if alignment == .Bottom {
+                    top = lineTop + metrics.height - margins.bottom - height
+                } else {
+                    // From its PARENT inline box's baseline — the root of the
+                    // aligned subtree it is in, moved by every span shift on
+                    // the way down — with the shift `measureLine` fed the same
+                    // two sums, so the box lands inside the line measured for
+                    // it.
+                    let baseline = itemBaseline(child)
+                    let anchor = inlineAnchor(child, container, strut)
+                    top = lineTop
+                        + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
+                        + anchor.shift
+                        - baseline
+                        + InlinePass.baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
+                }
+                // Physical, and mirrored rather than negated: in RTL the first
+                // item on a line is the rightmost. § 9.4.3's relative offsets
+                // are physical even where the flow is not.
+                let relative = pass.relativePosition(child, .Row, direction, innerWidth)
+                let relativeX = direction == .Ltr ? relative : -relative
+                let relativeY = pass.relativePosition(child, .Column, direction, metrics.height)
+                tree.results[child].position[Edge.Left.slot] = direction == .Ltr
+                    ? insetLeft + x + marginStart + relativeX
+                    : outerWidth - insetRight - x - marginStart - width + relativeX
+                tree.results[child].position[Edge.Top.slot] = top + relativeY
+                x += width + marginStart + marginEnd
+                continue
+            }
             if item.kind == .Float {
                 // Already placed against the exclusion list.
                 continue
@@ -1441,6 +1700,24 @@ struct InlinePass {
             if item.kind == .Open {
                 scratch.pushOpen(OpenInlineBox(item.node, x))
                 x += startEdge(item.node, direction, innerWidth)
+                continue
+            }
+            if item.kind == .Text {
+                // On its leaf's own box, which is the top of the stack: a
+                // text leaf has nothing in it but its text.
+                let piece = scratch.pieces[i - 1]
+                if piece.holdsText {
+                    let anchor = textAnchor(item.node, container, strut)
+                    scratch.pendingSlot = scratch.openTop - 1
+                    scratch.pendingStart = piece.start
+                    scratch.pendingEnd = piece.end
+                    scratch.pendingAt = x
+                    scratch.pendingWidth = piece.advance
+                    scratch.pendingBaseline = lineTop
+                        + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
+                        + anchor.shift
+                    x += piece.advance
+                }
                 continue
             }
             if item.kind == .Close {
@@ -1464,45 +1741,6 @@ struct InlinePass {
                 commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth)
                 continue
             }
-            let child = item.node
-            let style = tree.styles[child]
-            let margins = verticalMargins(child, direction, innerWidth)
-            let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
-            let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
-            let width = tree.results[child].measuredDimensions[Dimension.Width.slot]
-            let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-            let parent = parentStrut(child, container, strut)
-            let alignment = effectiveVerticalAlign(child, parent)
-            var top: F32 = 0
-            if alignment == .Top {
-                top = lineTop + margins.top
-            } else if alignment == .Bottom {
-                top = lineTop + metrics.height - margins.bottom - height
-            } else {
-                // From its PARENT inline box's baseline — the root of the
-                // aligned subtree it is in, moved by every span shift on
-                // the way down — with the shift `measureLine` fed the same
-                // two sums, so the box lands inside the line measured for
-                // it.
-                let baseline = itemBaseline(child)
-                let anchor = inlineAnchor(child, container, strut)
-                top = lineTop
-                    + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-                    + anchor.shift
-                    - baseline
-                    + InlinePass.baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
-            }
-            // Physical, and mirrored rather than negated: in RTL the first
-            // item on a line is the rightmost. § 9.4.3's relative offsets
-            // are physical even where the flow is not.
-            let relative = pass.relativePosition(child, .Row, direction, innerWidth)
-            let relativeX = direction == .Ltr ? relative : -relative
-            let relativeY = pass.relativePosition(child, .Column, direction, metrics.height)
-            tree.results[child].position[Edge.Left.slot] = direction == .Ltr
-                ? insetLeft + x + marginStart + relativeX
-                : outerWidth - insetRight - x - marginStart - width + relativeX
-            tree.results[child].position[Edge.Top.slot] = top + relativeY
-            x += width + marginStart + marginEnd
         }
         // A box still open when the line ends is the fragmentation itself:
         // it gets a fragment carrying neither real end unless this was its
@@ -1542,14 +1780,32 @@ struct InlinePass {
         _ isClosing: Bool
     ) {
         let box = scratch.openBoxes[slot]
+        let left = direction == .Ltr ? insetLeft + box.start : outerWidth - insetRight - endX
         let at = scratch.appendFragment(LayoutFragment(
-            left: direction == .Ltr ? insetLeft + box.start : outerWidth - insetRight - endX,
+            left: left,
             top: top,
             width: endX - box.start,
             height: height,
             carriesStart: box.isFirstFragment,
             carriesEnd: isClosing
         ))
+        if tree.textFunctionCount > 0 {
+            // The piece of text on this line, from the fragment's own
+            // corner: physical, so mirrored in RTL like the fragment.
+            var piece = LayoutTextPiece.empty
+            if slot == scratch.pendingSlot {
+                piece = LayoutTextPiece(
+                    start: scratch.pendingStart,
+                    end: scratch.pendingEnd,
+                    x: (direction == .Ltr
+                        ? insetLeft + scratch.pendingAt
+                        : outerWidth - insetRight - scratch.pendingAt - scratch.pendingWidth) - left,
+                    baseline: scratch.pendingBaseline - top
+                )
+                scratch.pendingSlot = -1
+            }
+            scratch.setFragmentText(at, piece)
+        }
         if box.first < 0 {
             scratch.openBoxes[slot].first = at
         } else {
@@ -1648,6 +1904,21 @@ struct InlinePass {
         tree.flags[index] = tree.flags[index] | .HasNewLayout
         tree.markClean(index)
         tree.fragmentStore().write(index, scratch.gather, count)
+        if tree.textFunctionCount > 0 && tree.hasTextFunction(index) {
+            // A text leaf's pieces, beside its fragments.
+            var k = 0
+            var chain = first
+            while chain >= 0 {
+                if k == scratch.gatherTexts.count {
+                    scratch.gatherTexts.append(scratch.fragmentTexts[chain])
+                } else {
+                    scratch.gatherTexts[k] = scratch.fragmentTexts[chain]
+                }
+                k += 1
+                chain = scratch.fragmentNext[chain]
+            }
+            tree.fragmentStore().writeTexts(index, scratch.gatherTexts, count)
+        }
     }
 
     // ── Shrink-to-fit ───────────────────────────────────────────────────
@@ -1655,12 +1926,14 @@ struct InlinePass {
     // How wide a run of inline-level children wants its line boxes to be,
     // for a container whose own width is being asked for: § 10.3.9's
     // `min(max(preferred minimum, available), preferred)`. The PREFERRED
-    // width is every item on one line, their sum; the preferred MINIMUM is
-    // the widest single item, since an atomic box is by definition what
-    // cannot be broken. An inline box's edges are content width but not a
-    // minimum, since they cannot be alone on a line. A float in a run adds
-    // to both as an atomic item does: it sits BESIDE the lines it crosses.
-    // An out-of-flow box contributes nothing (§ 10.3.5).
+    // width is the widest line with no break but the ones the text forces;
+    // the preferred MINIMUM is the widest piece that cannot be broken — an
+    // atomic box, or a run of text between two opportunities, which may
+    // cross from one leaf into the next where no opportunity is between
+    // them. An inline box's edges are content width but not a minimum,
+    // since they cannot be alone on a line. A float in a run adds to both
+    // as an atomic item does: it sits BESIDE the lines it crosses. An
+    // out-of-flow box contributes nothing (§ 10.3.5).
     fn contentWidth(
         _ index: Int,
         _ childStart: Int,
@@ -1673,7 +1946,12 @@ struct InlinePass {
         _ currentDepth: Int
     ) -> F32 {
         var preferred: F32 = 0
+        var line: F32 = 0
         var minimum: F32 = 0
+        // The width of the unbreakable run the last item ended, which the
+        // next carries on where no opportunity is between them.
+        var glued: F32 = 0
+        var breaksAfterLast = true
         let reference = LayoutMath.orZero(availableInnerWidth)
         let streamBase = buildItems(index, childStart, childEnd)
         let streamEnd = scratch.itemTop
@@ -1682,25 +1960,94 @@ struct InlinePass {
             let item = scratch.items[at]
             at += 1
             if item.kind == .Open {
-                preferred += startEdge(item.node, direction, reference)
+                line += startEdge(item.node, direction, reference)
                 continue
             }
             if item.kind == .Close {
-                preferred += endEdge(item.node, direction, reference)
+                line += endEdge(item.node, direction, reference)
                 continue
             }
             if item.kind == .OutOfFlow {
                 continue
             }
+            if item.kind == .Text {
+                let text = textContentWidth(item.node, breaksAfterLast, glued)
+                if text.length == 0 {
+                    continue
+                }
+                if text.forced >= 0 {
+                    preferred = LayoutMath.larger(preferred, line + text.forced)
+                    line = text.tail
+                } else {
+                    line += text.tail
+                }
+                minimum = LayoutMath.larger(minimum, text.widest)
+                glued = text.glued
+                breaksAfterLast = text.breaksAfter
+                continue
+            }
             let width = itemContentWidth(item.node, direction, availableInnerWidth, ownerWidth, ownerHeight, currentDepth)
-            preferred += width
+            line += width
             minimum = LayoutMath.larger(minimum, width)
+            glued = 0
+            breaksAfterLast = true
         }
+        preferred = LayoutMath.larger(preferred, line)
         scratch.itemTop = streamBase
         if widthSizingMode == .MaxContent || availableInnerWidth.isNaN {
             return preferred
         }
         return LayoutMath.larger(minimum, LayoutMath.smaller(preferred, availableInnerWidth))
+    }
+
+    // A text leaf's part in `contentWidth`: its widest line before the
+    // first forced break (or -1 where none is), what it adds to the line
+    // after its last, its widest unbreakable piece — the first glued to
+    // the run before it where no opportunity is between them — the width
+    // of the run its last piece leaves for the next item to carry on, and
+    // whether a line may break after it.
+    private fn textContentWidth(_ leaf: Int, _ breaksBefore: Bool, _ glued: F32)
+        -> (length: Int, forced: F32, tail: F32, widest: F32, glued: F32, breaksAfter: Bool) {
+        var forced: F32 = -1
+        var tail: F32 = 0
+        var start = 0
+        var length = 0
+        while true {
+            let piece = tree.textPiece(leaf, InlineTextRequest(start: start, room: F32.infinity, closing: 0, force: true))
+            length = piece.length
+            if start >= length || !piece.fits(from: start) {
+                break
+            }
+            if piece.isMandatory {
+                if forced < 0 {
+                    forced = tail + piece.content
+                }
+                tail = 0
+            } else {
+                tail += piece.advance
+            }
+            start = piece.end
+            if piece.endsText {
+                break
+            }
+        }
+        var widest: F32 = 0
+        var run: F32 = 0
+        var breaksAfter = true
+        start = 0
+        var first = true
+        while start < length {
+            let piece = tree.textPiece(leaf, InlineTextRequest(start: start, room: 0, closing: 0, force: true))
+            if !piece.fits(from: start) {
+                break
+            }
+            run = first && !breaksBefore && !piece.breaksBefore ? glued + piece.content : piece.content
+            widest = LayoutMath.larger(widest, run)
+            first = false
+            breaksAfter = piece.breaksAfter
+            start = piece.end
+        }
+        return (length: length, forced: forced, tail: tail, widest: widest, glued: breaksAfter ? 0 : run, breaksAfter: breaksAfter)
     }
 
     // How wide one item wants to be, margins included. A box with a
