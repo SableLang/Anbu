@@ -111,6 +111,15 @@ public final class Document: ContainerBoxes {
     var capturedElement: Element? = none
     var currentTheme: Theme? = none
     var themeSheet: Int = -1
+    // Every surface, the primary first (`createSurface`); each by the
+    // number the engine answers its `@media` under, and the numbers of
+    // removed ones, given to the next made.
+    var surfaceList: Surface[>..] = []
+    var bySurfaceSlot: Surface?[>..] = []
+    var freeSlots: Int[>..] = []
+    var nextSurface: Int = 1
+    let keySignal: Signal<Surface?>
+    var windowHost: (any WindowHost)? = none
 
     /// A document on a surface of a size, in device-independent pixels, with
     /// nothing loaded and nothing under its root.
@@ -124,11 +133,15 @@ public final class Document: ContainerBoxes {
         builder = LayoutStyleBuilder(engine: styles)
         paragraphs = ParagraphStyleBuilder(engine: styles)
         paintIds = PaintProperties(styles.properties)
+        keySignal = Signal<Surface?>(none, in: graph, equals: (a: Surface?, b: Surface?) => Document.same(a, b))
         styles.setMedia(MediaContext(width: width, height: height))
         root.documentLink = self
         root.node = styles.tree.createElement(root.tag)
         root.layoutId = layout.createNode()
         register(root)
+        let primary = Surface(id: 0, root: root, slot: ConditionGroups.document, document: self)
+        surfaceList.append(primary)
+        bySurfaceSlot.append(primary)
     }
 
     /// The width of the surface it is shown on.
@@ -187,19 +200,27 @@ public final class Document: ContainerBoxes {
     public var media: MediaContext {
         get => styles.media()
         set {
-            let sized = newValue.width != surfaceWidth || newValue.height != surfaceHeight
-            surfaceWidth = newValue.width
-            surfaceHeight = newValue.height
-            // The next style pass resolves everything, so the engine does
-            // not resolve it first.
-            if styles.setMedia(newValue, resolving: false) {
-                restructured()
-            }
-            if sized {
-                // A viewport unit anywhere may have moved.
-                reapplyAll = true
-                root.invalidate(.Measure)
-            }
+            setMedia(newValue, on: primary)
+        }
+    }
+
+    // What `media` and `Surface.media` write: a moved verdict owes a style
+    // pass, which resolves everything, so the engine does not resolve it
+    // first; a new size owes a measure.
+    fn setMedia(_ next: MediaContext, on surface: Surface) {
+        let before = styles.media(on: surface.slot)
+        let sized = next.width != before.width || next.height != before.height
+        if surface.isPrimary {
+            surfaceWidth = next.width
+            surfaceHeight = next.height
+        }
+        if styles.setMedia(next, on: surface.slot, resolving: false) {
+            restructured()
+        }
+        if sized {
+            // A viewport unit anywhere may have moved.
+            reapplyAll = true
+            surface.root.invalidate(.Measure)
         }
     }
 
@@ -414,6 +435,203 @@ public final class Document: ContainerBoxes {
         }
     }
 
+    // ---- Surfaces and windows -------------------------------------------------
+
+    /// The surface the document was made with, whose root is `root`: what
+    /// every call that names no surface means.
+    public var primary: Surface => surfaceList[0]
+
+    /// Everywhere the document is shown, the primary surface first.
+    public var surfaces: Surface[>..] => surfaceList
+
+    /// Shows part of the document somewhere else — a second window, a
+    /// torn-off panel — and hands back the surface, whose root is the
+    /// caller's to fill.
+    ///
+    /// The root is appended to `owner` (the root where none is named), so
+    /// that the sheets, the theme and inheritance reach it and an event in
+    /// it bubbles to the owner; a control that asks for a window passes
+    /// itself. It is out of the owner's layout: laid out against `width`
+    /// and `height`, drawn into the surface's own list and hit tested on its
+    /// own. What the person asked for — the colour scheme, motion, contrast
+    /// and forced colours — is the primary surface's; the gamut is sRGB
+    /// until the host says otherwise.
+    ///
+    /// ```sable
+    /// let document = Document(width: 400, height: 300)
+    /// _ = document.load("card { width: 50vw; height: 10px }")
+    /// let torn = document.createSurface(width: 200, height: 100, resolution: 2)
+    /// let card = Element("card")
+    /// torn.root.append(card)
+    /// _ = document.update()
+    /// assert(card.bounds.width == 100 && card.bounds.x == 0)
+    /// assert(document.hitTest(x: 10, y: 5, on: torn)! === card)
+    /// assert(document.hitTest(x: 10, y: 5)! === document.root)
+    /// assert(torn.media.resolution == 2 && torn.id == 1)
+    /// assert(document.removeSurface(torn) && !card.isAttached)
+    /// ```
+    public fn createSurface(width: F32, height: F32, resolution: F32 = 1, owner: Element? = none) -> Surface {
+        let parent = owner ?? root
+        precondition(holds(parent), "an owner in this document")
+        var context = styles.media()
+        context.width = width
+        context.height = height
+        context.resolution = resolution
+        context.gamut = .Srgb
+        var slot = 0
+        if freeSlots.isEmpty {
+            slot = styles.addSurface(context)
+        } else {
+            slot = freeSlots.removeLast()
+            _ = styles.setMedia(context, on: slot, resolving: false)
+        }
+        let made = Surface(id: nextSurface, root: Element("surface"), slot: slot, document: self)
+        nextSurface += 1
+        made.root.surfaceLink = made
+        while bySurfaceSlot.count <= slot {
+            bySurfaceSlot.append(none)
+        }
+        bySurfaceSlot[slot] = made
+        surfaceList.append(made)
+        parent.append(made.root)
+        return made
+    }
+
+    /// Takes a surface, and everything still in it, out of the document;
+    /// whether it was one of the document's other than the primary. What is
+    /// to outlive its window is moved out of it first.
+    @discardable
+    public fn removeSurface(_ surface: Surface) -> Bool {
+        if surface.isPrimary || !surface.belongs(to: self) {
+            return false
+        }
+        surface.root.removeFromParent()
+        return true
+    }
+
+    // A surface whose root left the document: no longer one of its.
+    fn retire(_ surface: Surface) {
+        if Document.same(keySignal.peek(), surface) {
+            keySignal.value = none
+        }
+        var kept = 0
+        var at = 0
+        while at < surfaceList.count {
+            if !(surfaceList[at] === surface) {
+                surfaceList[kept] = surfaceList[at]
+                kept += 1
+            }
+            at += 1
+        }
+        while surfaceList.count > kept {
+            _ = surfaceList.removeLast()
+        }
+        bySurfaceSlot[surface.slot] = none
+        freeSlots.append(surface.slot)
+        surface.root.surfaceLink = none
+        surface.documentLink = none
+    }
+
+    /// The surface an element is shown on, or none for one not in this
+    /// document.
+    public fn surface(of element: Element) -> Surface? {
+        if !holds(element) {
+            return none
+        }
+        return bySurfaceSlot[styles.tree.surface(of: element.node)]
+    }
+
+    /// The surface whose window the person is in — the platform's key
+    /// window — or none while the application is in the background. A host
+    /// sets it from the platform's window focus events (`Surface.isKey`).
+    ///
+    /// Nothing is focused or blurred by it: the focus is the document's.
+    /// What it changes is where a key goes when the focus is in another
+    /// window, or nowhere — to this surface's root — and which window Tab
+    /// goes round. It is read through the document's graph, so a binding
+    /// that reads it follows it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let torn = document.createSurface(width: 200, height: 100)
+    /// torn.isKey = true
+    /// assert(document.keySurface! === torn && !document.primary.isKey)
+    /// let routed = document.dispatch(KeyEvent(key: .A, phase: .Down))
+    /// assert(routed.source === torn.root)
+    /// torn.isKey = false
+    /// assert(document.keySurface == none)
+    /// ```
+    public var keySurface: Surface? {
+        get => keySignal.value
+        set {
+            if let next = newValue {
+                precondition(next.belongs(to: self), "a surface of this document")
+            }
+            keySignal.value = newValue
+        }
+    }
+
+    // Where a key goes: the focus, unless it is in a window other than the
+    // key one; else the key surface's root, else the root.
+    var keyTarget: Element {
+        get {
+            let key = keySignal.peek()
+            if let holder = focusedElement {
+                if key == none || Document.same(surface(of: holder), key) {
+                    return holder
+                }
+            }
+            if let window = key {
+                return window.root
+            }
+            return root
+        }
+    }
+
+    // The surface the focus is on, or the primary.
+    var focusSurface: Surface {
+        get {
+            if let holder = focusedElement {
+                if let shown = surface(of: holder) {
+                    return shown
+                }
+            }
+            return primary
+        }
+    }
+
+    /// What opens a window for a surface of this document, or none — the
+    /// default — where nothing can, and an element that wanted one does its
+    /// in-document thing instead. The platform's window host sets it.
+    public var windows: (any WindowHost)? {
+        get => windowHost
+        set {
+            windowHost = newValue
+        }
+    }
+
+    /// Whether an element may ask for a window of its own (`openWindow`).
+    public var canOpenWindows: Bool {
+        get {
+            if let host = windowHost {
+                return host.canOpen
+            }
+            return false
+        }
+    }
+
+    /// Asks the host for a window showing a new surface of this document
+    /// (`WindowHost.open`); the window, or none where nothing can open one.
+    public fn openWindow(_ request: WindowRequest) -> (any Window)? {
+        guard let host = windowHost else {
+            return none
+        }
+        if !host.canOpen {
+            return none
+        }
+        return host.open(request, in: self)
+    }
+
     // ---- Lookups ------------------------------------------------------------
 
     /// The element a style node is, or none for a node of no element in this
@@ -554,11 +772,7 @@ public final class Document: ContainerBoxes {
             edgesStale = false
             settleEdges()
         }
-        var ran = false
-        if layout.isDirty(root.layoutId) {
-            layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
-            ran = true
-        }
+        var ran = layOut()
         if hasContainers {
             var rounds = 0
             while rounds < 3 {
@@ -568,8 +782,7 @@ public final class Document: ContainerBoxes {
                     break
                 }
                 _ = applyResolved()
-                if layout.isDirty(root.layoutId) {
-                    layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
+                if layOut() {
                     ran = true
                 }
                 rounds += 1
@@ -577,6 +790,27 @@ public final class Document: ContainerBoxes {
         }
         laidOutLast = ran
         settle(.Measure)
+        return ran
+    }
+
+    // Lays out each surface whose tree changed, against its own size;
+    // whether any was.
+    fn layOut() -> Bool {
+        var ran = false
+        if layout.isDirty(root.layoutId) {
+            layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
+            ran = true
+        }
+        var at = 1
+        while at < surfaceList.count {
+            let id = surfaceList[at].root.layoutId
+            if id.isValid && layout.isDirty(id) {
+                let shown = styles.media(on: surfaceList[at].slot)
+                layout.calculateLayout(id, ownerWidth: shown.width, ownerHeight: shown.height)
+                ran = true
+            }
+            at += 1
+        }
         return ran
     }
 
@@ -668,8 +902,11 @@ public final class Document: ContainerBoxes {
             var originX: F32 = 0
             var originY: F32 = 0
             if let owner = element.parentLink {
-                originX = owner.box.x
-                originY = owner.box.y
+                // A surface's root is at the corner of its own.
+                if element.surfaceLink == none {
+                    originX = owner.box.x
+                    originY = owner.box.y
+                }
             }
             let laid = layout.layout(of: element.layoutId)
             let rect = RectF(x: originX + laid.left + element.shift.x, y: originY + laid.top + element.shift.y, width: laid.width, height: laid.height)
@@ -762,6 +999,20 @@ public final class Document: ContainerBoxes {
         recorder.restart()
         drawnLast = 0
         record(root, Element.visibilityProperty.defaultValue)
+        var at = 1
+        while at < surfaceList.count {
+            // Recorded into the surface's own list, taken from it while it
+            // is, so that neither list is shared and copied.
+            let surface = surfaceList[at]
+            let kept = recorder
+            recorder = surface.recorder
+            surface.recorder = DrawRecorder()
+            recorder.restart()
+            record(surface.root, Element.visibilityProperty.defaultValue)
+            surface.recorder = recorder
+            recorder = kept
+            at += 1
+        }
         settle(.Draw)
         return drawnLast
     }
@@ -821,7 +1072,10 @@ public final class Document: ContainerBoxes {
         }
         var at = 0
         while at < element.childCount {
-            record(element.child(at: at), visibility)
+            let child = element.child(at: at)
+            if child.surfaceLink == none {
+                record(child, visibility)
+            }
             at += 1
         }
         if clips {
@@ -999,6 +1253,13 @@ public final class Document: ContainerBoxes {
         return hit(root, x, y)
     }
 
+    /// The deepest element under a point on a surface, in that surface's
+    /// space, or none; as `hitTest(x:y:)` does on the primary one.
+    public fn hitTest(x: F32, y: F32, on surface: Surface) -> Element? {
+        precondition(surface.belongs(to: self), "a surface of this document")
+        return hit(surface.root, x, y)
+    }
+
     /// The same as a value of `Anbu.Input`'s: the target numbered by the
     /// element's style node, which `element(for:)` turns back.
     ///
@@ -1033,8 +1294,11 @@ public final class Document: ContainerBoxes {
         }
         var at = element.childCount - 1
         while at >= 0 {
-            if let found = hit(element.child(at: at), x, y) {
-                return found
+            let child = element.child(at: at)
+            if child.surfaceLink == none {
+                if let found = hit(child, x, y) {
+                    return found
+                }
             }
             at -= 1
         }
@@ -1141,7 +1405,7 @@ public final class Document: ContainerBoxes {
     /// assert(document.focusIsVisible)
     /// ```
     public fn moveFocus(_ direction: FocusDirection) -> Bool {
-        let order = tabOrder()
+        let order = tabOrder(on: keySurface ?? focusSurface)
         if order.isEmpty {
             return false
         }
@@ -1185,10 +1449,11 @@ public final class Document: ContainerBoxes {
     /// let order = document.tabOrder()
     /// assert(order.count == 2 && order[0] === c && order[1] === a)
     /// ```
-    public fn tabOrder() -> Element[>..] {
+    public fn tabOrder(on surface: Surface? = none) -> Element[>..] {
         var ranked: Element[>..] = []
         var rest: Element[>..] = []
-        var stack: Element[>..] = [root]
+        let top = (surface ?? primary).root
+        var stack: Element[>..] = [top]
         while !stack.isEmpty {
             let element = stack.removeLast()
             if element.paint.skipped || element.visibility == .Collapsed {
@@ -1204,7 +1469,11 @@ public final class Document: ContainerBoxes {
             }
             var child = element.childCount - 1
             while child >= 0 {
-                stack.append(element.child(at: child))
+                // Another surface's are its own window's.
+                let next = element.child(at: child)
+                if next.surfaceLink == none {
+                    stack.append(next)
+                }
                 child -= 1
             }
         }
@@ -1297,8 +1566,8 @@ public final class Document: ContainerBoxes {
     /// _ = document.dispatch(PointerEvent(phase: .Up, x: 10, y: 10, button: .Primary))
     /// assert(!button.state.contains(.Active) && button.state.contains(.Hover))
     /// ```
-    public fn dispatch(_ event: PointerEvent) -> Element? {
-        let under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y)
+    public fn dispatch(_ event: PointerEvent, on surface: Surface? = none) -> Element? {
+        let under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y, on: surface ?? primary)
         hover(under, event)
         var target = under
         if let holder = capturedElement {
@@ -1352,11 +1621,7 @@ public final class Document: ContainerBoxes {
         if event.phase == .Down {
             keyboardMode = true
         }
-        var target = root
-        if let holder = focusedElement {
-            target = holder
-        }
-        let routed = EventRouter.raise(event, at: target)
+        let routed = EventRouter.raise(event, at: keyTarget)
         if !routed.handled && event.phase == .Down && event.key == .Tab {
             _ = moveFocus(event.modifiers.contains(.Shift) ? .Previous : .Next)
             routed.handled = true
@@ -1383,8 +1648,8 @@ public final class Document: ContainerBoxes {
     /// assert(scrolled == 30)
     /// assert(document.dispatch(ScrollEvent(x: 500, y: 10, deltaX: 0, deltaY: 30)) == none)
     /// ```
-    public fn dispatch(_ event: ScrollEvent) -> Element? {
-        let target = hitTest(x: event.x, y: event.y)
+    public fn dispatch(_ event: ScrollEvent, on surface: Surface? = none) -> Element? {
+        let target = hitTest(x: event.x, y: event.y, on: surface ?? primary)
         if let receiving = target {
             _ = EventRouter.raise(event, at: receiving)
         }
@@ -1409,7 +1674,7 @@ public final class Document: ContainerBoxes {
     /// assert(typed == "hé")
     /// ```
     public fn dispatch(_ event: TextInputEvent) -> RoutedEvent<TextInputEvent> {
-        return EventRouter.raise(event, at: focusedElement ?? root)
+        return EventRouter.raise(event, at: keyTarget)
     }
 
     /// Routes an input method's composition to the focused element, or to
@@ -1421,7 +1686,7 @@ public final class Document: ContainerBoxes {
     /// assert(routed.source === document.root && !routed.handled)
     /// ```
     public fn dispatch(_ event: TextCompositionEvent) -> RoutedEvent<TextCompositionEvent> {
-        return EventRouter.raise(event, at: focusedElement ?? root)
+        return EventRouter.raise(event, at: keyTarget)
     }
 
     fn hover(_ next: Element?, _ event: PointerEvent) {
@@ -1463,6 +1728,16 @@ public final class Document: ContainerBoxes {
             current.state = on ? current.state | flag : current.state & ~flag
             at = current.parentLink
         }
+    }
+
+    static fn same(_ a: Surface?, _ b: Surface?) -> Bool {
+        if let first = a {
+            if let second = b {
+                return first === second
+            }
+            return false
+        }
+        return b == none
     }
 
     static fn same(_ a: Element?, _ b: Element?) -> Bool {
@@ -1638,11 +1913,22 @@ public final class Document: ContainerBoxes {
         element.applied = style
         element.appliedParentFont = parentFont
         element.appliedRootFont = rootFont
+        // The viewport is the surface it is shown on.
+        var viewWidth = surfaceWidth
+        var viewHeight = surfaceHeight
+        if surfaceList.count > 1 {
+            let slot = styles.tree.surface(of: element.node)
+            if slot != ConditionGroups.document {
+                let shown = styles.media(on: slot)
+                viewWidth = shown.width
+                viewHeight = shown.height
+            }
+        }
         var context = LengthContext(
             fontSize: parentFont,
             rootFontSize: rootFont,
-            viewportWidth: surfaceWidth,
-            viewportHeight: surfaceHeight,
+            viewportWidth: viewWidth,
+            viewportHeight: viewHeight,
             containersOf: element.node,
             in: styles
         )
@@ -1668,15 +1954,15 @@ public final class Document: ContainerBoxes {
         if element.visibility == .Collapsed {
             built.display = .None
         }
-        if element === root {
-            // The root is the surface: what it does not size itself is the
-            // surface's size, padding and border included.
+        if element === root || element.surfaceLink != none {
+            // A surface's root is the surface: what it does not size itself
+            // is the surface's size, padding and border included.
             if !built.size(.Width).isResolvable {
-                built.setSize(.Width, StyleLength.points(surfaceWidth))
+                built.setSize(.Width, StyleLength.points(viewWidth))
                 built.boxSizing = .BorderBox
             }
             if !built.size(.Height).isResolvable {
-                built.setSize(.Height, StyleLength.points(surfaceHeight))
+                built.setSize(.Height, StyleLength.points(viewHeight))
                 built.boxSizing = .BorderBox
             }
         }
@@ -1850,6 +2136,10 @@ public final class Document: ContainerBoxes {
             let next = stack.removeLast()
             let parent = parents.removeLast()
             next.node = styles.tree.createElement(next.tag, parent: parent.node, id: next.id, classes: next.classList)
+            if let held = next.surfaceLink {
+                // What is made under it after is shown on it too.
+                styles.tree.setSurface(next.node, held.slot)
+            }
             // Its layout node is made by the next style pass, with every
             // other element attached before it (`placeLayout`).
             next.layoutId = LayoutNodeId.invalid
@@ -1933,7 +2223,9 @@ public final class Document: ContainerBoxes {
         }
         if element.layoutId.isValid {
             if let owner = element.parentLink {
-                _ = layout.removeChild(owner.layoutId, element.layoutId)
+                if element.surfaceLink == none {
+                    _ = layout.removeChild(owner.layoutId, element.layoutId)
+                }
             }
             layout.destroyRecursive(element.layoutId)
         }
@@ -1965,6 +2257,10 @@ public final class Document: ContainerBoxes {
             each.paragraph = none
             if leaving {
                 each.documentLink = none
+                // A surface whose root leaves goes with it.
+                if let held = each.surfaceLink {
+                    retire(held)
+                }
             }
         }
         restructured()
@@ -1974,7 +2270,7 @@ public final class Document: ContainerBoxes {
         styles.tree.move(element.node, to: index)
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
-            if element.layoutId.isValid {
+            if element.layoutId.isValid && element.surfaceLink == none {
                 _ = layout.removeChild(owner.layoutId, element.layoutId)
                 layout.insertChild(owner.layoutId, element.layoutId, at: layoutIndex(of: element))
             }
@@ -2050,11 +2346,20 @@ public final class Document: ContainerBoxes {
         var element = top
         while true {
             var at = 0
+            // A surface's root is laid out on its own (`createSurface`): it
+            // has a node and no place among its parent's.
+            var laid = 0
             while at < element.childCount {
                 let child = element.child(at: at)
+                let own = child.surfaceLink != none
                 if !child.layoutId.isValid {
                     child.layoutId = layout.createNode()
-                    layout.insertChild(element.layoutId, child.layoutId, at: at)
+                    if !own {
+                        layout.insertChild(element.layoutId, child.layoutId, at: laid)
+                    }
+                }
+                if !own {
+                    laid += 1
                 }
                 at += 1
             }
@@ -2092,7 +2397,8 @@ public final class Document: ContainerBoxes {
         var index = 0
         var at = 0
         while at < element.position {
-            if owner.child(at: at).layoutId.isValid {
+            let sibling = owner.child(at: at)
+            if sibling.layoutId.isValid && sibling.surfaceLink == none {
                 index += 1
             }
             at += 1
