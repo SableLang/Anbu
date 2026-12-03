@@ -1,5 +1,7 @@
 module Anbu.Layout
 
+import Sable.Collections
+
 /// A tree of boxes with styles, and the pass that sizes and places them.
 ///
 /// A node is a `LayoutNodeId` — an index, not an object. Everything about
@@ -41,6 +43,12 @@ public final class LayoutTree {
     // exists.
     var measureFunctions: ((MeasureRequest) -> LayoutSize)?[>..] = []
     var baselineFunctions: ((LayoutNodeId, F32, F32) -> F32)?[>..] = []
+    // Each leaf's text callback (`setTextFunction`), allocated only once
+    // one is given: a tree whose text never shares a line pays nothing.
+    var textFunctions: ((InlineTextRequest) -> InlineTextPiece)?[>..] = []
+    // How many nodes have one: what the inline pass reads first, so that a
+    // tree with none touches nothing more for each item.
+    var textFunctionCount = 0
 
     // Each node's grid properties, allocated only once a node is given
     // some: they are kept out of `LayoutStyle` so that the style stays
@@ -77,6 +85,21 @@ public final class LayoutTree {
     // tree which reorders every frame allocates on the first one only.
     private var reorderQueue: Int[>..] = []
     private var orderScratch: Int[>..] = []
+
+    // Where a walk over a subtree outside the pass is — marking,
+    // destroying, settling, forgetting, rounding (`FlexPass`,
+    // `PixelGrid`), flattening `display: contents` — rather than the
+    // machine's stack, so a deep tree is walked without running out of it
+    // (#195). Each walk keeps where to go on from at each level it is
+    // inside that has more to visit (`resume`), or the nodes past
+    // `LayoutLimits.walkDepth` it has still to visit, and leaves the stack
+    // as it found it; the room is the tree's own, so a tree the pass can
+    // lay out allocates nothing for it.
+    var walkStack: SmallVec<Int, 128> = SmallVec()
+
+    // The absolute origin, left then top, of each node `PixelGrid` has
+    // left on `walkStack`.
+    var originStack: F64[>..] = []
 
     // Which block the LAYOUT walk reads for each node: the node's sorted
     // children where it has them and its document list where it does
@@ -218,6 +241,10 @@ public final class LayoutTree {
         flags[index] = [.Live, .Dirty, .HasNewLayout]
         measureFunctions[index] = none
         baselineFunctions[index] = none
+        if textFunctionCount > 0 && textFunctions[index] != none {
+            textFunctions[index] = none
+            textFunctionCount -= 1
+        }
         layoutChildOffsets[index] = links[index].childOffset
         if !orderedChildren.isEmpty {
             orderedChildren[index] = OrderedChildren()
@@ -243,13 +270,55 @@ public final class LayoutTree {
     /// Destroys a node and everything under it. The slots are reused by
     /// later nodes, so a handle to a destroyed node names another node and
     /// not nothing: a caller that keeps handles drops them here.
+    ///
+    /// The first `LayoutLimits.walkDepth` levels are walked by recursing,
+    /// and anything deeper from `walkStack`, so a subtree as deep as a
+    /// generated document makes is not the machine stack's to hold.
     public fn destroyRecursive(_ node: LayoutNodeId) {
-        let index = validated(node)
+        destroyBelow(validated(node), 0)
+    }
+
+    // A node after everything under it, its children last first.
+    private fn destroyBelow(_ index: Int, _ depth: Int) {
         var i = links[index].childCount - 1
         while i >= 0 {
-            destroyRecursive(LayoutNodeId(documentChildAt(index, i)))
+            let child = documentChildAt(index, i)
+            if depth < LayoutLimits.walkDepth {
+                destroyBelow(child, depth + 1)
+            } else {
+                destroyListed(child)
+            }
             i -= 1
         }
+        destroy(index)
+    }
+
+    // The same order from a list: the subtree listed breadth first, which
+    // is every node after its parent and siblings in order, and destroyed
+    // from the end, which is each node after its descendants and its later
+    // siblings before it.
+    @inline(never)
+    private fn destroyListed(_ top: Int) {
+        let base = walkStack.count
+        var listed = base
+        walkStack.append(top)
+        while listed < walkStack.count {
+            let index = walkStack[listed]
+            listed += 1
+            var i = 0
+            while i < links[index].childCount {
+                walkStack.append(documentChildAt(index, i))
+                i += 1
+            }
+        }
+        while walkStack.count > base {
+            destroy(walkStack.removeLast())
+        }
+    }
+
+    // One node destroyed, its children gone already.
+    private fn destroy(_ index: Int) {
+        let node = LayoutNodeId(index)
         let parent = links[index].parent
         if parent >= 0 {
             _ = removeChild(LayoutNodeId(parent), node)
@@ -295,6 +364,10 @@ public final class LayoutTree {
         flags[index] = .None
         measureFunctions[index] = none
         baselineFunctions[index] = none
+        if textFunctionCount > 0 && textFunctions[index] != none {
+            textFunctions[index] = none
+            textFunctionCount -= 1
+        }
         freeSlots.append(index)
         liveCount -= 1
     }
@@ -682,6 +755,43 @@ public final class LayoutTree {
         return count == 0 ? 1 : count
     }
 
+    /// The piece of its text a text leaf's fragment holds
+    /// (`setTextFunction`), `at` running as `fragment(of:at:)` does; none
+    /// for a fragment that holds no text, and for every other node.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: 100)
+    /// assert(tree.textPiece(of: root, at: 0) == LayoutTextPiece.empty)
+    /// ```
+    public fn textPiece(of node: LayoutNodeId, at position: Int) -> LayoutTextPiece {
+        let index = validated(node)
+        if !hasTextFunction(index) {
+            return LayoutTextPiece.empty
+        }
+        guard let arena = fragmentArena else {
+            return LayoutTextPiece.empty
+        }
+        if arena.count(index) == 0 {
+            return LayoutTextPiece.empty
+        }
+        precondition(position >= 0 && position < arena.count(index), "text piece \(position) of a node laid out as \(arena.count(index))")
+        return arena.text(index, position)
+    }
+
+    /// Whether any node of the tree has ever been laid out as more than
+    /// one box: where none has, every node is one fragment and
+    /// `fragmentCount(of:)` need not be asked.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: 100)
+    /// assert(!tree.hasFragments && tree.fragmentCount(of: root) == 1)
+    /// ```
+    public var hasFragments: Bool => fragmentArena != none
+
     /// One of the boxes a node was laid out as, on whole pixels, from the
     /// node's own border-box origin: `at` runs from zero to
     /// `fragmentCount(of:)`. A node that did not fragment is one fragment,
@@ -956,6 +1066,66 @@ public final class LayoutTree {
             ? flags[index] & ~LayoutNodeState.HasBaselineFunction
             : flags[index] | LayoutNodeState.HasBaselineFunction
         markDirtyAndPropagate(index)
+    }
+
+    /// Gives a leaf that measures itself a callback that breaks its text a
+    /// line at a time, so that an `inline` leaf shares its line boxes with
+    /// what is beside it: the line walk splits it across lines, one
+    /// fragment a line, each recording the piece of text it holds
+    /// (`textPiece(of:at:)`). Its measure callback still answers
+    /// wherever it is not on lines of its parent's — in a flex or grid
+    /// container, as a block, or when it is `inline-block`.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// let leaf = tree.createNode()
+    /// var style = LayoutStyle()
+    /// style.display = .Inline
+    /// tree.setStyle(leaf, style)
+    /// tree.addChild(root, leaf)
+    /// tree.setMeasureFunction(leaf, (request: MeasureRequest) => LayoutSize(width: 100, height: 10))
+    /// // Ten points a character, a break after every fifth.
+    /// tree.setTextFunction(leaf, (request: InlineTextRequest) => {
+    ///     var end = request.start + 5
+    ///     if F32(end - request.start) * 10 > request.room && !request.force {
+    ///         end = request.start
+    ///     }
+    ///     return InlineTextPiece(end: end, advance: F32(end - request.start) * 10, hanging: 0, ascent: 8, descent: 2,
+    ///         isMandatory: false, length: 10, breaksBefore: false, breaksAfter: false)
+    /// })
+    /// var rootStyle = LayoutStyle()
+    /// rootStyle.display = .Block
+    /// rootStyle.setSize(.Width, .points(70))
+    /// tree.setStyle(root, rootStyle)
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.fragmentCount(of: leaf) == 2)
+    /// assert(tree.textPiece(of: leaf, at: 1).start == 5 && tree.fragment(of: leaf, at: 1).top == 10)
+    /// ```
+    public fn setTextFunction(_ node: LayoutNodeId, _ text: ((InlineTextRequest) -> InlineTextPiece)?) {
+        let index = validated(node)
+        if textFunctions.isEmpty {
+            if text == none {
+                return
+            }
+            textFunctions.append(repeating: none, count: capacity)
+        }
+        if textFunctions[index] != none {
+            textFunctionCount -= 1
+        }
+        if text != none {
+            textFunctionCount += 1
+        }
+        textFunctions[index] = text
+        markDirtyAndPropagate(index)
+    }
+
+    // Whether a node breaks its text a line at a time.
+    fn hasTextFunction(_ index: Int) -> Bool => textFunctionCount > 0 && textFunctions[index] != none
+
+    // The next piece of a node's text.
+    fn textPiece(_ index: Int, _ request: InlineTextRequest) -> InlineTextPiece {
+        return textFunctions[index]!(request)
     }
 
     /// Makes this node the one its container aligns its baseline on,
@@ -1311,35 +1481,60 @@ public final class LayoutTree {
     fn layoutChildAt(_ index: Int, _ at: Int) -> Int =>
         displayContentsCount == 0 ? childAt(index, at) : flattenedChildAt(index, at)
 
+    // The `contents` boxes still to look inside are on `walkStack`, so
+    // that boxes nested deep are counted without recursing.
     private fn flattenedChildCount(_ index: Int) -> Int {
         var total = 0
-        var i = 0
-        while i < links[index].childCount {
-            let child = childAt(index, i)
-            i += 1
-            total += styles[child].display == .Contents ? flattenedChildCount(child) : 1
+        let base = walkStack.count
+        walkStack.append(index)
+        while walkStack.count > base {
+            let next = walkStack.removeLast()
+            var i = 0
+            while i < links[next].childCount {
+                let child = childAt(next, i)
+                i += 1
+                if styles[child].display == .Contents {
+                    walkStack.append(child)
+                } else {
+                    total += 1
+                }
+            }
         }
         return total
     }
 
+    // The children in order, into each `contents` box as it is met: a walk
+    // whose open boxes and where it is in each are on `walkStack` rather
+    // than the machine's stack, and which passes each box before the one
+    // asked for once rather than counting it and then walking into it.
     private fn flattenedChildAt(_ index: Int, _ at: Int) -> Int {
+        let base = walkStack.count
         var remaining = at
+        var node = index
         var i = 0
-        while i < links[index].childCount {
-            let child = childAt(index, i)
-            i += 1
-            if styles[child].display != .Contents {
-                if remaining == 0 {
+        while true {
+            if i < links[node].childCount {
+                let child = childAt(node, i)
+                i += 1
+                if styles[child].display == .Contents {
+                    walkStack.append(node)
+                    walkStack.append(i)
+                    node = child
+                    i = 0
+                } else if remaining == 0 {
+                    while walkStack.count > base {
+                        _ = walkStack.removeLast()
+                    }
                     return child
+                } else {
+                    remaining -= 1
                 }
-                remaining -= 1
-                continue
+            } else if walkStack.count > base {
+                i = walkStack.removeLast()
+                node = walkStack.removeLast()
+            } else {
+                break
             }
-            let inside = flattenedChildCount(child)
-            if remaining < inside {
-                return flattenedChildAt(child, remaining)
-            }
-            remaining -= inside
         }
         precondition(
             false,
@@ -1407,20 +1602,57 @@ public final class LayoutTree {
         }
     }
 
-    private fn markSubtreeDirty(_ index: Int) {
-        flags[index] = flags[index] | .Dirty
-        results[index].computedFlexBasis = F32.nan
-        results[index].clearMinContentSizes()
+    // In document order, the levels it is inside on `walkStack` rather
+    // than the machine's stack; a leaf, which is most of what is marked,
+    // is marked where it is met and never pushed.
+    private fn markSubtreeDirty(_ top: Int) {
+        flags[top] = flags[top] | .Dirty
+        results[top].computedFlexBasis = F32.nan
+        results[top].clearMinContentSizes()
+        if links[top].childCount == 0 {
+            return
+        }
+        let base = walkStack.count
+        var node = top
         var i = 0
-        while i < links[index].childCount {
-            // The DOCUMENT's list: this runs on a mutation, which is
-            // before the pass has built the sorted blocks the mutation
-            // invalidated, so the sorted one may name a node that has
-            // just been taken out.
-            markSubtreeDirty(documentChildAt(index, i))
-            i += 1
+        while true {
+            if i < links[node].childCount {
+                // The DOCUMENT's list: this runs on a mutation, which is
+                // before the pass has built the sorted blocks the mutation
+                // invalidated, so the sorted one may name a node that has
+                // just been taken out.
+                let child = documentChildAt(node, i)
+                i += 1
+                flags[child] = flags[child] | .Dirty
+                results[child].computedFlexBasis = F32.nan
+                results[child].clearMinContentSizes()
+                if links[child].childCount > 0 {
+                    // Where to go on from, kept only where there is more
+                    // to go on to: a chain keeps nothing.
+                    if i < links[node].childCount {
+                        walkStack.append(LayoutTree.resume(node, i))
+                    }
+                    node = child
+                    i = 0
+                }
+            } else if walkStack.count > base {
+                let resume = walkStack.removeLast()
+                node = LayoutTree.resumeNode(resume)
+                i = LayoutTree.resumeChild(resume)
+            } else {
+                return
+            }
         }
     }
+
+    // A place a walk on `walkStack` goes on from, the node and the next of
+    // its children, as one entry: half the pushes, and a node's index and
+    // a child's place each fit in 32 bits.
+    static fn resume(_ node: Int, _ child: Int) -> Int => (node << 32) | child
+
+    static fn resumeNode(_ resume: Int) -> Int => resume >> 32
+
+    static fn resumeChild(_ resume: Int) -> Int => resume & 0xFFFFFFFF
 
     // Stopping at the first ancestor that is already dirty is what makes
     // marking a leaf cost nothing in a frame that has already touched
@@ -1609,6 +1841,9 @@ public final class LayoutTree {
         flags.append(repeating: .None, count: added)
         measureFunctions.append(repeating: none, count: added)
         baselineFunctions.append(repeating: none, count: added)
+        if !textFunctions.isEmpty {
+            textFunctions.append(repeating: none, count: added)
+        }
         layoutChildOffsets.append(repeating: -1, count: added)
         if !orderedChildren.isEmpty {
             orderedChildren.append(repeating: OrderedChildren(), count: added)

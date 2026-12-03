@@ -70,6 +70,12 @@ public final class Document: ContainerBoxes {
     /// what elements told of their sizes changed (`Element.onResized`).
     public static let settleLimit: Int = 4
 
+    // How deep a tree the walks that recurse (the draw pass, hit testing)
+    // are trusted with: deeper than this (`deepest`), they climb instead,
+    // so the machine's stack is never in danger however deep the tree
+    // (#195), and a tree anyone draws pays nothing for it.
+    static let walkDepth: Int = 64
+
     var surfaceWidth: F32
     var surfaceHeight: F32
     var bySlot: Element?[>..] = []
@@ -98,9 +104,24 @@ public final class Document: ContainerBoxes {
     var edgesStale: Bool = true
     // The text leaves of inline formatting contexts: what has edges.
     var textLeaves: Element[>..] = []
+    // Each text leaf that shares its line boxes, its shaped text prepared
+    // to be broken a piece at a time (`InlineParagraph`), by its layout
+    // node: here rather than on the element, so that the elements whose
+    // text never shares a line carry nothing for it (#117). Made on first
+    // use, and forgotten where the text is shaped again, its paragraph
+    // style moves or it stops sharing.
+    var lineBreakers: [Int: InlineParagraph] = [:]
     var hasContainers: Bool = false
     var fontChain: FontChain? = none
     var recorder: DrawRecorder = DrawRecorder()
+    // What each element the draw pass is inside passes down and undoes,
+    // where the tree is too deep to recurse over (`recordListed`): a stack
+    // kept between passes.
+    var drawLevels: DrawLevel[>..] = []
+    // How many levels below the root the tree went, as the last walk that
+    // gave elements layout nodes counted them (`placeChildren`): only ever
+    // too many, since a subtree taken out is not counted out.
+    var deepest: Int = 0
     var glyphBuffer: PositionedGlyph[>..] = []
     let paintIds: PaintProperties
     var focusedElement: Element? = none
@@ -137,8 +158,10 @@ public final class Document: ContainerBoxes {
     /// The height of the surface it is shown on.
     public var height: F32 => surfaceHeight
 
-    /// Says what size the surface is now: `@media` is answered again, and the
-    /// tree is measured again.
+    /// Says what size the surface is now, and how many device pixels it
+    /// has to one of its own where `resolution` says (none keeps it): `@media`
+    /// is answered again, and the tree is measured again. The rest of what
+    /// the surface is (`media`) is kept: a dark window stays dark.
     ///
     /// ```sable
     /// let document = Document(width: 800, height: 600)
@@ -147,20 +170,58 @@ public final class Document: ContainerBoxes {
     /// document.root.append(card)
     /// _ = document.style()
     /// assert(document.styleText(of: card, "color") == none)
-    /// document.resize(width: 320, height: 600)
+    /// document.media.colorScheme = .Dark
+    /// document.resize(width: 320, height: 600, resolution: 2)
     /// _ = document.style()
     /// assert(document.styleText(of: card, "color") == "red")
+    /// assert(document.media.colorScheme == .Dark && document.media.resolution == 2)
     /// ```
-    public fn resize(width: F32, height: F32) {
-        if width == surfaceWidth && height == surfaceHeight {
-            return
+    public fn resize(width: F32, height: F32, resolution: F32? = none) {
+        var next = styles.media()
+        next.width = width
+        next.height = height
+        if let scale = resolution {
+            next.resolution = scale
         }
-        surfaceWidth = width
-        surfaceHeight = height
-        styles.setMedia(MediaContext(width: width, height: height))
-        // A viewport unit anywhere may have moved.
-        reapplyAll = true
-        root.invalidate(.Measure)
+        media = next
+    }
+
+    /// What the surface the document is shown on is, which `@media` is asked
+    /// about: its size and scale, and what the person using it asked for —
+    /// a colour scheme, less motion, more contrast, forced colours.
+    ///
+    /// A host says what the platform says by writing it here; a change that
+    /// moves an `@media` verdict owes a style pass (`owed`), which restyles
+    /// everything, and a change of size owes a measure.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// _ = document.load(".a { color: red } @media (prefers-color-scheme: dark) { .a { color: blue } }")
+    /// let a = Element("a", classes: ["a"])
+    /// document.root.append(a)
+    /// _ = document.update()
+    /// document.media.colorScheme = .Dark
+    /// assert(document.owed.contains(.Style))
+    /// _ = document.update()
+    /// assert(a.color == Color.blue)
+    /// ```
+    public var media: MediaContext {
+        get => styles.media()
+        set {
+            let sized = newValue.width != surfaceWidth || newValue.height != surfaceHeight
+            surfaceWidth = newValue.width
+            surfaceHeight = newValue.height
+            // The next style pass resolves everything, so the engine does
+            // not resolve it first.
+            if styles.setMedia(newValue, resolving: false) {
+                restructured()
+            }
+            if sized {
+                // A viewport unit anywhere may have moved.
+                reapplyAll = true
+                root.invalidate(.Measure)
+            }
+        }
     }
 
     /// The fonts text is shaped and measured in, first choice first; none
@@ -409,8 +470,10 @@ public final class Document: ContainerBoxes {
 
     // ---- What is owed -------------------------------------------------------
 
-    /// The passes owed by any element, or by the document itself.
-    public var owed: Invalidation => owedPasses
+    /// The passes owed by any element, or by the document itself — a style
+    /// pass among them where the engine resolved anything since the last
+    /// one, as `styles.setMedia` does.
+    public var owed: Invalidation => owedPasses | engineOwes
 
     /// How many elements the last style pass resolved: what a test counts
     /// to say a change restyled what it had to and no more.
@@ -558,6 +621,13 @@ public final class Document: ContainerBoxes {
                 textLeaves[kept] = element
                 kept += 1
                 edges.bits = edges.bits | 8
+                // Its text shares the lines it is on, a piece a line.
+                if !element.edges.sharesLines {
+                    shareLines(element, true)
+                }
+                edges.bits = edges.bits | 16
+            } else if element.edges.sharesLines && element.layoutId.isValid {
+                shareLines(element, false)
             }
             if !edges.same(element.edges) {
                 element.paragraph = none
@@ -569,6 +639,53 @@ public final class Document: ContainerBoxes {
         }
         while textLeaves.count > kept {
             _ = textLeaves.removeLast()
+        }
+    }
+
+    // A text leaf that measured its text, a leaf no more or not shown, has
+    // its text callback taken away.
+    @inline(never)
+    fn stopSharing(_ element: Element) {
+        shareLines(element, false)
+        element.edges.bits = element.edges.bits & ~16
+    }
+
+    // Gives a text leaf's layout node the callback that breaks its text a
+    // line at a time, or takes it away. Out of line, as are the two below:
+    // only a text leaf that shares its lines comes here, and the passes
+    // every element goes through stay as they were without one.
+    @inline(never)
+    fn shareLines(_ element: Element, _ shares: Bool) {
+        if shares {
+            layout.setTextFunction(element.layoutId, [weak element] (request: InlineTextRequest) => {
+                guard let element else {
+                    return InlineTextPiece(end: request.start, advance: 0, hanging: 0, ascent: 0, descent: 0, isMandatory: false, length: 0, breaksBefore: false, breaksAfter: false)
+                }
+                return element.textPiece(request)
+            })
+        } else {
+            layout.setTextFunction(element.layoutId, none)
+            forgetLines(element)
+        }
+    }
+
+    // A text leaf's prepared text, made where it is not yet.
+    @inline(never)
+    fn lines(of element: Element, _ shaped: ShapedText) -> InlineParagraph {
+        let key = element.layoutId.index
+        if let made = lineBreakers[key] {
+            return made
+        }
+        let made = InlineParagraph(shaped, style: element.computedParagraph)
+        lineBreakers[key] = made
+        return made
+    }
+
+    // Forgets a text leaf's prepared text.
+    @inline(never)
+    fn forgetLines(_ element: Element) {
+        if element.layoutId.isValid {
+            _ = lineBreakers.remove(element.layoutId.index)
         }
     }
 
@@ -674,6 +791,10 @@ public final class Document: ContainerBoxes {
             return
         }
         let id = element.layoutId
+        if element.edges.sharesLines && layout.textPiece(of: id, at: 0).holdsText {
+            fitPieces(element, shaped)
+            return
+        }
         let width = element.box.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
             - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
         if let laid = element.paragraph {
@@ -682,6 +803,54 @@ public final class Document: ContainerBoxes {
             }
         }
         element.paragraph = TextLayout(shaped, width: width, style: element.paragraphStyle)
+    }
+
+    // A text whose lines are pieces of line boxes it shared is laid out
+    // where the line walk put each piece (`LayoutTree.textPiece(of:at:)`):
+    // from its content box's corner, as every text is drawn. Kept where it
+    // is already that.
+    @inline(never)
+    fn fitPieces(_ element: Element, _ shaped: ShapedText) {
+        let id = element.layoutId
+        let insetX = layout.resolvedBorder(of: id, .Left) + layout.resolvedPadding(of: id, .Left)
+        let insetY = layout.resolvedBorder(of: id, .Top) + layout.resolvedPadding(of: id, .Top)
+        let count = layout.fragmentCount(of: id)
+        if let laid = element.paragraph {
+            if laid.lines.count == count && fitsPieces(laid, id, count, insetX, insetY) {
+                return
+            }
+        }
+        guard let lines = lineBreakers[id.index] else {
+            return
+        }
+        var placed: WrappedLine[>..] = []
+        var origins: PointF[>..] = []
+        for k in 0..<count {
+            let fragment = layout.fragment(of: id, at: k)
+            let piece = layout.textPiece(of: id, at: k)
+            if !piece.holdsText {
+                continue
+            }
+            placed.append(lines.line(from: piece.start, to: piece.end))
+            origins.append(PointF(x: fragment.left + piece.x - insetX, y: fragment.top + piece.baseline - insetY))
+        }
+        element.paragraph = TextLayout(shaped, placed: placed, at: origins, style: element.computedParagraph)
+    }
+
+    // Whether a text's lines are where the node's fragments put its pieces.
+    @inline(never)
+    fn fitsPieces(_ laid: TextLayout, _ id: LayoutNodeId, _ count: Int, _ insetX: F32, _ insetY: F32) -> Bool {
+        for k in 0..<count {
+            let fragment = layout.fragment(of: id, at: k)
+            let line = laid.lines[k]
+            let piece = layout.textPiece(of: id, at: k)
+            if line.range.lowerBound.utf8Offset != piece.start || line.range.upperBound.utf8Offset != piece.end
+                || line.baseline != fragment.top + piece.baseline - insetY
+                || line.x != fragment.left + piece.x - insetX {
+                return false
+            }
+        }
+        return true
     }
 
     // ---- The draw pass --------------------------------------------------------
@@ -717,6 +886,9 @@ public final class Document: ContainerBoxes {
     /// assert(document.drawing.count == 1 && document.drawing.paint(at: 0) == Paint.Solid(Color.red))
     /// ```
     public fn draw() -> Int {
+        if deepest >= Document.walkDepth {
+            return drawDeep()
+        }
         recorder.restart()
         drawnLast = 0
         record(root, Element.visibilityProperty.defaultValue)
@@ -724,8 +896,24 @@ public final class Document: ContainerBoxes {
         return drawnLast
     }
 
+    // The same, for a tree too deep to recurse over.
+    @inline(never)
+    fn drawDeep() -> Int {
+        recorder.restart()
+        drawnLast = 0
+        recordListed(root, Element.visibilityProperty.defaultValue)
+        settle(.Draw)
+        return drawnLast
+    }
+
+    // An element and everything in it, by recursing: for a tree no deeper
+    // than `walkDepth` (`deepest`), which is any tree anyone draws.
     // `inherited` is what the parent showed of `visibility`, passed down so
     // that an element with no value of its own does not climb for it.
+    // `enter` and `leave` take the same steps one at a time, for
+    // `recordListed`; they are written out here because this is the walk
+    // every frame takes, and the call and the optional between them cost
+    // it more than a per cent of a frame.
     fn record(_ element: Element, _ inherited: Visibility) {
         // One attached since the last style pass has not been laid out, and
         // nor has anything inside it (`placeLayout`).
@@ -750,21 +938,7 @@ public final class Document: ContainerBoxes {
         let id = element.layoutId
         let box = element.box
         if visibility == .Visible && !element.paint.hiddenByStyle {
-            let before = recorder.count
-            if element.paint.hasBackground && box.width > 0 && box.height > 0 {
-                let fill = Paint.Solid(element.paint.background)
-                if element.paint.radius > 0 {
-                    recorder.fill(roundedRect: box, radiusX: element.paint.radius, radiusY: element.paint.radius, with: fill)
-                } else {
-                    recorder.fill(rect: box, with: fill)
-                }
-            }
-            border(element, id, box)
-            element.onDraw(&recorder, box)
-            text(element, id, box, element.paint.ink)
-            if recorder.count > before {
-                drawnLast += 1
-            }
+            paintOwn(element, id, box)
         }
         let clips = element.paint.clips
         if clips {
@@ -790,13 +964,192 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // Each side as the band it covers, in its own colour.
+    // The same in the same order, by a walk that climbs by each element's
+    // parent and place rather than recursing, so a deep tree is not the
+    // stack's: what each element still open passes down and must undo is
+    // on a kept stack, a level each.
+    @inline(never)
+    fn recordListed(_ top: Element, _ inherited: Visibility) {
+        var element = top
+        var visibility = inherited
+        while true {
+            if let level = enter(element, visibility) {
+                if element.childCount > 0 {
+                    drawLevels.append(level)
+                    visibility = level.visibility
+                    element = element.child(at: 0)
+                    continue
+                }
+                leave(level)
+            }
+            // The next sibling of it or of the nearest ancestor that has
+            // one, each ancestor left as it is climbed past.
+            var climbing = true
+            while climbing {
+                if element === top {
+                    return
+                }
+                guard let owner = element.parentLink else {
+                    return
+                }
+                if element.position + 1 < owner.childCount {
+                    element = owner.child(at: element.position + 1)
+                    climbing = false
+                } else {
+                    element = owner
+                    leave(drawLevels.removeLast())
+                }
+            }
+            visibility = drawLevels[drawLevels.count - 1].visibility
+        }
+    }
+
+    // Records what an element draws of its own and opens what its children
+    // are drawn inside; none for one passed over with everything in it.
+    // `inherited` is what the parent showed of `visibility`, passed down so
+    // that an element with no value of its own does not climb for it.
+    fn enter(_ element: Element, _ inherited: Visibility) -> DrawLevel? {
+        // One attached since the last style pass has not been laid out, and
+        // nor has anything inside it (`placeLayout`).
+        if element.paint.skipped || !element.layoutId.isValid {
+            return none
+        }
+        var visibility = inherited
+        let own = element.slot(of: Element.visibilityProperty.id)
+        if own >= 0 {
+            visibility = element.storedValue(at: own) as! Visibility
+        }
+        if visibility == .Collapsed {
+            return none
+        }
+        let opacity = element.paint.opacity
+        if opacity <= 0 {
+            return none
+        }
+        if opacity < 1 {
+            recorder.pushLayer(opacity: opacity)
+        }
+        let id = element.layoutId
+        let box = element.box
+        if visibility == .Visible && !element.paint.hiddenByStyle {
+            paintOwn(element, id, box)
+        }
+        let clips = element.paint.clips
+        if clips {
+            let left = layout.resolvedBorder(of: id, .Left)
+            let top = layout.resolvedBorder(of: id, .Top)
+            recorder.pushClip(rect: RectF(
+                x: box.x + left,
+                y: box.y + top,
+                width: box.width - left - layout.resolvedBorder(of: id, .Right),
+                height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
+            ))
+        }
+        return DrawLevel(visibility: visibility, clips: clips, layered: opacity < 1)
+    }
+
+    // What an element draws of its own: its background, its border, what
+    // its type draws, and its text; counted when it drew anything.
+    fn paintOwn(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        let before = recorder.count
+        if element.paint.hasBackground && box.width > 0 && box.height > 0 {
+            let fill = Paint.Solid(element.paint.background)
+            if element.paint.radius > 0 {
+                recorder.fill(roundedRect: box, radiusX: element.paint.radius, radiusY: element.paint.radius, with: fill)
+            } else {
+                recorder.fill(rect: box, with: fill)
+            }
+        }
+        border(element, id, box)
+        element.onDraw(&recorder, box)
+        text(element, id, box, element.paint.ink)
+        if recorder.count > before {
+            drawnLast += 1
+        }
+    }
+
+    // Closes what `enter` opened, once everything inside is recorded.
+    fn leave(_ level: DrawLevel) {
+        if level.clips {
+            recorder.popClip()
+        }
+        if level.layered {
+            recorder.popLayer()
+        }
+    }
+
+    // An `inline` box, whose background `record` leaves to it: over its
+    // box as every box is, or, where it crossed a line, over each of its
+    // fragments, the start edge on its first and the end edge on its last
+    // (CSS 2.1 § 9.2.1.1), never the rectangle around them all. Out of line
+    // and out of `record`, which every element passes through: the rare
+    // case there slowed the common one.
+    @inline(never)
+    fn paintInline(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        if layout.hasFragments {
+            let fragments = layout.fragmentCount(of: id)
+            if fragments > 1 {
+                var k = 0
+                while k < fragments {
+                    paintFragment(element, id, box, layout.fragment(of: id, at: k))
+                    k += 1
+                }
+                return
+            }
+        }
+        let paint = element.paint
+        if paint.inlineBackground && box.width > 0 && box.height > 0 {
+            let fill = Paint.Solid(paint.background)
+            if paint.radius > 0 {
+                recorder.fill(roundedRect: box, radiusX: paint.radius, radiusY: paint.radius, with: fill)
+            } else {
+                recorder.fill(rect: box, with: fill)
+            }
+        }
+        paintFragment(element, id, box, LayoutFragment(left: 0, top: 0, width: box.width, height: box.height, carriesStart: true, carriesEnd: true), false)
+    }
+
+    // One fragment of a box that crossed a line: its background, its top
+    // and bottom borders, and its start and end borders only where it
+    // carries that end. Square: a corner's radius is the box's, and a
+    // fragment has at most two of its corners.
+    fn paintFragment(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ fragment: LayoutFragment, _ fills: Bool = true) {
+        let rect = RectF(x: box.x + fragment.left, y: box.y + fragment.top, width: fragment.width, height: fragment.height)
+        let paint = element.paint
+        if fills && paint.inlineBackground && rect.width > 0 && rect.height > 0 {
+            recorder.fill(rect: rect, with: Paint.Solid(paint.background))
+        }
+        let rightToLeft = layout.resolvedDirection(of: id) == .Rtl
+        let left = (rightToLeft ? fragment.carriesEnd : fragment.carriesStart) ? layout.resolvedBorder(of: id, .Left) : 0
+        let right = (rightToLeft ? fragment.carriesStart : fragment.carriesEnd) ? layout.resolvedBorder(of: id, .Right) : 0
+        let top = layout.resolvedBorder(of: id, .Top)
+        let bottom = layout.resolvedBorder(of: id, .Bottom)
+        if left > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: left, height: rect.height), with: Paint.Solid(paint.borderLeft))
+        }
+        if top > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: rect.width, height: top), with: Paint.Solid(paint.borderTop))
+        }
+        if right > 0 {
+            recorder.fill(rect: RectF(x: rect.x + rect.width - right, y: rect.y, width: right, height: rect.height), with: Paint.Solid(paint.borderRight))
+        }
+        if bottom > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y + rect.height - bottom, width: rect.width, height: bottom), with: Paint.Solid(paint.borderBottom))
+        }
+    }
+
+    // Each side as the band it covers, in its own colour. An `inline` box
+    // is painted apart, background and all (`paintInline`).
     fn border(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
         let left = layout.resolvedBorder(of: id, .Left)
         let top = layout.resolvedBorder(of: id, .Top)
         let right = layout.resolvedBorder(of: id, .Right)
         let bottom = layout.resolvedBorder(of: id, .Bottom)
         let paint = element.paint
+        if paint.isInline {
+            paintInline(element, id, box)
+            return
+        }
         if paint.radius > 0 && left > 0 && left == top && left == right && left == bottom
             && paint.borderLeft == paint.borderTop && paint.borderLeft == paint.borderRight && paint.borderLeft == paint.borderBottom {
             // A rounded box with one border all round is stroked along its
@@ -828,6 +1181,7 @@ public final class Document: ContainerBoxes {
         var made = PaintStyle()
         made.skipped = laid.display == .None
         made.clips = laid.overflowX != .Visible || laid.overflowY != .Visible
+        made.isInline = laid.display == .Inline
         made.opacity = paintNumber(style, paintIds.opacity) ?? 1
         if let word = paintKeyword(style, paintIds.visibility) {
             let spelled = styles.properties.nameOf(word)
@@ -836,7 +1190,9 @@ public final class Document: ContainerBoxes {
         let ink = colour(style, paintIds.color) ?? Color.black
         made.ink = ink
         if let fill = colour(style, paintIds.backgroundColor) {
-            made.hasBackground = true
+            // An `inline` box's is painted with its border (`paintInline`).
+            made.hasBackground = !made.isInline
+            made.inlineBackground = made.isInline
             made.background = fill
         }
         made.radius = paintLength(style, paintIds.radius) ?? 0
@@ -954,6 +1310,11 @@ public final class Document: ContainerBoxes {
     /// assert(document.hitTest(x: 300, y: 10) == none)
     /// ```
     public fn hitTest(x: F32, y: F32) -> Element? {
+        // What was attached since the last style pass has not been counted
+        // (`placeChildren`), and `hit` walks into it.
+        if deepest >= Document.walkDepth || unplacedCount > 0 {
+            return hitListed(root, x, y)
+        }
         return hit(root, x, y)
     }
 
@@ -980,6 +1341,9 @@ public final class Document: ContainerBoxes {
         return element(at: StyleNodeId(target.id))
     }
 
+    // Later children first and each element after everything in it, as
+    // they are drawn the other way round: by recursing, for a tree no
+    // deeper than `walkDepth` (`deepest`).
     fn hit(_ element: Element, _ x: F32, _ y: F32) -> Element? {
         if element.paint.skipped || element.visibility == .Collapsed {
             return none
@@ -1000,6 +1364,61 @@ public final class Document: ContainerBoxes {
             return element
         }
         return none
+    }
+
+    // The same, by a walk that climbs by each element's parent and place
+    // rather than recursing, so a deep tree is not the stack's.
+    fn hitListed(_ top: Element, _ x: F32, _ y: F32) -> Element? {
+        var element = top
+        while true {
+            let over = passesOver(element, x, y)
+            if !over && element.childCount > 0 {
+                element = element.child(at: element.childCount - 1)
+                continue
+            }
+            if !over && isHit(element, x, y) {
+                return element
+            }
+            // The previous sibling of it or of the nearest ancestor that
+            // has one, each ancestor tried as it is climbed past.
+            var climbing = true
+            while climbing {
+                if element === top {
+                    return none
+                }
+                guard let owner = element.parentLink else {
+                    return none
+                }
+                if element.position > 0 {
+                    element = owner.child(at: element.position - 1)
+                    climbing = false
+                } else {
+                    element = owner
+                    if isHit(element, x, y) {
+                        return element
+                    }
+                }
+            }
+        }
+    }
+
+    // Whether nothing of an element, nor of anything in it, is under a
+    // point: not displayed, collapsed, or clipping it out.
+    fn passesOver(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        if element.paint.skipped || element.visibility == .Collapsed {
+            return true
+        }
+        return element.paint.clips && !Document.inside(element.box, x, y)
+    }
+
+    // Whether an element itself, rather than something in it, is what a
+    // point finds.
+    fn isHit(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        return Document.inside(element.box, x, y) && element.visibility == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer
+    }
+
+    static fn inside(_ box: RectF, _ x: F32, _ y: F32) -> Bool {
+        return x >= box.x && y >= box.y && x < box.x + box.width && y < box.y + box.height
     }
 
     // ---- Focus -----------------------------------------------------------------
@@ -1477,6 +1896,7 @@ public final class Document: ContainerBoxes {
     /// before the draw is owed, at most `settleLimit` times, so that a frame
     /// is never drawn a pass stale.
     public fn update() -> Invalidation {
+        owedPasses = owedPasses | engineOwes
         var ran = Invalidation.None
         var round = 0
         while round < Document.settleLimit && !(owedPasses & (Invalidation.Style | .Measure | .Arrange)).isEmpty {
@@ -1617,6 +2037,9 @@ public final class Document: ContainerBoxes {
         if paragraphMoved {
             element.computedParagraph = paragraph
             element.paragraph = none
+            if element.edges.sharesLines {
+                forgetLines(element)
+            }
             if element.measuring {
                 layout.markDirty(element.layoutId)
             }
@@ -1740,6 +2163,9 @@ public final class Document: ContainerBoxes {
             } else {
                 layout.setMeasureFunction(id, none)
                 layout.setBaselineFunction(id, none)
+                if element.edges.sharesLines {
+                    stopSharing(element)
+                }
                 element.paragraph = none
             }
             return true
@@ -1797,6 +2223,9 @@ public final class Document: ContainerBoxes {
             // A leaf that measured its text is a leaf no more.
             layout.setMeasureFunction(owner.layoutId, none)
             layout.setBaselineFunction(owner.layoutId, none)
+            if owner.edges.sharesLines {
+                stopSharing(owner)
+            }
             owner.measuring = false
             owner.paragraph = none
         }
@@ -1915,6 +2344,11 @@ public final class Document: ContainerBoxes {
                     }
                 }
             }
+            if each.edges.sharesLines {
+                // Its node, and the text callback on it, go with it.
+                forgetLines(each)
+                each.edges.bits = each.edges.bits & ~16
+            }
             each.node = StyleNodeId.invalid
             each.layoutId = LayoutNodeId.invalid
             each.measuring = false
@@ -2005,6 +2439,10 @@ public final class Document: ContainerBoxes {
     // allocates nor runs out of one on a deep tree.
     fn placeChildren(of top: Element) {
         var element = top
+        var depth = 0
+        if top === root {
+            deepest = 0
+        }
         while true {
             var at = 0
             while at < element.childCount {
@@ -2017,6 +2455,10 @@ public final class Document: ContainerBoxes {
             }
             if element.childCount > 0 {
                 element = element.child(at: 0)
+                depth += 1
+                if depth > deepest {
+                    deepest = depth
+                }
                 continue
             }
             // The next sibling of it or of the nearest ancestor that has
@@ -2034,6 +2476,7 @@ public final class Document: ContainerBoxes {
                     climbing = false
                 } else {
                     element = owner
+                    depth -= 1
                 }
             }
         }
@@ -2057,8 +2500,12 @@ public final class Document: ContainerBoxes {
         return index
     }
 
-    // A change to the shape of the tree or to the sheets: the next style
-    // pass resolves everything.
+    // A style pass where the engine resolved something the document has not
+    // applied: a host that went to `styles` rather than to the document.
+    var engineOwes: Invalidation => styles.updater.resolved.isEmpty ? Invalidation.None : Invalidation.Style
+
+    // A change to the shape of the tree, to the sheets or to an `@media`
+    // verdict: the next style pass resolves everything.
     fn restructured() {
         cold = true
         edgesStale = true
@@ -2106,6 +2553,15 @@ enum StyleChangeKind {
     State
     // The element asked for its cascade to run again (`Element.invalidate`).
     Element
+}
+
+// What the draw pass keeps of an element whose children it is drawing:
+// the `visibility` they inherit, and whether it pushed a clip and a layer
+// to pop once they are drawn.
+struct DrawLevel {
+    var visibility: Visibility
+    var clips: Bool
+    var layered: Bool
 }
 
 // One change since the last style pass.
