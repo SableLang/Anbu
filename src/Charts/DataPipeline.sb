@@ -10,6 +10,14 @@ module Anbu.Charts
 /// the source changes: the charts that read the output are marked to be
 /// drawn, and the chain is worked out once, when the first of them is.
 ///
+/// **Following a live source.** Where every step is incremental
+/// (`IncrementalTransform`, as an `Indicator` is), the rows appended to the
+/// source since are folded through the chain and appended to `output`,
+/// which is then a ring of the source's capacity: a candle appended costs
+/// the indicator one step, and a series reading the output is prepared for
+/// the new rows only. A write in place or a step replaced starts the chain
+/// again (`restartCount`).
+///
 /// ```sable
 /// let source = ChartData(columns: [("x", [3, 1, 2, 5])])
 /// let chain = DataPipeline(source, [FilterTransform(.Named("x")) { $0 > 1 }, SortTransform(by: .Named("x"))])
@@ -17,6 +25,12 @@ module Anbu.Charts
 /// chain.replace(at: 1, with: SortTransform(by: .Named("x"), descending: true))
 /// assert(chain.output.column(at: 0).number(at: 0) == 5)
 /// assert(chain.computeCount(at: 0) == 1 && chain.computeCount(at: 1) == 2)
+///
+/// let closes = ChartData(columns: [("close", [1, 2, 3])])
+/// let sma = DataPipeline(closes, [Indicator(.Sma(period: 2))])
+/// assert(sma.output.column(named: "sma")!.number(at: 2) == 2.5)
+/// closes.appendRow([5])
+/// assert(sma.output.column(named: "sma")!.number(at: 3) == 4 && sma.restartCount(at: 0) == 1)
 /// ```
 public final class DataPipeline {
     /// The data the chain starts from.
@@ -30,6 +44,14 @@ public final class DataPipeline {
     // What the source was when the first step was last worked out.
     var sourceEpoch = -1
 
+    // The chain's steps as incremental ones, where every step is one; and
+    // for each, its input's end sequence and reset count when it last
+    // folded it in, and how many times it started again.
+    var following: (any IncrementalTransform)[>..] = []
+    var consumed: Int[>..] = []
+    var consumedResets: Int[>..] = []
+    var restarts: Int[>..] = []
+
     /// A chain of transforms over a source.
     public init(_ source: ChartData, _ steps: (any DataTransform)[>..]) {
         self.source = source
@@ -38,9 +60,13 @@ public final class DataPipeline {
         for _ in 0..<steps.count {
             results.append(none)
             counts.append(0)
+            consumed.append(-1)
+            consumedResets.append(-1)
+            restarts.append(0)
         }
         made.producer = self
         source.listen(self)
+        follow()
     }
 
     /// How many steps it has.
@@ -58,18 +84,45 @@ public final class DataPipeline {
     /// How many times a step was worked out.
     public fn computeCount(at step: Int) -> Int => counts[step]
 
+    /// How many times an incremental step started again from nothing,
+    /// rather than folding the new rows in.
+    public fn restartCount(at step: Int) -> Int => restarts[step]
+
+    /// Whether the chain follows its source by appends: every step is
+    /// incremental, and there is one.
+    public var isIncremental: Bool => !following.isEmpty
+
     /// Replaces a step: it and the steps after it are worked out again,
     /// those before it are not.
     public fn replace(at step: Int, with transform: any DataTransform) {
         steps[step] = transform
         for later in step..<steps.count {
             results[later] = none
+            consumedResets[later] = -1
         }
+        follow()
         made.changed(reset: false)
+    }
+
+    // The steps as incremental ones, if every one is.
+    fn follow() {
+        var all: (any IncrementalTransform)[>..] = []
+        for step in steps {
+            guard let incremental = step as? any IncrementalTransform else {
+                following = []
+                return
+            }
+            all.append(incremental)
+        }
+        following = all
     }
 
     /// Works out the steps whose input changed, and refills `output`.
     public fn update() {
+        if !following.isEmpty {
+            updateFollowing()
+            return
+        }
         if source.epoch != sourceEpoch {
             for step in 0..<steps.count {
                 results[step] = none
@@ -91,6 +144,38 @@ public final class DataPipeline {
             input = result
         }
         made.replaceContents(with: input)
+    }
+
+    // Each step folds in what its input appended since it last looked, or
+    // starts again where its input was rewritten or dropped rows it had not
+    // seen; the last step's output is `made` itself.
+    fn updateFollowing() {
+        var input = source
+        let last = following.count - 1
+        for step in 0...last {
+            var output = made
+            if step < last {
+                if let kept = results[step] {
+                    output = kept
+                } else {
+                    output = ChartData()
+                    results[step] = output
+                    consumedResets[step] = -1
+                }
+            }
+            let transform = following[step]
+            if consumedResets[step] != input.resetCount || consumed[step] < input.firstSequence || consumed[step] > input.endSequence {
+                transform.restart(input, into: output)
+                counts[step] += 1
+                restarts[step] += 1
+            } else if consumed[step] < input.endSequence {
+                transform.extend(input, from: consumed[step] - input.firstSequence, into: output)
+                counts[step] += 1
+            }
+            consumed[step] = input.endSequence
+            consumedResets[step] = input.resetCount
+            input = output
+        }
     }
 
     // The source changed: the readers of the output are told, and nothing

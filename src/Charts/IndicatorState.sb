@@ -1,0 +1,659 @@
+module Anbu.Charts
+
+// What an indicator (`Indicator`) keeps between rows: its smoothings, its
+// windows and a few numbers, made once when it starts again, so that a row
+// folded in is O(1) for the averages and the sums (O(period) for a
+// window's extreme and CCI's mean deviation), and allocates nothing.
+//
+// A row whose inputs are missing makes a row of missing values and moves
+// nothing.
+final class IndicatorState {
+    let kind: IndicatorKind
+    var smoothers: Smoother[>..] = []
+    var windows: RollingWindow[>..] = []
+    var memory: F64[>..] = []
+    var count = 0
+    var row: F64[>..] = []
+
+    // A zigzag's deviation as a fraction, or -1 for another kind.
+    var zigzagDeviation: F64 = -1
+
+    // The input's columns, or -1.
+    var xColumn = -1
+    var openColumn = -1
+    var highColumn = -1
+    var lowColumn = -1
+    var closeColumn = -1
+    var volumeColumn = -1
+
+    init(_ kind: IndicatorKind) {
+        self.kind = kind
+        reset()
+    }
+
+    // Everything back to before the first row.
+    fn reset() {
+        count = 0
+        smoothers = []
+        windows = []
+        memory = []
+        match kind {
+            case .Sma(let period)           => { windows.append(RollingWindow(size: period)) }
+            case .Ema(let period, let seed) => { smoothers.append(Smoother.ema(period, seed)) }
+            case .Wma(let period) => {
+                windows.append(RollingWindow(size: period))
+                memory = [0]
+            }
+            case .Dema(let period, let seed) => {
+                smoothers.append(Smoother.ema(period, seed))
+                smoothers.append(Smoother.ema(period, seed))
+            }
+            case .Tema(let period, let seed) => {
+                smoothers.append(Smoother.ema(period, seed))
+                smoothers.append(Smoother.ema(period, seed))
+                smoothers.append(Smoother.ema(period, seed))
+            }
+            case .Vwap                          => { memory = [0, 0] }
+            case .BollingerBands(let period, _) => { windows.append(RollingWindow(size: period)) }
+            case .KeltnerChannels(let period, let atrPeriod, _) => {
+                smoothers.append(Smoother.ema(period, .Average))
+                smoothers.append(Smoother.wilder(atrPeriod))
+                memory = [F64.nan]
+            }
+            case .Ichimoku(let conversion, let base, let span) => {
+                windows.append(RollingWindow(size: conversion))
+                windows.append(RollingWindow(size: conversion))
+                windows.append(RollingWindow(size: base))
+                windows.append(RollingWindow(size: base))
+                windows.append(RollingWindow(size: span))
+                windows.append(RollingWindow(size: span))
+                windows.append(RollingWindow(size: base + 1))
+                windows.append(RollingWindow(size: base + 1))
+                windows.append(RollingWindow(size: base + 1))
+            }
+            case .PriceEnvelopes(let period, _) => { windows.append(RollingWindow(size: period)) }
+            case .Macd(let short, let long, let signal, let seed) => {
+                smoothers.append(Smoother.ema(short, seed))
+                smoothers.append(Smoother.ema(long, seed))
+                smoothers.append(Smoother.ema(signal, seed))
+            }
+            case .Rsi(let period) => {
+                smoothers.append(Smoother.wilder(period))
+                smoothers.append(Smoother.wilder(period))
+                memory = [F64.nan]
+            }
+            case .Stochastic(let period, let slowing, let signal) => {
+                windows.append(RollingWindow(size: period))
+                windows.append(RollingWindow(size: period))
+                windows.append(RollingWindow(size: slowing))
+                windows.append(RollingWindow(size: signal))
+            }
+            case .WilliamsR(let period) => {
+                windows.append(RollingWindow(size: period))
+                windows.append(RollingWindow(size: period))
+            }
+            case .Atr(let period) => {
+                smoothers.append(Smoother.wilder(period))
+                memory = [F64.nan]
+            }
+            case .Adx(let period) => {
+                smoothers.append(Smoother.wilder(period))
+                // The previous high, low and close; the sums of true range,
+                // +DM and −DM.
+                memory = [F64.nan, F64.nan, F64.nan, 0, 0, 0]
+            }
+            case .Aroon(let period) => {
+                windows.append(RollingWindow(size: period + 1))
+                windows.append(RollingWindow(size: period + 1))
+            }
+            case .Cci(let period) => { windows.append(RollingWindow(size: period)) }
+            case .Cmf(let period) => {
+                windows.append(RollingWindow(size: period))
+                windows.append(RollingWindow(size: period))
+            }
+            case .Mfi(let period) => {
+                windows.append(RollingWindow(size: period))
+                windows.append(RollingWindow(size: period))
+                memory = [F64.nan]
+            }
+            case .Obv => { memory = [F64.nan, 0] }
+            case .ParabolicSar(let step, _) => {
+                // The high and low one and two rows back, the stop, the
+                // extreme point, the acceleration and whether it is long.
+                memory = [F64.nan, F64.nan, F64.nan, F64.nan, 0, 0, step, 0]
+            }
+            case .PivotPoints(_) => {
+                // The block's high, low and close, then the pivots in use.
+                memory = [-F64.infinity, F64.infinity, F64.nan, F64.nan, F64.nan, F64.nan, F64.nan, F64.nan, F64.nan, F64.nan]
+            }
+            case .ZigZag(let deviation) => {
+                zigzagDeviation = deviation / 100
+                // The trend (0 not yet known), the extreme and its row's
+                // sequence, the highest and lowest so far and theirs.
+                memory = [0, F64.nan, -1, -F64.infinity, -1, F64.infinity, -1]
+            }
+            case .LinearRegression(let period) => {
+                windows.append(RollingWindow(size: period))
+                memory = [0]
+            }
+        }
+        row = F64[>..](repeating: F64.nan, count: 1 + kind.outputs.count)
+    }
+
+    // Starts again over `input`: `output` reshaped and every row folded in.
+    fn restart(_ input: ChartData, _ columns: PriceColumns, into output: ChartData) {
+        reset()
+        output.reshape(capacity: input.ringCapacity)
+        _ = output.addColumn("x", type: .Number)
+        for name in kind.outputs {
+            _ = output.addColumn(name, type: .Number)
+        }
+        output.reserve(rows: input.rowCount)
+        xColumn = columns.x?.index(in: input) ?? -1
+        openColumn = columns.opening.index(in: input) ?? -1
+        highColumn = columns.high.index(in: input) ?? -1
+        lowColumn = columns.low.index(in: input) ?? -1
+        closeColumn = columns.closing.index(in: input) ?? -1
+        volumeColumn = columns.volume.index(in: input) ?? -1
+        extend(input, from: 0, into: output)
+    }
+
+    // Folds in the input's rows from `start` on.
+    fn extend(_ input: ChartData, from start: Int, into output: ChartData) {
+        if start < 0 || start >= input.rowCount {
+            return
+        }
+        for at in start..<input.rowCount {
+            fold(input, at, output)
+        }
+    }
+
+    fn number(_ input: ChartData, _ column: Int, _ at: Int) -> F64 {
+        return column < 0 ? F64.nan : input.column(at: column).number(at: at)
+    }
+
+    fn fold(_ input: ChartData, _ at: Int, _ output: ChartData) {
+        let x = xColumn < 0 ? F64(input.firstSequence + at) : input.column(at: xColumn).number(at: at)
+        let h = number(input, highColumn, at)
+        let l = number(input, lowColumn, at)
+        let c = number(input, closeColumn, at)
+        let v = number(input, volumeColumn, at)
+        for index in 0..<row.count {
+            row[index] = F64.nan
+        }
+        row[0] = x
+        let sequence = output.endSequence
+        if present(h, l, c, v) {
+            step(h, l, c, v, x)
+            count += 1
+        }
+        output.appendRow(row)
+        if zigzagDeviation >= 0 && present(h, l, c, v) {
+            zigzag(h, l, sequence, zigzagDeviation, output)
+        }
+    }
+
+    // Whether the inputs the kind reads are there.
+    fn present(_ h: F64, _ l: F64, _ c: F64, _ v: F64) -> Bool {
+        match kind {
+            case .Sma(_), .Ema(_, _), .Wma(_), .Dema(_, _), .Tema(_, _), .BollingerBands(_, _), .PriceEnvelopes(_, _),
+                .Macd(_, _, _, _), .Rsi(_), .LinearRegression(_) => return !c.isNaN
+            case .Vwap, .Cmf(_), .Mfi(_)         => return !h.isNaN && !l.isNaN && !c.isNaN && !v.isNaN
+            case .Obv                            => return !c.isNaN && !v.isNaN
+            case .ParabolicSar(_, _), .ZigZag(_) => return !h.isNaN && !l.isNaN
+            case _                               => return !h.isNaN && !l.isNaN && !c.isNaN
+        }
+    }
+
+    // A row's true range: its high less its low, or further to the
+    // previous close.
+    static fn trueRange(_ h: F64, _ l: F64, _ previous: F64) -> F64 {
+        var range = h - l
+        if !previous.isNaN {
+            let up = (h - previous).abs()
+            let down = (l - previous).abs()
+            range = up > range ? up : range
+            range = down > range ? down : range
+        }
+        return range
+    }
+
+    fn step(_ h: F64, _ l: F64, _ c: F64, _ v: F64, _ x: F64) {
+        match kind {
+            case .Sma(_) => {
+                windows[0].push(c)
+                row[1] = windows[0].isFull ? windows[0].mean : F64.nan
+            }
+            case .Ema(_, _) => { row[1] = smoothers[0].push(c) }
+            case .Wma(_) => {
+                let p = F64(windows[0].size)
+                if windows[0].isFull {
+                    memory[0] = memory[0] - windows[0].sum + p * c
+                } else {
+                    memory[0] += F64(windows[0].count + 1) * c
+                }
+                windows[0].push(c)
+                if windows[0].sinceExact == 0 {
+                    memory[0] = weightedSum(windows[0])
+                }
+                row[1] = windows[0].isFull ? memory[0] / (p * (p + 1) / 2) : F64.nan
+            }
+            case .Dema(let period, _) => {
+                let one = smoothers[0].push(c)
+                if smoothers[0].count >= period && !one.isNaN {
+                    let two = smoothers[1].push(one)
+                    if smoothers[1].count >= period && !two.isNaN {
+                        row[1] = 2 * one - two
+                    }
+                }
+            }
+            case .Tema(let period, _) => {
+                let one = smoothers[0].push(c)
+                if smoothers[0].count >= period && !one.isNaN {
+                    let two = smoothers[1].push(one)
+                    if smoothers[1].count >= period && !two.isNaN {
+                        let three = smoothers[2].push(two)
+                        if smoothers[2].count >= period && !three.isNaN {
+                            row[1] = 3 * one - 3 * two + three
+                        }
+                    }
+                }
+            }
+            case .Vwap => {
+                memory[0] += (h + l + c) / 3 * v
+                memory[1] += v
+                row[1] = memory[1] > 0 ? memory[0] / memory[1] : F64.nan
+            }
+            case .BollingerBands(_, let deviations) => {
+                windows[0].push(c)
+                if windows[0].isFull {
+                    let middle = windows[0].mean
+                    let spread = deviations * windows[0].variance.squareRoot()
+                    row[1] = middle - spread
+                    row[2] = middle
+                    row[3] = middle + spread
+                }
+            }
+            case .KeltnerChannels(_, _, let multiplier) => {
+                let range = IndicatorState.trueRange(h, l, memory[0])
+                memory[0] = c
+                let middle = smoothers[0].push(c)
+                let atr = smoothers[1].push(range)
+                if !middle.isNaN && !atr.isNaN {
+                    row[1] = middle - multiplier * atr
+                    row[2] = middle
+                    row[3] = middle + multiplier * atr
+                }
+            }
+            case .Ichimoku(_, _, _) => {
+                let conversion = midpoint(0, h, l)
+                let base = midpoint(2, h, l)
+                let span = midpoint(4, h, l)
+                row[1] = conversion
+                row[2] = base
+                windows[6].push((conversion + base) / 2)
+                windows[7].push(span)
+                windows[8].push(x)
+                if windows[6].isFull {
+                    row[3] = windows[6].oldest
+                    row[4] = windows[7].oldest
+                    row[5] = c
+                    row[6] = windows[8].oldest
+                }
+            }
+            case .PriceEnvelopes(_, let percent) => {
+                windows[0].push(c)
+                if windows[0].isFull {
+                    let middle = windows[0].mean
+                    row[1] = middle * (1 - percent / 100)
+                    row[2] = middle
+                    row[3] = middle * (1 + percent / 100)
+                }
+            }
+            case .Macd(_, let long, _, _) => {
+                let short = smoothers[0].push(c)
+                let longer = smoothers[1].push(c)
+                if smoothers[1].count >= long && !short.isNaN && !longer.isNaN {
+                    let line = short - longer
+                    let signal = smoothers[2].push(line)
+                    row[1] = line
+                    row[2] = signal
+                    row[3] = signal.isNaN ? F64.nan : line - signal
+                }
+            }
+            case .Rsi(_) => {
+                let previous = memory[0]
+                memory[0] = c
+                if previous.isNaN {
+                    return
+                }
+                let change = c - previous
+                let gain = smoothers[0].push(change > 0 ? change : 0)
+                let loss = smoothers[1].push(change < 0 ? -change : 0)
+                if !gain.isNaN && !loss.isNaN {
+                    row[1] = gain + loss == 0 ? 50 : 100 * gain / (gain + loss)
+                }
+            }
+            case .Stochastic(_, _, _) => {
+                windows[0].push(h)
+                windows[1].push(l)
+                if !windows[0].isFull {
+                    return
+                }
+                let highest = windows[0].highest()
+                let lowest = windows[1].lowest()
+                windows[2].push(highest > lowest ? 100 * (c - lowest) / (highest - lowest) : 50)
+                if !windows[2].isFull {
+                    return
+                }
+                let k = windows[2].mean
+                row[1] = k
+                windows[3].push(k)
+                row[2] = windows[3].isFull ? windows[3].mean : F64.nan
+            }
+            case .WilliamsR(_) => {
+                windows[0].push(h)
+                windows[1].push(l)
+                if windows[0].isFull {
+                    let highest = windows[0].highest()
+                    let lowest = windows[1].lowest()
+                    row[1] = highest > lowest ? -100 * (highest - c) / (highest - lowest) : -50
+                }
+            }
+            case .Atr(_) => {
+                let range = IndicatorState.trueRange(h, l, memory[0])
+                memory[0] = c
+                row[1] = smoothers[0].push(range)
+            }
+            case .Adx(let period) => { adx(period, h, l, c) }
+            case .Aroon(let period) => {
+                windows[0].push(h)
+                windows[1].push(l)
+                if windows[0].isFull {
+                    let p = F64(period)
+                    row[1] = 100 * (p - F64(windows[0].ageOfExtreme(least: false))) / p
+                    row[2] = 100 * (p - F64(windows[1].ageOfExtreme(least: true))) / p
+                }
+            }
+            case .Cci(_) => {
+                let typical = (h + l + c) / 3
+                windows[0].push(typical)
+                if windows[0].isFull {
+                    let mean = windows[0].mean
+                    var deviation: F64 = 0
+                    for back in 0..<windows[0].count {
+                        deviation += (windows[0].value(back: back) - mean).abs()
+                    }
+                    deviation /= F64(windows[0].count)
+                    row[1] = deviation == 0 ? 0 : (typical - mean) / (0.015 * deviation)
+                }
+            }
+            case .Cmf(_) => {
+                let multiplier = h == l ? 0 : ((c - l) - (h - c)) / (h - l)
+                windows[0].push(multiplier * v)
+                windows[1].push(v)
+                if windows[0].isFull {
+                    row[1] = windows[1].sum == 0 ? 0 : windows[0].sum / windows[1].sum
+                }
+            }
+            case .Mfi(_) => {
+                let typical = (h + l + c) / 3
+                let previous = memory[0]
+                memory[0] = typical
+                if previous.isNaN {
+                    return
+                }
+                let flow = typical * v
+                windows[0].push(typical > previous ? flow : 0)
+                windows[1].push(typical < previous ? flow : 0)
+                if windows[0].isFull {
+                    let total = windows[0].sum + windows[1].sum
+                    row[1] = total == 0 ? 50 : 100 * windows[0].sum / total
+                }
+            }
+            case .Obv => {
+                let previous = memory[0]
+                memory[0] = c
+                if !previous.isNaN {
+                    memory[1] += c > previous ? v : (c < previous ? -v : 0)
+                }
+                row[1] = memory[1]
+            }
+            case .ParabolicSar(let step, let maximum) => { sar(step, maximum, h, l) }
+            case .PivotPoints(let period)             => { pivots(period, h, l, c) }
+            case .ZigZag(_)                           => { }
+            case .LinearRegression(_) => {
+                let p = F64(windows[0].size)
+                if windows[0].isFull {
+                    memory[0] = memory[0] - (windows[0].sum - windows[0].oldest) + (p - 1) * c
+                } else {
+                    memory[0] += F64(windows[0].count) * c
+                }
+                windows[0].push(c)
+                if windows[0].sinceExact == 0 {
+                    memory[0] = indexedSum(windows[0])
+                }
+                if windows[0].isFull {
+                    if windows[0].size == 1 {
+                        row[1] = c
+                    } else {
+                        let sx = p * (p - 1) / 2
+                        let sxx = (p - 1) * p * (2 * p - 1) / 6
+                        let sy = windows[0].sum
+                        let slope = (p * memory[0] - sx * sy) / (p * sxx - sx * sx)
+                        let intercept = (sy - slope * sx) / p
+                        row[1] = intercept + slope * (p - 1)
+                    }
+                }
+            }
+        }
+    }
+
+    // The middle of the high and low of a pair of windows, NaN until full.
+    fn midpoint(_ first: Int, _ h: F64, _ l: F64) -> F64 {
+        windows[first].push(h)
+        windows[first + 1].push(l)
+        if !windows[first].isFull {
+            return F64.nan
+        }
+        return (windows[first].highest() + windows[first + 1].lowest()) / 2
+    }
+
+    // Σ weight·value, the oldest weighing 1.
+    fn weightedSum(_ window: RollingWindow) -> F64 {
+        var total: F64 = 0
+        for back in 0..<window.count {
+            total += F64(window.count - back) * window.value(back: back)
+        }
+        return total
+    }
+
+    // Σ index·value, the oldest at 0.
+    fn indexedSum(_ window: RollingWindow) -> F64 {
+        var total: F64 = 0
+        for back in 0..<window.count {
+            total += F64(window.count - 1 - back) * window.value(back: back)
+        }
+        return total
+    }
+
+    fn adx(_ period: Int, _ h: F64, _ l: F64, _ c: F64) {
+        let previousHigh = memory[0]
+        let previousLow = memory[1]
+        let previousClose = memory[2]
+        memory[0] = h
+        memory[1] = l
+        memory[2] = c
+        if previousHigh.isNaN {
+            return
+        }
+        let up = h - previousHigh
+        let down = previousLow - l
+        let plus = up > down && up > 0 ? up : 0
+        let minus = down > up && down > 0 ? down : 0
+        let range = IndicatorState.trueRange(h, l, previousClose)
+        let p = F64(period)
+        if count < period {
+            memory[3] += range
+            memory[4] += plus
+            memory[5] += minus
+        } else {
+            memory[3] = memory[3] - memory[3] / p + range
+            memory[4] = memory[4] - memory[4] / p + plus
+            memory[5] = memory[5] - memory[5] / p + minus
+        }
+        if count < period - 1 || memory[3] == 0 {
+            return
+        }
+        let plusDI = 100 * memory[4] / memory[3]
+        let minusDI = 100 * memory[5] / memory[3]
+        let dx = plusDI + minusDI == 0 ? 0 : 100 * (plusDI - minusDI).abs() / (plusDI + minusDI)
+        row[1] = smoothers[0].push(dx)
+        row[2] = plusDI
+        row[3] = minusDI
+    }
+
+    // Tulip's stop and reverse: the direction from the first two rows,
+    // the stop moved toward the extreme and kept beyond the last two rows'
+    // range, reversed to the extreme where the price crosses it.
+    fn sar(_ step: F64, _ maximum: F64, _ h: F64, _ l: F64) {
+        let high1 = memory[0]
+        let low1 = memory[1]
+        let high2 = memory[2]
+        let low2 = memory[3]
+        memory[2] = high1
+        memory[3] = low1
+        memory[0] = h
+        memory[1] = l
+        if high1.isNaN {
+            return
+        }
+        if count == 1 {
+            let long = high1 + low1 <= h + l
+            memory[7] = long ? 1 : 0
+            memory[4] = long ? low1 : high1
+            memory[5] = long ? high1 : low1
+            memory[6] = step
+        }
+        let long = memory[7] == 1
+        var stop = memory[4]
+        var extreme = memory[5]
+        var acceleration = memory[6]
+        stop = (extreme - stop) * acceleration + stop
+        if long {
+            if !low2.isNaN && stop > low2 {
+                stop = low2
+            }
+            if stop > low1 {
+                stop = low1
+            }
+            if h > extreme {
+                extreme = h
+                acceleration = acceleration + step > maximum ? maximum : acceleration + step
+            }
+        } else {
+            if !high2.isNaN && stop < high2 {
+                stop = high2
+            }
+            if stop < high1 {
+                stop = high1
+            }
+            if l < extreme {
+                extreme = l
+                acceleration = acceleration + step > maximum ? maximum : acceleration + step
+            }
+        }
+        var turned = long
+        if (long && l < stop) || (!long && h > stop) {
+            acceleration = step
+            stop = extreme
+            turned = !long
+            extreme = turned ? h : l
+        }
+        memory[4] = stop
+        memory[5] = extreme
+        memory[6] = acceleration
+        memory[7] = turned ? 1 : 0
+        row[1] = stop
+    }
+
+    fn pivots(_ period: Int, _ h: F64, _ l: F64, _ c: F64) {
+        let length = period < 1 ? 1 : period
+        if count > 0 && count % length == 0 {
+            let high = memory[0]
+            let low = memory[1]
+            let close = memory[2]
+            let pivot = (high + low + close) / 3
+            memory[3] = pivot
+            memory[4] = 2 * pivot - low
+            memory[5] = 2 * pivot - high
+            memory[6] = pivot + (high - low)
+            memory[7] = pivot - (high - low)
+            memory[8] = high + 2 * (pivot - low)
+            memory[9] = low - 2 * (high - pivot)
+            memory[0] = -F64.infinity
+            memory[1] = F64.infinity
+        }
+        memory[0] = h > memory[0] ? h : memory[0]
+        memory[1] = l < memory[1] ? l : memory[1]
+        memory[2] = c
+        for index in 0..<7 {
+            row[1 + index] = memory[3 + index]
+        }
+    }
+
+    // The zigzag after the row at `sequence` was appended: its turning
+    // points and its last extreme written where they are.
+    fn zigzag(_ h: F64, _ l: F64, _ sequence: Int, _ deviation: F64, _ output: ChartData) {
+        let s = F64(sequence)
+        let trend = memory[0]
+        if trend == 0 {
+            if h > memory[3] {
+                memory[3] = h
+                memory[4] = s
+            }
+            if l < memory[5] {
+                memory[5] = l
+                memory[6] = s
+            }
+            if memory[3] >= memory[5] * (1 + deviation) && memory[6] < memory[4] {
+                IndicatorState.write(memory[5], at: memory[6], output)
+                start(1, memory[3], memory[4], output)
+            } else if memory[5] <= memory[3] * (1 - deviation) && memory[4] < memory[6] {
+                IndicatorState.write(memory[3], at: memory[4], output)
+                start(-1, memory[5], memory[6], output)
+            }
+            return
+        }
+        if trend > 0 {
+            if h > memory[1] {
+                IndicatorState.write(F64.nan, at: memory[2], output)
+                start(1, h, s, output)
+            } else if l <= memory[1] * (1 - deviation) {
+                start(-1, l, s, output)
+            }
+        } else {
+            if l < memory[1] {
+                IndicatorState.write(F64.nan, at: memory[2], output)
+                start(-1, l, s, output)
+            } else if h >= memory[1] * (1 + deviation) {
+                start(1, h, s, output)
+            }
+        }
+    }
+
+    // A trend from an extreme, written where it is.
+    fn start(_ trend: F64, _ extreme: F64, _ at: F64, _ output: ChartData) {
+        memory[0] = trend
+        memory[1] = extreme
+        memory[2] = at
+        IndicatorState.write(extreme, at: at, output)
+    }
+
+    static fn write(_ value: F64, at sequence: F64, _ output: ChartData) {
+        let at = Int(sequence) - output.firstSequence
+        if at >= 0 && at < output.rowCount {
+            output.set(value, column: 1, row: at)
+        }
+    }
+}
