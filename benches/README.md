@@ -51,6 +51,8 @@ alone. No change may make a benchmark slower, bigger or allocate more.
 | `charts-scatter-1m` | a scatter of 1,000,000 points as a density raster: the first draw, and a pan (targets 50 ms and 1 ms) |
 | `charts-zoom` | ten years of minute samples zoomed from all of it to a minute, a frame a step, through the pyramid (target 4 ms a frame) |
 | `charts-geo` | a world map of 250 regions and half a million vertices panned and zoomed, a frame a step, re-recorded from the vertices kept at each zoom (target 2 ms a frame); and projecting it once |
+| `charts-force` | one step of a force-directed layout over 10,000 nodes and 50,000 links, repulsion by Barnes–Hut (target 16 ms) |
+| `charts-treemap` | a squarified treemap of 100,000 leaves in 400 groups laid out (target 50 ms) |
 | `charts-hover` | the row nearest the pointer in 1,000,000 points (target 10 µs) |
 | `data-grid` | a hundred thousand rows of fifty columns in an 800 by 600 view, built and shown, and the frames after it scrolls down a page and across a page: only the rows and the cells in view are built, both ways |
 
