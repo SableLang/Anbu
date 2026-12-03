@@ -234,6 +234,9 @@ def main():
         out.append("Each count is an operation's, against the last successful master run's (Δ). Allocations and bytes are the Sable heap's and the native ones together.")
     out.append("")
 
+    if results and all(b.get("instructions") is None for b in results.values()):
+        out.append("This runner gave no instruction counter (its virtual machine has none to read), so the instructions column is empty and no target is held to one.")
+        out.append("")
     if results:
         rows, grown = table(results, baseline, failed, known)
         out += rows
