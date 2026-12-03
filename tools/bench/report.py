@@ -21,7 +21,9 @@ it does not fail the run, since this table is to be read, not obeyed.
 
 What fails the run (exit status 1):
 - a target in benches/targets.toml that a benchmark misses, or a benchmark a
-  target names that was not measured;
+  target names that was not measured. An instruction target on a runner that
+  gives no instruction counter (some of GitHub's virtual machines have one,
+  some do not) is reported as not checked, and does not fail the run;
 - a benchmark that failed ('sable bench' printed "computed ..., and then
   ..." or "FAILED", or "did not call 'iterate'") and is not one of the
   targets file's known failures;
@@ -29,7 +31,7 @@ What fails the run (exit status 1):
   build that failed, say), or writing no results.
 
 A known failure that fails is reported as such, and does not fail the run;
-one that no longer fails is reported, so that it can be taken off the list.
+one that did not fail is reported too, though some fail only now and then.
 
 Standard library only: Anbu depends on nothing but the Sable toolchain.
 """
@@ -162,6 +164,7 @@ def check_targets(targets, results):
     """A line for each limit of each target, and the misses."""
     lines = ["| Benchmark | Limit | Target | Measured | |", "|---|---|---|---|---|"]
     misses = []
+    unchecked = []
     for target in targets:
         name = target["bench"]
         bench = results.get(name)
@@ -184,15 +187,18 @@ def check_targets(targets, results):
                 measured = COUNTS[limit](bench)
                 shown = count_text(measured)
                 limit_text = f"≤ {count_text(most)}"
-            if measured is None:
-                misses.append(f"`{name}`: no {limit} were counted on this runner, so its target cannot be checked")
+            if measured is None and limit == "instructions":
+                unchecked.append(f"`{name}` instructions ≤ {count_text(most)}: this runner gave no instruction counter")
+                lines.append(f"| `{name}` | {limit} | {limit_text} | not counted on this runner | ⚠ unchecked |")
+            elif measured is None:
+                misses.append(f"`{name}`: no {limit} were counted, so its target cannot be checked")
                 lines.append(f"| `{name}` | {limit} | {limit_text} | not counted | ❌ |")
             elif measured > most:
                 misses.append(f"`{name}` {limit}: {shown}, over its target of {limit_text} ({target.get('source', '')})")
                 lines.append(f"| `{name}` | {limit} | {limit_text} | {shown} | ❌ missed |")
             else:
                 lines.append(f"| `{name}` | {limit} | {limit_text} | {shown} | ✓ |")
-    return lines, misses
+    return lines, misses, unchecked
 
 
 def main():
@@ -235,7 +241,7 @@ def main():
     out.append("")
 
     if results and all(b.get("instructions") is None for b in results.values()):
-        out.append("This runner gave no instruction counter (its virtual machine has none to read), so the instructions column is empty and no target is held to one.")
+        out.append("This runner gave no instruction counter (its virtual machine has none to read), so the instructions column is empty and the instruction targets below go unchecked.")
         out.append("")
     if results:
         rows, grown = table(results, baseline, failed, known)
@@ -249,9 +255,14 @@ def main():
 
     out.append("### Targets (benches/targets.toml)")
     out.append("")
-    rows, misses = check_targets(targets, results)
+    rows, misses, unchecked = check_targets(targets, results)
     out += rows
     out.append("")
+    if unchecked:
+        out.append("⚠ Not checked in this run, for want of a counter (not a failure; a runner with one checks them):")
+        out.append("")
+        out += [f"- {u}" for u in unchecked]
+        out.append("")
     problems += misses
 
     if known:
@@ -261,7 +272,7 @@ def main():
             if name in failed:
                 out.append(f"- ⚠ `{name}` failed, as known: {entry.get('reason', '')} ({entry.get('issue', 'no issue yet')}). `{failed[name]}`")
             elif name in results:
-                out.append(f"- ✓ `{name}` no longer fails: take it off the known failures in benches/targets.toml.")
+                out.append(f"- ✓ `{name}` did not fail in this run. Some fail only now and then: take it off the known failures in benches/targets.toml once it is fixed.")
             else:
                 out.append(f"- `{name}` was not measured.")
         out.append("")

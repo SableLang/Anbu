@@ -48,7 +48,11 @@ What fails it is a target missed. The targets are in
 beside the measured one and not checked, unless the target says
 `check_time = true`: #130's chart targets were met on an Apple M machine
 with as little as 5% to spare, and a shared runner's clock is slower and
-noisier than that. Where the target is a time, a count is checked instead.
+noisier than that: two runs of one commit took 18.6 ms and 31.7 ms for the
+same first draw. Where the target is a time, the instructions are checked
+instead, against a budget that `targets.toml` says how it came to. Some
+runners give no instruction counter; on those the summary says which
+budgets went unchecked, and that does not fail the run.
 
 A benchmark whose result differs from one iteration to another fails its
 own check, and fails the run, unless it is a `[[known-failure]]` in the same
