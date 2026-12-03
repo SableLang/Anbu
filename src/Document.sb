@@ -98,6 +98,13 @@ public final class Document: ContainerBoxes {
     var edgesStale: Bool = true
     // The text leaves of inline formatting contexts: what has edges.
     var textLeaves: Element[>..] = []
+    // Each text leaf that shares its line boxes, its shaped text prepared
+    // to be broken a piece at a time (`InlineParagraph`), by its layout
+    // node: here rather than on the element, so that the elements whose
+    // text never shares a line carry nothing for it (#117). Made on first
+    // use, and forgotten where the text is shaped again, its paragraph
+    // style moves or it stops sharing.
+    var lineBreakers: [Int: InlineParagraph] = [:]
     var hasContainers: Bool = false
     var fontChain: FontChain? = none
     var recorder: DrawRecorder = DrawRecorder()
@@ -600,6 +607,13 @@ public final class Document: ContainerBoxes {
                 textLeaves[kept] = element
                 kept += 1
                 edges.bits = edges.bits | 8
+                // Its text shares the lines it is on, a piece a line.
+                if !element.edges.sharesLines {
+                    shareLines(element, true)
+                }
+                edges.bits = edges.bits | 16
+            } else if element.edges.sharesLines && element.layoutId.isValid {
+                shareLines(element, false)
             }
             if !edges.same(element.edges) {
                 element.paragraph = none
@@ -611,6 +625,53 @@ public final class Document: ContainerBoxes {
         }
         while textLeaves.count > kept {
             _ = textLeaves.removeLast()
+        }
+    }
+
+    // A text leaf that measured its text, a leaf no more or not shown, has
+    // its text callback taken away.
+    @inline(never)
+    fn stopSharing(_ element: Element) {
+        shareLines(element, false)
+        element.edges.bits = element.edges.bits & ~16
+    }
+
+    // Gives a text leaf's layout node the callback that breaks its text a
+    // line at a time, or takes it away. Out of line, as are the two below:
+    // only a text leaf that shares its lines comes here, and the passes
+    // every element goes through stay as they were without one.
+    @inline(never)
+    fn shareLines(_ element: Element, _ shares: Bool) {
+        if shares {
+            layout.setTextFunction(element.layoutId, [weak element] (request: InlineTextRequest) => {
+                guard let element else {
+                    return InlineTextPiece(end: request.start, advance: 0, hanging: 0, ascent: 0, descent: 0, isMandatory: false, length: 0, breaksBefore: false, breaksAfter: false)
+                }
+                return element.textPiece(request)
+            })
+        } else {
+            layout.setTextFunction(element.layoutId, none)
+            forgetLines(element)
+        }
+    }
+
+    // A text leaf's prepared text, made where it is not yet.
+    @inline(never)
+    fn lines(of element: Element, _ shaped: ShapedText) -> InlineParagraph {
+        let key = element.layoutId.index
+        if let made = lineBreakers[key] {
+            return made
+        }
+        let made = InlineParagraph(shaped, style: element.computedParagraph)
+        lineBreakers[key] = made
+        return made
+    }
+
+    // Forgets a text leaf's prepared text.
+    @inline(never)
+    fn forgetLines(_ element: Element) {
+        if element.layoutId.isValid {
+            _ = lineBreakers.remove(element.layoutId.index)
         }
     }
 
@@ -716,6 +777,10 @@ public final class Document: ContainerBoxes {
             return
         }
         let id = element.layoutId
+        if element.edges.sharesLines && layout.textPiece(of: id, at: 0).holdsText {
+            fitPieces(element, shaped)
+            return
+        }
         let width = element.box.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
             - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
         if let laid = element.paragraph {
@@ -724,6 +789,54 @@ public final class Document: ContainerBoxes {
             }
         }
         element.paragraph = TextLayout(shaped, width: width, style: element.paragraphStyle)
+    }
+
+    // A text whose lines are pieces of line boxes it shared is laid out
+    // where the line walk put each piece (`LayoutTree.textPiece(of:at:)`):
+    // from its content box's corner, as every text is drawn. Kept where it
+    // is already that.
+    @inline(never)
+    fn fitPieces(_ element: Element, _ shaped: ShapedText) {
+        let id = element.layoutId
+        let insetX = layout.resolvedBorder(of: id, .Left) + layout.resolvedPadding(of: id, .Left)
+        let insetY = layout.resolvedBorder(of: id, .Top) + layout.resolvedPadding(of: id, .Top)
+        let count = layout.fragmentCount(of: id)
+        if let laid = element.paragraph {
+            if laid.lines.count == count && fitsPieces(laid, id, count, insetX, insetY) {
+                return
+            }
+        }
+        guard let lines = lineBreakers[id.index] else {
+            return
+        }
+        var placed: WrappedLine[>..] = []
+        var origins: PointF[>..] = []
+        for k in 0..<count {
+            let fragment = layout.fragment(of: id, at: k)
+            let piece = layout.textPiece(of: id, at: k)
+            if !piece.holdsText {
+                continue
+            }
+            placed.append(lines.line(from: piece.start, to: piece.end))
+            origins.append(PointF(x: fragment.left + piece.x - insetX, y: fragment.top + piece.baseline - insetY))
+        }
+        element.paragraph = TextLayout(shaped, placed: placed, at: origins, style: element.computedParagraph)
+    }
+
+    // Whether a text's lines are where the node's fragments put its pieces.
+    @inline(never)
+    fn fitsPieces(_ laid: TextLayout, _ id: LayoutNodeId, _ count: Int, _ insetX: F32, _ insetY: F32) -> Bool {
+        for k in 0..<count {
+            let fragment = layout.fragment(of: id, at: k)
+            let line = laid.lines[k]
+            let piece = layout.textPiece(of: id, at: k)
+            if line.range.lowerBound.utf8Offset != piece.start || line.range.upperBound.utf8Offset != piece.end
+                || line.baseline != fragment.top + piece.baseline - insetY
+                || line.x != fragment.left + piece.x - insetX {
+                return false
+            }
+        }
+        return true
     }
 
     // ---- The draw pass --------------------------------------------------------
@@ -832,13 +945,78 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // Each side as the band it covers, in its own colour.
+    // An `inline` box, whose background `record` leaves to it: over its
+    // box as every box is, or, where it crossed a line, over each of its
+    // fragments, the start edge on its first and the end edge on its last
+    // (CSS 2.1 § 9.2.1.1), never the rectangle around them all. Out of line
+    // and out of `record`, which every element passes through: the rare
+    // case there slowed the common one.
+    @inline(never)
+    fn paintInline(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        if layout.hasFragments {
+            let fragments = layout.fragmentCount(of: id)
+            if fragments > 1 {
+                var k = 0
+                while k < fragments {
+                    paintFragment(element, id, box, layout.fragment(of: id, at: k))
+                    k += 1
+                }
+                return
+            }
+        }
+        let paint = element.paint
+        if paint.inlineBackground && box.width > 0 && box.height > 0 {
+            let fill = Paint.Solid(paint.background)
+            if paint.radius > 0 {
+                recorder.fill(roundedRect: box, radiusX: paint.radius, radiusY: paint.radius, with: fill)
+            } else {
+                recorder.fill(rect: box, with: fill)
+            }
+        }
+        paintFragment(element, id, box, LayoutFragment(left: 0, top: 0, width: box.width, height: box.height, carriesStart: true, carriesEnd: true), false)
+    }
+
+    // One fragment of a box that crossed a line: its background, its top
+    // and bottom borders, and its start and end borders only where it
+    // carries that end. Square: a corner's radius is the box's, and a
+    // fragment has at most two of its corners.
+    fn paintFragment(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ fragment: LayoutFragment, _ fills: Bool = true) {
+        let rect = RectF(x: box.x + fragment.left, y: box.y + fragment.top, width: fragment.width, height: fragment.height)
+        let paint = element.paint
+        if fills && paint.inlineBackground && rect.width > 0 && rect.height > 0 {
+            recorder.fill(rect: rect, with: Paint.Solid(paint.background))
+        }
+        let rightToLeft = layout.resolvedDirection(of: id) == .Rtl
+        let left = (rightToLeft ? fragment.carriesEnd : fragment.carriesStart) ? layout.resolvedBorder(of: id, .Left) : 0
+        let right = (rightToLeft ? fragment.carriesStart : fragment.carriesEnd) ? layout.resolvedBorder(of: id, .Right) : 0
+        let top = layout.resolvedBorder(of: id, .Top)
+        let bottom = layout.resolvedBorder(of: id, .Bottom)
+        if left > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: left, height: rect.height), with: Paint.Solid(paint.borderLeft))
+        }
+        if top > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: rect.width, height: top), with: Paint.Solid(paint.borderTop))
+        }
+        if right > 0 {
+            recorder.fill(rect: RectF(x: rect.x + rect.width - right, y: rect.y, width: right, height: rect.height), with: Paint.Solid(paint.borderRight))
+        }
+        if bottom > 0 {
+            recorder.fill(rect: RectF(x: rect.x, y: rect.y + rect.height - bottom, width: rect.width, height: bottom), with: Paint.Solid(paint.borderBottom))
+        }
+    }
+
+    // Each side as the band it covers, in its own colour. An `inline` box
+    // is painted apart, background and all (`paintInline`).
     fn border(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
         let left = layout.resolvedBorder(of: id, .Left)
         let top = layout.resolvedBorder(of: id, .Top)
         let right = layout.resolvedBorder(of: id, .Right)
         let bottom = layout.resolvedBorder(of: id, .Bottom)
         let paint = element.paint
+        if paint.isInline {
+            paintInline(element, id, box)
+            return
+        }
         if paint.radius > 0 && left > 0 && left == top && left == right && left == bottom
             && paint.borderLeft == paint.borderTop && paint.borderLeft == paint.borderRight && paint.borderLeft == paint.borderBottom {
             // A rounded box with one border all round is stroked along its
@@ -870,6 +1048,7 @@ public final class Document: ContainerBoxes {
         var made = PaintStyle()
         made.skipped = laid.display == .None
         made.clips = laid.overflowX != .Visible || laid.overflowY != .Visible
+        made.isInline = laid.display == .Inline
         made.opacity = paintNumber(style, paintIds.opacity) ?? 1
         if let word = paintKeyword(style, paintIds.visibility) {
             let spelled = styles.properties.nameOf(word)
@@ -878,7 +1057,9 @@ public final class Document: ContainerBoxes {
         let ink = colour(style, paintIds.color) ?? Color.black
         made.ink = ink
         if let fill = colour(style, paintIds.backgroundColor) {
-            made.hasBackground = true
+            // An `inline` box's is painted with its border (`paintInline`).
+            made.hasBackground = !made.isInline
+            made.inlineBackground = made.isInline
             made.background = fill
         }
         made.radius = paintLength(style, paintIds.radius) ?? 0
@@ -1660,6 +1841,9 @@ public final class Document: ContainerBoxes {
         if paragraphMoved {
             element.computedParagraph = paragraph
             element.paragraph = none
+            if element.edges.sharesLines {
+                forgetLines(element)
+            }
             if element.measuring {
                 layout.markDirty(element.layoutId)
             }
@@ -1783,6 +1967,9 @@ public final class Document: ContainerBoxes {
             } else {
                 layout.setMeasureFunction(id, none)
                 layout.setBaselineFunction(id, none)
+                if element.edges.sharesLines {
+                    stopSharing(element)
+                }
                 element.paragraph = none
             }
             return true
@@ -1840,6 +2027,9 @@ public final class Document: ContainerBoxes {
             // A leaf that measured its text is a leaf no more.
             layout.setMeasureFunction(owner.layoutId, none)
             layout.setBaselineFunction(owner.layoutId, none)
+            if owner.edges.sharesLines {
+                stopSharing(owner)
+            }
             owner.measuring = false
             owner.paragraph = none
         }
@@ -1957,6 +2147,11 @@ public final class Document: ContainerBoxes {
                         held.handle = none
                     }
                 }
+            }
+            if each.edges.sharesLines {
+                // Its node, and the text callback on it, go with it.
+                forgetLines(each)
+                each.edges.bits = each.edges.bits & ~16
             }
             each.node = StyleNodeId.invalid
             each.layoutId = LayoutNodeId.invalid
