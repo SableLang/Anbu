@@ -1,0 +1,871 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Sable.Drawing
+import Sable.Serialize.Yaml
+
+/// Panels arranged in splits and tab groups, dragged between them, and
+/// saved: tag `docking-host`.
+///
+/// Ported from Vixen's `DockingHost`. Two things, kept apart: the
+/// arrangement (`layout`, a `DockLayout`) is what is saved, restored and
+/// compared, and the host is the elements that show it. Every change of
+/// shape edits the arrangement and builds the views from it again
+/// (`rebuild()`); the panels are not built again but moved — parked in
+/// `detached` (hidden) and then into their groups — so a panel keeps its
+/// state wherever it goes. A split is a `SplitView`, whose bar is dragged
+/// or moved by the keys without building anything. Choosing a tab does not
+/// build anything either, so the focus stays on it.
+///
+/// A tab dragged past 4 pixels shows where it would land (`preview`): a
+/// side of the group under the pointer, by the nearest edge within a
+/// quarter of the group, or the group itself as another tab, at the place
+/// in the strip the pointer is nearest. Over a group with room for them,
+/// five guide handles (`guides`) say the same thing, and a handle aimed at
+/// beats the edge. Dropped outside every group and outside the host, the
+/// panel floats in a group of its own over the host (`DockFloat`). Every
+/// change raises `DockLayoutChangedEvent` once the views show it.
+///
+/// A panel the arrangement does not place goes into the group with the most
+/// room (`DockLayout.largestGroup()`), so loading a layout and then adding
+/// the panels — the order an application does it in — puts each where the
+/// layout said. The group holding the panel last pressed in or focused has
+/// the class `active`.
+///
+/// Vixen opened a window of its own for a floating group where the platform
+/// could; Anbu opens none, so a floating group is always drawn over the
+/// host.
+///
+/// ```sable
+/// let host = DockingHost()
+/// let scene = host.addPanel("scene", title: "Scene")
+/// _ = host.addPanel("console", title: "Console")
+/// host.dock("console", to: host.layout.find("scene")!, .Bottom)
+/// assert(host.groups.count == 2 && host.groups[1].body.child(at: 0).id == "console")
+/// assert(scene.parent! === host.groups[0].body)
+/// let saved = try! host.save()
+/// assert(saved.contains("panels: [console]"))
+/// ```
+public final class DockingHost: Control {
+    /// How big a guide handle is.
+    public static let guideSize: F32 = 28
+
+    /// The gap between two handles.
+    public static let guideGap: F32 = 4
+
+    /// How wide and tall the five handles are together.
+    public static let guideSpan: F32 = DockingHost.guideSize * 3 + DockingHost.guideGap * 2
+
+    /// How far a pointer goes before a press on a tab is a drag.
+    public static let dragSlop: F32 = 4
+
+    // The zones of the handles, in the order they are built.
+    static let guideZones: DockZone[] = [.Center, .Left, .Right, .Top, .Bottom]
+
+    /// Where the panels wait while they are in no group: hidden.
+    public let detached: Element
+
+    /// Where the docked arrangement is built.
+    public let surface: Element
+
+    /// The rectangle shown where a dragged tab would land.
+    public let preview: Element
+
+    /// The five handles shown over the group a tab is dragged over.
+    public let guides: Element
+
+    /// The arrangement shown.
+    public internal(set) var layout: DockLayout = DockLayout()
+
+    var registry: DockPanel[>..] = []
+    var views: DockGroupView[>..] = []
+    var windows: Element[>..] = []
+    var splits: SplitView[>..] = []
+    var splitNodes: DockSplitNode[>..] = []
+
+    // The tab pressed, where, and the one being dragged.
+    var pressedTab: DockTab? = none
+    var pressX: F32 = 0
+    var pressY: F32 = 0
+    var dragged: DockTab? = none
+    var hovered: DockGroupNode? = none
+    var zone: DockZone = .Center
+    var place: Int = -1
+    var pointerX: F32 = 0
+    var pointerY: F32 = 0
+
+    // The panel last pressed in.
+    weak var pressedPanel: DockPanel? = none
+
+    /// An empty host.
+    public init(id: String = "", classes: String[:] = []) {
+        detached = Element("dock-detached")
+        surface = Element("dock-surface")
+        preview = Element("dock-preview", classes: ["hidden"])
+        guides = Element("dock-guides", classes: ["hidden"])
+        super.init("docking-host", id: id, classes: classes)
+        append(detached)
+        append(surface)
+        append(preview)
+        // After the preview: what is later is drawn over it.
+        append(guides)
+        for each in DockingHost.guideZones {
+            let guide = Element("dock-guide", classes: [each.className])
+            let at = DockingHost.handleOffset(each)
+            guide.offset = PointF(x: at.x, y: at.y)
+            guide.append(Element("dock-hint"))
+            guides.append(guide)
+        }
+        _ = EventRouter.addHandler(ClickEvent.self, on: self) { (element: Element, event: RoutedEvent<ClickEvent>) in
+            (element as! DockingHost).clicked(event)
+        }
+        // On the way in, and handled or not: which panel is being worked in
+        // is not for anything inside it to swallow, and a drag must begin
+        // before the tab under it acts.
+        _ = EventRouter.addHandler(PointerEvent.self, on: self, strategy: .Tunnel, handledToo: true) { (element: Element, event: RoutedEvent<PointerEvent>) in
+            (element as! DockingHost).pointed(event)
+        }
+        _ = EventRouter.addHandler(KeyEvent.self, on: self) { (element: Element, event: RoutedEvent<KeyEvent>) in
+            (element as! DockingHost).keyed(event)
+        }
+        _ = EventRouter.addHandler(FocusEvent.self, on: self) { (element: Element, event: RoutedEvent<FocusEvent>) in
+            (element as! DockingHost).focused(event)
+        }
+        _ = EventRouter.addHandler(ValueChangedEvent<F32>.self, on: self) { (element: Element, event: RoutedEvent<ValueChangedEvent<F32>>) in
+            (element as! DockingHost).splitMoved(event)
+        }
+    }
+
+    public override var acceptsFocus: Bool => false
+
+    /// Its panels, in the order they were added.
+    public var panels: DockPanel[>..] => registry
+
+    /// The groups on screen, the docked ones first in tree order.
+    public var groups: DockGroupView[>..] => views
+
+    /// The panel with an id; none where it has none.
+    public fn panel(_ id: String) -> DockPanel? {
+        for each in registry {
+            if each.id == id {
+                return each
+            }
+        }
+        return none
+    }
+
+    /// Adds a panel, where the arrangement places it or else in the group
+    /// with the most room; one with that id already there is given back.
+    @discardable
+    public fn addPanel(_ id: String, title: String = "") -> DockPanel {
+        if let existing = panel(id) {
+            return existing
+        }
+        let made = DockPanel(id: id, title: title)
+        add(made)
+        return made
+    }
+
+    /// Adds a panel made elsewhere, as `addPanel` does; one whose id is
+    /// already taken is refused.
+    public fn add(_ panel: DockPanel) {
+        precondition(!panel.id.isEmpty, "a panel with an id")
+        precondition(self.panel(panel.id) == none, "a panel id not taken")
+        panel.host = self
+        detached.append(panel)
+        registry.append(panel)
+        placeUnplaced(panel.id)
+        rebuild()
+    }
+
+    // A panel the arrangement does not place, placed.
+    fn placeUnplaced(_ id: String) {
+        if layout.find(id) != none {
+            return
+        }
+        if let roomiest = layout.largestGroup() {
+            roomiest.add(id)
+        } else {
+            layout.root = DockGroupNode([id])
+        }
+    }
+
+    /// Takes a panel out of the arrangement and out of the host; whether
+    /// there was one.
+    @discardable
+    public fn removePanel(_ id: String) -> Bool {
+        var at = 0
+        while at < registry.count && registry[at].id != id {
+            at += 1
+        }
+        if at == registry.count {
+            return false
+        }
+        let gone = registry[at]
+        var shift = at
+        while shift + 1 < registry.count {
+            registry[shift] = registry[shift + 1]
+            shift += 1
+        }
+        _ = registry.removeLast()
+        _ = layout.removePanel(id)
+        gone.host = none
+        gone.removeFromParent()
+        rebuild()
+        return true
+    }
+
+    /// Moves a panel next to a group, or into it as a tab at a place.
+    public fn dock(_ id: String, to target: DockGroupNode, _ zone: DockZone, at index: Int = -1) {
+        layout.dock(id, to: target, zone, at: index)
+        rebuild()
+    }
+
+    /// Floats a panel in a group of its own, at a place in the host.
+    public fn float(_ id: String, x: F32, y: F32, width: F32 = 320, height: F32 = 240) {
+        layout.float(id, x: x, y: y, width: width, height: height)
+        rebuild()
+    }
+
+    /// Floats a panel over where it is now, so that only its frame changes;
+    /// at the host's corner where it has not been laid out. Whether there
+    /// is a panel with that id.
+    @discardable
+    public fn float(_ id: String) -> Bool {
+        guard let shown = panel(id) else {
+            return false
+        }
+        let box = shown.bounds
+        if box.width > 0 && box.height > 0 {
+            float(id, x: box.x - bounds.x, y: box.y - bounds.y, width: box.width, height: box.height)
+        } else {
+            float(id, x: 0, y: 0)
+        }
+        return true
+    }
+
+    /// Shows a panel in its group, without building anything again.
+    public fn select(_ id: String) {
+        guard let group = layout.find(id) else {
+            return
+        }
+        group.selected = group.index(of: id)
+        var shown = false
+        for view in views {
+            if let node = view.node {
+                if node === group {
+                    view.show(id)
+                    for tab in view.tabList {
+                        if tab.panelId == id {
+                            view.revealAfterLayout(tab)
+                            view.reveal(tab)
+                        }
+                    }
+                    shown = true
+                }
+            }
+        }
+        if !shown {
+            rebuild()
+            return
+        }
+        markActive()
+        changed()
+    }
+
+    /// Shows another arrangement, keeping the panels: those it does not
+    /// place go into its group with the most room.
+    public fn setLayout(_ arrangement: DockLayout) {
+        layout = arrangement
+        for each in registry {
+            placeUnplaced(each.id)
+        }
+        rebuild()
+    }
+
+    /// The arrangement as YAML (`DockLayout.save()`).
+    public fn save() throws(YamlError) -> String {
+        return try layout.save()
+    }
+
+    /// Reads an arrangement back and shows it (`DockLayout.load(_:)`).
+    public fn load(_ text: String) throws(YamlError) {
+        setLayout(try DockLayout.load(text))
+    }
+
+    /// The panel a command about "this panel" means: the one the focus is
+    /// in, else the one last pressed in, else the one showing in the first
+    /// group.
+    public var active: DockPanel? {
+        get {
+            if let worked = working {
+                return worked
+            }
+            for group in layout.groups() {
+                if !group.panels.isEmpty {
+                    if let shown = panel(group.panels[group.selected]) {
+                        return shown
+                    }
+                }
+            }
+            return none
+        }
+    }
+
+    // The panel being worked in: where the focus is, or the one last
+    // pressed in. None before anything has been touched, so that no group
+    // is marked active before then.
+    var working: DockPanel? {
+        get {
+            if let document = self.document {
+                if let found = panelUnder(document.focused) {
+                    return found
+                }
+            }
+            if let last = pressedPanel {
+                if DockingHost.isSame(panel(last.id), last) {
+                    return last
+                }
+            }
+            return none
+        }
+    }
+
+    /// Builds the views the arrangement describes: the panels parked, the
+    /// old views taken away, the new ones built and the panels moved in.
+    public fn rebuild() {
+        for each in registry {
+            if !DockingHost.isSame(each.parent, detached) {
+                detached.append(each)
+            }
+        }
+        while surface.childCount > 0 {
+            surface.child(at: surface.childCount - 1).removeFromParent()
+        }
+        for window in windows {
+            window.removeFromParent()
+        }
+        windows.removeAll()
+        views.removeAll()
+        splits.removeAll()
+        splitNodes.removeAll()
+        if let top = layout.root {
+            build(top, into: surface)
+        }
+        for window in layout.floating {
+            buildFloating(window)
+        }
+        markActive()
+        changed()
+    }
+
+    fn build(_ node: DockNode, into parent: Element) {
+        if let split = node as? DockSplitNode {
+            let view = SplitView()
+            view.orientation = split.orientation
+            view.minimumRatio = DockSplitNode.minimumRatio
+            view.ratio = split.ratio
+            parent.append(view)
+            splits.append(view)
+            splitNodes.append(split)
+            build(split.first, into: view.first)
+            build(split.second, into: view.second)
+        } else if let group = node as? DockGroupNode {
+            buildGroup(group, into: parent)
+        }
+    }
+
+    fn buildGroup(_ node: DockGroupNode, into parent: Element) {
+        let view = DockGroupView()
+        view.node = node
+        parent.append(view)
+        views.append(view)
+        var chosen: DockTab? = none
+        var at = 0
+        while at < node.panels.count {
+            let id = node.panels[at]
+            // A panel the arrangement names and nothing has added yet: a
+            // saved layout outlives the code that made its panels, and the
+            // tab comes when the panel does.
+            if let shown = panel(id) {
+                let tab = DockTab(panel: id, label: shown.title)
+                if shown.canClose {
+                    tab.allowClosing()
+                }
+                view.tabs.append(tab)
+                view.body.append(shown)
+                if at == node.selected {
+                    chosen = tab
+                }
+            }
+            at += 1
+        }
+        if node.selected < node.panels.count {
+            view.show(node.panels[node.selected])
+        }
+        if let tab = chosen {
+            view.revealAfterLayout(tab)
+        }
+    }
+
+    fn buildFloating(_ window: DockFloat) {
+        let frame = Element("dock-float")
+        frame.setStyle("width", DockingHost.pixels(window.width))
+        frame.setStyle("height", DockingHost.pixels(window.height))
+        frame.offset = PointF(x: window.x, y: window.y)
+        // Under the preview and the guides, which are drawn over it.
+        insert(frame, at: preview.indexInParent)
+        windows.append(frame)
+        buildGroup(window.group, into: frame)
+    }
+
+    /// The floating frames on screen, in the order they float.
+    public var floatingFrames: Element[>..] => windows
+
+    // A panel's title, onto its tab.
+    fn retitle(_ shown: DockPanel) {
+        for view in views {
+            for tab in view.tabList {
+                if tab.panelId == shown.id {
+                    tab.label = shown.title
+                }
+            }
+        }
+    }
+
+    fn changed() {
+        _ = EventRouter.raise(DockLayoutChangedEvent(), at: self)
+    }
+
+    // The panel an element is in, if it is one of this host's.
+    fn panelUnder(_ element: Element?) -> DockPanel? {
+        var walk = element
+        while let at = walk {
+            if let found = at as? DockPanel {
+                if DockingHost.isSame(panel(found.id), found) {
+                    return found
+                }
+            }
+            walk = at.parent
+        }
+        return none
+    }
+
+    // The group holding the panel being worked in has the class `active`,
+    // and no other.
+    fn markActive() {
+        let current = working
+        for view in views {
+            var holds = false
+            if let worked = current {
+                if let node = view.node {
+                    holds = node.index(of: worked.id) >= 0
+                }
+            }
+            if holds {
+                _ = view.addClass("active")
+            } else {
+                _ = view.removeClass("active")
+            }
+        }
+    }
+
+    fn focused(_ event: RoutedEvent<FocusEvent>) {
+        if event.args.gained {
+            if let found = panelUnder(event.args.next) {
+                pressedPanel = found
+            }
+        }
+        markActive()
+    }
+
+    fn clicked(_ event: RoutedEvent<ClickEvent>) {
+        if let close = event.source as? DockClose {
+            if let tab = close.tab {
+                event.handled = true
+                _ = removePanel(tab.panelId)
+            }
+            return
+        }
+        if let tab = event.source as? DockTab {
+            event.handled = true
+            select(tab.panelId)
+        }
+    }
+
+    fn splitMoved(_ event: RoutedEvent<ValueChangedEvent<F32>>) {
+        var at = 0
+        while at < splits.count {
+            if event.source === splits[at] {
+                splitNodes[at].ratio = event.args.value
+                changed()
+                return
+            }
+            at += 1
+        }
+    }
+
+    fn keyed(_ event: RoutedEvent<KeyEvent>) {
+        if event.args.phase == .Down && event.args.key == .Escape && dragged != none {
+            cancel()
+            letGo()
+            pressedTab = none
+            event.handled = true
+        }
+    }
+
+    // ---- Dragging a tab ------------------------------------------------------
+
+    fn pointed(_ event: RoutedEvent<PointerEvent>) {
+        let args = event.args
+        switch args.phase {
+            case .Down:
+                pressedDown(event)
+            case .Move:
+                if pressedTab != none {
+                    moved(args)
+                    if dragged != none {
+                        event.handled = true
+                    }
+                }
+            case .Up:
+                if let tab = dragged {
+                    letGo()
+                    drop(tab)
+                    event.handled = true
+                } else if let tab = pressedTab {
+                    // A press that did not travel is a click on the tab,
+                    // which heard no release: the host had the pointer.
+                    letGo()
+                    if DockingHost.inside(tab.bounds, args.x, args.y) {
+                        select(tab.panelId)
+                    }
+                    event.handled = true
+                }
+                pressedTab = none
+            case .Cancel:
+                if pressedTab != none {
+                    letGo()
+                    cancel()
+                }
+                pressedTab = none
+            default:
+                return
+        }
+    }
+
+    fn pressedDown(_ event: RoutedEvent<PointerEvent>) {
+        if let found = panelUnder(event.source) {
+            pressedPanel = found
+            // A press in another panel takes the keyboard from the one it
+            // was in, so that a key does not act where the user has left.
+            if let document = self.document {
+                if let now = document.focused {
+                    if !DockingHost.isSame(panelUnder(now), found) {
+                        _ = document.focus(none)
+                    }
+                }
+            }
+        }
+        markActive()
+        if event.args.button != PointerButton.Primary {
+            return
+        }
+        pressedTab = DockingHost.tabOf(event.source)
+        pressX = event.args.x
+        pressY = event.args.y
+        // Captured from the press, so that the host hears every move of a
+        // drag, out of itself too, and the tab hears no release.
+        if pressedTab != none {
+            if let document = self.document {
+                document.capturePointer(self)
+            }
+        }
+    }
+
+    // The tab a press on an element is a press on: the deepest element under
+    // the pointer is the tab's label, not the tab. A close button stops the
+    // walk, so that it is never a handle to drag by.
+    static fn tabOf(_ element: Element?) -> DockTab? {
+        var walk = element
+        while let at = walk {
+            if let tab = at as? DockTab {
+                return tab
+            }
+            if at is DockClose {
+                return none
+            }
+            walk = at.parent
+        }
+        return none
+    }
+
+    fn moved(_ args: PointerEvent) {
+        if dragged == none {
+            let dx = args.x - pressX
+            let dy = args.y - pressY
+            if dx * dx + dy * dy < DockingHost.dragSlop * DockingHost.dragSlop {
+                return
+            }
+            dragged = pressedTab
+        }
+        track(args.x, args.y)
+    }
+
+    fn letGo() {
+        if let document = self.document {
+            if let holder = document.captured {
+                if holder === self {
+                    document.releasePointer()
+                }
+            }
+        }
+    }
+
+    fn track(_ x: F32, _ y: F32) {
+        hovered = none
+        pointerX = x
+        pointerY = y
+        for view in views {
+            let box = view.bounds
+            if !DockingHost.inside(box, x, y) {
+                continue
+            }
+            guard let node = view.node else {
+                continue
+            }
+            hovered = node
+            // Over the strip is among the tabs, whatever the edge it is
+            // near: the strip is along the top, where the nearest edge
+            // would always say above.
+            zone = DockingHost.inside(view.strip.bounds, x, y) ? .Center : DockingHost.zoneAt(box, x, y)
+            place = zone == .Center ? insertion(view, x, y) : -1
+            show(box, zone)
+            return
+        }
+        hide()
+    }
+
+    // Where in a group's tab order a drop at a point belongs: before the
+    // first tab whose middle is right of it, -1 for the end, or anywhere
+    // off the strip.
+    fn insertion(_ view: DockGroupView, _ x: F32, _ y: F32) -> Int {
+        if !DockingHost.inside(view.strip.bounds, x, y) {
+            return -1
+        }
+        var at = 0
+        for tab in view.tabList {
+            if x < tab.bounds.x + tab.bounds.width * 0.5 {
+                // Counted with the dragged tab still in the strip, and the
+                // arrangement takes it out first: a place past it is one
+                // less.
+                if let carried = dragged {
+                    if let node = view.node {
+                        let from = node.index(of: carried.panelId)
+                        if from >= 0 && from < at {
+                            return at - 1
+                        }
+                    }
+                }
+                return at
+            }
+            at += 1
+        }
+        return -1
+    }
+
+    fn drop(_ tab: DockTab) {
+        let target = hovered
+        let side = zone
+        let index = place
+        let x = pointerX
+        let y = pointerY
+        cancel()
+        if let group = target {
+            dock(tab.panelId, to: group, side, at: index)
+            return
+        }
+        // Outside every group and outside the host is what floats a panel;
+        // a drop on the bar of a split is a miss, not a request.
+        let box = bounds
+        if DockingHost.inside(box, x, y) {
+            return
+        }
+        let width: F32 = 420
+        let height: F32 = 320
+        var left = x - box.x - 48
+        var top = y - box.y - 12
+        // Kept over the host, which is all there is to draw it on.
+        if left + width > box.width {
+            left = box.width - width
+        }
+        if top + height > box.height {
+            top = box.height - height
+        }
+        float(tab.panelId, x: left < 0 ? 0 : left, y: top < 0 ? 0 : top, width: width, height: height)
+    }
+
+    fn cancel() {
+        dragged = none
+        hovered = none
+        place = -1
+        hide()
+    }
+
+    fn hide() {
+        _ = preview.addClass("hidden")
+        _ = guides.addClass("hidden")
+    }
+
+    // The preview over the half of a group a drop would take, or the whole
+    // of it; the guides over its middle, the zone's handle lit.
+    fn show(_ box: RectF, _ side: DockZone) {
+        var half = box
+        if side == .Left {
+            half = RectF(x: box.x, y: box.y, width: box.width * 0.5, height: box.height)
+        } else if side == .Right {
+            half = RectF(x: box.x + box.width * 0.5, y: box.y, width: box.width * 0.5, height: box.height)
+        } else if side == .Top {
+            half = RectF(x: box.x, y: box.y, width: box.width, height: box.height * 0.5)
+        } else if side == .Bottom {
+            half = RectF(x: box.x, y: box.y + box.height * 0.5, width: box.width, height: box.height * 0.5)
+        }
+        _ = preview.removeClass("hidden")
+        placeOver(preview, half)
+        if !DockingHost.guided(box) {
+            _ = guides.addClass("hidden")
+            return
+        }
+        _ = guides.removeClass("hidden")
+        placeOver(guides, DockingHost.cluster(box))
+        var at = 0
+        while at < guides.childCount && at < DockingHost.guideZones.count {
+            let guide = guides.child(at: at)
+            if DockingHost.guideZones[at] == side {
+                _ = guide.addClass("active")
+            } else {
+                _ = guide.removeClass("active")
+            }
+            at += 1
+        }
+    }
+
+    // An overlay of the host over a rectangle in document space.
+    fn placeOver(_ overlay: Element, _ box: RectF) {
+        overlay.setStyle("width", DockingHost.pixels(box.width))
+        overlay.setStyle("height", DockingHost.pixels(box.height))
+        overlay.offset = PointF(x: box.x - bounds.x, y: box.y - bounds.y)
+    }
+
+    // ---- Where a drop lands --------------------------------------------------
+
+    /// The zone of a rectangle a point is in: the side whose edge is nearest,
+    /// within a quarter of the rectangle, or the middle. The nearest edge
+    /// wins in a corner, so aiming up from the top left is up.
+    ///
+    /// ```sable
+    /// let box = RectF(x: 0, y: 0, width: 100, height: 100)
+    /// assert(DockingHost.zoneOf(box, 50, 50) == DockZone.Center && DockingHost.zoneOf(box, 5, 50) == DockZone.Left)
+    /// assert(DockingHost.zoneOf(box, 10, 3) == DockZone.Top && DockingHost.zoneOf(box, 3, 10) == DockZone.Left)
+    /// ```
+    public static fn zoneOf(_ box: RectF, _ x: F32, _ y: F32, margin: F32 = 0.25) -> DockZone {
+        if box.width <= 0 || box.height <= 0 {
+            return .Center
+        }
+        let across = (x - box.x) / box.width
+        let down = (y - box.y) / box.height
+        let distances: F32[] = [across, 1 - across, down, 1 - down]
+        let zones: DockZone[] = [.Left, .Right, .Top, .Bottom]
+        var best = DockZone.Center
+        var nearest = margin
+        var at = 0
+        while at < 4 {
+            if distances[at] < nearest {
+                nearest = distances[at]
+                best = zones[at]
+            }
+            at += 1
+        }
+        return best
+    }
+
+    /// Where the five handles sit over a group: its middle.
+    public static fn cluster(_ box: RectF) -> RectF {
+        let span = DockingHost.guideSpan
+        return RectF(x: box.x + (box.width - span) * 0.5, y: box.y + (box.height - span) * 0.5, width: span, height: span)
+    }
+
+    /// Where a zone's handle sits over a group.
+    public static fn guideBounds(_ box: RectF, _ zone: DockZone) -> RectF {
+        let around = DockingHost.cluster(box)
+        let at = DockingHost.handleOffset(zone)
+        return RectF(x: around.x + at.x, y: around.y + at.y, width: DockingHost.guideSize, height: DockingHost.guideSize)
+    }
+
+    /// Whether a group has room for the handles: a smaller one is offered
+    /// none, rather than handles over its neighbours.
+    public static fn guided(_ box: RectF) -> Bool {
+        return box.width >= DockingHost.guideSpan && box.height >= DockingHost.guideSpan
+    }
+
+    /// The zone of the handle a point is on, over a group; none between or
+    /// off the handles, or where the group has no room for them.
+    ///
+    /// ```sable
+    /// let box = RectF(x: 0, y: 0, width: 400, height: 300)
+    /// assert(DockingHost.guideAt(box, 200, 150) == DockZone.Center && DockingHost.guideAt(box, 232, 150) == DockZone.Right)
+    /// assert(DockingHost.guideAt(box, 184, 134) == none && DockingHost.guideAt(box, 10, 10) == none)
+    /// ```
+    public static fn guideAt(_ box: RectF, _ x: F32, _ y: F32) -> DockZone? {
+        if !DockingHost.guided(box) {
+            return none
+        }
+        for each in DockingHost.guideZones {
+            if DockingHost.inside(DockingHost.guideBounds(box, each), x, y) {
+                return each
+            }
+        }
+        return none
+    }
+
+    /// Where a drop on a group at a point lands: the handle it is on, else
+    /// the nearest edge (`zoneOf`). A handle is in the middle precisely so
+    /// that aiming at one is never aiming at an edge.
+    public static fn zoneAt(_ box: RectF, _ x: F32, _ y: F32) -> DockZone {
+        if let handle = DockingHost.guideAt(box, x, y) {
+            return handle
+        }
+        return DockingHost.zoneOf(box, x, y)
+    }
+
+    // Where a zone's handle sits among the five.
+    static fn handleOffset(_ zone: DockZone) -> PointF {
+        let step = DockingHost.guideSize + DockingHost.guideGap
+        return match zone {
+            case .Left   => PointF(x: 0, y: step)
+            case .Right  => PointF(x: step * 2, y: step)
+            case .Top    => PointF(x: step, y: 0)
+            case .Bottom => PointF(x: step, y: step * 2)
+            case .Center => PointF(x: step, y: step)
+        }
+    }
+
+    // Unwrapped by hand: `===` takes no optional (Rikarin/Sable#447).
+    static fn isSame(_ maybe: Element?, _ element: Element) -> Bool {
+        if let found = maybe {
+            return found === element
+        }
+        return false
+    }
+
+    // Half open, as hit testing is.
+    static fn inside(_ box: RectF, _ x: F32, _ y: F32) -> Bool {
+        return x >= box.x && y >= box.y && x < box.x + box.width && y < box.y + box.height
+    }
+
+    static fn pixels(_ value: F32) -> String {
+        return DockLayout.number(value, places: 2) + "px"
+    }
+}
