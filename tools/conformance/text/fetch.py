@@ -32,6 +32,7 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import pathlib
 import re
 import sys
@@ -65,7 +66,14 @@ WIDTHS = re.compile(
 
 
 def get(url):
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    headers = {"User-Agent": USER_AGENT}
+    # GitHub's API allows 60 unauthenticated requests an hour per address,
+    # which shared CI runners run out of; the workflow's own token, where
+    # there is one, is sent to that host and no other.
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request) as response:  # noqa: S310 (https only)
         return response.read()
 
