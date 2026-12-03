@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch HarfBuzz's shaping tests and digest the cases Sable.Drawing's
-first tier of scripts covers, for ShapingConformanceTests to shape through
-Anbu.Text.
+first two tiers of scripts cover, for ShapingConformanceTests to shape
+through Anbu.Text.
 
     python3 -I tools/conformance/shaping/fetch.py
     python3 -I tools/conformance/shaping/fetch.py --out /some/dir
@@ -16,12 +16,14 @@ fonts/ they name. Nothing of HarfBuzz is run or built.
 A line of a .tests file is the font, hb-shape's options, the code points and
 the glyphs HarfBuzz shapes them to. This script reads each as data (the
 options split as a shell would, never run) and decides what to skip exactly
-as Sable's tools/conformance/drawing/shape.py does at v0.6.0 -- the code
+as Sable's tools/conformance/drawing/shape.py does at v0.7.0 -- the code
 below is ported from it -- so that the cases run here are the cases Sable
-runs against OpenTypeShaper: a script of tiers 2 and 3, a direction other
-than left to right, variations, AAT tables, a cluster level other than 0,
-context before or after the text, features over a range, CFF glyph names
-and font collections are skipped, with the reason.
+runs against OpenTypeShaper: a script of tier 3 (Indic, the USE, Hangul
+jamo, Thai...), a vertical direction, variations, AAT tables, a cluster
+level other than 0, context before or after the text, features over a
+range, CFF glyph names and font collections are skipped, with the reason.
+A case keeps the direction hb-shape is given, or the one it would guess
+from the first character of a script (Arabic's and Hebrew's right to left).
 
 What it writes, under <out> (default tools/conformance/data/shaping):
 
@@ -43,6 +45,7 @@ What it writes, under <out> (default tools/conformance/data/shaping):
                     expected  HarfBuzz's glyphs as hb-shape writes them,
                               each glyph's name made its id from the
                               font's post table
+                    direction ltr or rtl
     skipped.tsv   name, reason: each case left out, and why
 
 Everything downloaded is untrusted data: the archive is opened in memory,
@@ -73,7 +76,7 @@ SUITES = ("in-house", "aots", "text-rendering-tests")
 # A generic client name: never anything about the user or their project.
 USER_AGENT = "anbu-conformance-fetch/1 (python-urllib)"
 
-# ---- From Sable v0.6.0's tools/conformance/drawing/shape.py ---------------
+# ---- From Sable v0.7.0's tools/conformance/drawing/shape.py ---------------
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
@@ -94,12 +97,22 @@ threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Sc
 ccaron dcroat""".split()
 assert len(MAC_NAMES) == 258
 
-# hb-shape's --script (ISO 15924) as the tier's OpenType tags.
-SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT"}
+# hb-shape's --script (ISO 15924) as the tiers' OpenType tags.
+SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT",
+           "arab": "arab", "hebr": "hebr", "syrc": "syrc", "nkoo": "nko ", "mong": "mong", "phag": "phag", "mand": "mand",
+           "mani": "mani", "phlp": "phlp", "rohg": "rohg", "sogd": "sogd", "ougr": "ougr", "chrs": "chrs", "adlm": "adlm",
+           "thaa": "thaa", "samr": "samr"}
+
+# The second tier's blocks: Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan,
+# Mandaic, Mongolian, Phags-pa, and those of the other scripts the Arabic
+# shaper joins, first and last.
+TIER_TWO = [(0x591, 0x8FF), (0x1800, 0x18AF), (0xA840, 0xA87F), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF), (0x10AC0, 0x10AFF),
+            (0x10B80, 0x10BAF), (0x10D00, 0x10D3F), (0x10E60, 0x10E7F), (0x10EC0, 0x10EFF), (0x10F30, 0x10FDF),
+            (0x11660, 0x1167F), (0x1E900, 0x1E95F), (0x1EE00, 0x1EEFF)]
 
 
 class Skip(Exception):
-    """A case tier 1 does not cover, and why."""
+    """A case tiers 1 and 2 do not cover, and why."""
 
 
 class Sfnt:
@@ -178,8 +191,36 @@ class Sfnt:
         return bytes(out + body)
 
 
-def tier_one(code):
-    """Whether the character is of a script tier 1 shapes, or of none."""
+# The characters of Arabic's blocks of every script (Common in Scripts.txt),
+# as OpenTypeShaper.sb's arabicCommon has them.
+ARABIC_COMMON = {0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF}
+
+
+def right_to_left(code):
+    """Whether the character is of a script written right to left."""
+    if code in ARABIC_COMMON:
+        return False
+    return any(low <= code <= high for low, high in [(0x591, 0x8FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFF),
+                                                      (0x10800, 0x10FFF), (0x1E800, 0x1EEFF)])
+
+
+def guessed_direction(codes):
+    """hb-shape's direction for text it is given none for: that of the
+    script of the first character that has one (a letter, or a digit or
+    mark of a script written right to left), left to right where none has."""
+    for c in codes:
+        category = unicodedata.category(chr(c))
+        if right_to_left(c) and category[0] in "LNM":
+            return "rtl"
+        if category[0] == "L":
+            return "ltr"
+    return "ltr"
+
+
+def tiers_one_and_two(code):
+    """Whether the character is of a script tier 1 or 2 shapes, or of none."""
+    if any(low <= code <= high for low, high in TIER_TWO):
+        return True
     if code < 0x370:
         return True
     if 0x370 <= code <= 0x52F or 0x1C80 <= code <= 0x1C8F or 0x1D00 <= code <= 0x1DFF or 0x1E00 <= code <= 0x1FFF:
@@ -223,7 +264,7 @@ def features_of(text):
 def read_case(options, codes):
     """What to ask and how the answer is written, or Skip."""
     want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False}
-    features, script, language = "", "-", "-"
+    features, script, language, direction = "", "-", "-", guessed_direction(codes)
     for option in shlex.split(options):
         key, _, value = option.partition("=")
         value = value.strip('"')
@@ -250,8 +291,12 @@ def read_case(options, codes):
         elif key == "--features":
             features = features_of(value)
         elif key == "--direction":
-            if value.lower() not in ("ltr", "l"):
-                raise Skip("a direction other than left to right")
+            if value.lower() in ("ltr", "l"):
+                direction = "ltr"
+            elif value.lower() in ("rtl", "r"):
+                direction = "rtl"
+            else:
+                raise Skip("a vertical direction")
         elif key == "--script":
             if value.lower() not in SCRIPTS:
                 raise Skip("a script of a later tier")
@@ -267,11 +312,11 @@ def read_case(options, codes):
         else:
             raise Skip(f"the option {key}")
     for c in codes:
-        if not tier_one(c):
+        if not tiers_one_and_two(c):
             raise Skip("a script of a later tier")
         if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
             raise Skip("Hangul jamo (the Hangul shaper)")
-    return want, features, script, language
+    return want, features, script, language, direction
 
 # ---- End of what is ported from shape.py ----------------------------------
 
@@ -390,7 +435,7 @@ def main(argv):
                     raise Skip("AAT tables")
                 if "fvar" in font.tables and "--variations" in options:
                     raise Skip("variations")
-                want, features, script, language = read_case(options, codes)
+                want, features, script, language, direction = read_case(options, codes)
                 if font.cff and want["names"]:
                     raise Skip("CFF glyph names")
                 written = expected_ids(font, expected, want)
@@ -410,7 +455,7 @@ def main(argv):
             flags = "".join(k for k, on in (("p", want["positions"]), ("c", want["clusters"]), ("a", want["advances"]), ("u", want["utf8"])) if on)
             kept.append("\t".join([
                 name, stem, ",".join(f"{c:X}" for c in codes), features or "-", script, language or "-",
-                str(want["size"]) if want["size"] else "-", flags or "-", written,
+                str(want["size"]) if want["size"] else "-", flags or "-", written, direction,
             ]))
     (out / "cases.tsv").write_text("".join(row + "\n" for row in kept), encoding="utf-8")
     (out / "skipped.tsv").write_text("".join(f"{n}\t{r}\n" for n, r in skipped), encoding="utf-8")
