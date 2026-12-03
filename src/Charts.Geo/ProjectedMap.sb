@@ -1,0 +1,266 @@
+module Anbu.Charts.Geo
+
+import Anbu.Draw
+import Sable.Drawing
+
+/// A map projected once: every ring and line of every feature cut where
+/// its projection tears the globe (`GeoClip`), projected to the plane, and
+/// each vertex weighted by its Visvalingam–Whyatt area (`Visvalingam`).
+/// What a `GeoSystem` draws regions from, and what makes a world map pan
+/// and zoom inside a frame.
+///
+/// **Simplified per zoom, cached.** A zoom level is a power of two of the
+/// scale (pixels to a unit of the plane); at a level, a vertex is kept
+/// where its area is at least half a pixel's. The vertices a level keeps
+/// are worked out the first time it is drawn (`simplifyCount` counts it)
+/// and kept with the last few levels, so a pan — the same level, moved —
+/// only places what is kept, and only for the features on screen.
+///
+/// ```sable
+/// let square = GeoPath([GeoPosition(longitude: 0, latitude: 0), GeoPosition(longitude: 10, latitude: 0),
+///                       GeoPosition(longitude: 10, latitude: 10), GeoPosition(longitude: 0, latitude: 10)])
+/// let map = GeoMap(features: [GeoFeature(id: "A", geometry: .Polygon(GeoPolygon(outer: square)))])
+/// let shapes = ProjectedMap(map, projection: Equirectangular())
+/// assert(shapes.vertexCount == 4 && shapes.bounds.east > 0.17 && shapes.bounds.east < 0.18)
+/// assert(shapes.feature(atX: 0.1, y: 0.1) == 0 && shapes.feature(atX: 0.3, y: 0.1) == none)
+/// var recorder = DrawRecorder()
+/// assert(shapes.trace(feature: 0, scale: 100, translateX: 0, translateY: 100, visible: RectF(x: 0, y: 0, width: 100, height: 100), into: &recorder) != none)
+/// assert(shapes.simplifyCount == 1)
+/// ```
+public final class ProjectedMap {
+    /// The map it projected.
+    public let map: GeoMap
+
+    /// The projection.
+    public let projection: any GeoProjection
+
+    /// What it covers on the plane; the whole disc for a globe.
+    public private(set) var bounds: GeoBounds = GeoBounds.empty
+
+    var xs: F64[>..] = []
+    var ys: F64[>..] = []
+    var weights: F64[>..] = []
+    var pathStart: Int[>..] = [0]
+    var pathClosed: Bool[>..] = []
+    var pathBounds: GeoBounds[>..] = []
+    var featureStart: Int[>..] = [0]
+    var featureBounds: GeoBounds[>..] = []
+    var levels: ProjectedLevel[>..] = []
+    var latest: ProjectedLevel? = none
+    var nextSlot = 0
+
+    /// How many times a zoom level's vertices were worked out.
+    public private(set) var simplifyCount = 0
+
+    /// A map projected.
+    public init(_ map: GeoMap, projection: any GeoProjection) {
+        self.map = map
+        self.projection = projection
+        var whole = GeoBounds.empty
+        for feature in map.features {
+            var box = GeoBounds.empty
+            for polygon in feature.geometry.polygons {
+                for ring in polygon.rings {
+                    for piece in GeoClip.ring(ring, for: projection) {
+                        box.include(add(piece, closed: true))
+                    }
+                }
+            }
+            for line in feature.geometry.lines {
+                for piece in GeoClip.line(line, for: projection) {
+                    box.include(add(piece, closed: false))
+                }
+            }
+            featureStart.append(pathClosed.count)
+            featureBounds.append(box)
+            whole.include(box)
+        }
+        if projection.horizon != none {
+            whole = GeoBounds(west: -1, south: -1, east: 1, north: 1)
+        }
+        bounds = whole
+    }
+
+    // Projects a path and weighs its vertices; what it covers.
+    fn add(_ path: GeoPath, closed: Bool) -> GeoBounds {
+        let first = xs.count
+        var box = GeoBounds.empty
+        for index in 0..<path.count {
+            if let at = projection.project(longitude: path.longitudes[index], latitude: path.latitudes[index]) {
+                xs.append(at.0)
+                ys.append(at.1)
+                box.include(longitude: at.0, latitude: at.1)
+            }
+        }
+        let end = xs.count
+        if end - first < (closed ? 3 : 2) {
+            for _ in first..<end {
+                _ = xs.removeLast()
+                _ = ys.removeLast()
+            }
+            return GeoBounds.empty
+        }
+        for area in Visvalingam.areas(xs: xs[first..<end], ys: ys[first..<end]) {
+            weights.append(area)
+        }
+        pathStart.append(end)
+        pathClosed.append(closed)
+        pathBounds.append(box)
+        return box
+    }
+
+    /// How many vertices it holds, after cutting.
+    public var vertexCount: Int => xs.count
+
+    /// How many features it has: its map's.
+    public var featureCount: Int => featureBounds.count
+
+    /// What a feature covers on the plane.
+    public fn bounds(of feature: Int) -> GeoBounds => featureBounds[feature]
+
+    /// The zoom level of a scale: the power of two at or under it.
+    public static fn level(of scale: F64) -> Int {
+        if scale <= 0 || !scale.isFinite {
+            return 0
+        }
+        let raw = Int(F64.log2(scale).floor())
+        return raw < -20 ? -20 : (raw > 60 ? 60 : raw)
+    }
+
+    /// How many vertices are kept at a scale.
+    public fn keptCount(scale: F64) -> Int {
+        let at = simplified(ProjectedMap.level(of: scale))
+        return at.xs.count
+    }
+
+    // The vertices kept at a level, worked out once and kept with the last
+    // three levels drawn, in four slots used in turn.
+    fn simplified(_ level: Int) -> ProjectedLevel {
+        if let last = latest {
+            if last.level == level {
+                return last
+            }
+        }
+        for cached in levels {
+            if cached.level == level {
+                latest = cached
+                return cached
+            }
+        }
+        simplifyCount += 1
+        let unit = F64.exp2(F64(level))
+        let tolerance = 0.5 / (unit * unit)
+        let made = ProjectedLevel(level: level)
+        for path in 0..<pathClosed.count {
+            let first = pathStart[path]
+            let end = pathStart[path + 1]
+            for index in first..<end {
+                if weights[index] >= tolerance {
+                    made.xs.append(xs[index])
+                    made.ys.append(ys[index])
+                }
+            }
+            made.start.append(made.xs.count)
+        }
+        if levels.count < 4 {
+            levels.append(made)
+        } else {
+            levels[nextSlot] = made
+            nextSlot = (nextSlot + 1) % 4
+        }
+        latest = made
+        return made
+    }
+
+    /// Adds a feature's shape to `recorder` as the plane is placed — a
+    /// unit at `scale` pixels, (0, 0) at (`translateX`, `translateY`), y
+    /// down — simplified for that scale: its rings (to fill even-odd), or
+    /// its lines where `lines` is true. None where none of it is in
+    /// `visible` or nothing of it is kept.
+    public fn trace(feature: Int, scale: F64, translateX: F64, translateY: F64, visible: RectF, lines: Bool = false, into recorder: inout DrawRecorder) -> DrawPath? {
+        if !ProjectedMap.shows(featureBounds[feature], scale, translateX, translateY, visible) {
+            return none
+        }
+        let kept = simplified(ProjectedMap.level(of: scale))
+        var drawn = false
+        recorder.beginShape()
+        for path in featureStart[feature]..<featureStart[feature + 1] {
+            let closed = pathClosed[path]
+            if closed == lines {
+                continue
+            }
+            let a = path == 0 ? 0 : kept.start[path - 1]
+            let b = kept.start[path]
+            if b - a < (closed ? 3 : 2) {
+                continue
+            }
+            if !ProjectedMap.shows(pathBounds[path], scale, translateX, translateY, visible) {
+                continue
+            }
+            recorder.moveTo(PointF(x: F32(kept.xs[a] * scale + translateX), y: F32(translateY - kept.ys[a] * scale)))
+            for index in (a + 1)..<b {
+                recorder.lineTo(PointF(x: F32(kept.xs[index] * scale + translateX), y: F32(translateY - kept.ys[index] * scale)))
+            }
+            if closed {
+                recorder.closeShape()
+            }
+            drawn = true
+        }
+        let shape = recorder.endShape()
+        return drawn ? shape : none
+    }
+
+    // Whether a box of the plane is in view.
+    static fn shows(_ box: GeoBounds, _ scale: F64, _ tx: F64, _ ty: F64, _ visible: RectF) -> Bool {
+        if box.isEmpty {
+            return false
+        }
+        let left = box.west * scale + tx
+        let right = box.east * scale + tx
+        let top = ty - box.north * scale
+        let bottom = ty - box.south * scale
+        return right >= F64(visible.x) && left <= F64(visible.x + visible.width) && bottom >= F64(visible.y) && top <= F64(visible.y + visible.height)
+    }
+
+    /// The last feature whose rings hold a point of the plane (even-odd,
+    /// at full detail), or none.
+    public fn feature(atX x: F64, y: F64) -> Int? {
+        var found: Int? = none
+        for feature in 0..<featureBounds.count {
+            if !featureBounds[feature].contains(longitude: x, latitude: y) {
+                continue
+            }
+            var inside = false
+            for path in featureStart[feature]..<featureStart[feature + 1] {
+                if !pathClosed[path] || !pathBounds[path].contains(longitude: x, latitude: y) {
+                    continue
+                }
+                let first = pathStart[path]
+                let end = pathStart[path + 1]
+                var j = end - 1
+                for i in first..<end {
+                    if (ys[i] > y) != (ys[j] > y) && x < (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i]) + xs[i] {
+                        inside = !inside
+                    }
+                    j = i
+                }
+            }
+            if inside {
+                found = feature
+            }
+        }
+        return found
+    }
+}
+
+// The vertices a zoom level keeps: each path's run ends at `start[path]`.
+final class ProjectedLevel {
+    let level: Int
+    var xs: F64[>..] = []
+    var ys: F64[>..] = []
+    var start: Int[>..] = []
+
+    init(level: Int) {
+        self.level = level
+    }
+}
