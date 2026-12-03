@@ -16,8 +16,12 @@
 //
 // A cell's text is one of 64 words chosen by its row and column, so that
 // neither side formats a number per cell. What it prints is the mean, the
-// median and the floor of the samples, the bytes an iteration allocates,
+// median and the floor of the samples, the bytes an operation allocates,
 // and the check — which must be what the Sable benchmark checks.
+//
+// Scrolling across is an iteration of twelve frames, a page each, six right
+// and six back to the left edge, each an operation, as in the Sable
+// benchmark (#204).
 
 using System.Diagnostics;
 using Vixen.Ui;
@@ -26,6 +30,9 @@ using Vixen.Ui.Controls.Advanced;
 
 const int items = 100000;
 const int columnCount = 50;
+// The pages scrolled across and back: six of 800 pixels, short of the last
+// whole one (6,000 - 800 = 5,200).
+const int pagesAcross = 6;
 const string sheet = "root { flex-direction: column } data-grid { width: 800px; height: 600px; flex-grow: 0; --row-height: 24px; --header-height: 26px }";
 
 var words = new string[64];
@@ -49,6 +56,11 @@ for (var i = 0; i < words.Length; i++) {
 
 // The rows and cells built and showing: what both sides must agree on.
 string Shown(DataGrid grid) {
+    var (rows, cells) = Counted(grid);
+    return $"{rows} rows, {cells} cells";
+}
+
+(int, int) Counted(DataGrid grid) {
     var rows = 0;
     var cells = 0;
     foreach (var row in grid.Rows) {
@@ -62,10 +74,10 @@ string Shown(DataGrid grid) {
             }
         }
     }
-    return $"{rows} rows, {cells} cells";
+    return (rows, cells);
 }
 
-void Measure(string name, Func<string> body) {
+void Measure(string name, Func<string> body, int operations = 1) {
     for (var warm = 0; warm < 20; warm++) {
         body();
     }
@@ -93,11 +105,11 @@ void Measure(string name, Func<string> body) {
         for (var i = 0; i < iterations; i++) {
             result = body();
         }
-        samples.Add(watch.Elapsed.TotalMicroseconds / iterations);
+        samples.Add(watch.Elapsed.TotalMicroseconds / iterations / operations);
         total += iterations;
     }
 
-    var bytes = (GC.GetAllocatedBytesForCurrentThread() - before) / total;
+    var bytes = (GC.GetAllocatedBytesForCurrentThread() - before) / (total * operations);
     samples.Sort();
     Console.WriteLine(
         $"{name}: mean {samples.Average():F1} µs, median {samples[samples.Count / 2]:F1} µs, " +
@@ -139,17 +151,20 @@ Measure("buildingAndShowingAHundredThousandRows", () => {
     using (document) {
         document.Update();
         document.Draw();
-        var left = 0f;
-
         Measure("aFrameAfterScrollingAPageAcross", () => {
-            left += 800;
-            if (left > 120 * columnCount - 800) {
-                left = 0;
+            var rows = 0;
+            var cells = 0;
+            for (var frame = 1; frame <= 2 * pagesAcross; frame++) {
+                // 800 to 4,800, then 4,000 back to 0.
+                var page = frame <= pagesAcross ? frame : 2 * pagesAcross - frame;
+                grid.Scroller.ScrollLeft = 800f * page;
+                document.Update();
+                document.Draw();
+                var (r, c) = Counted(grid);
+                rows += r;
+                cells += c;
             }
-            grid.Scroller.ScrollLeft = left;
-            document.Update();
-            document.Draw();
-            return Shown(grid);
-        });
+            return $"{rows} rows, {cells} cells over {2 * pagesAcross} frames";
+        }, 2 * pagesAcross);
     }
 }
