@@ -91,4 +91,5 @@ says when one no longer fails, so that it can be taken off.
 | `charts-treemap` | a squarified treemap of 100,000 leaves in 400 groups laid out (target 50 ms) |
 | `charts-hover` | the row nearest the pointer in 1,000,000 points (target 10 µs) |
 | `data-grid` | a hundred thousand rows of fifty columns in an 800 by 600 view, built and shown, and the frames after it scrolls down a page and across a page: only the rows and the cells in view are built, both ways |
+| `code-editor` | a C# file of ten thousand lines in an 800 by 600 view, coloured, built and shown, and a key typed and taken back halfway down it, a frame after each: only the lines in view are built, and an edit works the rows out again over the whole file |
 
