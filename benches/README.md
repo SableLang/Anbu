@@ -25,6 +25,36 @@ The target is Vixen's C# at least, in time **and** memory. Judge by
 instruction and allocation counts on a loaded machine, not by wall-clock
 alone. No change may make a benchmark slower, bigger or allocate more.
 
+## In CI, and the targets
+
+`.github/workflows/benchmarks.yml` runs all of them with
+`sable bench --counters --metric processor --json` on a Linux runner,
+nightly at 04:00 UTC on master, and on a branch when asked:
+
+```bash
+gh workflow run benchmarks.yml --ref <branch>
+```
+
+The run's summary has a table of each benchmark's instructions, allocations,
+bytes and retains an operation, against the last successful master run (its
+numbers are kept as the artifact `bench-results`), with the processor time
+beside them. A count that grew is marked ▲; it does not fail the run.
+Without an earlier master run, the table has the run's own numbers.
+
+What fails it is a target missed. The targets are in
+[targets.toml](targets.toml), one `[[target]]` a benchmark, which
+`tools/bench/report.py` reads; add one there. A target may limit
+`instructions`, `allocations`, `bytes`, `retains` and `ms`. A time is shown
+beside the measured one and not checked, unless the target says
+`check_time = true`: #130's chart targets were met on an Apple M machine
+with as little as 5% to spare, and a shared runner's clock is slower and
+noisier than that. Where the target is a time, a count is checked instead.
+
+A benchmark whose result differs from one iteration to another fails its
+own check, and fails the run, unless it is a `[[known-failure]]` in the same
+file: those are reported in the summary as known failures, and the summary
+says when one no longer fails, so that it can be taken off.
+
 ## What there is
 
 | Benchmark | What it measures |

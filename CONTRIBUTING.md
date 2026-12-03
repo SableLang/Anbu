@@ -12,6 +12,7 @@
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
+| `tools/bench/` | the benchmarks workflow's report |
 | `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
@@ -97,6 +98,27 @@ way — a job for either could only skip every case and report success over
 data a runner never had. [tools/conformance/README.md](tools/conformance/README.md)
 says what each one fetches, which revision it is at, and where the two
 differ from a browser on purpose.
+
+## The benchmarks in CI
+
+`.github/workflows/benchmarks.yml` runs every benchmark under `benches/`
+with `sable bench --counters` on Linux, nightly at 04:00 UTC on master. Its
+summary has a table of each one's instructions, allocations, bytes and
+retains against the last successful master run, and it fails when one
+misses a target in [benches/targets.toml](benches/targets.toml). To run it
+on a branch, once it is pushed:
+
+```bash
+gh workflow run benchmarks.yml --ref <branch>
+```
+
+```bash
+gh run list --workflow benchmarks.yml --branch <branch>
+```
+
+A pull request that changes the workflow, `tools/bench/` or the targets runs
+it too. [benches/README.md](benches/README.md) says what it checks and why
+times are shown there and not checked.
 
 ## Before opening a pull request
 
