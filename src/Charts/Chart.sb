@@ -4,6 +4,9 @@ import Anbu
 import Anbu.Draw
 import Anbu.Reactive
 import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Globalization
+import Sable.Time
 
 /// A chart: an element that holds one typed option tree (`ChartOptions`),
 /// lays out its parts (`ChartLayout`) and records its series through the
@@ -51,15 +54,38 @@ public final class Chart: Element {
     var bindings: Effect[>..] = []
     var linked: ChartData[>..] = []
     var grids: CartesianGrid[>..] = []
+    // The series placed on grids, kept as the series change, so a frame
+    // that refreshes the axes allocates nothing.
+    var gridded: ChartSeries[>..] = []
+    // Every series' data labels, drawn after the series.
+    let labelLayer = ChartLabels()
+    // Whether a series is stacked, shares bands or moves its axes.
+    var arranged = false
     var axesAreStale = true
     var axesNeedLayout = true
     var reserved: [String: F32] = [:]
+
+    // The systems other than grids, by kind, as the last draw laid them
+    // out.
+    var systemsByKind: [CoordinateSystemKind: (any CoordinateSystem)[>..]] = [:]
+
+    /// What lays out the coordinate systems it does not know itself: a
+    /// map's.
+    public var providers: (any CoordinateSystemProvider)[>..] = []
 
     // The markup elements it was last given its options by, and whether
     // their options are being applied (so that a change does not mark the
     // chart again from inside its own draw).
     var parts: Element[>..] = []
     var quiet = false
+
+    // What is emphasised, selected and focused: its points' states.
+    var hoveredPoint: PointRef? = none
+    var selectedRows: [Int: Int[>..]] = [:]
+    var focusedSeries: Int? = none
+
+    /// What dims the rest while a series is focused (`focus(series:)`).
+    public var focusMode: FocusMode = .Series
 
     /// How many times its layout was worked out.
     public private(set) var layoutCount = 0
@@ -68,10 +94,12 @@ public final class Chart: Element {
     public private(set) var recordCount = 0
 
     /// A chart with options, drawing the kinds in a registry.
-    public init(_ options: ChartOptions = ChartOptions(), kinds: SeriesKinds = SeriesKinds(), id: String = "", classes: String[:] = []) {
+    public init(_ options: ChartOptions = ChartOptions(), kinds: SeriesKinds = SeriesKinds.standard(), id: String = "", classes: String[:] = []) {
         self.kinds = kinds
         current = Chart.empty()
         super.init("chart", id: id, classes: classes)
+        focusable = true
+        interaction.attach(self)
         apply(options, merge: .Merge)
     }
 
@@ -127,6 +155,18 @@ public final class Chart: Element {
         next.xAxis = merged(before.xAxis!, options.xAxis, mode, .XAxis)
         next.yAxis = merged(before.yAxis!, options.yAxis, mode, .YAxis)
         next.dataZoom = merged(before.dataZoom!, options.dataZoom, mode, .DataZoom)
+        next.polar = merged(before.polar!, options.polar, mode, .Polar)
+        next.radar = merged(before.radar!, options.radar, mode, .Radar)
+        next.parallel = merged(before.parallel!, options.parallel, mode, .Parallel)
+        next.singleAxis = merged(before.singleAxis!, options.singleAxis, mode, .SingleAxis)
+        next.calendar = merged(before.calendar!, options.calendar, mode, .Calendar)
+        next.matrix = merged(before.matrix!, options.matrix, mode, .Matrix)
+        next.annotation = merged(before.annotation!, options.annotation, mode, .Annotation)
+        next.visualMap = merged(before.visualMap!, options.visualMap, mode, .VisualMap)
+        next.brush = merged(before.brush!, options.brush, mode, .Brush)
+        next.noData = reset ? options.noData : (options.noData ?? before.noData)
+        next.decal = reset ? options.decal : (options.decal ?? before.decal)
+        next.animation = reset ? options.animation : (options.animation ?? before.animation)
         next.color = reset ? options.color : (options.color ?? before.color)
         next.backgroundColor = reset ? options.backgroundColor : (options.backgroundColor ?? before.backgroundColor)
         next.dataset = reset ? (options.dataset ?? []) : (options.dataset ?? before.dataset)
@@ -143,11 +183,30 @@ public final class Chart: Element {
         let moved = next.title! != before.title! || next.legend! != before.legend! || next.grid! != before.grid!
             || !Chart.sameApartFromBounds(next.xAxis!, before.xAxis!) || !Chart.sameApartFromBounds(next.yAxis!, before.yAxis!)
             || seriesNames() != namesBefore || next.inverted != before.inverted
+            || next.polar! != before.polar! || next.radar! != before.radar! || next.parallel! != before.parallel!
+            || next.singleAxis! != before.singleAxis! || next.calendar! != before.calendar! || next.matrix! != before.matrix!
+            || next.visualMap! != before.visualMap! || next.dataZoom! != before.dataZoom!
         if moved {
             layoutIsStale = true
         }
         changed = changed || moved || reread || next.xAxis! != before.xAxis! || next.yAxis! != before.yAxis! || next.tooltip! != before.tooltip! || next.dataZoom! != before.dataZoom!
             || next.color != before.color || next.backgroundColor != before.backgroundColor
+            || next.annotation! != before.annotation! || next.brush! != before.brush! || next.noData != before.noData
+            || next.decal != before.decal || next.animation != before.animation
+        // A zoom's window is its options' until it is moved.
+        if next.dataZoom! != before.dataZoom! || zoomWindows.count != next.dataZoom!.count {
+            var windows: (F64, F64)[>..] = []
+            for zoom in next.dataZoom! {
+                windows.append(zoom.window)
+            }
+            zoomWindows = windows
+        }
+        if next.brush! != before.brush! {
+            brushTool = next.brush!.first?.resolvedType
+        }
+        // A chart animates once it is given how; one given nothing draws
+        // every frame whole, as a test and a bench want.
+        animator.options = next.animation ?? AnimationOptions(enabled: false)
         if changed {
             axesAreStale = true
             axesNeedLayout = true
@@ -220,6 +279,1237 @@ public final class Chart: Element {
         bindings = []
     }
 
+    // ---- States -------------------------------------------------------------
+
+    /// The point under the pointer, as `highlight` set it.
+    public var hovered: PointRef? => hoveredPoint
+
+    /// The series focused, every other one dimmed (ECharts' `blur`).
+    public var focused: Int? => focusedSeries
+
+    /// Emphasises a point (ECharts' `highlight` action, Highcharts'
+    /// `point.setState("hover")`), or none; its series is focused too where
+    /// `focusMode` says so.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [PlotSeriesOptions(kind: "line", data: [1, 2]), PlotSeriesOptions(kind: "line", data: [2, 1])]))
+    /// chart.highlight(PointRef(series: 1, row: 0))
+    /// assert(chart.hovered == PointRef(series: 1, row: 0) && chart.focused == 1)
+    /// chart.highlight(none)
+    /// assert(chart.hovered == none && chart.focused == none)
+    /// ```
+    public fn highlight(_ point: PointRef?) {
+        if point == hoveredPoint {
+            return
+        }
+        hoveredPoint = point
+        focusedSeries = (point != none && focusMode != .None) ? point!.series : none
+        styles.hover(point?.series)
+        markForDraw()
+    }
+
+    /// Focuses a series, dimming every other, or none.
+    public fn focus(series index: Int?) {
+        if index == focusedSeries {
+            return
+        }
+        focusedSeries = index
+        markForDraw()
+    }
+
+    /// The rows of a series that are selected.
+    public fn selected(in series: Int) -> Int[>..] => selectedRows[series] ?? []
+
+    /// Selects or unselects a point (ECharts' `select`, Highcharts'
+    /// `point.select`): `toggle` flips it, otherwise `on` says which.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [PlotSeriesOptions(kind: "bar", data: [1, 2, 3])]))
+    /// chart.select(PointRef(series: 0, row: 2))
+    /// chart.select(PointRef(series: 0, row: 0))
+    /// chart.select(PointRef(series: 0, row: 2), toggle: true)
+    /// assert(chart.selected(in: 0) == [0])
+    /// ```
+    public fn select(_ point: PointRef, on: Bool = true, toggle: Bool = false) {
+        var rows = selectedRows[point.series] ?? []
+        let has = rows.contains(point.row)
+        let wanted = toggle ? !has : on
+        if wanted == has {
+            return
+        }
+        if wanted {
+            rows.append(point.row)
+        } else {
+            var kept: Int[>..] = []
+            for row in rows {
+                if row != point.row {
+                    kept.append(row)
+                }
+            }
+            rows = kept
+        }
+        selectedRows[point.series] = rows
+        markForDraw()
+    }
+
+    /// Unselects every point.
+    public fn clearSelection() {
+        if selectedRows.isEmpty {
+            return
+        }
+        selectedRows = [:]
+        markForDraw()
+    }
+
+    // The ink a series is drawn in: the chart's, with its points' states.
+    fn ink(for series: ChartSeries, _ metrics: LabelMetrics) -> ChartInk {
+        var made = ChartInk()
+        made.color = color
+        made.metrics = metrics
+        if let point = hoveredPoint {
+            if point.series == series.index {
+                made.hovered = point.row
+            }
+        }
+        if !selectedRows.isEmpty {
+            made.selected = selectedRows[series.index] ?? []
+        }
+        if let focus = focusedSeries {
+            made.dimmed = focus != series.index
+        }
+        if !series.hiddenRows.isEmpty {
+            made.hidden = series.hiddenRows
+        }
+        for (index, map) in current.visualMap!.enumerated() {
+            if index < visuals.count && map.maps(series.index) {
+                made.visual = visuals[index]
+                break
+            }
+        }
+        if current.decal ?? false {
+            made.decal = DecalPattern.paint(for: series.index, color: series.color)
+        }
+        return made
+    }
+
+    // ---- Components and interaction (#139, #140) -------------------------------
+
+    /// What its typed events call (`ChartEvents`).
+    public let events = ChartEvents()
+
+    /// What it animates (#141).
+    public let animator = ChartAnimator()
+
+    /// The time, in seconds, that its animations and its tooltip's delay
+    /// are measured by: a monotonic clock, which a test replaces with a
+    /// `TestClock`'s reading (`chart.clock = { ui.clock.seconds }`).
+    public var clock: () -> F64 = Chart.monotonic
+
+    /// The group it moves its pointer and brush with, where it joined one.
+    public internal(set) var group: ChartGroup? = none
+
+    /// The x its group's pointer is at, where another member's pointer is
+    /// over its plot.
+    public internal(set) var linkedX: F64? = none
+
+    /// The shape its brush selects with while it is on; none for no brush.
+    /// Given by its first `BrushOptions` where it has one.
+    public var brushTool: BrushType? = none
+
+    /// What its brush last selected.
+    public internal(set) var brushed = BrushSelection()
+
+    /// The point the keyboard is on.
+    public internal(set) var keyboardPoint: PointRef? = none
+
+    /// The locale its description writes numbers in.
+    public var locale: Locale = Locale.invariant
+
+    let interaction = ChartInteraction()
+    // Its parts as the cascade sees them (#142).
+    let styles = ChartStyles()
+    var zoomWindows: (F64, F64)[>..] = []
+    var legendModels: LegendModel[>..] = []
+    var legendPages: Int[>..] = []
+    var visuals: VisualEncoding[>..] = []
+    var tooltipItems: TooltipItem[>..] = []
+    var tooltipHost: Element? = none
+    var brushShapes: Path2D[>..] = []
+    var loadingText: String? = none
+    var wasAnimating = false
+    var scrollEnds: F64[>..] = []
+
+    static fn monotonic() -> F64 {
+        return (Instant.now() - Instant.origin).inSeconds
+    }
+
+    /// Whether anything of it is still moving: a host that draws it asks
+    /// for a frame (`tick()`) while this holds.
+    public var isAnimating: Bool {
+        get {
+            if animator.isRunning(now: clock()) {
+                return true
+            }
+            for series in seriesList {
+                if let kind = kinds.kind(named: series.options.kind) {
+                    if series.isVisible && kind.isMoving(series) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    /// Whether motion is reduced: nothing animates (a platform's reduced
+    /// motion preference).
+    public var reduceMotion: Bool {
+        get => animator.reduceMotion
+        set {
+            animator.reduceMotion = newValue
+            markForDraw()
+        }
+    }
+
+    /// A frame: what the host calls each frame while it draws, as it
+    /// advances the style animator. Marks it to be drawn again while it
+    /// animates or a tooltip is waiting for its delay.
+    public fn tick() {
+        if isAnimating || wasAnimating || tooltipPending() || tooltipDue() {
+            markForDraw()
+        }
+        updateTooltipHost()
+    }
+
+    // ---- Hover and the tooltip ----------------------------------------------------
+
+    /// The point the pointer is over, as the chart hit-tests it: the
+    /// topmost series' point within reach (`SeriesKind.hit`).
+    public fn point(at at: PointF) -> PointRef? {
+        var index = seriesList.count - 1
+        while index >= 0 {
+            let series = seriesList[index]
+            index -= 1
+            if !series.isVisible {
+                continue
+            }
+            guard let kind = kinds.kind(named: series.options.kind) else {
+                continue
+            }
+            guard let context = context(for: series) else {
+                continue
+            }
+            if let row = kind.hit(series, in: context, at: at) {
+                return PointRef(series: series.index, row: row)
+            }
+        }
+        return none
+    }
+
+    // The pointer is over a point, or none: emphasised, told, and its tooltip
+    // made ready.
+    fn hover(_ point: PointRef?) {
+        if point == hoveredPoint {
+            return
+        }
+        highlight(point)
+        if let at = point {
+            events.pointHovered(event(at))
+        } else {
+            events.pointHovered(none)
+        }
+        updateTooltipHost()
+    }
+
+    fn event(_ point: PointRef) -> ChartPointEvent {
+        let series = seriesList[point.series]
+        return ChartPointEvent(seriesId: series.id, point: point, value: series.rawValue(at: point.row))
+    }
+
+    // A point was clicked: told, and selected or unselected.
+    fn pointClicked(_ point: PointRef) {
+        events.pointClicked(event(point))
+        let on = !selected(in: point.series).contains(point.row)
+        select(point, toggle: true)
+        events.selected(event(point), on)
+    }
+
+    // Whether its first tooltip shows every series at the pointer's x.
+    var axisTrigger: Bool => (current.tooltip!.first?.resolvedTrigger ?? .Item) == .Axis
+
+    // A tooltip whose delay has passed and that the last draw did not show.
+    fn tooltipDue() -> Bool {
+        guard let options = current.tooltip!.first else {
+            return false
+        }
+        return interaction.pointer != none && options.isShown && tooltipItems.isEmpty && interaction.tooltipDue(self, options.delay)
+            && (hoveredPoint != none || axisTrigger)
+    }
+
+    fn tooltipPending() -> Bool {
+        guard let options = current.tooltip!.first else {
+            return false
+        }
+        return interaction.pointer != none && options.isShown && !interaction.tooltipDue(self, options.delay)
+    }
+
+    // What its tooltip tells of now: the point under the pointer, or every
+    // series at its x; nothing before the delay.
+    fn tooltipNow() -> TooltipItem[>..] {
+        var made: TooltipItem[>..] = []
+        guard let options = current.tooltip!.first else {
+            return made
+        }
+        if !options.isShown || !interaction.tooltipDue(self, options.delay) {
+            return made
+        }
+        if options.resolvedTrigger == .Axis {
+            guard let at = interaction.pointer else {
+                return made
+            }
+            guard let x = dataX(at: at) else {
+                return made
+            }
+            let snapped = snap(x)
+            for series in gridded {
+                if !series.isVisible {
+                    continue
+                }
+                if let row = NearestPoint.row(in: series, x: snapped) {
+                    made.append(item(PointRef(series: series.index, row: row)))
+                }
+            }
+            return made
+        }
+        if let point = hoveredPoint {
+            made.append(item(point))
+        }
+        return made
+    }
+
+    fn item(_ point: PointRef) -> TooltipItem {
+        let series = seriesList[point.series]
+        return TooltipItem(seriesId: series.id, seriesName: series.options.name ?? series.id, point: point,
+            name: categoryName(of: series, row: point.row) ?? "", value: series.rawValue(at: point.row),
+            color: series.data.color(at: point.row) ?? series.color)
+    }
+
+    // A tooltip whose content is an element is hosted as a child of the
+    // chart, placed beside the pointer.
+    fn updateTooltipHost() {
+        guard let options = current.tooltip!.first else {
+            return
+        }
+        guard let make = options.content else {
+            return
+        }
+        let items = tooltipNow()
+        if items.isEmpty || interaction.pointer == none {
+            if let host = tooltipHost {
+                host.visibility = .Collapsed
+            }
+            return
+        }
+        if tooltipHost == none {
+            let host = Element("chart-tooltip")
+            host.setStyle("position", "absolute")
+            setStyle("position", "relative")
+            tooltipHost = host
+            append(host)
+        }
+        let host = tooltipHost!
+        host.visibility = .Visible
+        while host.childCount > 0 {
+            host.remove(host.child(at: 0))
+        }
+        host.append(make(items))
+        let at = interaction.pointer!
+        host.setStyle("left", "\(Int(at.x - bounds.x + 14))px")
+        host.setStyle("top", "\(Int(at.y - bounds.y + 14))px")
+    }
+
+    /// The element hosting its tooltip's content, where its tooltip's
+    /// content is an element (`TooltipOptions.content`).
+    public var tooltipElement: Element? => tooltipHost
+
+    /// The items its tooltip showed in the last draw.
+    public var tooltipShown: TooltipItem[>..] => tooltipItems
+
+    // ---- The axis pointer and its group ---------------------------------------------
+
+    /// Joins a group of charts whose pointers and brushes move together.
+    public fn join(_ group: ChartGroup) {
+        self.group = group
+        group.add(self)
+    }
+
+    /// Puts its pointer at an x of data, as though the pointer were there,
+    /// and tells its group.
+    public fn pointAt(x: F64?) {
+        linkedX = x
+        markForDraw()
+        group?.pointer(x, from: self)
+    }
+
+    fn follow(x: F64?) {
+        linkedX = x
+        markForDraw()
+    }
+
+    // The x of data under a point, on the grid that holds it.
+    fn dataX(at at: PointF) -> F64? {
+        for grid in grids {
+            if !ChartBox.holds(grid.plot, at) {
+                continue
+            }
+            guard let axis = grid.xAxes.first else {
+                return none
+            }
+            return axis.scale.invert(F64(grid.inverted ? at.y : at.x))
+        }
+        return none
+    }
+
+    // The grid whose plot holds a point.
+    fn plotIndex(at at: PointF) -> Int? {
+        for (index, grid) in grids.enumerated() {
+            if ChartBox.holds(grid.plot, at) {
+                return index
+            }
+        }
+        return none
+    }
+
+    // The nearest x of data a visible series on a grid has.
+    fn snap(_ x: F64) -> F64 {
+        var best = x
+        var distance = F64.infinity
+        for series in gridded {
+            if !series.isVisible {
+                continue
+            }
+            if let row = NearestPoint.row(in: series, x: x) {
+                let at = series.x(at: row)
+                if (at - x).abs() < distance {
+                    distance = (at - x).abs()
+                    best = at
+                }
+            }
+        }
+        return best
+    }
+
+    // What an x is called on the first grid's x axis: its category's name,
+    // or the number.
+    fn categoryLabel(_ x: F64) -> String {
+        if let axis = current.xAxis!.first {
+            if let names = axis.categories {
+                let index = Int(x.rounded())
+                if index >= 0 && index < names.count {
+                    return names[index]
+                }
+            }
+        }
+        return CartesianGrid.plain(x)
+    }
+
+    /// What a series' row is called: its category on a category axis, or
+    /// its row's name.
+    public fn categoryName(of series: ChartSeries, row: Int) -> String? {
+        if let name = series.data.name(at: row) {
+            return name
+        }
+        if series.xColumn >= 0 && series.xColumn < series.data.columnCount {
+            if let text = series.data.column(at: series.xColumn).category(at: row) {
+                return text
+            }
+        }
+        let axes = current.xAxis!
+        let index = series.options.xAxisIndex ?? 0
+        if systemKind(of: series) == .Cartesian && index < axes.count {
+            if let names = axes[index].categories {
+                let at = Int(series.x(at: row).rounded())
+                if at >= 0 && at < names.count {
+                    return names[at]
+                }
+            }
+        }
+        return none
+    }
+
+    // ---- Legends ----------------------------------------------------------------------
+
+    fn legendItems() -> LegendItem[>..] {
+        var items: LegendItem[>..] = []
+        for series in seriesList {
+            let kind = kinds.kind(named: series.options.kind)
+            if kind?.legendByPoint ?? false {
+                for row in 0..<series.count {
+                    let label = series.data.name(at: row) ?? "\(row + 1)"
+                    let colour = series.data.color(at: row) ?? ChartOptions.palette[row % ChartOptions.palette.count]
+                    items.append(LegendItem(label: label, color: colour, symbol: .RoundRect, series: series.index, row: row, shown: !series.hiddenRows.contains(row)))
+                }
+                continue
+            }
+            let name = series.options.name ?? series.id
+            let symbol = series.options.kind == "line" || series.options.kind == "scatter" || series.options.kind == "bubble" ? ChartSymbol.Circle : ChartSymbol.RoundRect
+            items.append(LegendItem(label: name, color: series.color, symbol: symbol, series: series.index, row: -1, shown: series.isVisible))
+        }
+        return items
+    }
+
+    fn layLegends(_ metrics: LabelMetrics) {
+        var models: LegendModel[>..] = []
+        var shown = 0
+        for (index, options) in current.legend!.enumerated() {
+            if !options.isShown || seriesList.isEmpty {
+                continue
+            }
+            if shown >= laidOut.legends.count {
+                break
+            }
+            while legendPages.count <= index {
+                legendPages.append(0)
+            }
+            models.append(LegendModel(items: legendItems(), options: options, box: laidOut.legends[shown], metrics: metrics, page: legendPages[index]))
+            shown += 1
+        }
+        legendModels = models
+    }
+
+    /// Its legends as the last draw laid them out.
+    public var legends: LegendModel[>..] => legendModels
+
+    fn legendItem(at at: PointF) -> LegendItem? {
+        for model in legendModels {
+            if let item = model.item(at: at) {
+                return item
+            }
+        }
+        return none
+    }
+
+    // A legend's page arrow: turns its page.
+    fn legendArrow(at at: PointF) -> Bool {
+        for (index, model) in legendModels.enumerated() {
+            if model.pageCount < 2 {
+                continue
+            }
+            if ChartBox.holds(model.previousBox, at) || ChartBox.holds(model.nextBox, at) {
+                let forward = ChartBox.holds(model.nextBox, at)
+                let page = model.page + (forward ? 1 : -1)
+                legendPages[index] = page < 0 ? model.pageCount - 1 : (page >= model.pageCount ? 0 : page)
+                markForDraw()
+                return true
+            }
+        }
+        return false
+    }
+
+    fn legendClicked(_ item: LegendItem) {
+        let toggles = current.legend!.first?.toggles ?? true
+        if !toggles {
+            return
+        }
+        if item.namesSeries {
+            setVisible(item.series, !item.shown)
+        } else {
+            setVisible(item.series, row: item.row, !item.shown)
+        }
+    }
+
+    /// Shows or hides a series (a legend's click, ECharts'
+    /// `legendToggleSelect`): a hidden series is not drawn, and its values
+    /// leave the axes' extents.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [PlotSeriesOptions(kind: "line", data: [1]), PlotSeriesOptions(kind: "line", data: [2])]))
+    /// chart.isolate(1)
+    /// assert(!chart.series(at: 0)!.series.isVisible && chart.series(at: 1)!.series.isVisible)
+    /// chart.invertVisibility()
+    /// assert(chart.series(at: 0)!.series.isVisible && !chart.series(at: 1)!.series.isVisible)
+    /// chart.showAll()
+    /// assert(chart.series(at: 1)!.series.isVisible)
+    /// ```
+    public fn setVisible(_ series: Int, _ visible: Bool) {
+        if series < 0 || series >= seriesList.count || seriesList[series].isVisible == visible {
+            return
+        }
+        seriesList[series].isVisible = visible
+        if !visible && focusedSeries == series {
+            focusedSeries = none
+        }
+        axesNeedLayout = true
+        markForDraw()
+        events.legendToggled(series, visible)
+    }
+
+    /// Shows or hides a point of a series whose legend lists its points (a
+    /// pie's slice).
+    public fn setVisible(_ series: Int, row: Int, _ visible: Bool) {
+        if series < 0 || series >= seriesList.count {
+            return
+        }
+        let target = seriesList[series]
+        let hidden = target.hiddenRows.contains(row)
+        if hidden == !visible {
+            return
+        }
+        if visible {
+            var kept: Int[>..] = []
+            for each in target.hiddenRows {
+                if each != row {
+                    kept.append(each)
+                }
+            }
+            target.hiddenRows = kept
+        } else {
+            target.hiddenRows.append(row)
+        }
+        markForDraw()
+        events.legendToggled(series, visible)
+    }
+
+    /// Shows one series and hides every other (a legend's isolate).
+    public fn isolate(_ series: Int) {
+        for index in 0..<seriesList.count {
+            setVisible(index, index == series)
+        }
+    }
+
+    /// Shows every series (ECharts' `legendAllSelect`).
+    public fn showAll() {
+        for index in 0..<seriesList.count {
+            setVisible(index, true)
+        }
+    }
+
+    /// Shows what was hidden and hides what was shown (`legendInverseSelect`).
+    public fn invertVisibility() {
+        for index in 0..<seriesList.count {
+            setVisible(index, !seriesList[index].isVisible)
+        }
+    }
+
+    // ---- Zoom ---------------------------------------------------------------------------
+
+    /// A zoom's window, in percent of its axis's data.
+    public fn zoomWindow(_ index: Int) -> (F64, F64) {
+        if index < 0 || index >= zoomWindows.count {
+            return (0, 100)
+        }
+        return zoomWindows[index]
+    }
+
+    /// Moves a zoom's window (ECharts' `dispatchAction({type:
+    /// 'dataZoom'})`), kept inside 0 to 100 and its least and greatest span;
+    /// `keepSpan` moves it whole, as a pan does.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(dataZoom: [DataZoomOptions(start: 0, end: 50, minSpan: 10)]))
+    /// chart.zoom(0, start: 80, end: 130, keepSpan: true)
+    /// assert(chart.zoomWindow(0).0 == 50 && chart.zoomWindow(0).1 == 100)
+    /// chart.zoom(0, start: 40, end: 42)
+    /// assert(chart.zoomWindow(0).1 - chart.zoomWindow(0).0 == 10)
+    /// ```
+    public fn zoom(_ index: Int, start: F64, end: F64, keepSpan: Bool = false) {
+        if index < 0 || index >= zoomWindows.count {
+            return
+        }
+        let options = current.dataZoom![index]
+        var low = start < end ? start : end
+        var high = start < end ? end : start
+        let least = options.minSpan ?? 0
+        let most = options.maxSpan ?? 100
+        if high - low < least {
+            let middle = (low + high) / 2
+            low = middle - least / 2
+            high = middle + least / 2
+        }
+        if high - low > most {
+            let middle = (low + high) / 2
+            low = middle - most / 2
+            high = middle + most / 2
+        }
+        if keepSpan || high - low >= least {
+            if low < 0 {
+                high -= low
+                low = 0
+            }
+            if high > 100 {
+                low -= high - 100
+                high = 100
+            }
+        }
+        low = low < 0 ? 0 : low
+        high = high > 100 ? 100 : high
+        if zoomWindows[index].0 == low && zoomWindows[index].1 == high {
+            return
+        }
+        zoomWindows[index] = (low, high)
+        axesNeedLayout = true
+        markForDraw()
+        events.zoomed(index, low, high)
+    }
+
+    /// Scales a zoom's window by a factor about a point of its plot: below
+    /// 1 zooms in.
+    public fn scale(_ index: Int, by factor: F64, about at: PointF) {
+        let (start, end) = zoomWindow(index)
+        let plot = zoomPlot(index)
+        var fraction: F64 = 0.5
+        if plot.width > 0 {
+            fraction = F64((at.x - plot.x) / plot.width)
+        }
+        fraction = fraction < 0 ? 0 : (fraction > 1 ? 1 : fraction)
+        let centre = start + (end - start) * fraction
+        zoom(index, start: centre - (centre - start) * factor, end: centre + (end - centre) * factor)
+    }
+
+    /// Scales every zoom's window about its middle.
+    public fn zoomAll(by factor: F64) {
+        for index in 0..<zoomWindows.count {
+            let plot = zoomPlot(index)
+            scale(index, by: factor, about: plot.center)
+        }
+    }
+
+    /// Puts every zoom's window back to the whole of its data.
+    public fn resetZoom() {
+        for index in 0..<zoomWindows.count {
+            zoom(index, start: 0, end: 100)
+        }
+    }
+
+    // The plot a zoom's axis is drawn over.
+    fn zoomPlot(_ index: Int) -> RectF {
+        if index < 0 || index >= current.dataZoom!.count {
+            return RectF.zero
+        }
+        let axis = current.dataZoom![index].xAxisIndex ?? 0
+        let axes = current.xAxis!
+        let grid = axis < axes.count ? axes[axis].grid : 0
+        return laidOut.plot(at: grid)
+    }
+
+    // The zoom moved from inside whose plot holds a point.
+    fn insideZoom(at at: PointF) -> Int? {
+        for (index, options) in current.dataZoom!.enumerated() {
+            if options.resolvedType == .Inside && ChartBox.holds(zoomPlot(index), at) {
+                return index
+            }
+        }
+        return none
+    }
+
+    // The first visible series on a zoom's axis: what its navigator draws.
+    fn zoomedSeries(_ index: Int) -> ChartSeries? {
+        let axis = current.dataZoom![index].xAxisIndex ?? 0
+        for series in gridded {
+            if series.isVisible && (series.options.xAxisIndex ?? 0) == axis {
+                return series
+            }
+        }
+        return none
+    }
+
+    // Its options with each zoomed axis bounded to its window, and each
+    // series on it windowed where its zoom fits the other axis to it.
+    fn zoomed() -> ChartOptions {
+        var options = current
+        for series in gridded {
+            series.windowed = false
+        }
+        for (index, zoom) in current.dataZoom!.enumerated() {
+            let (start, end) = zoomWindow(index)
+            if start <= 0 && end >= 100 {
+                continue
+            }
+            let vertical = zoom.zoomsY
+            let axis = vertical ? zoom.yAxisIndex! : (zoom.xAxisIndex ?? 0)
+            var least = F64.infinity
+            var most = -F64.infinity
+            for series in gridded {
+                let on = vertical ? (series.options.yAxisIndex ?? 0) : (series.options.xAxisIndex ?? 0)
+                if on != axis || !series.isVisible {
+                    continue
+                }
+                let low = vertical ? series.lowest : series.xMinimum
+                let high = vertical ? series.highest : series.xMaximum
+                least = low < least ? low : least
+                most = high > most ? high : most
+            }
+            if !(least < most) {
+                continue
+            }
+            let from = least + (most - least) * start / 100
+            let to = least + (most - least) * end / 100
+            if vertical {
+                if axis < options.yAxis!.count {
+                    options.yAxis![axis].min = .Value(from)
+                    options.yAxis![axis].max = .Value(to)
+                }
+                continue
+            }
+            if axis < options.xAxis!.count {
+                if options.xAxis![axis].resolvedType == .Category {
+                    continue
+                }
+                options.xAxis![axis].min = .Value(from)
+                options.xAxis![axis].max = .Value(to)
+            }
+            if zoom.resolvedFilter.refits {
+                for series in gridded {
+                    if (series.options.xAxisIndex ?? 0) == axis {
+                        series.window(from, to)
+                    }
+                }
+            }
+        }
+        return options
+    }
+
+    // ---- Brush ---------------------------------------------------------------------------
+
+    // The outline a brush of the points the pointer passed selects.
+    fn brushShape(_ points: PointF[:]) -> Path2D {
+        var shape = Path2D()
+        if points.isEmpty {
+            return shape
+        }
+        let first = points[0]
+        let last = points[points.count - 1]
+        let plot = plotIndex(at: first) == none ? laidOut.bounds : grids[plotIndex(at: first)!].plot
+        match brushTool ?? .Rect {
+            case .Rect  => shape.append(Path2D.rect(RectF(x: first.x < last.x ? first.x : last.x, y: first.y < last.y ? first.y : last.y, width: (first.x - last.x).abs(), height: (first.y - last.y).abs())))
+            case .LineX => shape.append(Path2D.rect(RectF(x: first.x < last.x ? first.x : last.x, y: plot.y, width: (first.x - last.x).abs(), height: plot.height)))
+            case .LineY => shape.append(Path2D.rect(RectF(x: plot.x, y: first.y < last.y ? first.y : last.y, width: plot.width, height: (first.y - last.y).abs())))
+            case .Polygon => {
+                shape.moveTo(first)
+                for point in points {
+                    shape.lineTo(point)
+                }
+                shape.close()
+            }
+        }
+        return shape
+    }
+
+    // A brush finished: what it holds selected, told and shared.
+    fn brush(_ points: PointF[:]) {
+        let shape = brushShape(points)
+        let keeps = current.brush!.first?.keeps ?? false
+        if !keeps {
+            brushShapes = []
+        }
+        brushShapes.append(shape)
+        var selection = BrushSelection()
+        let options = current.brush!.first
+        for series in seriesList {
+            if !series.isVisible || !(options?.selects(series.index) ?? true) {
+                continue
+            }
+            guard let context = context(for: series) else {
+                continue
+            }
+            let stacked = series.stackTo.count == series.count
+            for row in 0..<series.count {
+                let x = series.x(at: row)
+                let y = stacked ? series.stackTo[row] : series.value(at: row)
+                if x.isNaN || y.isNaN {
+                    continue
+                }
+                let at = context.point(x: x, y: y)
+                for kept in brushShapes {
+                    if Chart.contains(kept, at) {
+                        selection.add(PointRef(series: series.index, row: row))
+                        break
+                    }
+                }
+            }
+        }
+        followBrush(selection)
+        events.brushed(selection)
+        group?.brushed(selection, from: self)
+    }
+
+    /// Selects what a brush selected: drawn in the select state.
+    fn followBrush(_ selection: BrushSelection) {
+        brushed = selection
+        selectedRows = selection.rowsBySeries
+        markForDraw()
+    }
+
+    /// Lets go of every brush.
+    public fn clearBrush() {
+        brushShapes = []
+        followBrush(BrushSelection())
+    }
+
+    // Whether a point is inside an outline: by crossings, the outline
+    // flattened.
+    static fn contains(_ shape: Path2D, _ at: PointF) -> Bool {
+        let box = shape.bounds
+        if !ChartBox.holds(box, at) {
+            return false
+        }
+        var inside = false
+        var start = PointF(x: 0, y: 0)
+        var previous = PointF(x: 0, y: 0)
+        for element in shape.flattened(tolerance: 0.5).elements {
+            var next = previous
+            var closing = false
+            match element {
+                case .MoveTo(let point) => {
+                    start = point
+                    previous = point
+                    continue
+                }
+                case .LineTo(let point) => {
+                    next = point
+                }
+                case .Close => {
+                    next = start
+                    closing = true
+                }
+                case _ => continue
+            }
+            if (previous.y > at.y) != (next.y > at.y) {
+                let cross = previous.x + (at.y - previous.y) / (next.y - previous.y) * (next.x - previous.x)
+                if at.x < cross {
+                    inside = !inside
+                }
+            }
+            previous = next
+            _ = closing
+        }
+        return inside
+    }
+
+    // ---- Annotations ----------------------------------------------------------------------
+
+    // Where an annotation's point is drawn.
+    fn resolve(_ point: AnnotationPoint) -> PointF? {
+        var context: SeriesContext? = none
+        if let grid = grids.first {
+            context = SeriesContext(plot: grid.plot, x: grid.xAxes.first?.scale ?? .Linear(LinearScale(domain: (0, 1), range: (0, 1))), y: grid.yAxes.first?.scale ?? .Linear(LinearScale(domain: (0, 1), range: (0, 1))), inverted: grid.inverted)
+        }
+        return point.resolve(context, origin: laidOut.bounds.origin)
+    }
+
+    fn gridContext() -> SeriesContext? {
+        guard let grid = grids.first else {
+            return none
+        }
+        return SeriesContext(plot: grid.plot, x: grid.xAxes.first?.scale ?? .Linear(LinearScale(domain: (0, 1), range: (0, 1))), y: grid.yAxes.first?.scale ?? .Linear(LinearScale(domain: (0, 1), range: (0, 1))), inverted: grid.inverted)
+    }
+
+    // An annotation's shape's outline.
+    fn annotationPath(_ shape: AnnotationShape) -> Path2D? {
+        var path = Path2D()
+        match shape {
+            case .Rect(let a, let b) => {
+                guard let p = resolve(a) else { return none }
+                guard let q = resolve(b) else { return none }
+                path.append(Path2D.rect(RectF(x: p.x < q.x ? p.x : q.x, y: p.y < q.y ? p.y : q.y, width: (p.x - q.x).abs(), height: (p.y - q.y).abs())))
+            }
+            case .Circle(let c, let r) => {
+                guard let p = resolve(c) else { return none }
+                path.append(Path2D.circle(center: p, radius: r))
+            }
+            case .Line(let points) => {
+                for (index, point) in points.enumerated() {
+                    guard let p = resolve(point) else { return none }
+                    if index == 0 {
+                        path.moveTo(p)
+                    } else {
+                        path.lineTo(p)
+                    }
+                }
+            }
+            case .Measure(let a, let b) => {
+                guard let p = resolve(a) else { return none }
+                guard let q = resolve(b) else { return none }
+                path.moveTo(p)
+                path.lineTo(q)
+            }
+        }
+        return path
+    }
+
+    // How far apart two points of a measure are, in data.
+    fn measure(_ a: AnnotationPoint, _ b: AnnotationPoint) -> String {
+        match (a, b) {
+            case (.Data(let x0, let y0), .Data(let x1, let y1)) => return "Δx \(CartesianGrid.plain(x1 - x0)), Δy \(CartesianGrid.plain(y1 - y0))"
+            case _ => {
+                guard let p = resolve(a) else { return "" }
+                guard let q = resolve(b) else { return "" }
+                return "Δx \(Int(q.x - p.x)) px, Δy \(Int(q.y - p.y)) px"
+            }
+        }
+    }
+
+    // The draggable annotation at a point, by position.
+    fn annotation(at at: PointF) -> Int? {
+        for (index, options) in (current.annotation ?? []).enumerated() {
+            if !options.isDraggable {
+                continue
+            }
+            for shape in options.shapes ?? [] {
+                if let path = annotationPath(shape) {
+                    let box = path.bounds
+                    if ChartBox.holds(box, at, slack: 4) {
+                        return index
+                    }
+                }
+            }
+            for label in options.labels ?? [] {
+                if let point = label.point {
+                    if let p = resolve(point) {
+                        if (p.x - at.x).abs() < 20 && at.y <= p.y + 4 && at.y >= p.y - 30 {
+                            return index
+                        }
+                    }
+                }
+            }
+        }
+        return none
+    }
+
+    /// Moves an annotation's every point by pixels: what dragging it does.
+    public fn moveAnnotation(_ index: Int, by dx: F32, _ dy: F32) {
+        if index < 0 || index >= current.annotation!.count {
+            return
+        }
+        let context = gridContext()
+        var options = current.annotation![index]
+        var shapes: AnnotationShape[>..] = []
+        for shape in options.shapes ?? [] {
+            var moved: AnnotationPoint[>..] = []
+            for point in shape.points {
+                moved.append(point.moved(by: dx, dy, in: context))
+            }
+            shapes.append(shape.replacing(points: moved))
+        }
+        var labels: AnnotationLabel[>..] = []
+        for label in options.labels ?? [] {
+            var moved = label
+            if let point = label.point {
+                moved.point = point.moved(by: dx, dy, in: context)
+            }
+            labels.append(moved)
+        }
+        options.shapes = shapes
+        options.labels = labels
+        current.annotation![index] = options
+        markForDraw()
+        events.annotationMoved(index)
+    }
+
+    // ---- Visual maps --------------------------------------------------------------------
+
+    // The value a visual map reads of a series' row: a heatmap's value, the
+    // colour channel, or y.
+    static fn visualValue(_ series: ChartSeries, _ row: Int) -> F64 {
+        if series.options.kind == "heatmap" {
+            return HeatmapKind.value(series, row)
+        }
+        if series.has(.Color) {
+            return series.number(.Color, at: row)
+        }
+        return series.rawValue(at: row)
+    }
+
+    fn layVisuals() {
+        var made: VisualEncoding[>..] = []
+        for options in current.visualMap! {
+            var least = F64.infinity
+            var most = -F64.infinity
+            for series in seriesList {
+                if !options.maps(series.index) {
+                    continue
+                }
+                for row in 0..<series.count {
+                    let value = Chart.visualValue(series, row)
+                    if !value.isNaN {
+                        least = value < least ? value : least
+                        most = value > most ? value : most
+                    }
+                }
+            }
+            made.append(VisualEncoding(options, least: least, greatest: most))
+        }
+        visuals = made
+    }
+
+    // The visual map handle at a point: which map, and which end.
+    fn visualHandle(at at: PointF) -> (Int, Int)? {
+        for index in 0..<visuals.count {
+            if index >= laidOut.visualMaps.count || !current.visualMap![index].isContinuous {
+                continue
+            }
+            for end in 0..<2 {
+                if ChartBox.holds(ChartDecorations.visualHandleBox(self, index, end), at, slack: 3) {
+                    return (index, end)
+                }
+            }
+        }
+        return none
+    }
+
+    // A handle dragged to a point: the map's selected range moves.
+    fn dragVisualHandle(_ index: Int, _ end: Int, to at: PointF) {
+        let options = current.visualMap![index]
+        let encoding = visuals[index]
+        let bar = ChartDecorations.visualBar(laidOut.visualMaps[index], options)
+        var fraction = bar.height > bar.width ? (bar.maxY - at.y) / bar.height : (at.x - bar.x) / bar.width
+        fraction = fraction < 0 ? 0 : (fraction > 1 ? 1 : fraction)
+        let value = encoding.low + (encoding.high - encoding.low) * F64(fraction)
+        setVisualRange(index, low: end == 0 ? value : (options.rangeLow ?? encoding.low), high: end == 1 ? value : (options.rangeHigh ?? encoding.high))
+    }
+
+    /// Selects a visual map's range: points outside it are drawn faint.
+    public fn setVisualRange(_ index: Int, low: F64, high: F64) {
+        if index < 0 || index >= current.visualMap!.count {
+            return
+        }
+        current.visualMap![index].rangeLow = low < high ? low : high
+        current.visualMap![index].rangeHigh = low < high ? high : low
+        if index < visuals.count {
+            visuals[index] = VisualEncoding(current.visualMap![index], least: visuals[index].low, greatest: visuals[index].high)
+        }
+        markForDraw()
+        events.visualRangeChanged(index, current.visualMap![index].rangeLow!, current.visualMap![index].rangeHigh!)
+    }
+
+    // ---- The keyboard and screen readers -----------------------------------------------
+
+    /// Puts the keyboard on a point, emphasising it, or takes it off.
+    public fn focusPoint(_ point: PointRef?) {
+        keyboardPoint = point
+        highlight(point)
+    }
+
+    // Moves the keyboard's point along its series, or to another series at
+    // the nearest row.
+    fn moveFocus(rows: Int, series: Int) {
+        var visible: Int[>..] = []
+        for each in seriesList {
+            if each.isVisible && each.count > 0 {
+                visible.append(each.index)
+            }
+        }
+        if visible.isEmpty {
+            return
+        }
+        guard let point = keyboardPoint else {
+            focusPoint(PointRef(series: visible[0], row: 0))
+            return
+        }
+        var at = visible.firstIndex(of: point.series) ?? 0
+        at = (at + series + visible.count) % visible.count
+        let target = seriesList[visible[at]]
+        var row = point.row + rows
+        row = row < 0 ? 0 : (row >= target.count ? target.count - 1 : row)
+        focusPoint(PointRef(series: target.index, row: row))
+    }
+
+    public override var accessibleRole: AccessibleRole => .Figure
+
+    /// What a screen reader calls it: its description (`ChartDescription`).
+    public override var accessibleName: String? => ChartDescription.chart(self, locale: locale)
+
+    /// What a screen reader reads of the point the keyboard is on.
+    public override var accessibleValue: String? {
+        get {
+            guard let point = keyboardPoint else {
+                return none
+            }
+            return ChartDescription.point(self, point, locale: locale)
+        }
+    }
+
+    // ---- Loading ---------------------------------------------------------------------------
+
+    /// Veils it with a message while its data is on its way (ECharts'
+    /// `showLoading`).
+    public fn showLoading(_ text: String = "Loading…") {
+        loadingText = text
+        markForDraw()
+    }
+
+    /// Takes the loading veil away.
+    public fn hideLoading() {
+        loadingText = none
+        markForDraw()
+    }
+
+    /// Whether it is veiled as loading.
+    public var isLoading: Bool => loadingText != none
+
+    // Whether no series it shows has data.
+    fn isEmptyOfData() -> Bool {
+        for series in seriesList {
+            // A series that holds what it draws itself (a Gantt's tasks) has
+            // data where it has an extent.
+            if !series.isVisible {
+                continue
+            }
+            // A series whose options hold what it draws (a tree, a graph, a
+            // Gantt's tasks) is not empty for having no rows.
+            if series.count > 0 || series.xMinimum <= series.xMaximum || !(series.options is PlotSeriesOptions || series.options is BasicSeriesOptions) {
+                return false
+            }
+        }
+        return true
+    }
+
+    // ---- Animation ---------------------------------------------------------------------
+
+    // A series is about to be given new values: they animate from these.
+    fn willReplace(_ series: ChartSeries) {
+        if animator.isEnabled && recordCount > 0 && series.count > 0 && series.count <= animator.options.limit {
+            series.captureTween()
+            animator.tween(series.id, at: clock())
+        }
+    }
+
+    // A series is given another kind under its id: the old one fades out
+    // where it was as the new one enters (a universal transition).
+    fn willMorph(_ series: ChartSeries) {
+        if !animator.isEnabled || recordCount == 0 {
+            return
+        }
+        guard let kind = kinds.kind(named: series.options.kind) else {
+            return
+        }
+        guard let context = context(for: series) else {
+            return
+        }
+        let ghost = ChartSeries(id: series.id, index: series.index, options: series.options)
+        ghost.read(series.data, series.options.encode ?? Encode())
+        ghost.color = series.color
+        ghost.prepare()
+        let now = clock()
+        animator.leave(ghost, kind: kind, context: context, at: now)
+        animator.restart(series.id)
+        animator.enter(series.id, at: now)
+    }
+
+    // A series is leaving: it fades where it was.
+    fn willRemove(_ series: ChartSeries) {
+        if !animator.isEnabled || recordCount == 0 {
+            return
+        }
+        guard let kind = kinds.kind(named: series.options.kind) else {
+            return
+        }
+        guard let context = context(for: series) else {
+            return
+        }
+        animator.leave(series, kind: kind, context: context, at: clock())
+    }
+
     // ---- Drawing ----------------------------------------------------------
 
     public override var observesSize: Bool => true
@@ -230,6 +1520,12 @@ public final class Chart: Element {
 
     public override fn onDraw(_ recorder: inout DrawRecorder, _ bounds: RectF) {
         syncParts()
+        // A stylesheet that changed what a part resolves to restyles it:
+        // its palette and its series' looks (#142).
+        if styles.read(self) {
+            recolour()
+            axesNeedLayout = true
+        }
         // Data a chain makes is worked out now, once, for every series that
         // reads it; what that refill says is not a new change.
         quiet = true
@@ -240,13 +1536,17 @@ public final class Chart: Element {
         for series in seriesList {
             series.prepare()
         }
+        if arranged {
+            arrange()
+        }
         let metrics = labelMetrics
         if layoutIsStale || bounds != laidOut.bounds {
             // Laid out twice: once with the axes' room estimated, then with
             // the room their labels were measured to take.
-            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize)
+            let gridded = ChartLayout.needsGrid(current, kinds)
+            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, needsGrid: gridded)
             grids = layAxes(metrics)
-            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: room())
+            laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: room(), needsGrid: gridded)
             grids = layAxes(metrics)
             reserved = room()
             layoutIsStale = false
@@ -261,7 +1561,7 @@ public final class Chart: Element {
             var inPlace = !axesNeedLayout
             if inPlace {
                 for index in 0..<grids.count {
-                    if !grids[index].refresh(series: seriesList) {
+                    if !grids[index].refresh(series: gridded) {
                         inPlace = false
                         break
                     }
@@ -275,7 +1575,7 @@ public final class Chart: Element {
                         let had = reserved[id] ?? 0
                         reserved[id] = extent > had ? extent : had
                     }
-                    laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: reserved)
+                    laidOut = ChartLayout(bounds: bounds, options: current, seriesNames: seriesNames(), fontSize: fontSize, axisRoom: reserved, needsGrid: ChartLayout.needsGrid(current, kinds))
                     grids = layAxes(metrics)
                     layoutCount += 1
                 }
@@ -284,24 +1584,245 @@ public final class Chart: Element {
             axesNeedLayout = false
         }
         recordCount += 1
+        let now = clock()
+        if hasOtherSystems() {
+            laySystems(metrics)
+        } else if !systemsByKind.isEmpty {
+            systemsByKind = [:]
+        }
+        if !current.visualMap!.isEmpty {
+            layVisuals()
+        } else if !visuals.isEmpty {
+            visuals = []
+        }
+        if !current.legend!.isEmpty {
+            layLegends(metrics)
+        }
         if let background = current.backgroundColor {
             recorder.fill(rect: bounds, with: Paint.Solid(background))
         }
         for grid in grids {
             grid.record(into: &recorder, ink: color, metrics: metrics)
+            MarkRecorder.axes(grid, color, metrics, &recorder)
         }
-        let xAxes = current.xAxis!
+        for (_, list) in systemsByKind {
+            for system in list {
+                system.record(into: &recorder, ink: color, metrics: metrics)
+            }
+        }
+        // A grid whose x axis moved on slides to it (#141).
+        var slide: F32 = 0
+        if animator.isEnabled && !grids.isEmpty {
+            if let axis = grids[0].xAxes.first {
+                scrollEnds.removeAll(keepingCapacity: true)
+                scrollEnds.append(axis.scale.invert(axis.scale.rangeEnd))
+                let unit = axis.scale.map(1) - axis.scale.map(0)
+                let moved = animator.lastEnds.count == 1 ? scrollEnds[0] - animator.lastEnds[0] : 0
+                animator.scrolled(scrollEnds, pixels: F32(moved * unit), at: now)
+                slide = animator.slide(now: now)
+            }
+        }
+        labelLayer.clear()
         for series in seriesList {
+            if !series.isVisible {
+                continue
+            }
             guard let kind = kinds.kind(named: series.options.kind) else {
                 continue
             }
-            let axis = series.options.xAxisIndex ?? 0
-            let index = axis < xAxes.count ? xAxes[axis].grid : 0
-            let context = index < grids.count ? grids[index].context(for: series) : SeriesContext(plot: laidOut.plot(at: index), x: .Linear(LinearScale(domain: (0, 1), range: (0, 1))), y: .Linear(LinearScale(domain: (0, 1), range: (0, 1))))
+            guard var context = context(for: series) else {
+                continue
+            }
+            context.ink = ink(for: series, metrics)
+            context.ink.labels = labelLayer
+            context.ink.seconds = now
+            if !animator.hasEntered(series.id) && series.count <= animator.options.limit {
+                animator.enter(series.id, at: now)
+            }
+            let progress = animator.progress(of: series.id, now: now)
+            context.ink.progress = progress
+            let tween = animator.tweenProgress(of: series.id, now: now)
+            series.tweenAmount = F64(tween)
+            if tween >= 1 && !series.tweenFrom.isEmpty {
+                series.tweenFrom = []
+            }
             recorder.pushClip(rect: context.plot)
+            var revealed = false
+            if progress < 1 && !kind.animatesEntry {
+                // A kind that does not grow its points is revealed from the
+                // start of its plot.
+                let plot = context.plot
+                let reveal = context.inverted ? RectF(x: plot.x, y: plot.y, width: plot.width, height: plot.height * progress) : RectF(x: plot.x, y: plot.y, width: plot.width * progress, height: plot.height)
+                recorder.pushClip(rect: reveal)
+                revealed = true
+            }
+            if slide != 0 && context.kind == .Cartesian {
+                recorder.pushTransform(Matrix3x2(translation: context.inverted ? Vector2(0, slide) : Vector2(slide, 0)))
+            }
             kind.record(series, in: context, into: &recorder)
+            if let plot = series.options as? PlotSeriesOptions {
+                if plot.markPoints != none || plot.markLines != none || plot.markAreas != none {
+                    MarkRecorder.series(series, plot, context, &recorder)
+                }
+            }
+            if slide != 0 && context.kind == .Cartesian {
+                recorder.popTransform()
+            }
+            if revealed {
+                recorder.popClip()
+            }
             recorder.popClip()
         }
+        // Series leaving fade where they were.
+        for leaving in animator.leaving {
+            let faded = 1 - animator.eased(now - leaving.start, animator.options.update)
+            if faded <= 0 {
+                continue
+            }
+            recorder.pushLayer(opacity: faded)
+            recorder.pushClip(rect: leaving.context.plot)
+            leaving.kind.record(leaving.series, in: leaving.context, into: &recorder)
+            recorder.popClip()
+            recorder.popLayer()
+        }
+        labelLayer.record(into: &recorder)
+        if hasDecorations() {
+            ChartDecorations.annotations(self, &recorder, metrics)
+            ChartDecorations.brushes(self, &recorder)
+            ChartDecorations.axisPointer(self, &recorder, metrics)
+            ChartDecorations.titles(self, &recorder, metrics)
+            ChartDecorations.legends(self, &recorder, metrics)
+            ChartDecorations.visualMaps(self, &recorder, metrics)
+            ChartDecorations.sliders(self, &recorder)
+            ChartDecorations.keyboardPoint(self, &recorder)
+            tooltipItems = tooltipNow()
+            ChartDecorations.tooltip(self, &recorder, metrics)
+            if let text = loadingText {
+                ChartDecorations.message(self, text, veil: true, &recorder, metrics)
+            } else if !seriesList.isEmpty && isEmptyOfData() {
+                ChartDecorations.message(self, current.noData ?? "No data", veil: false, &recorder, metrics)
+            }
+        }
+        animator.settle(now: now)
+        events.rendered()
+        let running = animator.isRunning(now: now)
+        if wasAnimating && !running {
+            events.finished()
+        }
+        wasAnimating = running
+    }
+
+    // Whether it has anything to draw round its series: a cheap test that
+    // keeps a bare streaming chart's frame to its series.
+    fn hasDecorations() -> Bool {
+        return !current.title!.isEmpty || !legendModels.isEmpty || !current.tooltip!.isEmpty || !current.visualMap!.isEmpty
+            || !laidOut.sliders.isEmpty || !current.annotation!.isEmpty || !brushShapes.isEmpty || interaction.brushing != none
+            || keyboardPoint != none || loadingText != none || linkedX != none || seriesList.isEmpty || isEmptyOfData()
+    }
+
+    /// The kind of coordinate system a series is placed by: its own, or its
+    /// kind's.
+    public fn systemKind(of series: ChartSeries) -> CoordinateSystemKind {
+        if let given = series.options.coordinateSystem {
+            return given
+        }
+        return kinds.kind(named: series.options.kind)?.coordinateSystem ?? .Cartesian
+    }
+
+    /// What a series was last recorded with: its coordinate system and its
+    /// scales; none for one placed by a system the chart does not have.
+    public fn context(for series: ChartSeries) -> SeriesContext? {
+        let kind = systemKind(of: series)
+        if kind == .Cartesian {
+            let xAxes = current.xAxis!
+            let axis = series.options.xAxisIndex ?? 0
+            let index = axis < xAxes.count ? xAxes[axis].grid : 0
+            if index < grids.count {
+                return grids[index].context(for: series)
+            }
+            return none
+        }
+        let list = systemsByKind[kind] ?? []
+        let index = series.options.coordinateSystemIndex ?? 0
+        if index < 0 || index >= list.count {
+            return none
+        }
+        return SeriesContext(system: list[index])
+    }
+
+    /// The coordinate systems of a kind other than grids, as the last draw
+    /// laid them out.
+    public fn systems(_ kind: CoordinateSystemKind) -> (any CoordinateSystem)[>..] => systemsByKind[kind] ?? []
+
+    // The series placed by one system.
+    fn seriesOn(_ kind: CoordinateSystemKind, _ index: Int) -> ChartSeries[>..] {
+        var found: ChartSeries[>..] = []
+        for series in seriesList {
+            if systemKind(of: series) == kind && (series.options.coordinateSystemIndex ?? 0) == index {
+                found.append(series)
+            }
+        }
+        return found
+    }
+
+    // Lays out the systems that are not grids, in the room titles and
+    // legends leave.
+    fn laySystems(_ metrics: LabelMetrics) {
+        let bounds = laidOut.bounds
+        let room = laidOut.content
+        var made: [CoordinateSystemKind: (any CoordinateSystem)[>..]] = [:]
+        var polars: (any CoordinateSystem)[>..] = []
+        for (index, options) in current.polar!.enumerated() {
+            polars.append(PolarSystem(options: options, bounds: bounds, room: room, series: seriesOn(.Polar, index)))
+        }
+        made[.Polar] = polars
+        var radars: (any CoordinateSystem)[>..] = []
+        for (index, options) in current.radar!.enumerated() {
+            radars.append(RadarSystem(options: options, bounds: bounds, room: room, series: seriesOn(.Radar, index)))
+        }
+        made[.Radar] = radars
+        var parallels: (any CoordinateSystem)[>..] = []
+        for (index, options) in current.parallel!.enumerated() {
+            parallels.append(ParallelSystem(options: options, bounds: bounds, room: room, series: seriesOn(.Parallel, index), metrics: metrics))
+        }
+        made[.Parallel] = parallels
+        var singles: (any CoordinateSystem)[>..] = []
+        for (index, options) in current.singleAxis!.enumerated() {
+            singles.append(SingleAxisSystem(options: options, bounds: bounds, room: room, series: seriesOn(.SingleAxis, index), metrics: metrics))
+        }
+        made[.SingleAxis] = singles
+        var calendars: (any CoordinateSystem)[>..] = []
+        for options in current.calendar! {
+            calendars.append(CalendarSystem(options: options, bounds: bounds, room: room, metrics: metrics))
+        }
+        made[.Calendar] = calendars
+        var matrices: (any CoordinateSystem)[>..] = []
+        for (index, options) in current.matrix!.enumerated() {
+            let area = index < laidOut.matrices.count ? laidOut.matrices[index] : room
+            matrices.append(MatrixSystem(area: area, columns: (options.columns ?? []).count, rows: (options.rows ?? []).count, columnHeaders: options.columns ?? [], rowHeaders: options.rows ?? []))
+        }
+        made[.Matrix] = matrices
+        // A box for every series that places itself: as many as asked for.
+        var boxes: (any CoordinateSystem)[>..] = [BoxSystem(area: room)]
+        for series in seriesList {
+            if systemKind(of: series) == .None {
+                let wanted = (series.options.coordinateSystemIndex ?? 0) + 1
+                while boxes.count < wanted {
+                    boxes.append(BoxSystem(area: room))
+                }
+            }
+        }
+        made[.None] = boxes
+        for provider in providers {
+            var provided: (any CoordinateSystem)[>..] = []
+            var at = 0
+            while let system = provider.system(at: at, bounds: bounds, room: room, series: seriesOn(provider.kind, at)) {
+                provided.append(system)
+                at += 1
+            }
+            made[provider.kind] = provided
+        }
+        systemsByKind = made
     }
 
     /// How its axis labels are measured: in its document's fonts at three
@@ -314,10 +1835,31 @@ public final class Chart: Element {
 
     fn layAxes(_ metrics: LabelMetrics) -> CartesianGrid[>..] {
         var made: CartesianGrid[>..] = []
+        let placed = gridded
+        let options = zoomWindows.isEmpty ? current : zoomed()
         for index in 0..<laidOut.plots.count {
-            made.append(CartesianGrid(index: index, plot: laidOut.plot(at: index), options: current, series: seriesList, metrics: metrics))
+            made.append(CartesianGrid(index: index, plot: laidOut.plot(at: index), options: options, series: placed, metrics: metrics))
         }
         return made
+    }
+
+    // Stacks, places bars in their bands, and lets each kind move what its
+    // axes show: only for a chart that has a series that needs it.
+    fn arrange() {
+        StackLayout.apply(seriesList, chart: self)
+        BarLayout.apply(seriesList, chart: self)
+        for series in seriesList {
+            kinds.kind(named: series.options.kind)?.widen(series)
+        }
+    }
+
+    // Whether it has a system other than grids to lay out.
+    fn hasOtherSystems() -> Bool {
+        if !providers.isEmpty || !current.polar!.isEmpty || !current.radar!.isEmpty || !current.parallel!.isEmpty
+            || !current.singleAxis!.isEmpty || !current.calendar!.isEmpty || !current.matrix!.isEmpty {
+            return true
+        }
+        return gridded.count != seriesList.count
     }
 
     fn room() -> [String: F32] {
@@ -465,6 +2007,22 @@ public final class Chart: Element {
             data.link(self)
         }
         linked = used
+        var placed: ChartSeries[>..] = []
+        for series in seriesList {
+            if systemKind(of: series) == .Cartesian {
+                placed.append(series)
+            }
+        }
+        gridded = placed
+        styles.sync(self)
+        arranged = false
+        for series in seriesList {
+            let kind = kinds.kind(named: series.options.kind)
+            let stacked = (series.options as? PlotSeriesOptions)?.stack != none
+            if stacked || (kind?.sharesBands ?? false) || (kind?.widensAxes ?? false) {
+                arranged = true
+            }
+        }
         return moved
     }
 
@@ -496,6 +2054,7 @@ public final class Chart: Element {
     }
 
     fn removeSeries(_ series: ChartSeries) {
+        willRemove(series)
         var kept: ChartSeries[>..] = []
         var options: (any SeriesOptions)[>..] = []
         for each in seriesList {
@@ -533,7 +2092,7 @@ public final class Chart: Element {
     // ---- Merging ------------------------------------------------------------
 
     static fn empty() -> ChartOptions {
-        return ChartOptions(title: [], legend: [], tooltip: [], grid: [], xAxis: [], yAxis: [], dataZoom: [], series: [])
+        return ChartOptions(title: [], legend: [], tooltip: [], grid: [], xAxis: [], yAxis: [], dataZoom: [], series: [], polar: [], radar: [], parallel: [], singleAxis: [], calendar: [], matrix: [], annotation: [], visualMap: [], brush: [])
     }
 
     fn merged<C: ComponentOptions>(_ existing: C[>..], _ incoming: C[>..]?, _ mode: MergeMode, _ kind: ChartComponent) -> C[>..] {
@@ -638,11 +2197,15 @@ public final class Chart: Element {
                     let data = options.data
                     options.data = none
                     if !options.isSame(as: series.options) {
+                        if options.kind != series.options.kind {
+                            willMorph(series)
+                        }
                         series.options = options
                         changed = true
                     }
                     if let values = data {
-                        series.own.removeAll()
+                        willReplace(series)
+                        series.own.restart()
                         series.own.appendColumn(values, into: 0)
                         changed = true
                     }
@@ -668,6 +2231,7 @@ public final class Chart: Element {
         }
         for index in 0..<seriesList.count {
             if !keptOld[index] {
+                willRemove(seriesList[index])
                 seriesList[index].isRemoved = true
                 seriesList[index].chart = none
                 changed = true
@@ -691,10 +2255,22 @@ public final class Chart: Element {
         return changed
     }
 
+    // The colours series and points take in turn: the options', the
+    // stylesheet's, or the default.
+    var palette: Color[>..] {
+        get {
+            let sheet = styles.palette
+            return current.color ?? (sheet.isEmpty ? ChartOptions.palette : sheet)
+        }
+    }
+
     fn recolour() {
-        let palette = current.color ?? ChartOptions.palette
+        let sheet = styles.palette
+        let palette = current.color ?? (sheet.isEmpty ? ChartOptions.palette : sheet)
         for series in seriesList {
-            series.color = series.options.color ?? (palette.isEmpty ? Color.black : palette[series.index % palette.count])
+            let look = series.index < styles.looks.count ? styles.looks[series.index] : none
+            series.sheetStyle = look
+            series.color = series.options.color ?? look?.color ?? (palette.isEmpty ? Color.black : palette[series.index % palette.count])
         }
     }
 
