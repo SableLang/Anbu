@@ -70,6 +70,12 @@ public final class Document: ContainerBoxes {
     /// what elements told of their sizes changed (`Element.onResized`).
     public static let settleLimit: Int = 4
 
+    // How deep a tree the walks that recurse (the draw pass, hit testing)
+    // are trusted with: deeper than this (`deepest`), they climb instead,
+    // so the machine's stack is never in danger however deep the tree
+    // (#195), and a tree anyone draws pays nothing for it.
+    static let walkDepth: Int = 64
+
     var surfaceWidth: F32
     var surfaceHeight: F32
     var bySlot: Element?[>..] = []
@@ -108,6 +114,14 @@ public final class Document: ContainerBoxes {
     var hasContainers: Bool = false
     var fontChain: FontChain? = none
     var recorder: DrawRecorder = DrawRecorder()
+    // What each element the draw pass is inside passes down and undoes,
+    // where the tree is too deep to recurse over (`recordListed`): a stack
+    // kept between passes.
+    var drawLevels: DrawLevel[>..] = []
+    // How many levels below the root the tree went, as the last walk that
+    // gave elements layout nodes counted them (`placeChildren`): only ever
+    // too many, since a subtree taken out is not counted out.
+    var deepest: Int = 0
     var glyphBuffer: PositionedGlyph[>..] = []
     let paintIds: PaintProperties
     var focusedElement: Element? = none
@@ -1147,6 +1161,9 @@ public final class Document: ContainerBoxes {
     /// assert(document.drawing.count == 1 && document.drawing.paint(at: 0) == Paint.Solid(Color.red))
     /// ```
     public fn draw() -> Int {
+        if deepest >= Document.walkDepth {
+            return drawDeep()
+        }
         recorder.restart()
         drawnLast = 0
         record(root, Element.visibilityProperty.defaultValue)
@@ -1165,8 +1182,24 @@ public final class Document: ContainerBoxes {
         return drawnLast
     }
 
+    // The same, for a tree too deep to recurse over.
+    @inline(never)
+    fn drawDeep() -> Int {
+        recorder.restart()
+        drawnLast = 0
+        recordListed(root, Element.visibilityProperty.defaultValue)
+        settle(.Draw)
+        return drawnLast
+    }
+
+    // An element and everything in it, by recursing: for a tree no deeper
+    // than `walkDepth` (`deepest`), which is any tree anyone draws.
     // `inherited` is what the parent showed of `visibility`, passed down so
     // that an element with no value of its own does not climb for it.
+    // `enter` and `leave` take the same steps one at a time, for
+    // `recordListed`; they are written out here because this is the walk
+    // every frame takes, and the call and the optional between them cost
+    // it more than a per cent of a frame.
     fn record(_ element: Element, _ inherited: Visibility) {
         // One attached since the last style pass has not been laid out, and
         // nor has anything inside it (`placeLayout`).
@@ -1191,21 +1224,7 @@ public final class Document: ContainerBoxes {
         let id = element.layoutId
         let box = element.box
         if visibility == .Visible && !element.paint.hiddenByStyle {
-            let before = recorder.count
-            if element.paint.hasBackground && box.width > 0 && box.height > 0 {
-                let fill = Paint.Solid(element.paint.background)
-                if element.paint.radius > 0 {
-                    recorder.fill(roundedRect: box, radiusX: element.paint.radius, radiusY: element.paint.radius, with: fill)
-                } else {
-                    recorder.fill(rect: box, with: fill)
-                }
-            }
-            border(element, id, box)
-            element.onDraw(&recorder, box)
-            text(element, id, box, element.paint.ink)
-            if recorder.count > before {
-                drawnLast += 1
-            }
+            paintOwn(element, id, box)
         }
         let clips = element.paint.clips
         if clips {
@@ -1230,6 +1249,120 @@ public final class Document: ContainerBoxes {
             recorder.popClip()
         }
         if opacity < 1 {
+            recorder.popLayer()
+        }
+    }
+
+    // The same in the same order, by a walk that climbs by each element's
+    // parent and place rather than recursing, so a deep tree is not the
+    // stack's: what each element still open passes down and must undo is
+    // on a kept stack, a level each.
+    @inline(never)
+    fn recordListed(_ top: Element, _ inherited: Visibility) {
+        var element = top
+        var visibility = inherited
+        while true {
+            if let level = enter(element, visibility) {
+                if element.childCount > 0 {
+                    drawLevels.append(level)
+                    visibility = level.visibility
+                    element = element.child(at: 0)
+                    continue
+                }
+                leave(level)
+            }
+            // The next sibling of it or of the nearest ancestor that has
+            // one, each ancestor left as it is climbed past.
+            var climbing = true
+            while climbing {
+                if element === top {
+                    return
+                }
+                guard let owner = element.parentLink else {
+                    return
+                }
+                if element.position + 1 < owner.childCount {
+                    element = owner.child(at: element.position + 1)
+                    climbing = false
+                } else {
+                    element = owner
+                    leave(drawLevels.removeLast())
+                }
+            }
+            visibility = drawLevels[drawLevels.count - 1].visibility
+        }
+    }
+
+    // Records what an element draws of its own and opens what its children
+    // are drawn inside; none for one passed over with everything in it.
+    // `inherited` is what the parent showed of `visibility`, passed down so
+    // that an element with no value of its own does not climb for it.
+    fn enter(_ element: Element, _ inherited: Visibility) -> DrawLevel? {
+        // One attached since the last style pass has not been laid out, and
+        // nor has anything inside it (`placeLayout`).
+        if element.paint.skipped || !element.layoutId.isValid {
+            return none
+        }
+        var visibility = inherited
+        let own = element.slot(of: Element.visibilityProperty.id)
+        if own >= 0 {
+            visibility = element.storedValue(at: own) as! Visibility
+        }
+        if visibility == .Collapsed {
+            return none
+        }
+        let opacity = element.paint.opacity
+        if opacity <= 0 {
+            return none
+        }
+        if opacity < 1 {
+            recorder.pushLayer(opacity: opacity)
+        }
+        let id = element.layoutId
+        let box = element.box
+        if visibility == .Visible && !element.paint.hiddenByStyle {
+            paintOwn(element, id, box)
+        }
+        let clips = element.paint.clips
+        if clips {
+            let left = layout.resolvedBorder(of: id, .Left)
+            let top = layout.resolvedBorder(of: id, .Top)
+            recorder.pushClip(rect: RectF(
+                x: box.x + left,
+                y: box.y + top,
+                width: box.width - left - layout.resolvedBorder(of: id, .Right),
+                height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
+            ))
+        }
+        return DrawLevel(visibility: visibility, clips: clips, layered: opacity < 1)
+    }
+
+    // What an element draws of its own: its background, its border, what
+    // its type draws, and its text; counted when it drew anything.
+    fn paintOwn(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        let before = recorder.count
+        if element.paint.hasBackground && box.width > 0 && box.height > 0 {
+            let fill = Paint.Solid(element.paint.background)
+            if element.paint.radius > 0 {
+                recorder.fill(roundedRect: box, radiusX: element.paint.radius, radiusY: element.paint.radius, with: fill)
+            } else {
+                recorder.fill(rect: box, with: fill)
+            }
+        }
+        border(element, id, box)
+        element.onDraw(&recorder, box)
+        text(element, id, box, element.paint.ink)
+        if recorder.count > before {
+            drawnLast += 1
+        }
+    }
+
+    // Closes what `enter` opened, once everything inside is recorded.
+    fn leave(_ level: DrawLevel) {
+        if level.clips {
+            recorder.popClip()
+        }
+        if level.layered {
             recorder.popLayer()
         }
     }
@@ -1466,6 +1599,11 @@ public final class Document: ContainerBoxes {
     /// assert(document.hitTest(x: 300, y: 10) == none)
     /// ```
     public fn hitTest(x: F32, y: F32) -> Element? {
+        // What was attached since the last style pass has not been counted
+        // (`placeChildren`), and `hit` walks into it.
+        if deepest >= Document.walkDepth || unplacedCount > 0 {
+            return hitListed(root, x, y)
+        }
         return hit(root, x, y)
     }
 
@@ -1499,6 +1637,9 @@ public final class Document: ContainerBoxes {
         return element(at: StyleNodeId(target.id))
     }
 
+    // Later children first and each element after everything in it, as
+    // they are drawn the other way round: by recursing, for a tree no
+    // deeper than `walkDepth` (`deepest`).
     fn hit(_ element: Element, _ x: F32, _ y: F32) -> Element? {
         if element.paint.skipped || element.visibility == .Collapsed {
             return none
@@ -1522,6 +1663,61 @@ public final class Document: ContainerBoxes {
             return element
         }
         return none
+    }
+
+    // The same, by a walk that climbs by each element's parent and place
+    // rather than recursing, so a deep tree is not the stack's.
+    fn hitListed(_ top: Element, _ x: F32, _ y: F32) -> Element? {
+        var element = top
+        while true {
+            let over = passesOver(element, x, y)
+            if !over && element.childCount > 0 {
+                element = element.child(at: element.childCount - 1)
+                continue
+            }
+            if !over && isHit(element, x, y) {
+                return element
+            }
+            // The previous sibling of it or of the nearest ancestor that
+            // has one, each ancestor tried as it is climbed past.
+            var climbing = true
+            while climbing {
+                if element === top {
+                    return none
+                }
+                guard let owner = element.parentLink else {
+                    return none
+                }
+                if element.position > 0 {
+                    element = owner.child(at: element.position - 1)
+                    climbing = false
+                } else {
+                    element = owner
+                    if isHit(element, x, y) {
+                        return element
+                    }
+                }
+            }
+        }
+    }
+
+    // Whether nothing of an element, nor of anything in it, is under a
+    // point: not displayed, collapsed, or clipping it out.
+    fn passesOver(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        if element.paint.skipped || element.visibility == .Collapsed {
+            return true
+        }
+        return element.paint.clips && !Document.inside(element.box, x, y)
+    }
+
+    // Whether an element itself, rather than something in it, is what a
+    // point finds.
+    fn isHit(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        return Document.inside(element.box, x, y) && element.visibility == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer
+    }
+
+    static fn inside(_ box: RectF, _ x: F32, _ y: F32) -> Bool {
+        return x >= box.x && y >= box.y && x < box.x + box.width && y < box.y + box.height
     }
 
     // ---- Focus -----------------------------------------------------------------
@@ -2210,6 +2406,11 @@ public final class Document: ContainerBoxes {
         // (CSS 2.1 § 10.8), from the first font of the chain at its size.
         layout.setStrut(id, strutOf(fontSize))
         layout.setVerticalAlign(id, builder.verticalAlign(style, context))
+        if built.display == .Inline || built.display == .Block {
+            // Only an inline box and a block container that lays lines out
+            // read it: an element of any other kind never looks.
+            layout.setUnicodeBidi(id, builder.unicodeBidi(style))
+        }
         let textMoved = measureText(element, built.display != .None)
         if layoutMoved || textMoved || paragraphMoved {
             // What a text leaf's edges read may have moved: a box's display,
@@ -2574,6 +2775,10 @@ public final class Document: ContainerBoxes {
     // allocates nor runs out of one on a deep tree.
     fn placeChildren(of top: Element) {
         var element = top
+        var depth = 0
+        if top === root {
+            deepest = 0
+        }
         while true {
             var at = 0
             // A surface's root is laid out on its own (`createSurface`): it
@@ -2595,6 +2800,10 @@ public final class Document: ContainerBoxes {
             }
             if element.childCount > 0 {
                 element = element.child(at: 0)
+                depth += 1
+                if depth > deepest {
+                    deepest = depth
+                }
                 continue
             }
             // The next sibling of it or of the nearest ancestor that has
@@ -2612,6 +2821,7 @@ public final class Document: ContainerBoxes {
                     climbing = false
                 } else {
                     element = owner
+                    depth -= 1
                 }
             }
         }
@@ -2689,6 +2899,15 @@ enum StyleChangeKind {
     State
     // The element asked for its cascade to run again (`Element.invalidate`).
     Element
+}
+
+// What the draw pass keeps of an element whose children it is drawing:
+// the `visibility` they inherit, and whether it pushed a clip and a layer
+// to pop once they are drawn.
+struct DrawLevel {
+    var visibility: Visibility
+    var clips: Bool
+    var layered: Bool
 }
 
 // One change since the last style pass.
