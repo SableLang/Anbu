@@ -87,14 +87,20 @@ import Sable.Syntax
 /// can find — a path the scope has no value for — is reported and the rest
 /// applied, as a build always is.
 ///
+/// **A document registered as an element type** (`register`) is reloaded
+/// the same way inside every element of the type: its own content is
+/// matched and kept, and the element, with its parameters and what its tag
+/// put in its slots, stays where it is.
+///
 /// **A `.sb` file** is reported as not reloaded: reloading Sable code waits
 /// on the compiler (Anbu #19, Rikarin/Sable#324).
 public final class HotReloadHost {
     /// The document the files are reapplied to.
     public let document: Document
 
-    /// What a markup document's capitalised tags are looked up in.
-    public let types: ElementTypes
+    /// What a markup document's capitalised tags are looked up in, with the
+    /// documents registered here as types (`register`).
+    public internal(set) var types: ElementTypes
 
     /// What the bindings of the markup it mounts run on: a document's
     /// expressions that read signals (`MarkupScope.set(_:signal:)`).
@@ -191,9 +197,70 @@ public final class HotReloadHost {
         return built
     }
 
+    /// Registers a markup document as an element type in `types`, under a
+    /// name (`ElementType(_:template:scope:)`), and remembers the file it
+    /// came from; the type.
+    ///
+    /// A reload of the file builds the elements made from then on from the
+    /// new version, and rebuilds every element of the type made before it
+    /// in place, as a mounted document's are: each element its document
+    /// made is matched to one of the new version's and kept, with its
+    /// state, and changed by what the version changed and nothing else.
+    /// The element itself is kept — its parameters, what its tag put in its
+    /// slots, and where it is. Register a document before mounting one that
+    /// names it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let host = HotReloadHost(document: document)
+    /// let field = FilePath("ui/Field.axml")
+    /// _ = host.register(field, "@param label: String\n<caption>@label</caption>", as: "Field")
+    /// let built = host.mount(FilePath("ui/panel.axml"), "<panel><Field label=\"Size\"/></panel>", in: document.root)
+    /// let made = built.roots[0].child(at: 0)
+    /// let caption = made.child(at: 0)
+    /// assert(caption.child(at: 0).text == "Size")
+    /// let report = host.reload(field, "@param label: String\n<caption class=\"wide\">@label</caption>")!
+    /// assert(report.applied && report.kept == 2)
+    /// assert(made.child(at: 0) === caption && caption.hasClass("wide"))
+    /// ```
+    public fn register(_ path: FilePath, _ text: String, as name: String, scope: @escaping () -> MarkupScope = { MarkupScope() }) -> ElementType {
+        let key = HotReloadHost.normalized(path)
+        var found: BoundDocument? = none
+        for bound in documents {
+            if bound.path == key {
+                found = bound
+            }
+        }
+
+        if let bound = found {
+            if bound.text != text {
+                _ = reload(path, text)
+            }
+        } else {
+            let tree = AxmlParser.parse(text, path: HotReloadHost.display(path))
+            let made = BoundDocument(path: key, text: text, tree: tree, template: MarkupTemplate.bind(tree, types: types))
+            documents.append(made)
+            found = made
+        }
+
+        let bound = found!
+        if let type = bound.component {
+            return type
+        }
+
+        let type = ElementType(name, template: bound.template, on: scheduler, scope: scope, made: (component: MarkupComponent) => {
+            bound.keep(component)
+        })
+
+        bound.component = type
+        types.register(type)
+        restyleDocument(bound, bound.template)
+        return type
+    }
+
     /// Whether a change to the file has something here to reapply: a
     /// stylesheet loaded or bound from it, or a markup document mounted from
-    /// it.
+    /// it or registered as a type.
     public fn watches(_ path: FilePath) -> Bool {
         let key = HotReloadHost.normalized(path)
         for bound in sheets {
@@ -390,6 +457,11 @@ public final class HotReloadHost {
             reconcile(mount, template, &diagnostics, &tally)
         }
 
+        if let type = bound.component {
+            type.replace(template: template)
+            rebuildComponents(bound, template, &diagnostics, &tally)
+        }
+
         restyleDocument(bound, template)
         return ReloadReport(
             path: path,
@@ -402,6 +474,27 @@ public final class HotReloadHost {
             removed: tally.removed,
             focusKept: tally.focusKept
         )
+    }
+
+    // Every element of a registered document's type still alive, rebuilt in
+    // place from its new version: its parameters first, then its content
+    // matched as a mount's is, then the element takes it.
+    fn rebuildComponents(_ bound: BoundDocument, _ template: MarkupTemplate, _ diagnostics: inout Diagnostic[>..], _ tally: inout ReloadTally) {
+        var live: BoundComponent[>..] = []
+        for entry in bound.components {
+            guard let element = entry.element else {
+                continue
+            }
+
+            live.append(entry)
+            element.declare(template)
+            let mount = MarkupMount(parent: element, scope: element.scope, records: entry.records, built: element.content)
+            reconcile(mount, template, &diagnostics, &tally)
+            element.adopt(template, mount.built)
+            entry.records = mount.records
+        }
+
+        bound.components = live
     }
 
     // The document's '<style>' blocks, as one sheet: loaded the first time
@@ -658,11 +751,47 @@ final class BoundDocument {
     var styleSheet: Int = -1
     var styleText: String = ""
 
+    // The type it is registered as, and the elements of it made so far.
+    var component: ElementType? = none
+    var components: BoundComponent[>..] = []
+    var pruneAt: Int = 8
+
     init(path: FilePath, text: String, tree: SyntaxTree, template: MarkupTemplate) {
         self.path = path
         self.text = text
         self.tree = tree
         self.template = template
+    }
+
+    // Keeps an element of its type with the records of what its document
+    // made, forgetting those gone since the list last doubled.
+    fn keep(_ component: MarkupComponent) {
+        if components.count >= pruneAt {
+            var live: BoundComponent[>..] = []
+            for entry in components {
+                if entry.element != none {
+                    live.append(entry)
+                }
+            }
+
+            components = live
+            pruneAt = live.count * 2 + 8
+        }
+
+        components.append(BoundComponent(component, records: MarkupRecord.read(component.content)))
+    }
+}
+
+// An element of a registered document's type, held weakly so that it goes
+// when the program lets go of it, and the records of what its document last
+// made in it.
+final class BoundComponent {
+    weak var element: MarkupComponent?
+    var records: MarkupRecord[>..]
+
+    init(_ element: MarkupComponent, records: MarkupRecord[>..]) {
+        self.element = element
+        self.records = records
     }
 }
 
