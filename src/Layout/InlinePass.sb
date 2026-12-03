@@ -14,7 +14,11 @@ import Sable.Text
 // inline-level, and its own walk sends each RUN of inline-level children
 // among block-level ones here as CSS 2.1 § 9.2.1.1's anonymous block box —
 // which has no node, no style and no stored rectangle, and is a line walk
-// over a sub-range of the child list.
+// over a sub-range of the child list. A block-level box INSIDE an inline
+// box is the other half of § 9.2.1.1: it stays in the stream, where it
+// ends a line and is placed between two as block layout would place it
+// (`placeBlock`), and the inline boxes around it are fragmented as a line
+// break would fragment them.
 //
 // TEXT IS NOT BROKEN HERE, but it is split here. An `inline` text leaf
 // with a text callback (`LayoutTree.setTextFunction`) is an inline box
@@ -401,7 +405,9 @@ struct InlinePass {
                 scratch.appendItem(InlineItem(child, .Close))
                 continue
             }
-            scratch.appendItem(InlineItem(child, .Atomic))
+            // Only inside a flattened box: a container's own children here
+            // are all inline-level, or they would not be on lines.
+            scratch.appendItem(InlineItem(child, style.display.isInlineLevel ? .Atomic : .Block))
         }
         return start
     }
@@ -508,7 +514,38 @@ struct InlinePass {
         if mayReorder && scratch.bidiBase == streamBase {
             scratch.bidiBase = -1
         }
+        // Where the last block-in-inline box's bottom margin ended, and
+        // that margin: the next one's top margin collapses with it where
+        // nothing between them moved the walk on (§ 8.3.1 collapses
+        // through the empty anonymous block box between two).
+        var blockEnd = F32.nan
+        var blockMargin = CollapsibleMargin.zero
         while cursor < streamEnd {
+            if scratch.items[cursor].kind == .Block {
+                let block = placeBlock(
+                    scratch.items[cursor].node,
+                    y,
+                    y == blockEnd ? blockMargin : CollapsibleMargin.zero,
+                    direction,
+                    innerWidth,
+                    innerHeightForPercentages,
+                    insetLeft,
+                    performLayout,
+                    currentDepth
+                )
+                if firstBaseline.isNaN {
+                    firstBaseline = block.firstBaseline
+                }
+                if !block.lastBaseline.isNaN {
+                    lastBaseline = block.lastBaseline
+                }
+                y = block.end
+                blockEnd = block.end
+                blockMargin = block.margin
+                cursor += 1
+                offset = 0
+                continue
+            }
             let lineStart = cursor
             var lineTop = y
             var lineStartInset: F32 = 0
@@ -529,7 +566,7 @@ struct InlinePass {
                 lineEnd = broken.end
                 resume = broken.resume
                 placed = broken.placed
-                if placed == 0 && !holdsInlineBox(lineStart, lineEnd) {
+                if placed == 0 && !holdsInlineBox(lineStart, lineEnd) && !endsAtBlock(lineEnd, streamEnd) {
                     break
                 }
                 zeroHeight = placed == 0 && !hasNonZeroInlineBoxEdge(lineStart, lineEnd)
@@ -587,7 +624,7 @@ struct InlinePass {
                     probeHeight = metrics.height
                 }
                 if placed == 0 {
-                    if !holdsInlineBox(lineStart, lineEnd) {
+                    if !holdsInlineBox(lineStart, lineEnd) && !endsAtBlock(lineEnd, streamEnd) {
                         // Nothing but floats and out-of-flow boxes are
                         // left: the floats still go at this line's top.
                         _ = placeFloatsOnLine(
@@ -772,6 +809,148 @@ struct InlinePass {
         )
     }
 
+    // ── Block-in-inline ─────────────────────────────────────────────────
+
+    // Lays out and places a block-level box an inline box holds (CSS 2.1
+    // § 9.2.1.1) from `top` down, as block layout places an in-flow child:
+    // § 10.3.3's width across the container's content box, `auto` inline
+    // margins sharing what is left, and its top margin collapsing with
+    // `previous`, the bottom margin of a block-in-inline box just above it
+    // with nothing between them but empty lines. Its position is in the
+    // container's coordinates, as an atomic item's is, and the boxes it is
+    // in rebase it when they close. Answers where its bottom margin ends,
+    // that margin, and its baselines from the container's top.
+    //
+    // Never inlined: the walk tests for one at the top of each line, and
+    // pays for no more than that test where there is none.
+    @inline(never)
+    private fn placeBlock(
+        _ child: Int,
+        _ top: F32,
+        _ previous: CollapsibleMargin,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeightForPercentages: F32,
+        _ insetLeft: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> (end: F32, margin: CollapsibleMargin, firstBaseline: F32, lastBaseline: F32) {
+        let style = tree.styles[child]
+        let marginStartIsAuto = StyleResolution.inlineStartMarginIsAuto(style, .Row, direction)
+        let marginEndIsAuto = StyleResolution.inlineEndMarginIsAuto(style, .Row, direction)
+        let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
+        let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
+        let marginTop = StyleResolution.inlineStartMargin(style, .Column, direction, innerWidth)
+        let marginBottom = StyleResolution.inlineEndMargin(style, .Column, direction, innerWidth)
+        let box = BlockPass(pass).resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
+        let stretchWidth = LayoutMath.larger(0, innerWidth - marginStart - marginEnd)
+        let childWidth = LayoutMath.larger(
+            LayoutMath.clamped(box.width.isNaN ? stretchWidth : box.width, minimum: box.minWidth, maximum: box.maxWidth),
+            StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
+        )
+        var childHeight = F32.nan
+        var heightMode = SizingMode.MaxContent
+        if !box.height.isNaN {
+            childHeight = LayoutMath.clamped(box.height, minimum: box.minHeight, maximum: box.maxHeight)
+                + marginTop
+                + marginBottom
+            heightMode = .StretchFit
+        }
+        let free = LayoutMath.larger(0, stretchWidth - childWidth)
+        let autoCount = (marginStartIsAuto ? 1 : 0) + (marginEndIsAuto ? 1 : 0)
+        let autoInline = autoCount > 0 ? free / (autoCount as F32) : 0
+        let usedStart = marginStartIsAuto ? autoInline : marginStart
+        let usedEnd = marginEndIsAuto ? autoInline : marginEnd
+        let offsetFromLeft = direction == .Ltr ? usedStart : innerWidth - childWidth - usedStart
+        // Where its top margin is known only once it is laid out, since
+        // its first child's may join it; until then, its own. That is the
+        // origin a box that shares the context's floats reads them from.
+        let guessedTop = top - previous.collapsed + previous.with(marginTop).collapsed
+        let sharesFloats = tree.hasFloats && tree.flags[child].contains(.SharesFloats)
+        let context = tree.floatWorkspace()
+        let containerOriginX = context.originX
+        let containerOriginY = context.originY
+        if sharesFloats {
+            // A cache hit places no floats: see `BlockPass.forgetCachedAnswers`.
+            tree.results[child].nextCachedMeasurementsIndex = 0
+            tree.results[child].cachedLayout = CachedMeasurement.unanswered()
+            context.originX = containerOriginX + insetLeft + offsetFromLeft
+            context.originY = containerOriginY + guessedTop
+        }
+        _ = pass.layoutInternal(
+            child,
+            childWidth + marginStart + marginEnd,
+            childHeight,
+            direction,
+            .StretchFit,
+            heightMode,
+            innerWidth,
+            innerHeightForPercentages,
+            performLayout,
+            currentDepth
+        )
+        if sharesFloats {
+            context.originX = containerOriginX
+            context.originY = containerOriginY
+        }
+        let topSet = tree.results[child].topCollapsibleMargin.with(marginTop)
+        let bottomSet = tree.results[child].bottomCollapsibleMargin.with(marginBottom)
+        let boxTop = top - previous.collapsed + previous.with(topSet).collapsed
+        if performLayout {
+            let relative = pass.relativePosition(child, .Row, direction, innerWidth)
+            let relativeX = direction == .Ltr ? relative : -relative
+            let relativeY = pass.relativePosition(child, .Column, direction, LayoutMath.orZero(innerHeightForPercentages))
+            tree.results[child].position[Edge.Left.slot] = insetLeft + offsetFromLeft + relativeX
+            tree.results[child].position[Edge.Top.slot] = boxTop + relativeY
+            tree.results[child].margin[(direction == .Ltr ? Edge.Left : Edge.Right).slot] = usedStart
+            tree.results[child].margin[(direction == .Ltr ? Edge.Right : Edge.Left).slot] = usedEnd
+        }
+        let first = tree.firstLineBaseline(child)
+        let last = tree.lastLineBaseline(child)
+        return (
+            end: boxTop + tree.results[child].measuredDimensions[Dimension.Height.slot] + bottomSet.collapsed,
+            margin: bottomSet,
+            firstBaseline: first.isNaN ? first : boxTop + first,
+            lastBaseline: last.isNaN ? last : boxTop + last
+        )
+    }
+
+    // A block-in-inline box's part in `contentWidth`: its max-content
+    // contribution, and its min-content one, margins included. Neither is
+    // a line's: it is on lines of its own.
+    @inline(never)
+    private fn blockContentWidth(
+        _ child: Int,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ availableInnerWidth: F32,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> (preferred: F32, minimum: F32) {
+        let preferred = itemContentWidth(child, direction, availableInnerWidth, ownerWidth, ownerHeight, currentDepth)
+        if widthSizingMode == .MaxContent || availableInnerWidth.isNaN
+            || pass.hasDefiniteLength(child, .Width, availableInnerWidth) {
+            return (preferred: preferred, minimum: preferred)
+        }
+        // Offered no room at all, a box shrinks to fit its min-content
+        // width (§ 10.3.9).
+        let margin = StyleResolution.marginForAxis(tree.styles[child], .Row, LayoutMath.orZero(availableInnerWidth))
+        _ = pass.layoutInternal(
+            child,
+            margin,
+            F32.nan,
+            direction,
+            .FitContent,
+            .MaxContent,
+            ownerWidth,
+            ownerHeight,
+            false,
+            currentDepth
+        )
+        return (preferred: preferred, minimum: tree.results[child].measuredDimensions[Dimension.Width.slot] + margin)
+    }
+
     // ── Inline boxes' edges ─────────────────────────────────────────────
 
     // How far the inline-start edge of a non-atomic inline box advances
@@ -832,6 +1011,12 @@ struct InlinePass {
         }
         return false
     }
+
+    // Whether a line ends because a block-in-inline box comes next: a line
+    // of nothing but floats and out-of-flow boxes before one is still a
+    // line, or the walk would stop short of the block.
+    private fn endsAtBlock(_ lineEnd: Int, _ streamEnd: Int) -> Bool =>
+        lineEnd < streamEnd && scratch.items[lineEnd].kind == .Block
 
     // Whether any inline box opened in a run has a margin, border or
     // padding, which is what keeps a line of nothing else from being
@@ -925,6 +1110,10 @@ struct InlinePass {
                     lineWidth += startEdge(item.node, direction, innerWidth)
                 } else if item.kind == .Close {
                     lineWidth += endEdge(item.node, direction, innerWidth)
+                } else if item.kind == .Block {
+                    // § 9.2.1.1: the line ends before a block-level box,
+                    // whatever room it has left.
+                    return finishLine(cursor, 0, placed, trailing)
                 }
                 cursor += 1
                 continue
@@ -1095,6 +1284,8 @@ struct InlinePass {
                 width += endEdge(item.node, direction, innerWidth)
             } else if item.kind == .Atomic {
                 return width + outerWidth(item.node, innerWidth) + closingEdgesAfter(i, streamEnd, direction, innerWidth)
+            } else if item.kind == .Block {
+                return width
             } else if item.kind == .Text {
                 let start = i - 1 == lineStart ? startOffset : 0
                 let piece = tree.textPiece(item.node, InlineTextRequest(start: start, room: 0, closing: 0, force: true))
@@ -2097,6 +2288,7 @@ struct InlinePass {
         var ends = Int[>..](repeating: 0, count: count)
         var text = ""
         var directions: WritingDirection[>..] = [direction]
+        var opened: Int[>..] = []
         var whole = true
         let own = tree.unicodeBidiAt(container)
         if own.overrides {
@@ -2111,12 +2303,30 @@ struct InlinePass {
             if item.kind == .Open {
                 let boxDirection = tree.styles[item.node].writingDirection.resolved(against: directions[directions.count - 1])
                 directions.append(boxDirection)
+                opened.append(item.node)
                 text += tree.unicodeBidiAt(item.node).opens(boxDirection)
             } else if item.kind == .Close {
                 if directions.count > 1 {
                     _ = directions.removeLast()
                 }
+                if !opened.isEmpty {
+                    _ = opened.removeLast()
+                }
                 text += tree.unicodeBidiAt(item.node).closes
+            } else if item.kind == .Block {
+                // A block-level box ends the paragraph (CSS Writing Modes 3
+                // § 2.4): a paragraph separator, which ends every embedding
+                // and isolate (X8), and then every box it is in opened
+                // again for the text after it, as § 2.4.2 asks.
+                text += "\u{2029}"
+                if own.overrides {
+                    text += direction == .Rtl ? "\u{202E}" : "\u{202D}"
+                }
+                var k = 0
+                while k < opened.count {
+                    text += tree.unicodeBidiAt(opened[k]).opens(directions[k + 1])
+                    k += 1
+                }
             } else if item.kind == .Text {
                 let piece = tree.textPiece(
                     item.node,
@@ -2644,6 +2854,25 @@ struct InlinePass {
                 continue
             }
             if item.kind == .OutOfFlow {
+                continue
+            }
+            if item.kind == .Block {
+                // On lines of its own: it ends the line before it, and
+                // takes its own width whatever is beside it.
+                let width = blockContentWidth(
+                    item.node,
+                    direction,
+                    widthSizingMode,
+                    availableInnerWidth,
+                    ownerWidth,
+                    ownerHeight,
+                    currentDepth
+                )
+                preferred = LayoutMath.larger(preferred, LayoutMath.larger(line, width.preferred))
+                minimum = LayoutMath.larger(minimum, width.minimum)
+                line = 0
+                glued = 0
+                breaksAfterLast = true
                 continue
             }
             if item.kind == .Text {
