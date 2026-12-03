@@ -1,0 +1,1640 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Styling
+import Sable.Collections
+import Sable.Drawing
+import Sable.Time
+
+/// An editor of source text: coloured by a `CodeTokenizer`, its lines
+/// numbered and foldable, and only the lines in view built. Tag
+/// `code-editor`: a `code-gutter` down the left, and a `code-body` holding
+/// the selection (`code-selection`), the lines (a `VirtualizingPanel` of
+/// `CodeLine`s) and the caret (`code-caret`), in that order — painting
+/// order is document order, so the selection is under the text and the
+/// caret over it.
+///
+/// Ported from Vixen's `CodeEditor`.
+///
+/// **Monospace by construction.** A column is turned into an x by
+/// multiplying by the width of one character, measured from a hidden `0`
+/// (`code-metrics`) in whatever font the document draws in, so the caret,
+/// the selection, a click and the scroll width are arithmetic rather than a
+/// measurement of each line. In a proportional font the caret is in the
+/// wrong place. A row is `--row-height` tall, as every virtualised list's
+/// rows are; the theme sets it beside the font size.
+///
+/// **Virtualised on rows.** A file of fifty thousand lines is fifty
+/// thousand strings and a few dozen `CodeLine`s. A collapsed fold is lines
+/// missing from `rows`, and a line too long for the view where `wordWrap`
+/// is on is a line in it more than once (`rowStarts` says at which column
+/// each row starts), so nothing that counts rows — the virtualising, the
+/// scroll range, the caret's row, the gutter — knows about either.
+///
+/// **What a tokenizer says of a line is kept, and thrown away from an edit
+/// down.** A block comment opened on line 3 changes what line 4,000 is, so
+/// the state a line starts in is carried forward from the lines above,
+/// and an edit to line *n* throws away the states from *n* on and none
+/// above it. An edit to the buffer the editor did not make — a formatter,
+/// a reload — is taken as a new file.
+///
+/// **No undo.** See `CodeBuffer`: the buffer's `observe` is the seam an
+/// application's undo hangs on.
+///
+/// The keys: the arrows move (Alt or Control with Left and Right by word,
+/// Shift extending the selection), Home goes to the line's indent and then
+/// to its start, End to its end, Control with Home and End to the file's;
+/// Page Up and Page Down move a view; Backspace and Delete remove the
+/// selection or a character (a word with Alt or Control); Enter starts a
+/// line with the indent of the one it left (`autoIndent`); Tab indents the
+/// selected lines or puts in `tabSize` spaces, Shift-Tab takes an indent
+/// back; Control or Command with A selects all, with C, X and V copies,
+/// cuts and pastes through `clipboard`, and Control with Space asks for a
+/// completion. While the completion is up, Up and Down choose in it, Enter
+/// or Tab accepts and Escape takes it down. A press puts the caret where
+/// it lands, a drag selects, and a double click selects the run of one
+/// kind of character under it; a press on a gutter arrow folds. A finger
+/// or a pen does on a tap what a mouse does on a press, and selects a word
+/// on a double tap or a long press. An input method's composition is shown
+/// at the caret, underlined, and never put in the buffer until it is
+/// committed.
+///
+/// ```sable
+/// let editor = CodeEditor()
+/// editor.tokenizer = CStyleTokenizer.csharp
+/// editor.source = "int x = 1;\nreturn x;"
+/// editor.move(to: TextPosition(line: 1, column: 0))
+/// editor.insert("// ")
+/// assert(editor.buffer.line(1) == "// return x;" && editor.caret == TextPosition(line: 1, column: 3))
+/// assert(editor.accessibleRole == AccessibleRole.TextBox && editor.accessibleStates.contains(.MultiLine))
+/// ```
+public final class CodeEditor: Control {
+    /// How many spaces Tab puts in.
+    public static let tabSizeProperty = ElementProperty<Int>("tabSize", on: CodeEditor.self, defaultValue: 4)
+
+    /// Whether Enter copies the indent of the line it leaves.
+    public static let autoIndentProperty = ElementProperty<Bool>("autoIndent", on: CodeEditor.self, defaultValue: true)
+
+    /// Whether the folds are worked out from the indentation.
+    public static let autoFoldProperty = ElementProperty<Bool>("autoFold", on: CodeEditor.self, defaultValue: true)
+
+    /// Whether the text can be read and selected and not changed.
+    public static let isReadOnlyProperty = ElementProperty<Bool>("isReadOnly", on: CodeEditor.self, defaultValue: false)
+
+    /// Whether a line too long for the view is broken across rows.
+    public static let wordWrapProperty = ElementProperty<Bool>("wordWrap", on: CodeEditor.self, defaultValue: false)
+
+    /// The column of numbers and fold arrows down the left.
+    public let gutter: Element
+
+    /// What holds the selection, the lines and the caret.
+    public let body: Element
+
+    /// The lines, built only for the rows in view.
+    public let panel: VirtualizingPanel
+
+    /// The completion's list.
+    public let completion: Element
+
+    /// Where cut and copied text goes.
+    public var clipboard: Clipboard = Clipboard.local
+
+    /// What to offer when a completion is asked for, given the editor and
+    /// the word before the caret; none for nothing. A function rather than
+    /// a list, because what fits depends on where the caret is.
+    public var completionProvider: ((CodeEditor, String) -> CompletionItem[>..])? = none
+
+    let probe: Element
+    let selectionLayer: CodeOverlay
+    let caretLayer: CodeOverlay
+    let currentLinePart: Element
+
+    var store: CodeBuffer = CodeBuffer()
+    var watching: Int = 0
+    var colouring: CodeTokenizer = PlainTokenizer.shared
+    var visual: Int[>..] = []
+    var visualStarts: Int[>..] = []
+    var states: Int[>..] = []
+    var statesValid: Int = 0
+    var scratch: CodeToken[>..] = []
+    var stateScratch: CodeToken[>..] = []
+    var said: CodeDiagnostic[>..] = []
+    var regions: CodeFold[>..] = []
+    var collapsedStarts: Set<Int> = Set<Int>()
+    var gutterRows: CodeGutterRow[>..] = []
+    var offered: CompletionItem[>..] = []
+    var offeredRows: Element[>..] = []
+    var chosen: Int = 0
+    var completing: Bool = false
+    var longest: Int = 0
+    var editing: Bool = false
+    var place: TextPosition = TextPosition.start
+    var other: TextPosition = TextPosition.start
+    var composing: String = ""
+    var composingAt: Int = 0
+    var dragging: Bool = false
+    var presses: Int = 0
+    var pressedAt: Duration = Duration.zero
+    var pressedX: F32 = 0
+    var pressedY: F32 = 0
+    var blinkFrom: Duration? = none
+    var lit: Bool = true
+
+    /// An empty editor.
+    public init(id: String = "", classes: String[:] = []) {
+        gutter = Element("code-gutter")
+        body = Element("code-body")
+        panel = VirtualizingPanel()
+        let under = CodeOverlay("code-selection", caret: false)
+        selectionLayer = under
+        let over = CodeOverlay("code-caret", caret: true)
+        caretLayer = over
+        currentLinePart = Element("code-current-line")
+        probe = Element("code-metrics")
+        completion = Element("code-completion")
+        super.init("code-editor", id: id, classes: classes)
+        under.editor = self
+        over.editor = self
+        append(gutter)
+        append(body)
+        body.append(selectionLayer)
+        body.append(panel)
+        body.append(caretLayer)
+        body.append(currentLinePart)
+        append(probe)
+        append(completion)
+        probe.text = "0"
+        _ = completion.addClass("hidden")
+        panel.makeRow = { CodeLine() }
+        panel.bindRow = [weak self] (row: Element, item: Int) -> Void => {
+            if let owner = self {
+                owner.bind(row as! CodeLine, item)
+            }
+        }
+        watch()
+        _ = EventRouter.addHandler(ScrollChangedEvent.self, on: self) { (element: Element, event: RoutedEvent<ScrollChangedEvent>) in
+            let shown = element as! CodeEditor
+            if event.source === shown.panel.scroller {
+                shown.scrolled()
+            }
+        }
+        _ = EventRouter.addHandler(ScrollEvent.self, on: gutter) { (element: Element, event: RoutedEvent<ScrollEvent>) in
+            if let editor = element.parent as? CodeEditor {
+                editor.wheeledOnGutter(event)
+            }
+        }
+        _ = EventRouter.addHandler(KeyEvent.self, on: self) { (element: Element, event: RoutedEvent<KeyEvent>) in
+            (element as! CodeEditor).keyed(event)
+        }
+        _ = EventRouter.addHandler(TextInputEvent.self, on: self) { (element: Element, event: RoutedEvent<TextInputEvent>) in
+            (element as! CodeEditor).typed(event)
+        }
+        _ = EventRouter.addHandler(TextCompositionEvent.self, on: self) { (element: Element, event: RoutedEvent<TextCompositionEvent>) in
+            (element as! CodeEditor).composed(event)
+        }
+        _ = EventRouter.addHandler(PointerEvent.self, on: self) { (element: Element, event: RoutedEvent<PointerEvent>) in
+            (element as! CodeEditor).pointed(event)
+        }
+        _ = EventRouter.addHandler(TapEvent.self, on: self) { (element: Element, event: RoutedEvent<TapEvent>) in
+            (element as! CodeEditor).tapped(event)
+        }
+        _ = EventRouter.addHandler(LongPressEvent.self, on: self) { (element: Element, event: RoutedEvent<LongPressEvent>) in
+            (element as! CodeEditor).longPressed(event)
+        }
+        _ = EventRouter.addHandler(FocusEvent.self, on: self) { (element: Element, event: RoutedEvent<FocusEvent>) in
+            if event.source === element {
+                let focused = element as! CodeEditor
+                if event.args.gained {
+                    focused.restartBlink()
+                } else {
+                    // A composition belongs to what has the focus: one left
+                    // behind would be drawn for ever and never committed.
+                    focused.cancelComposition()
+                }
+                focused.caretLayer.invalidate(.Draw)
+                focused.selectionLayer.invalidate(.Draw)
+            }
+        }
+    }
+
+    // ---- What it edits ---------------------------------------------------------
+
+    /// The text it edits. Set, it is another file: the caret goes to its
+    /// start and everything kept about the last one is thrown away.
+    public var buffer: CodeBuffer {
+        get => store
+        set {
+            if newValue === store {
+                return
+            }
+            store.stopObserving(watching)
+            store = newValue
+            watch()
+            place = TextPosition.start
+            other = TextPosition.start
+            statesValid = 0
+            refresh()
+        }
+    }
+
+    /// What colours its lines. Set, every line is coloured again.
+    public var tokenizer: CodeTokenizer {
+        get => colouring
+        set {
+            colouring = newValue
+            statesValid = 0
+            refresh()
+        }
+    }
+
+    /// All of its text, for a caller who does not want the buffer. Named
+    /// for the file rather than `text`, which is what an element draws.
+    public var source: String {
+        get => store.text
+        set => store.text = newValue
+    }
+
+    /// How many spaces Tab puts in (`tabSizeProperty`).
+    public var tabSize: Int {
+        get => CodeEditor.tabSizeProperty.value(of: self)
+        set => CodeEditor.tabSizeProperty.set(newValue, on: self)
+    }
+
+    /// Whether Enter copies the indent of the line it leaves
+    /// (`autoIndentProperty`).
+    public var autoIndent: Bool {
+        get => CodeEditor.autoIndentProperty.value(of: self)
+        set => CodeEditor.autoIndentProperty.set(newValue, on: self)
+    }
+
+    /// Whether the folds are worked out from the indentation
+    /// (`autoFoldProperty`); `setFolds` turns it off.
+    public var autoFold: Bool {
+        get => CodeEditor.autoFoldProperty.value(of: self)
+        set => CodeEditor.autoFoldProperty.set(newValue, on: self)
+    }
+
+    /// Whether the text cannot be changed (`isReadOnlyProperty`).
+    public var isReadOnly: Bool {
+        get => CodeEditor.isReadOnlyProperty.value(of: self)
+        set => CodeEditor.isReadOnlyProperty.set(newValue, on: self)
+    }
+
+    /// Whether a line too long for the view is broken across rows
+    /// (`wordWrapProperty`): after the last space that fits, so that a word
+    /// is not cut while it has somewhere to break, and at the edge where it
+    /// does not. Off by default, since a column of code means something — a
+    /// compiler's column, a diff.
+    public var wordWrap: Bool {
+        get => CodeEditor.wordWrapProperty.value(of: self)
+        set => CodeEditor.wordWrapProperty.set(newValue, on: self)
+    }
+
+    public override fn onPropertyChanged(_ property: ElementPropertyKey) {
+        super.onPropertyChanged(property)
+        if property === CodeEditor.wordWrapProperty || property === CodeEditor.autoFoldProperty {
+            refresh()
+        } else if property === CodeEditor.isReadOnlyProperty {
+            state = isReadOnly ? state | .ReadOnly : state & ~ElementState.ReadOnly
+        }
+    }
+
+    /// The view the lines scroll in.
+    public var scroller: ScrollView => panel.scroller
+
+    /// The lines built, in pool order, the parked ones among them.
+    public var pool: CodeLine[>..] {
+        get {
+            var lines: CodeLine[>..] = []
+            for row in panel.rows {
+                lines.append(row as! CodeLine)
+            }
+            return lines
+        }
+    }
+
+    /// The gutter's rows built, in pool order, the parked ones among them.
+    public var gutterPool: CodeGutterRow[>..] => gutterRows
+
+    /// Which line of the buffer each row shows, folded lines left out and
+    /// a wrapped line once for each of its rows.
+    public var rows: Int[>..] => visual
+
+    /// Which column of its line each row starts at: all zero while nothing
+    /// wraps.
+    public var rowStarts: Int[>..] => visualStarts
+
+    /// Where the caret is.
+    public var caret: TextPosition => place
+
+    /// The selection's other end: the caret's place when nothing is
+    /// selected.
+    public var anchor: TextPosition => other
+
+    /// Whether anything is selected.
+    public var hasSelection: Bool => place != other
+
+    /// What is selected; empty for nothing.
+    public var selectedText: String => hasSelection ? store.slice(from: other, to: place) : ""
+
+    /// What an input method is composing at the caret; empty while nothing
+    /// is. It is shown and never put in the buffer: what it becomes comes
+    /// as typed text.
+    public var composition: String => composing
+
+    var isComposing: Bool => !composing.isEmpty
+
+    /// Where the caret is drawn: the caret, and an input method's own caret
+    /// inside what it is composing.
+    var displayCaret: TextPosition => isComposing ? place.at(column: place.column + composingAt) : place
+
+    /// What is said about the file.
+    public var diagnostics: CodeDiagnostic[>..] => said
+
+    /// The lines that can be collapsed.
+    public var folds: CodeFold[>..] => regions
+
+    /// What the completion offers now, filtered by the word before the
+    /// caret.
+    public var completions: CompletionItem[>..] => offered
+
+    /// Which of them is chosen.
+    public var completionIndex: Int => chosen
+
+    /// Whether the completion is up.
+    public var isCompleting: Bool => completing
+
+    /// How tall a row is: the cascade's `--row-height`, as for every
+    /// virtualised list.
+    public var rowHeight: F32 => panel.rowHeight
+
+    /// How wide a character is: the advance of a `0` in the document's
+    /// font; 8 where none has been laid out yet.
+    public var characterWidth: F32 {
+        get {
+            if let laid = probe.textLayout {
+                if laid.lines.count > 0 {
+                    let advance = laid.lines[0].advance
+                    if advance > 0 {
+                        return advance
+                    }
+                }
+            }
+            return 8
+        }
+    }
+
+    // ---- Building the rows -------------------------------------------------------
+
+    /// Works out the rows again and fills the lines in for them: what the
+    /// editor does after an edit, a fold, a resize or a new file.
+    public fn refresh() {
+        if autoFold {
+            rebuildFolds()
+        }
+        let columns = wrapColumns
+        visual.removeAll(keepingCapacity: true)
+        visualStarts.removeAll(keepingCapacity: true)
+        longest = 0
+        var line = 0
+        let count = store.lineCount
+        while line < count {
+            let words = store.line(line)
+            let length = words.count
+            if length > longest {
+                longest = length
+            }
+            if columns > 0 && length > columns {
+                let characters = CodeBuffer.characters(words)
+                var at = 0
+                while true {
+                    visual.append(line)
+                    visualStarts.append(at)
+                    at = CodeEditor.breakAfter(characters, at, columns)
+                    if at >= length {
+                        break
+                    }
+                }
+            } else {
+                visual.append(line)
+                visualStarts.append(0)
+            }
+            if collapsedStarts.contains(line) {
+                if let fold = foldAt(line) {
+                    line = fold.end
+                }
+            }
+            line += 1
+        }
+        panel.contentWidth = columns > 0 ? 0 : F32(longest + 2) * characterWidth
+        if panel.rowCount == visual.count {
+            panel.realise()
+        } else {
+            panel.rowCount = visual.count
+        }
+        realiseGutter()
+        layersChanged()
+    }
+
+    // How many characters fit across the view where lines wrap; none where
+    // they do not, or before the view has a width.
+    var wrapColumns: Int {
+        get {
+            if !wordWrap {
+                return 0
+            }
+            let width = scroller.bounds.width
+            let cell = characterWidth
+            if width <= 0 || cell <= 0 {
+                return 0
+            }
+            let fit = Int((width / cell).floor())
+            return fit > 1 ? fit : 1
+        }
+    }
+
+    // Where a row starting at a column ends, which is where the next one
+    // starts: after the last space that fits, keeping the space on the row
+    // it ended; at the column where nothing fits.
+    static fn breakAfter(_ line: Char[>..], _ at: Int, _ columns: Int) -> Int {
+        let limit = at + columns
+        if limit >= line.count {
+            return line.count
+        }
+        var index = limit
+        while index > at {
+            let before = line[index - 1]
+            if before == ' ' || before == '\t' {
+                return index
+            }
+            index -= 1
+        }
+        return limit
+    }
+
+    // The row a place is on: the last row of its line that starts at or
+    // before its column, so a caret on a break shows at the start of the
+    // row below; -1 for a line folded away.
+    fn rowAt(_ position: TextPosition) -> Int {
+        var row = rowOf(position.line)
+        if row < 0 {
+            return -1
+        }
+        while row + 1 < visual.count && visual[row + 1] == position.line && visualStarts[row + 1] <= position.column {
+            row += 1
+        }
+        return row
+    }
+
+    // The column just past the last character a row shows.
+    fn endOf(_ row: Int) -> Int => row + 1 < visual.count && visual[row + 1] == visual[row] ? visualStarts[row + 1] : store.length(of: visual[row])
+
+    fn isLastRowOf(_ row: Int) -> Bool => row + 1 >= visual.count || visual[row + 1] != visual[row]
+
+    // The furthest column a caret may be at and still be drawn on a row:
+    // one short of the next row's start, since a caret on the break is on
+    // the row below.
+    fn caretLimitOf(_ row: Int) -> Int {
+        if isLastRowOf(row) {
+            return store.length(of: visual[row])
+        }
+        let before = visualStarts[row + 1] - 1
+        return before > visualStarts[row] ? before : visualStarts[row]
+    }
+
+    fn startOf(_ row: Int) -> Int => row >= 0 && row < visualStarts.count ? visualStarts[row] : 0
+
+    // What a row shows: its line, with what is being composed put in at the
+    // caret on the caret's row; where the row's part of it ends.
+    fn shown(_ line: Int, _ row: Int) -> (String, Int) {
+        var to = endOf(row)
+        let words = store.line(line)
+        if !isComposing || place.line != line {
+            return (words, to)
+        }
+        let length = words.count
+        let at = place.column < 0 ? 0 : (place.column > length ? length : place.column)
+        if at < visualStarts[row] || (!isLastRowOf(row) && at > to) {
+            return (words, to)
+        }
+        to += composing.count
+        return (words.slice(from: 0, to: at) + composing + words.slice(from: at, to: length), to)
+    }
+
+    fn bind(_ line: CodeLine, _ row: Int) {
+        if row >= visual.count {
+            return
+        }
+        let index = visual[row]
+        line.index = index
+        let (words, to) = shown(index, row)
+        scratch.removeAll(keepingCapacity: true)
+        _ = colouring.tokenize(words, state: stateAt(index), into: &scratch)
+        line.bind(words, scratch, from: visualStarts[row], to: to)
+        flag(line, index)
+    }
+
+    // The gutter's rows, as many as the lines, put beside the rows in view
+    // and moved by the scroll down and not across.
+    fn realiseGutter() {
+        let built = panel.rows.count
+        while gutterRows.count < built {
+            let made = CodeGutterRow()
+            gutterRows.append(made)
+            gutter.append(made)
+        }
+        // A parked line has no line left to show.
+        for row in panel.rows {
+            if row.hasClass("parked") {
+                (row as! CodeLine).index = -1
+            }
+        }
+        let first = panel.firstItem
+        let cell = rowHeight
+        let top = scroller.scrollTop
+        var at = 0
+        while at < gutterRows.count {
+            let shown = gutterRows[at]
+            let row = first + at
+            if at >= built || row >= visual.count || panel.rows[at].hasClass("parked") {
+                shown.index = -1
+                _ = shown.addClass("parked")
+                at += 1
+                continue
+            }
+            let index = visual[row]
+            let continued = row > 0 && visual[row - 1] == index
+            _ = shown.removeClass("parked")
+            shown.index = index
+            if continued {
+                _ = shown.addClass("continued")
+                shown.number.text = ""
+            } else {
+                _ = shown.removeClass("continued")
+                shown.number.text = "\(index + 1)"
+            }
+            shown.offset = PointF(x: 0, y: F32(row) * cell - top)
+            if !continued && foldAt(index) != none {
+                _ = shown.removeClass("unfoldable")
+                shown.fold.geometry = collapsedStarts.contains(index) ? ControlIcons.chevronRight : ControlIcons.chevronDown
+            } else {
+                _ = shown.addClass("unfoldable")
+            }
+            flag(shown, index)
+            at += 1
+        }
+    }
+
+    // The worst diagnostic on a line, as a class.
+    fn flag(_ element: Element, _ line: Int) {
+        var worst: CodeSeverity? = none
+        for each in said {
+            if each.line == line {
+                if let was = worst {
+                    if each.severity > was {
+                        worst = each.severity
+                    }
+                } else {
+                    worst = each.severity
+                }
+            }
+        }
+        for severity in [CodeSeverity.Hint, CodeSeverity.Warning, CodeSeverity.Error] {
+            if let have = worst {
+                if have == severity {
+                    _ = element.addClass(severity.className)
+                    continue
+                }
+            }
+            _ = element.removeClass(severity.className)
+        }
+    }
+
+    fn scrolled() {
+        realiseGutter()
+        layersChanged()
+    }
+
+    fn layersChanged() {
+        selectionLayer.invalidate(.Draw)
+        caretLayer.invalidate(.Draw)
+    }
+
+    // The wheel over the gutter scrolls the lines, as every editor's
+    // margin does; at an end it is left for what holds the editor.
+    fn wheeledOnGutter(_ event: RoutedEvent<ScrollEvent>) {
+        let args = event.args
+        var step: F32 = 1
+        if args.unit == .Line {
+            step = ScrollView.lineHeight
+        } else if args.unit == .Page {
+            step = scroller.bounds.height
+        }
+        let before = scroller.scrollTop
+        scroller.scrollTo(top: before + args.deltaY * step, left: scroller.scrollLeft)
+        if scroller.scrollTop != before {
+            event.handled = true
+        }
+    }
+
+    public override var observesSize: Bool => true
+
+    // Its size is what wraps the lines.
+    public override fn onResized() {
+        refresh()
+    }
+
+    fn watch() {
+        watching = store.observe([weak self] (buffer: CodeBuffer) -> Void => {
+            if let owner = self {
+                owner.bufferChanged()
+            }
+        })
+    }
+
+    fn bufferChanged() {
+        _ = EventRouter.raise(CodeChangedEvent(lineCount: store.lineCount), at: self)
+        if editing {
+            return
+        }
+        // Not this editor's edit: nothing says which line moved, so it is a
+        // new file to every state kept.
+        statesValid = 0
+        place = store.clamp(place)
+        other = store.clamp(other)
+        refresh()
+    }
+
+    // ---- The tokenizer's states ------------------------------------------------
+
+    // The state a line starts in, working out the ones above it it must.
+    fn stateAt(_ line: Int) -> Int {
+        let count = store.lineCount
+        while states.count < count {
+            states.append(0)
+        }
+        if statesValid == 0 {
+            states[0] = colouring.initialState
+            statesValid = 1
+        }
+        if statesValid > count {
+            statesValid = count
+        }
+        while statesValid <= line && statesValid < count {
+            stateScratch.removeAll(keepingCapacity: true)
+            states[statesValid] = colouring.tokenize(store.line(statesValid - 1), state: states[statesValid - 1], into: &stateScratch)
+            statesValid += 1
+        }
+        return line < states.count ? states[line] : 0
+    }
+
+    // Throws away the states from a line down.
+    fn invalidate(from line: Int) {
+        let keep = line + 1 > 1 ? line + 1 : 1
+        if keep < statesValid {
+            statesValid = keep
+        }
+    }
+
+    // ---- Diagnostics and folds -------------------------------------------------
+
+    /// Says these things about the file, in place of what was said before.
+    public fn setDiagnostics(_ items: CodeDiagnostic[>..]) {
+        said = items
+        panel.realise()
+        realiseGutter()
+    }
+
+    /// The fold that starts on a line, if one does.
+    public fn foldAt(_ line: Int) -> CodeFold? {
+        for fold in regions {
+            if fold.start == line {
+                return fold
+            }
+        }
+        return none
+    }
+
+    /// Whether the fold that starts on a line is collapsed.
+    public fn isCollapsed(_ line: Int) -> Bool => collapsedStarts.contains(line)
+
+    /// Collapses or expands the fold that starts on a line; whether there
+    /// was one. A caret inside lines collapsed comes out to the end of the
+    /// fold's first line.
+    @discardable
+    public fn toggleFold(_ line: Int) -> Bool {
+        guard let fold = foldAt(line) else {
+            return false
+        }
+        if collapsedStarts.contains(fold.start) {
+            _ = collapsedStarts.remove(fold.start)
+        } else {
+            collapsedStarts.insert(fold.start)
+            if fold.contains(place.line) {
+                self.move(to: TextPosition(line: fold.start, column: store.length(of: fold.start)))
+            }
+        }
+        refresh()
+        return true
+    }
+
+    /// Makes these the folds, and stops working them out from the
+    /// indentation (`autoFold`).
+    public fn setFolds(_ given: CodeFold[>..]) {
+        regions = given
+        if autoFold {
+            autoFold = false
+        } else {
+            refresh()
+        }
+    }
+
+    // The folds, from the indentation: a line and those after it indented
+    // further. Indentation rather than brackets, so one rule serves every
+    // language, and a file being typed — one bracket short most of the
+    // time — does not make the arrows come and go.
+    fn rebuildFolds() {
+        regions.removeAll(keepingCapacity: true)
+        let count = store.lineCount
+        var line = 0
+        while line < count {
+            if !store.isBlank(line) {
+                let indent = store.indent(of: line)
+                var end = line
+                var next = line + 1
+                while next < count {
+                    if !store.isBlank(next) {
+                        if store.indent(of: next) <= indent {
+                            break
+                        }
+                        end = next
+                    }
+                    next += 1
+                }
+                if end > line {
+                    regions.append(CodeFold(start: line, end: end))
+                }
+            }
+            line += 1
+        }
+        // A fold that is gone cannot stay collapsed: its lines would be
+        // hidden with no arrow to bring them back.
+        if collapsedStarts.isEmpty {
+            return
+        }
+        var kept = Set<Int>()
+        for start in collapsedStarts {
+            if foldAt(start) != none {
+                kept.insert(start)
+            }
+        }
+        collapsedStarts = kept
+    }
+
+    // ---- Places ----------------------------------------------------------------
+
+    /// The row a line is shown on, or -1 for a line folded away.
+    public fn rowOf(_ line: Int) -> Int {
+        var row = 0
+        while row < visual.count {
+            if visual[row] == line {
+                return row
+            }
+            row += 1
+        }
+        return -1
+    }
+
+    /// Where a place in the text is drawn, in the document: the top left of
+    /// its character.
+    public fn toScreen(_ position: TextPosition) -> PointF {
+        let row = rowAt(position)
+        let origin = scroller.content.bounds
+        return PointF(
+            x: origin.x + F32(position.column - startOf(row)) * characterWidth,
+            y: origin.y + F32(row > 0 ? row : 0) * rowHeight
+        )
+    }
+
+    /// The place nearest a point of the document, in the text: the nearer
+    /// side of the character under it, and never past the end of the row
+    /// it is on.
+    public fn toPosition(x: F32, y: F32) -> TextPosition {
+        let origin = scroller.content.bounds
+        let cell = rowHeight
+        var row = Int(((y - origin.y) / (cell > 0 ? cell : 1)).floor())
+        if row > visual.count - 1 {
+            row = visual.count - 1
+        }
+        if row < 0 {
+            row = 0
+        }
+        let line = visual.isEmpty ? 0 : visual[row]
+        let width = characterWidth
+        var column = startOf(row) + Int(((x - origin.x) / width).rounded())
+        if !visual.isEmpty {
+            let limit = caretLimitOf(row)
+            if column > limit {
+                column = limit
+            }
+        }
+        return store.clamp(TextPosition(line: line, column: column))
+    }
+
+    /// Where the caret is drawn, in the document: also where an input
+    /// method puts its list of candidates, so it is the composition's caret
+    /// rather than the buffer's. At the start of the lines while the caret
+    /// has no row.
+    public var caretArea: RectF {
+        get {
+            let row = rowAt(place)
+            let origin = scroller.content.bounds
+            let cell = rowHeight
+            if row < 0 {
+                return RectF(x: origin.x, y: origin.y, width: 1, height: cell > 1 ? cell : 1)
+            }
+            let width = characterWidth
+            return RectF(
+                x: origin.x + F32(displayCaret.column - visualStarts[row]) * width,
+                y: origin.y + F32(row) * cell,
+                width: width * 0.1 > 1 ? width * 0.1 : 1,
+                height: cell
+            )
+        }
+    }
+
+    // ---- Drawing -----------------------------------------------------------------
+
+    // The selection, or the caret's line while nothing is selected: a
+    // multi-line selection is drawn a character past the end of each line it
+    // takes the break of, on the line's last row.
+    fn drawSelection(_ recorder: inout DrawRecorder) {
+        let origin = scroller.content.bounds
+        let cell = rowHeight
+        let width = characterWidth
+        if !hasSelection {
+            let only = rowAt(place)
+            if only >= 0 && state.contains(.Focus) {
+                let wide = scroller.contentWidth > scroller.bounds.width ? scroller.contentWidth : scroller.bounds.width
+                recorder.fill(rect: RectF(x: origin.x, y: origin.y + F32(only) * cell, width: wide, height: cell), with: Paint.Solid(currentLinePart.color))
+            }
+            return
+        }
+        let (from, to) = CodeBuffer.ordered(other, place)
+        let paint = Paint.Solid(selectionLayer.color)
+        let first = panel.firstItem
+        var row = first
+        while row < visual.count && row < first + panel.rows.count {
+            let line = visual[row]
+            if line >= from.line && line <= to.line {
+                let lower = line == from.line ? from.column : 0
+                let upper = line == to.line ? to.column : store.length(of: line) + 1
+                let start = lower > visualStarts[row] ? lower : visualStarts[row]
+                let rowEnd = isLastRowOf(row) ? store.length(of: line) + 1 : visualStarts[row + 1]
+                let end = upper < rowEnd ? upper : rowEnd
+                if end > start {
+                    recorder.fill(
+                        rect: RectF(x: origin.x + F32(start - visualStarts[row]) * width, y: origin.y + F32(row) * cell, width: F32(end - start) * width, height: cell),
+                        with: paint
+                    )
+                }
+            }
+            row += 1
+        }
+    }
+
+    fn drawCaret(_ recorder: inout DrawRecorder) {
+        if !state.contains(.Focus) || rowAt(place) < 0 {
+            return
+        }
+        let ink = Paint.Solid(caretLayer.color)
+        if isComposing {
+            // What is being composed is underlined, so provisional text
+            // looks provisional.
+            let row = rowAt(place)
+            let origin = scroller.content.bounds
+            let cell = rowHeight
+            let width = characterWidth
+            let thick = cell * 0.06 > 1 ? cell * 0.06 : 1
+            let start = place.column - visualStarts[row]
+            recorder.fill(
+                rect: RectF(x: origin.x + F32(start) * width, y: origin.y + F32(row + 1) * cell - thick, width: F32(composing.count) * width, height: thick),
+                with: ink
+            )
+        }
+        if lit {
+            recorder.fill(rect: caretArea, with: ink)
+        }
+    }
+
+    // ---- The caret's blink ---------------------------------------------------------
+
+    /// How long the caret is lit and then dark; zero for a caret that does
+    /// not blink. 530 ms by default, as `TextField.caretBlink`.
+    public var caretBlink: Duration = Duration.milliseconds(530)
+
+    /// Whether the caret is lit in this frame.
+    public var caretLit: Bool => lit
+
+    /// Tells it the time, for the caret's blink, as `TextField.tick(at:)`
+    /// is told: a period starts again whenever the caret moves or the
+    /// editor takes the focus, so a caret that has just moved is lit. Only
+    /// a change of phase is drawn again.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.caretBlink = Duration.milliseconds(500)
+    /// editor.tick(at: Duration.seconds(10))
+    /// editor.tick(at: Duration.milliseconds(10600))
+    /// assert(!editor.caretLit)
+    /// ```
+    public fn tick(at now: Duration) {
+        guard let from = blinkFrom else {
+            blinkFrom = now
+            show(lit: true)
+            return
+        }
+        let period = caretBlink.totalNanoseconds
+        let since = (now - from).totalNanoseconds
+        show(lit: period <= 0 || since < 0 || (since / period) % 2 == 0)
+    }
+
+    fn restartBlink() {
+        blinkFrom = none
+        show(lit: true)
+    }
+
+    fn show(lit on: Bool) {
+        if lit == on {
+            return
+        }
+        lit = on
+        if state.contains(.Focus) {
+            caretLayer.invalidate(.Draw)
+        }
+    }
+
+    // ---- Editing -----------------------------------------------------------------
+
+    /// Puts the caret at a place, kept in the text; extending keeps the
+    /// selection's other end where it is, as Shift does.
+    public fn move(to position: TextPosition, extending: Bool = false) {
+        place = store.clamp(position)
+        if !extending {
+            other = place
+        }
+        moved()
+    }
+
+    /// Selects all of it.
+    public fn selectAll() {
+        other = TextPosition.start
+        place = store.end
+        restartBlink()
+        layersChanged()
+        announce()
+    }
+
+    /// Puts text in place of the selection, or at the caret, and the caret
+    /// after it; nothing for a read-only editor.
+    public fn insert(_ inserted: String) {
+        if isReadOnly {
+            return
+        }
+        editing = true
+        let at = deleteSelection()
+        invalidate(from: at.line)
+        place = store.insert(inserted, at: at)
+        other = place
+        editing = false
+        refresh()
+        moved()
+    }
+
+    /// Whether something is selected to copy.
+    public var canCopy: Bool => hasSelection
+
+    /// Whether there is text to paste and the editor would take it.
+    public var canPaste: Bool => !isReadOnly && !clipboard.read().isEmpty
+
+    /// Puts what is selected on the clipboard; whether there was anything.
+    @discardable
+    public fn copy() -> Bool {
+        if !canCopy {
+            return false
+        }
+        clipboard.write(selectedText)
+        return true
+    }
+
+    /// Puts what is selected on the clipboard and takes it out; whether
+    /// anything was cut. A read-only editor cuts nothing.
+    @discardable
+    public fn cut() -> Bool {
+        if isReadOnly || !copy() {
+            return false
+        }
+        erase(forward: false)
+        return true
+    }
+
+    /// Puts the clipboard's text in place of the selection, its lines kept
+    /// and its `\r\n` and `\r` made `\n`; whether anything went in.
+    @discardable
+    public fn paste() -> Bool {
+        if !canPaste {
+            return false
+        }
+        let pasted = clipboard.read()
+        insert(pasted.replacing("\r\n", with: "\n").replacing("\r", with: "\n"))
+        return true
+    }
+
+    /// Takes out the selection, or the character before the caret
+    /// (Backspace) or after it (Delete); nothing for a read-only editor.
+    public fn erase(forward: Bool) {
+        if isReadOnly {
+            return
+        }
+        if hasSelection {
+            editing = true
+            place = deleteSelection()
+            other = place
+            editing = false
+        } else {
+            let to = forward ? store.forward(place) : store.back(place)
+            if to == place {
+                return
+            }
+            editing = true
+            invalidate(from: to.line < place.line ? to.line : place.line)
+            place = store.delete(from: place, to: to)
+            other = place
+            editing = false
+        }
+        refresh()
+        moved()
+    }
+
+    fn deleteSelection() -> TextPosition {
+        if !hasSelection {
+            return place
+        }
+        invalidate(from: other.line < place.line ? other.line : place.line)
+        let at = store.delete(from: other, to: place)
+        place = at
+        other = at
+        return at
+    }
+
+    // Selects from the caret to a place and takes that out; a selection
+    // that is there already is what goes.
+    fn erase(to position: TextPosition) {
+        if !hasSelection {
+            if position == place {
+                return
+            }
+            self.move(to: position, extending: true)
+        }
+        erase(forward: false)
+    }
+
+    /// Scrolls the least that shows the caret.
+    public fn reveal() {
+        let row = rowAt(place)
+        if row < 0 {
+            return
+        }
+        let cell = rowHeight
+        let top = F32(row) * cell
+        var wantedTop = scroller.scrollTop
+        let view = scroller.bounds.height
+        if top < wantedTop {
+            wantedTop = top
+        } else if top + cell > wantedTop + view {
+            wantedTop = top + cell - view
+        }
+        let width = characterWidth
+        let x = F32(place.column - visualStarts[row]) * width
+        var wantedLeft = scroller.scrollLeft
+        if x < wantedLeft {
+            wantedLeft = x
+        } else if x + width > wantedLeft + scroller.bounds.width {
+            wantedLeft = x + width - scroller.bounds.width
+        }
+        scroller.scrollTo(top: wantedTop, left: wantedLeft)
+    }
+
+    // The caret moved: lit, drawn, kept in view and told.
+    fn moved() {
+        restartBlink()
+        reveal()
+        layersChanged()
+        announce()
+    }
+
+    fn announce() {
+        _ = EventRouter.raise(CaretMovedEvent(caret: place, anchor: other), at: self)
+    }
+
+    // The line's indent, then its start: the two stops of Home.
+    fn home() -> TextPosition {
+        let indent = store.indent(of: place.line)
+        return place.at(column: place.column == indent ? 0 : indent)
+    }
+
+    // Up and Down by rows, not lines: over a collapsed fold, and down a
+    // wrapped line a row at a time, keeping the column within the row.
+    fn step(_ delta: Int, extending: Bool) {
+        let row = rowAt(place)
+        if row < 0 {
+            return
+        }
+        var target = row + delta
+        if target > visual.count - 1 {
+            target = visual.count - 1
+        }
+        if target < 0 {
+            target = 0
+        }
+        var column = visualStarts[target] + (place.column - visualStarts[row])
+        let limit = caretLimitOf(target)
+        if column > limit {
+            column = limit
+        }
+        self.move(to: TextPosition(line: visual[target], column: column), extending: extending)
+    }
+
+    var visibleRows: Int {
+        get {
+            let cell = rowHeight > 1 ? rowHeight : 1
+            let fit = Int((scroller.bounds.height / cell).floor()) - 1
+            return fit > 1 ? fit : 1
+        }
+    }
+
+    // Tab: the selected lines indented, or spaces put in; Shift-Tab: an
+    // indent taken off each selected line.
+    fn indent(forward: Bool) {
+        if isReadOnly {
+            return
+        }
+        let size = tabSize > 1 ? tabSize : 1
+        if !hasSelection && forward {
+            insert(" ".repeated(size))
+            return
+        }
+        let from = other.line < place.line ? other.line : place.line
+        let to = other.line < place.line ? place.line : other.line
+        let pad = " ".repeated(size)
+        invalidate(from: from)
+        editing = true
+        var line = from
+        while line <= to {
+            if forward {
+                _ = store.insert(pad, at: TextPosition(line: line, column: 0))
+            } else {
+                let have = store.indent(of: line)
+                let take = have < size ? have : size
+                if take > 0 {
+                    _ = store.delete(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: take))
+                }
+            }
+            line += 1
+        }
+        editing = false
+        other = store.clamp(other)
+        place = store.clamp(place)
+        refresh()
+        layersChanged()
+        announce()
+    }
+
+    // ---- Input -----------------------------------------------------------------
+
+    fn typed(_ event: RoutedEvent<TextInputEvent>) {
+        if isReadOnly || isDisabled || event.args.text.isEmpty {
+            return
+        }
+        // The text that ends a composition comes as typed text: what was
+        // being composed goes before it goes in, or it would be drawn twice.
+        composing = ""
+        composingAt = 0
+        insert(event.args.text)
+        if completing {
+            showCompletion()
+        }
+        event.handled = true
+    }
+
+    fn composed(_ event: RoutedEvent<TextCompositionEvent>) {
+        if isReadOnly || isDisabled {
+            return
+        }
+        let args = event.args
+        if args.isCancelling {
+            cancelComposition()
+            event.handled = true
+            return
+        }
+        // What is composed takes the place of the selection, as typing does
+        // — when it starts, and not on the updates that follow.
+        if !isComposing && hasSelection {
+            editing = true
+            _ = deleteSelection()
+            editing = false
+            refresh()
+        }
+        composing = args.text
+        let scalars = args.text.count
+        composingAt = args.caretStart < 0 ? 0 : (args.caretStart > scalars ? scalars : args.caretStart)
+        panel.realise()
+        reveal()
+        layersChanged()
+        event.handled = true
+    }
+
+    fn cancelComposition() {
+        if !isComposing {
+            return
+        }
+        composing = ""
+        composingAt = 0
+        panel.realise()
+        layersChanged()
+    }
+
+    fn keyed(_ event: RoutedEvent<KeyEvent>) {
+        if isDisabled {
+            return
+        }
+        let args = event.args
+        if args.phase != .Down {
+            return
+        }
+        if completing && completionKey(args.key) {
+            event.handled = true
+            return
+        }
+        let held = args.modifiers
+        let shift = held.contains(.Shift)
+        let command = held.contains(.Control) || held.contains(.Meta)
+        let byWord = held.contains(.Alt) || held.contains(.Control)
+        let key = args.key
+        if key == .Left {
+            self.move(to: byWord ? store.wordStart(place) : store.back(place), extending: shift)
+        } else if key == .Right {
+            self.move(to: byWord ? store.wordEnd(place) : store.forward(place), extending: shift)
+        } else if key == .Up {
+            step(-1, extending: shift)
+        } else if key == .Down {
+            step(1, extending: shift)
+        } else if key == .PageUp {
+            step(-visibleRows, extending: shift)
+        } else if key == .PageDown {
+            step(visibleRows, extending: shift)
+        } else if key == .Home {
+            self.move(to: command ? TextPosition.start : home(), extending: shift)
+        } else if key == .End {
+            self.move(to: command ? store.end : place.at(column: store.length(of: place.line)), extending: shift)
+        } else if key == .Backspace {
+            if byWord {
+                erase(to: store.wordStart(place))
+            } else {
+                erase(forward: false)
+            }
+        } else if key == .Delete {
+            if byWord {
+                erase(to: store.wordEnd(place))
+            } else {
+                erase(forward: true)
+            }
+        } else if key == .Enter || key == .KeypadEnter {
+            if isReadOnly {
+                return
+            }
+            let line = store.line(place.line)
+            insert(autoIndent ? "\n" + line.slice(from: 0, to: store.indent(of: place.line)) : "\n")
+        } else if key == .Tab {
+            if isReadOnly {
+                return
+            }
+            indent(forward: !shift)
+        } else if command && key == .A {
+            selectAll()
+        } else if command && key == .C {
+            // Nothing selected: the application's Copy is not taken.
+            if !copy() {
+                return
+            }
+        } else if command && key == .X {
+            if !cut() {
+                return
+            }
+        } else if command && key == .V {
+            if !paste() {
+                return
+            }
+        } else if held.contains(.Control) && key == .Space {
+            showCompletion()
+        } else {
+            return
+        }
+        event.handled = true
+    }
+
+    fn pointed(_ event: RoutedEvent<PointerEvent>) {
+        if isDisabled {
+            return
+        }
+        let args = event.args
+        if args.phase == .Down && args.button == PointerButton.Primary {
+            // A finger or a pen starts no selection: its drag is the
+            // view's, and the caret comes on the tap.
+            if args.device.isDirect {
+                return
+            }
+            if let document = self.document {
+                _ = document.focus(self)
+            }
+            if folded(event.source) || completion.contains(event.source) {
+                event.handled = true
+                return
+            }
+            let near = (args.x - pressedX).abs() <= TextField.clickSlop && (args.y - pressedY).abs() <= TextField.clickSlop
+            let soon = presses > 0 && args.timestamp - pressedAt <= TextField.clickInterval
+            let extending = args.modifiers.contains(.Shift)
+            presses = !extending && near && soon ? (presses % 2) + 1 : 1
+            pressedAt = args.timestamp
+            pressedX = args.x
+            pressedY = args.y
+            if presses == 2 {
+                selectWord(x: args.x, y: args.y)
+                event.handled = true
+                return
+            }
+            self.move(to: toPosition(x: args.x, y: args.y), extending: extending)
+            dragging = true
+            if let document = self.document {
+                document.capturePointer(self)
+            }
+            event.handled = true
+        } else if args.phase == .Move && dragging {
+            self.move(to: toPosition(x: args.x, y: args.y), extending: true)
+            event.handled = true
+        } else if (args.phase == .Up || args.phase == .Cancel) && dragging {
+            dragging = false
+            if let document = self.document {
+                document.releasePointer()
+            }
+            event.handled = true
+        }
+    }
+
+    // Whether something under a press is a gutter row's arrow, and it
+    // folded.
+    fn folded(_ source: Element?) -> Bool {
+        var walk = source
+        while let at = walk {
+            if let row = at as? CodeGutterRow {
+                return row.index >= 0 && toggleFold(row.index)
+            }
+            if at === self {
+                return false
+            }
+            walk = at.parent
+        }
+        return false
+    }
+
+    fn tapped(_ event: RoutedEvent<TapEvent>) {
+        let args = event.args
+        if isDisabled || !args.device.isDirect {
+            return
+        }
+        if args.count == 1 {
+            if completion.contains(event.source) {
+                return
+            }
+            if let document = self.document {
+                _ = document.focus(self)
+            }
+            if !folded(event.source) {
+                self.move(to: toPosition(x: args.x, y: args.y))
+            }
+            event.handled = true
+        } else if args.count == 2 {
+            selectWord(x: args.x, y: args.y)
+            event.handled = true
+        }
+    }
+
+    fn longPressed(_ event: RoutedEvent<LongPressEvent>) {
+        let args = event.args
+        if isDisabled || !args.device.isDirect {
+            return
+        }
+        if let document = self.document {
+            _ = document.focus(self)
+        }
+        selectWord(x: args.x, y: args.y)
+        event.handled = true
+    }
+
+    // The run of one kind of character under a point, as a double click
+    // selects it, and never past its line. The character chosen is the one
+    // the word side of the point is on: the one after the place, unless
+    // that is not a word character and the one before is, or the place is
+    // the line's end. Whitespace is a run of its own; an empty line selects
+    // nothing.
+    fn selectWord(x: F32, y: F32) {
+        let at = toPosition(x: x, y: y)
+        let line = CodeBuffer.characters(store.line(at.line))
+        if line.isEmpty {
+            other = at
+            place = at
+        } else {
+            let column = at.column
+            let index = column < line.count && (column == 0 || CodeBuffer.isWord(line[column]) || !CodeBuffer.isWord(line[column - 1])) ? column : column - 1
+            if line[index].isWhitespace {
+                var start = index
+                var end = index + 1
+                while start > 0 && line[start - 1].isWhitespace {
+                    start -= 1
+                }
+                while end < line.count && line[end].isWhitespace {
+                    end += 1
+                }
+                other = at.at(column: start)
+                place = at.at(column: end)
+            } else {
+                other = store.wordStart(at.at(column: index + 1))
+                place = store.wordEnd(at.at(column: index))
+            }
+        }
+        restartBlink()
+        layersChanged()
+        announce()
+    }
+
+    // ---- Completion --------------------------------------------------------------
+
+    /// Asks `completionProvider` what fits the word before the caret and
+    /// shows it, below the caret; takes the completion down if nothing
+    /// does.
+    public fn showCompletion() {
+        offered.removeAll(keepingCapacity: true)
+        let typedWord = store.word(before: place)
+        if let provide = completionProvider {
+            let folded = typedWord.lowercased()
+            for item in provide(self, typedWord) {
+                if typedWord.isEmpty || item.label.lowercased().hasPrefix(folded) {
+                    offered.append(item)
+                }
+            }
+        }
+        if offered.isEmpty {
+            hideCompletion()
+            return
+        }
+        completing = true
+        if chosen > offered.count - 1 {
+            chosen = offered.count - 1
+        }
+        while offeredRows.count < offered.count {
+            let made = Element("code-completion-item")
+            offeredRows.append(made)
+            completion.append(made)
+        }
+        var at = 0
+        while at < offeredRows.count {
+            let row = offeredRows[at]
+            if at >= offered.count {
+                _ = row.addClass("parked")
+            } else {
+                _ = row.removeClass("parked")
+                row.text = offered[at].shown
+                if at == chosen {
+                    _ = row.addClass("selected")
+                } else {
+                    _ = row.removeClass("selected")
+                }
+            }
+            at += 1
+        }
+        let point = toScreen(place)
+        _ = completion.removeClass("hidden")
+        completion.offset = PointF(
+            x: point.x - F32(typedWord.count) * characterWidth - bounds.x,
+            y: point.y + rowHeight - bounds.y
+        )
+    }
+
+    /// Takes the completion down.
+    public fn hideCompletion() {
+        completing = false
+        chosen = 0
+        offered.removeAll(keepingCapacity: true)
+        _ = completion.addClass("hidden")
+    }
+
+    /// Puts the chosen completion in place of the word being typed — the
+    /// word goes and the whole label comes, so a word typed in another case
+    /// is not kept; whether there was one.
+    @discardable
+    public fn acceptCompletion() -> Bool {
+        if !completing || chosen >= offered.count {
+            return false
+        }
+        let item = offered[chosen]
+        let typedWord = store.word(before: place)
+        if !typedWord.isEmpty && !isReadOnly {
+            editing = true
+            invalidate(from: place.line)
+            place = store.delete(from: place.at(column: place.column - typedWord.count), to: place)
+            other = place
+            editing = false
+        }
+        hideCompletion()
+        insert(item.label)
+        _ = EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
+        return true
+    }
+
+    // Whether a key was the completion's.
+    fn completionKey(_ key: KeyCode) -> Bool {
+        let count = offered.count > 1 ? offered.count : 1
+        if key == .Down {
+            chosen = (chosen + 1) % count
+        } else if key == .Up {
+            chosen = (chosen + count - 1) % count
+        } else if key == .Enter || key == .KeypadEnter || key == .Tab {
+            return acceptCompletion()
+        } else if key == .Escape {
+            hideCompletion()
+            return true
+        } else {
+            return false
+        }
+        showCompletion()
+        return true
+    }
+
+    // ---- What it is ----------------------------------------------------------------
+
+    public override var acceptsFocus: Bool => true
+
+    /// What is typed in it is text, so a key that could be typing is not
+    /// a shortcut while it has the focus.
+    public override var acceptsTextInput: Bool => true
+
+    /// A text box, many lines of it: its keys are the ones a screen reader's
+    /// user knows for text, which an application role would turn off.
+    public override var accessibleRole: AccessibleRole => .TextBox
+
+    /// None of its own: what it edits is the application's to name.
+    public override var accessibleName: String? => none
+
+    /// None: a file read out each time the caret moves is worse than
+    /// nothing.
+    public override var accessibleValue: String? => none
+
+    /// Editable unless read-only, and always many lines.
+    public override var accessibleStates: AccessibleStates {
+        get {
+            var states = super.accessibleStates | .MultiLine
+            if !isReadOnly {
+                states = states | .Editable
+            }
+            return states
+        }
+    }
+}
+
+// The selection behind the lines, or the caret in front of them: two
+// elements either side of the lines, since painting order is document
+// order. Each covers the view and clips to it; its `color` is the
+// selection's or the caret's, from the theme.
+final class CodeOverlay: Element {
+    weak var editor: CodeEditor? = none
+    let isCaret: Bool
+
+    init(_ tag: String, caret: Bool) {
+        isCaret = caret
+        super.init(tag)
+    }
+
+    override fn onDraw(_ recorder: inout DrawRecorder, _ bounds: RectF) {
+        guard let owner = editor else {
+            return
+        }
+        if isCaret {
+            owner.drawCaret(&recorder)
+        } else {
+            owner.drawSelection(&recorder)
+        }
+    }
+}
