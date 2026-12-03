@@ -862,7 +862,12 @@ struct InlinePass {
     // § 10.3.3's width across the container's content box, `auto` inline
     // margins sharing what is left, and its top margin collapsing with
     // `previous`, the bottom margin of a block-in-inline box just above it
-    // with nothing between them but empty lines. Its position is in the
+    // with nothing between them but empty lines. Where the container has
+    // floats it is put below the ones its `clear` names, and a box that
+    // keeps clear of floats is put beside or below them, as block layout
+    // puts one; a box that shares them is laid out where its border box
+    // ends up, its first child's margin joined to its own, so that its
+    // floats are placed from there. Its position is in the
     // container's coordinates, as an atomic item's is, and the boxes it is
     // in rebase it when they close. Answers where its bottom margin ends,
     // that margin, and its baselines from the container's top.
@@ -888,11 +893,13 @@ struct InlinePass {
         let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
         let marginTop = StyleResolution.inlineStartMargin(style, .Column, direction, innerWidth)
         let marginBottom = StyleResolution.inlineEndMargin(style, .Column, direction, innerWidth)
-        let box = BlockPass(pass).resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
+        let blockPass = BlockPass(pass)
+        let box = blockPass.resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
+        let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
         let stretchWidth = LayoutMath.larger(0, innerWidth - marginStart - marginEnd)
-        let childWidth = LayoutMath.larger(
+        var childWidth = LayoutMath.larger(
             LayoutMath.clamped(box.width.isNaN ? stretchWidth : box.width, minimum: box.minWidth, maximum: box.maxWidth),
-            StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
+            paddingAndBorder
         )
         var childHeight = F32.nan
         var heightMode = SizingMode.MaxContent
@@ -908,21 +915,88 @@ struct InlinePass {
         let autoInline = autoCount > 0 ? free / (autoCount as F32) : 0
         let usedStart = marginStartIsAuto ? autoInline : marginStart
         let usedEnd = marginEndIsAuto ? autoInline : marginEnd
-        let offsetFromLeft = direction == .Ltr ? usedStart : innerWidth - childWidth - usedStart
-        // Where its top margin is known only once it is laid out, since
-        // its first child's may join it; until then, its own. That is the
-        // origin a box that shares the context's floats reads them from.
-        let guessedTop = top - previous.collapsed + previous.with(marginTop).collapsed
+        var offsetFromLeft = direction == .Ltr ? usedStart : innerWidth - childWidth - usedStart
+        // Where the walk is, the margin before the box set aside, and how
+        // far below that its border box goes: its top margin collapsed with
+        // the one before it, until it is laid out and its first child's
+        // may join them. That is the origin a box that shares the
+        // context's floats reads them from.
+        let committed = top - previous.collapsed
+        var advance = previous.with(marginTop).collapsed
         let sharesFloats = tree.hasFloats && tree.flags[child].contains(.SharesFloats)
         let context = tree.floatWorkspace()
         let containerOriginX = context.originX
         let containerOriginY = context.originY
-        if sharesFloats {
-            // A cache hit places no floats: see `BlockPass.forgetCachedAnswers`.
-            tree.results[child].nextCachedMeasurementsIndex = 0
-            tree.results[child].cachedLayout = CachedMeasurement.unanswered()
+        // § 9.5.2's `clear`, and § 9.5's box that keeps clear of the
+        // floats (one that establishes a formatting context), as
+        // `BlockPass` places them: laid out once to learn its margins and
+        // height, then put below the floats it clears, and beside or below
+        // the ones it meets, narrowed to the room beside them where its
+        // width is `auto`.
+        let clear = tree.hasFloats ? style.clear.resolved(direction) : Clear.None
+        let avoids = tree.hasFloats && blockPass.avoidsFloats(child)
+        var placedApart = false
+        if avoids || clear != .None {
+            placedApart = true
+            let mark = context.mark
             context.originX = containerOriginX + insetLeft + offsetFromLeft
-            context.originY = containerOriginY + guessedTop
+            context.originY = containerOriginY + committed + advance
+            blockPass.forgetCachedAnswers(child)
+            _ = pass.layoutInternal(
+                child,
+                childWidth + marginStart + marginEnd,
+                childHeight,
+                direction,
+                .StretchFit,
+                heightMode,
+                innerWidth,
+                innerHeightForPercentages,
+                false,
+                currentDepth
+            )
+            context.rollBack(to: mark)
+            context.originX = containerOriginX
+            context.originY = containerOriginY
+            advance = previous.with(tree.results[child].topCollapsibleMargin.with(marginTop)).collapsed
+            // Clearance spends the margin that would have put the box
+            // there, rather than being added to it.
+            let clearPoint = context.clearancePoint(clear)
+            if !clearPoint.isNaN && committed + advance < clearPoint {
+                advance = clearPoint - committed
+            }
+
+            if avoids {
+                let clampLeft = containerOriginX + insetLeft
+                let avoided = context.avoid(
+                    direction,
+                    committed + advance,
+                    box.width.isNaN ? F32.nan : childWidth,
+                    paddingAndBorder,
+                    tree.results[child].measuredDimensions[Dimension.Height.slot],
+                    direction == .Ltr ? usedStart : usedEnd,
+                    direction == .Ltr ? usedEnd : usedStart,
+                    clampLeft,
+                    clampLeft + innerWidth
+                )
+                advance = avoided.top - committed
+                if !avoided.left.isNaN {
+                    offsetFromLeft = avoided.left
+                    if box.width.isNaN {
+                        childWidth = LayoutMath.larger(avoided.width, paddingAndBorder)
+                    }
+                }
+            }
+        }
+
+        let mark = context.mark
+        if sharesFloats || placedApart {
+            // A cache hit places no floats: see `BlockPass.forgetCachedAnswers`.
+            blockPass.forgetCachedAnswers(child)
+        }
+
+        if sharesFloats {
+            context.originX = containerOriginX + insetLeft + offsetFromLeft
+            context.originY = containerOriginY + committed + advance
         }
 
         _ = pass.layoutInternal(
@@ -937,14 +1011,40 @@ struct InlinePass {
             performLayout,
             currentDepth
         )
+        let topSet = tree.results[child].topCollapsibleMargin.with(marginTop)
+        if !placedApart {
+            // Laid out at the origin its own top margin gave it; where a
+            // margin from inside it joins that one, its floats were placed
+            // too high, and it is laid out again where it is.
+            let laid = previous.with(topSet).collapsed
+            if sharesFloats && laid != advance {
+                context.rollBack(to: mark)
+                context.originY = containerOriginY + committed + laid
+                blockPass.forgetCachedAnswers(child)
+                _ = pass.layoutInternal(
+                    child,
+                    childWidth + marginStart + marginEnd,
+                    childHeight,
+                    direction,
+                    .StretchFit,
+                    heightMode,
+                    innerWidth,
+                    innerHeightForPercentages,
+                    performLayout,
+                    currentDepth
+                )
+            }
+
+            advance = laid
+        }
+
         if sharesFloats {
             context.originX = containerOriginX
             context.originY = containerOriginY
         }
 
-        let topSet = tree.results[child].topCollapsibleMargin.with(marginTop)
         let bottomSet = tree.results[child].bottomCollapsibleMargin.with(marginBottom)
-        let boxTop = top - previous.collapsed + previous.with(topSet).collapsed
+        let boxTop = committed + advance
         if performLayout {
             let relative = pass.relativePosition(child, .Row, direction, innerWidth)
             let relativeX = direction == .Ltr ? relative : -relative
