@@ -1,0 +1,988 @@
+module Anbu.Markup
+
+import Sable.Syntax
+
+// Reads the body of an '@code' block into its declarations: the part of
+// Sable the interpreter runs (`MarkupCode` lists it), and a diagnostic for
+// each declaration it cannot read — 'M310' for Sable it does not run,
+// 'M323' for a type it does not know, 'M320' for a name declared twice —
+// which is left out, while the rest are read.
+//
+// The body is one token of the document (`Axml`'s 'CodeToken'), so every
+// span here is its offset in the body moved to where the body starts.
+struct MarkupCodeReader {
+    let tree: SyntaxTree
+    let text: String
+    let bytes: U8[>..]
+    let base: Int
+    var tokens: MarkupCodeToken[>..] = []
+    var at: Int = 0
+    var diagnostics: Diagnostic[>..] = []
+
+    // The first thing the declaration being read could not be, reported
+    // when the declaration is given up: its descriptor, span and argument.
+    var failure: DiagnosticDescriptor? = none
+    var failureSpan: TextSpan = TextSpan(start: 0, length: 0)
+    var failureText: String = ""
+
+    init(tree: SyntaxTree, body: String, at base: Int) {
+        self.tree = tree
+        self.text = body
+        self.bytes = body.utf8Bytes()
+        self.base = base
+    }
+
+    // ---- Declarations -----------------------------------------------------
+
+    mutating fn read() -> MarkupCodeNode[>..] {
+        lex()
+        var declarations: MarkupCodeNode[>..] = []
+        while true {
+            while symbol(";") {
+                at += 1
+            }
+
+            if current.kind == .End {
+                break
+            }
+
+            let start = at
+            failure = none
+            guard let declared = declaration() else {
+                giveUp(from: start)
+                continue
+            }
+
+            var twice = false
+            for other in declarations {
+                if other.text == declared.text {
+                    twice = true
+                }
+            }
+
+            if twice {
+                diagnostics.append(Diagnostic(AxmlDiagnostics.declaredTwice, tree.location(of: nameSpan(of: start)), [declared.text]))
+            } else {
+                declarations.append(declared)
+            }
+        }
+
+        return declarations
+    }
+
+    // The span of the name a declaration starting at a token declares.
+    fn nameSpan(of start: Int) -> TextSpan {
+        let index = start + 1 < tokens.count ? start + 1 : start
+        return span(of: tokens[index])
+    }
+
+    // Reports why the declaration starting at a token could not be read,
+    // and skips to the line after it: the first token on a line of its own
+    // that is not inside a bracket opened in it.
+    mutating fn giveUp(from start: Int) {
+        if let descriptor = failure {
+            diagnostics.append(Diagnostic(descriptor, tree.location(of: failureSpan), [failureText]))
+        }
+
+        at = start
+        var depth = 0
+        var first = true
+        while current.kind != .End {
+            let token = current
+            if !first && depth == 0 && token.lineBefore && !(token.kind == .Symbol && token.text == "{") {
+                return
+            }
+
+            first = false
+            if token.kind == .Symbol {
+                if token.text == "(" || token.text == "{" || token.text == "[" {
+                    depth += 1
+                } else if token.text == ")" || token.text == "}" || token.text == "]" {
+                    depth = depth > 0 ? depth - 1 : 0
+                }
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn declaration() -> MarkupCodeNode? {
+        if word("let") || word("var") {
+            let mutable = word("var")
+            let start = current.start
+            at += 1
+            guard let name = takeName() else {
+                return none
+            }
+
+            let node = MarkupCodeNode(.Let, TextSpan(start: 0, length: 0))
+            node.text = name
+            node.mutable = mutable
+            if symbol(":") {
+                at += 1
+                guard let named = takeType() else {
+                    return none
+                }
+
+                node.valueType = named
+            }
+
+            if symbol("=>") && mutable && node.valueType != none {
+                at += 1
+                return finishDeclaration(node, .Computed, start)
+            }
+
+            guard expect("=") else {
+                return none
+            }
+
+            return finishDeclaration(node, .Let, start)
+        }
+
+        if word("fn") {
+            return function()
+        }
+
+        return fail(AxmlDiagnostics.codeNotRun, current)
+    }
+
+    // The value of a 'let', a 'var' or a computed 'var', and the end of its
+    // line.
+    mutating fn finishDeclaration(_ node: MarkupCodeNode, _ kind: MarkupCodeKind, _ start: Int) -> MarkupCodeNode? {
+        guard let value = expression() else {
+            return none
+        }
+
+        let made = MarkupCodeNode(kind, TextSpan(start: 0, length: 0))
+        made.text = node.text
+        made.mutable = node.mutable
+        made.valueType = node.valueType
+        made.children.append(value)
+        finish(made, start)
+        return ended() ? made : none
+    }
+
+    mutating fn function() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        guard let name = takeName() else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Function, TextSpan(start: 0, length: 0))
+        node.text = name
+        guard expect("(") else {
+            return none
+        }
+
+        while !symbol(")") {
+            if !node.parameters.isEmpty {
+                guard expect(",") else {
+                    return none
+                }
+            }
+
+            // A label before the name is the caller's: '_ value', 'to value'.
+            guard var parameter = takeName(allowingBlank: true) else {
+                return none
+            }
+
+            if current.kind == .Name {
+                guard let inner = takeName() else {
+                    return none
+                }
+
+                parameter = inner
+            }
+
+            guard expect(":") else {
+                return none
+            }
+
+            guard let named = takeType() else {
+                return none
+            }
+
+            node.parameters.append(parameter)
+            node.parameterTypes.append(named)
+        }
+
+        at += 1
+        if symbol("->") {
+            at += 1
+            guard let named = takeType() else {
+                return none
+            }
+
+            node.valueType = named
+        }
+
+        guard let body = block() else {
+            return none
+        }
+
+        node.body = body
+        finish(node, start)
+        return ended() ? node : none
+    }
+
+    // ---- Statements -------------------------------------------------------
+
+    // '{ statements }'.
+    mutating fn block() -> MarkupCodeNode[>..]? {
+        guard expect("{") else {
+            return none
+        }
+
+        var statements: MarkupCodeNode[>..] = []
+        while true {
+            while symbol(";") {
+                at += 1
+            }
+
+            if symbol("}") {
+                at += 1
+                return statements
+            }
+
+            if current.kind == .End {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+
+            guard let made = statement() else {
+                return none
+            }
+
+            statements.append(made)
+            if !symbol("}") && !symbol(";") && !current.lineBefore {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+        }
+    }
+
+    mutating fn statement() -> MarkupCodeNode? {
+        let start = current.start
+        if word("let") || word("var") {
+            let node = MarkupCodeNode(.Let, TextSpan(start: 0, length: 0))
+            node.mutable = word("var")
+            at += 1
+            guard let name = takeName() else {
+                return none
+            }
+
+            node.text = name
+            if symbol(":") {
+                at += 1
+                guard let named = takeType() else {
+                    return none
+                }
+
+                node.valueType = named
+            }
+
+            guard expect("=") else {
+                return none
+            }
+
+            guard let value = expression() else {
+                return none
+            }
+
+            node.children.append(value)
+            finish(node, start)
+            return node
+        }
+
+        if word("if") {
+            return conditional()
+        }
+
+        if word("return") {
+            let node = MarkupCodeNode(.Return, TextSpan(start: 0, length: 0))
+            at += 1
+            if current.kind != .End && !current.lineBefore && !symbol("}") && !symbol(";") {
+                guard let value = expression() else {
+                    return none
+                }
+
+                node.children.append(value)
+            }
+
+            finish(node, start)
+            return node
+        }
+
+        if word("_") && next.kind == .Symbol && next.text == "=" {
+            at += 2
+            guard let value = expression() else {
+                return none
+            }
+
+            let node = MarkupCodeNode(.Evaluate, TextSpan(start: 0, length: 0))
+            node.children.append(value)
+            finish(node, start)
+            return node
+        }
+
+        guard let target = expression() else {
+            return none
+        }
+
+        if current.kind == .Symbol && MarkupCodeReader.isAssignment(current.text) {
+            let operation = current.text
+            let assigned = current
+            if target.kind != .Name && target.kind != .Member {
+                return fail(AxmlDiagnostics.codeNotRun, target.span, target.written)
+            }
+
+            at += 1
+            guard var value = expression() else {
+                return none
+            }
+
+            if operation != "=" {
+                // 'a += b' is 'a = a + b'.
+                let combined = MarkupCodeNode(.Binary, TextSpan(start: 0, length: 0))
+                combined.text = operation.trimmingSuffix("=")
+                combined.children.append(target)
+                combined.children.append(value)
+                combined.span = TextSpan(from: target.span.start, to: value.span.start + value.span.length)
+                combined.written = "\(target.written) \(assigned.text) \(value.written)"
+                value = combined
+            }
+
+            let node = MarkupCodeNode(.Assign, TextSpan(start: 0, length: 0))
+            node.children.append(target)
+            node.children.append(value)
+            finish(node, start)
+            return node
+        }
+
+        let node = MarkupCodeNode(.Evaluate, TextSpan(start: 0, length: 0))
+        node.children.append(target)
+        finish(node, start)
+        return node
+    }
+
+    static fn isAssignment(_ symbol: String) -> Bool {
+        return symbol == "=" || symbol == "+=" || symbol == "-=" || symbol == "*=" || symbol == "/=" || symbol == "%="
+    }
+
+    // 'if condition { … }', with an 'else' of a block or another 'if'.
+    mutating fn conditional() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        guard let condition = expression() else {
+            return none
+        }
+
+        guard let body = block() else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.If, TextSpan(start: 0, length: 0))
+        node.children.append(condition)
+        node.body = body
+        if word("else") {
+            at += 1
+            if word("if") {
+                guard let nested = conditional() else {
+                    return none
+                }
+
+                node.otherwise.append(nested)
+            } else {
+                guard let otherwise = block() else {
+                    return none
+                }
+
+                node.otherwise = otherwise
+            }
+        }
+
+        finish(node, start)
+        return node
+    }
+
+    // ---- Expressions ------------------------------------------------------
+
+    mutating fn expression() -> MarkupCodeNode? {
+        let start = current.start
+        guard let condition = binary(0) else {
+            return none
+        }
+
+        if !symbol("?") {
+            return condition
+        }
+
+        at += 1
+        guard let then = expression() else {
+            return none
+        }
+
+        guard expect(":") else {
+            return none
+        }
+
+        guard let otherwise = expression() else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Conditional, TextSpan(start: 0, length: 0))
+        node.children.append(condition)
+        node.children.append(then)
+        node.children.append(otherwise)
+        finish(node, start)
+        return node
+    }
+
+    // How tightly an operator binds, or -1 for one that is not binary.
+    static fn precedence(_ symbol: String) -> Int {
+        return match symbol {
+            case "||"                             => 0
+            case "&&"                             => 1
+            case "==", "!=", "<", "<=", ">", ">=" => 2
+            case "+", "-"                         => 3
+            case "*", "/", "%"                    => 4
+            default                               => -1
+        }
+    }
+
+    // Operators of at least a precedence, left to right; a comparison does
+    // not chain.
+    mutating fn binary(_ least: Int) -> MarkupCodeNode? {
+        let start = current.start
+        guard var left = unary() else {
+            return none
+        }
+
+        while current.kind == .Symbol {
+            let operation = current.text
+            let level = MarkupCodeReader.precedence(operation)
+            if level < least {
+                break
+            }
+
+            at += 1
+            guard let right = binary(level + 1) else {
+                return none
+            }
+
+            let node = MarkupCodeNode(.Binary, TextSpan(start: 0, length: 0))
+            node.text = operation
+            node.children.append(left)
+            node.children.append(right)
+            finish(node, start)
+            left = node
+            if level == 2 && current.kind == .Symbol && MarkupCodeReader.precedence(current.text) == 2 {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+        }
+
+        return left
+    }
+
+    mutating fn unary() -> MarkupCodeNode? {
+        if symbol("!") || symbol("-") {
+            let start = current.start
+            let operation = current.text
+            at += 1
+            guard let operand = unary() else {
+                return none
+            }
+
+            let node = MarkupCodeNode(.Unary, TextSpan(start: 0, length: 0))
+            node.text = operation
+            node.children.append(operand)
+            finish(node, start)
+            return node
+        }
+
+        return suffixed()
+    }
+
+    mutating fn suffixed() -> MarkupCodeNode? {
+        let start = current.start
+        guard var made = primary() else {
+            return none
+        }
+
+        while true {
+            if symbol(".") {
+                at += 1
+                guard let member = takeName() else {
+                    return none
+                }
+
+                let node = MarkupCodeNode(.Member, TextSpan(start: 0, length: 0))
+                node.text = member
+                node.children.append(made)
+                finish(node, start)
+                made = node
+            } else if symbol("(") && !current.lineBefore {
+                at += 1
+                let node = MarkupCodeNode(.Call, TextSpan(start: 0, length: 0))
+                node.children.append(made)
+                while !symbol(")") {
+                    if node.children.count > 1 {
+                        guard expect(",") else {
+                            return none
+                        }
+                    }
+
+                    // A label is the callee's to check, and this one does
+                    // not: 'select(index: 2)' is 'select(2)'.
+                    if current.kind == .Name && next.kind == .Symbol && next.text == ":" {
+                        at += 2
+                    }
+
+                    guard let argument = expression() else {
+                        return none
+                    }
+
+                    node.children.append(argument)
+                }
+
+                at += 1
+                finish(node, start)
+                made = node
+            } else {
+                return made
+            }
+        }
+    }
+
+    mutating fn primary() -> MarkupCodeNode? {
+        let token = current
+        let start = token.start
+        if token.kind == .Whole || token.kind == .Real || token.kind == .Text {
+            at += 1
+            let node = MarkupCodeNode(.Literal, TextSpan(start: 0, length: 0))
+            node.literal = token.value
+            finish(node, start)
+            return node
+        }
+
+        if word("true") || word("false") {
+            at += 1
+            let node = MarkupCodeNode(.Literal, TextSpan(start: 0, length: 0))
+            node.literal = token.text == "true"
+            finish(node, start)
+            return node
+        }
+
+        if symbol("(") {
+            at += 1
+            guard let inner = expression() else {
+                return none
+            }
+
+            guard expect(")") else {
+                return none
+            }
+
+            return inner
+        }
+
+        guard let named = takeName() else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Name, TextSpan(start: 0, length: 0))
+        node.text = named
+        finish(node, start)
+        return node
+    }
+
+    // ---- Names and types --------------------------------------------------
+
+    // A name, not a word Sable keeps for itself; none with a diagnostic.
+    mutating fn takeName(allowingBlank: Bool = false) -> String? {
+        let token = current
+        if token.kind != .Name || MarkupCodeReader.isReserved(token.text) || (token.text == "_" && !allowingBlank) {
+            return fail(AxmlDiagnostics.codeNotRun, token)
+        }
+
+        at += 1
+        return token.text
+    }
+
+    // The words a name cannot be: Sable's own, and those of the statements
+    // and declarations the interpreter does not run.
+    static fn isReserved(_ word: String) -> Bool => MarkupCodeReader.reserved.contains(word)
+
+    static let reserved: String[>..] = [
+        "let", "var", "fn", "if", "else", "return", "true", "false",
+        "for", "while", "repeat", "guard", "switch", "match", "case", "default", "defer", "break", "continue",
+        "throw", "throws", "try", "catch", "do", "await", "async", "in", "is", "as", "where",
+        "class", "struct", "enum", "protocol", "extension", "alias", "import", "module", "init", "deinit",
+        "public", "internal", "private", "fileprivate", "static", "override", "final", "mutating", "weak", "inout",
+        "self", "Self", "super", "none", "nil",
+    ]
+
+    // A type a declaration can name: the four a parameter can be.
+    mutating fn takeType() -> Type? {
+        let token = current
+        if token.kind != .Name {
+            return fail(AxmlDiagnostics.codeNotRun, token)
+        }
+
+        guard let named = MarkupParameter.valueType(named: token.text) else {
+            return fail(AxmlDiagnostics.unknownCodeType, span(of: token), token.text)
+        }
+
+        at += 1
+        if symbol("?") || symbol("<") || symbol("[") {
+            return fail(AxmlDiagnostics.unknownCodeType, TextSpan(from: span(of: token).start, to: span(of: current).start + span(of: current).length), "\(token.text)\(current.text)")
+        }
+
+        return named
+    }
+
+    // ---- Tokens -----------------------------------------------------------
+
+    var current: MarkupCodeToken => tokens[at]
+
+    var next: MarkupCodeToken => at + 1 < tokens.count ? tokens[at + 1] : tokens[tokens.count - 1]
+
+    fn symbol(_ written: String) -> Bool {
+        return current.kind == .Symbol && current.text == written
+    }
+
+    fn word(_ written: String) -> Bool {
+        return current.kind == .Name && current.text == written
+    }
+
+    // Takes a symbol, or fails at what is there instead.
+    mutating fn expect(_ written: String) -> Bool {
+        if symbol(written) {
+            at += 1
+            return true
+        }
+
+        record(AxmlDiagnostics.codeNotRun, span(of: current), lineText(from: current))
+        return false
+    }
+
+    // Whether a declaration ends here: the body does, a ';' or a line does.
+    mutating fn ended() -> Bool {
+        if current.kind == .End || current.lineBefore || symbol(";") {
+            return true
+        }
+
+        record(AxmlDiagnostics.codeNotRun, span(of: current), lineText(from: current))
+        return false
+    }
+
+    // Records why the declaration being read fails, the first time, and
+    // gives none.
+    mutating fn fail<T>(_ descriptor: DiagnosticDescriptor, _ token: MarkupCodeToken) -> T? {
+        return fail(descriptor, span(of: token), lineText(from: token))
+    }
+
+    mutating fn fail<T>(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ argument: String) -> T? {
+        record(descriptor, span, argument)
+        return none
+    }
+
+    mutating fn record(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ argument: String) {
+        if failure == none {
+            failure = descriptor
+            failureSpan = span
+            failureText = argument
+        }
+    }
+
+    // What is written from a token to the end of its line: what 'M310'
+    // quotes.
+    fn lineText(from token: MarkupCodeToken) -> String {
+        if token.kind == .End {
+            return "the end of the '@code' body"
+        }
+
+        var end = token.start
+        while end < bytes.count && bytes[end] != 0x0A {
+            end += 1
+        }
+
+        return slice(token.start, end).trimmed()
+    }
+
+    fn span(of token: MarkupCodeToken) -> TextSpan {
+        return TextSpan(from: base + token.start, to: base + token.end)
+    }
+
+    // Gives a node what it was read from: from an offset in the body to the
+    // end of the last token taken.
+    fn finish(_ node: MarkupCodeNode, _ start: Int) {
+        let end = at > 0 ? tokens[at - 1].end : start
+        let last = end > start ? end : start
+        node.span = TextSpan(from: base + start, to: base + last)
+        node.written = slice(start, last)
+    }
+
+    fn slice(_ start: Int, _ end: Int) -> String {
+        return TextSpan(from: start, to: end).of(text)
+    }
+
+    // ---- Lexing -----------------------------------------------------------
+
+    // Every token of the body, and an 'End' after them.
+    mutating fn lex() {
+        var offset = 0
+        var lineBefore = true
+        while true {
+            // Whitespace and comments.
+            while offset < bytes.count {
+                let byte = bytes[offset] as Int
+                if byte == 0x0A {
+                    lineBefore = true
+                    offset += 1
+                } else if byte == 0x20 || byte == 0x09 || byte == 0x0D {
+                    offset += 1
+                } else if byte == 0x2F && peek(offset + 1) == 0x2F {
+                    while offset < bytes.count && bytes[offset] != 0x0A {
+                        offset += 1
+                    }
+                } else if byte == 0x2F && peek(offset + 1) == 0x2A {
+                    offset = skipBlockComment(offset)
+                } else {
+                    break
+                }
+            }
+
+            if offset >= bytes.count {
+                tokens.append(MarkupCodeToken(kind: .End, start: bytes.count, end: bytes.count, text: "", value: none, lineBefore: true))
+                return
+            }
+
+            var token = scan(offset)
+            token.lineBefore = lineBefore
+            lineBefore = false
+            offset = token.end
+            tokens.append(token)
+        }
+    }
+
+    fn peek(_ offset: Int) -> Int {
+        return offset >= 0 && offset < bytes.count ? bytes[offset] as Int : -1
+    }
+
+    fn skipBlockComment(_ from: Int) -> Int {
+        var offset = from + 2
+        var depth = 1
+        while offset < bytes.count {
+            if peek(offset) == 0x2F && peek(offset + 1) == 0x2A {
+                depth += 1
+                offset += 2
+            } else if peek(offset) == 0x2A && peek(offset + 1) == 0x2F {
+                depth -= 1
+                offset += 2
+                if depth == 0 {
+                    return offset
+                }
+            } else {
+                offset += 1
+            }
+        }
+
+        return offset
+    }
+
+    static fn isNameByte(_ byte: Int, first: Bool) -> Bool {
+        if (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || byte == 0x5F || byte >= 0x80 {
+            return true
+        }
+
+        return !first && byte >= 0x30 && byte <= 0x39
+    }
+
+    static fn isDigit(_ byte: Int) -> Bool => byte >= 0x30 && byte <= 0x39
+
+    // The token that starts at an offset.
+    fn scan(_ start: Int) -> MarkupCodeToken {
+        let byte = bytes[start] as Int
+        if MarkupCodeReader.isNameByte(byte, first: true) {
+            var end = start + 1
+            while end < bytes.count && MarkupCodeReader.isNameByte(bytes[end] as Int, first: false) {
+                end += 1
+            }
+
+            return MarkupCodeToken(kind: .Name, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        if MarkupCodeReader.isDigit(byte) {
+            return number(start)
+        }
+
+        if byte == 0x22 {
+            return string(start)
+        }
+
+        for written in MarkupCodeReader.pairs {
+            let pair = written.utf8Bytes()
+            if byte == pair[0] as Int && peek(start + 1) == pair[1] as Int {
+                return MarkupCodeToken(kind: .Symbol, start: start, end: start + 2, text: written, value: none, lineBefore: false)
+            }
+        }
+
+        if MarkupCodeReader.singles.utf8Bytes().contains(bytes[start]) {
+            return MarkupCodeToken(kind: .Symbol, start: start, end: start + 1, text: slice(start, start + 1), value: none, lineBefore: false)
+        }
+
+        // Anything else — '$0', '@', '#' — is a token no rule takes.
+        return MarkupCodeToken(kind: .Bad, start: start, end: start + 1, text: slice(start, start + 1), value: none, lineBefore: false)
+    }
+
+    static let pairs: String[>..] = ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "->", "=>"]
+
+    static let singles: String = "(){}[],.:;=+-*/%!<>?&|"
+
+    // '12', '1_000', '0.5', '2e3'.
+    fn number(_ start: Int) -> MarkupCodeToken {
+        var end = start
+        var real = false
+        while end < bytes.count && (MarkupCodeReader.isDigit(bytes[end] as Int) || bytes[end] == 0x5F) {
+            end += 1
+        }
+
+        if peek(end) == 0x2E && MarkupCodeReader.isDigit(peek(end + 1)) {
+            real = true
+            end += 1
+            while end < bytes.count && (MarkupCodeReader.isDigit(bytes[end] as Int) || bytes[end] == 0x5F) {
+                end += 1
+            }
+        }
+
+        if peek(end) == 0x65 || peek(end) == 0x45 {
+            var after = end + 1
+            if peek(after) == 0x2B || peek(after) == 0x2D {
+                after += 1
+            }
+
+            if MarkupCodeReader.isDigit(peek(after)) {
+                real = true
+                end = after
+                while end < bytes.count && MarkupCodeReader.isDigit(bytes[end] as Int) {
+                    end += 1
+                }
+            }
+        }
+
+        // A name run straight on ('0x1F', '3px') is not a number here.
+        if end < bytes.count && MarkupCodeReader.isNameByte(bytes[end] as Int, first: false) {
+            while end < bytes.count && MarkupCodeReader.isNameByte(bytes[end] as Int, first: false) {
+                end += 1
+            }
+
+            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        let written = slice(start, end).replacing("_", with: "")
+        var value: (any Any)? = none
+        if real {
+            if let parsed = try? F64.parse(written) {
+                value = parsed
+            }
+        } else if let parsed = try? Int.parse(written) {
+            value = parsed
+        }
+
+        if value == none {
+            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        return MarkupCodeToken(kind: real ? .Real : .Whole, start: start, end: end, text: slice(start, end), value: value, lineBefore: false)
+    }
+
+    // '"text"', with the escapes '\n', '\t', '\r', '\0', '\\', '\"' and
+    // '\''. One with a hole ('\('), over lines ('"""') or not closed on its
+    // line is not one the interpreter reads.
+    fn string(_ start: Int) -> MarkupCodeToken {
+        if peek(start + 1) == 0x22 && peek(start + 2) == 0x22 {
+            var end = start + 3
+            while end < bytes.count && !(peek(end) == 0x22 && peek(end + 1) == 0x22 && peek(end + 2) == 0x22) {
+                end += 1
+            }
+
+            end = end + 3 <= bytes.count ? end + 3 : bytes.count
+            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        var value = ""
+        var run = start + 1
+        var end = start + 1
+        var readable = true
+        while true {
+            let byte = peek(end)
+            if byte == -1 || byte == 0x0A {
+                return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+            }
+
+            if byte == 0x22 {
+                value += slice(run, end)
+                end += 1
+                break
+            }
+
+            if byte != 0x5C {
+                end += 1
+                continue
+            }
+
+            value += slice(run, end)
+            let escaped = peek(end + 1)
+            if escaped == 0x6E {
+                value += "\n"
+            } else if escaped == 0x74 {
+                value += "\t"
+            } else if escaped == 0x72 {
+                value += "\r"
+            } else if escaped == 0x30 {
+                value += "\0"
+            } else if escaped == 0x5C || escaped == 0x22 || escaped == 0x27 {
+                value += slice(end + 1, end + 2)
+            } else {
+                readable = false
+            }
+
+            end = end + 2 <= bytes.count ? end + 2 : bytes.count
+            run = end
+        }
+
+        if !readable {
+            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        return MarkupCodeToken(kind: .Text, start: start, end: end, text: slice(start, end), value: value, lineBefore: false)
+    }
+}
+
+// A token of an '@code' body: its offsets in the body, what is written, the
+// value of a literal, and whether a line break comes before it — which is
+// what ends a statement.
+struct MarkupCodeToken {
+    var kind: MarkupCodeTokenKind
+    var start: Int
+    var end: Int
+    var text: String
+    var value: (any Any)?
+    var lineBefore: Bool
+}
+
+enum MarkupCodeTokenKind {
+    Name
+
+    Whole
+
+    Real
+
+    Text
+
+    Symbol
+
+    Bad
+
+    End
+}
