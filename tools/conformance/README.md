@@ -7,7 +7,7 @@ read, never executed.
 
 | Area | Suite | Source |
 |---|---|---|
-| `layout/` | Yoga's and Taffy's fixtures | facebook/yoga, DioxusLabs/taffy |
+| `layout/` | Yoga's and Taffy's fixtures, and WPT's check-layout tests of floats | facebook/yoga, DioxusLabs/taffy, web-platform-tests/wpt |
 | `css/` | the parsing tests for each CSS module ACSS targets — Syntax 3, Selectors 4, Cascade 5, Nesting 1, Scoping 1, Containment 3, Conditional 4, Media Queries 4, Values 4, Color 4, `@property` | web-platform-tests/wpt |
 | `text/` | UAX #14 line breaking, and CSS white-space processing, through `Anbu.Text` | unicode.org, web-platform-tests/wpt |
 | `shaping/` | HarfBuzz's shaping cases, through `Anbu.Text` | harfbuzz/harfbuzz |
@@ -29,7 +29,7 @@ green and says which script to run.
 
 | Script | What it does |
 |---|---|
-| `layout/fetch.py` | downloads Yoga and Taffy at pinned revisions and converts their committed generated tests — Yoga's `tests/generated/*.cpp`, Taffy's `tests/xml/**/*.xml` — into one JSON file per case, plus an `index.json` a runner filters on. Python 3's standard library alone; run it as `python3 -I tools/conformance/layout/fetch.py` |
+| `layout/fetch.py` | downloads Yoga and Taffy at pinned revisions and converts their committed generated tests — Yoga's `tests/generated/*.cpp`, Taffy's `tests/xml/**/*.xml` — into one JSON file per case, plus an `index.json` a runner filters on; and converts the thirteen web-platform-tests check-layout tests of floats it names (`WPT_FILES`) into the same shape. Python 3's standard library alone; run it as `python3 -I tools/conformance/layout/fetch.py` |
 | `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, `test_valid_value` / `test_invalid_value` into `values.tsv`, and, from `css/css-grid`, every `grid-template-areas` case with the serialisation it asserts into `grid-areas.tsv` (read by `GridAreaTemplateTests`, #63) |
 | `styling/collect.sh` | copies every `.vcss` Vixen tracks (as `.acss`: the extension is renamed) and `CombinatorPairs.txt`, the census ExCSS gave Vixen of them; then builds Vixen.Ui from the checkout and runs `VixenCascade.cs` over every sheet alone and three stacks of them (the editor's themes, each sample's sheet over the controls' theme): a document made from each case's selectors, styled by Vixen's `UiDocument`, its tree and every element's resolved style written under `cases/` (`INDEX` lists them). Read by `CascadeConformanceTests`, which builds the same documents in Anbu; the differences in value are rows of `tests/VixenCascadeDifferences.txt` |
 | `markup/collect.sh` | copies every `.vxml` Vixen tracks (as `.axml`: the extension is renamed) and writes `CENSUS`, the count of each header directive of each document, read from the text with grep |
@@ -50,6 +50,7 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 |---|---|---|
 | `layout/` Yoga | `YOGA_REVISION` in `layout/fetch.py` | `3a201ff472877df6558e05a1719edd273c2373e7`, 1,086 cases |
 | `layout/` Taffy | `TAFFY_REVISION` in `layout/fetch.py` | `497de49c200daee81a18ce627bec98d5340ae57a`, 6,696 cases |
+| `layout/` WPT floats | `WPT_REVISION` in `layout/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228`: 13 files, 6 run and pass, 7 skipped with the reason the converter gives |
 | `css/` | **nothing**: see below | the tip of `master` the last run saw, written to `data/css/REVISION` |
 | `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
 | `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |

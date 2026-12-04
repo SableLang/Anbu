@@ -1,7 +1,8 @@
 # The layout conformance suites
 
-`fetch.py` fetches Yoga's and Taffy's layout test suites at pinned revisions and
-converts them into one JSON file per suite, in a shape `Anbu.Layout`'s tests can
+`fetch.py` fetches Yoga's and Taffy's layout test suites, and web-platform-tests'
+check-layout tests of floats, at pinned revisions and converts them into one JSON
+file per suite, in a shape `Anbu.Layout`'s tests can
 read as data through `@test(arguments:)`.
 
 Both projects *generate* their layout tests from HTML fixtures by driving Chrome,
@@ -13,15 +14,48 @@ the input style tree and the expected layout:
 |---|---|---|
 | `yoga` | `tests/generated/*.cpp` | gtest C++ over the `YGNodeStyleSet*` API, with `ASSERT_FLOAT_EQ(x, YGNodeLayoutGetLeft(node))` assertions |
 | `taffy` | `tests/xml/**/*.xml` | Taffy's own XML fixtures: `<viewport>`, `<input>` and `<expectations>` |
+| `wpt` | the files `WPT_FILES` names | HTML tests that load `check-layout-th.js`, whose checked boxes carry `data-offset-x`/`-y`, `data-expected-width`/`-height` or `data-expected-margin-left` |
 
 Taffy used to generate Rust tests under `tests/generated/`; as of the pinned
 revision it generates these XML fixtures instead, read at run time by
 `tests/xml.rs`.
 
+### The `wpt` suite: floats from web-platform-tests (#33)
+
+Almost every float test in web-platform-tests is a reftest, which compares two
+renderings and carries no number a layout tree can be held to. The exception is a
+test that loads `/resources/check-layout-th.js`: its boxes are plain markup and
+each checked box carries its answer in `data-*` attributes. `WPT_FILES` in
+`fetch.py` lists every such test at the pinned revision whose subject is a float
+or `clear`: the four in `css/CSS2/floats` (of the directory's 230 files, 130 are
+reftests and the rest crash tests, script tests and their references;
+`css/CSS2/floats-clear` has none), and nine elsewhere, found by a search of the
+repository for check-layout tests that set `float` or `clear`. A test that uses a
+float only as a shrink-to-fit wrapper around what it is really about is left
+out. The WPT checkout is far too large to download: the script fetches those
+files alone from `raw.githubusercontent.com`, and caches them.
+
+Each file is one case. Its root is the `<body>`, as wide as WPT's 800-pixel
+window less the body's margins (8 unless a `<style>` says otherwise), and the
+body's elements are its children. The style is what the file's `<style>` rules
+(type, class and id selectors, by specificity) and `style` attributes give each
+element, from HTML's defaults: `display: block`, `box-sizing: content-box`. An
+offset is translated from the `offsetParent`'s padding edge, where CSSOM View
+measures it, to the parent's border edge, where a case records it, and is read
+only where the parent is that `offsetParent` (or the body). A used
+`margin-left` is read as the left edge it puts a block-level box at.
+
+A file the converter cannot read whole — text, an element that is not a `<div>`,
+a selector, property or external stylesheet it does not know, an assertion a box
+does not hold (`data-expected-scroll-height`) — is kept as an `unparsed` case
+whose `note` says why, and `ConformanceTests.wptFixture` skips it with that note.
+At the pinned revision **6 of the 13 run**; the other 7 skip, 3 of them because
+of a `<p>` of prose above a `display: table` (#34).
+
 ## Running it
 
 ```bash
-python3 -I tools/conformance/layout/fetch.py                  # both suites
+python3 -I tools/conformance/layout/fetch.py                  # every suite
 python3 -I tools/conformance/layout/fetch.py --out /some/dir
 python3 -I tools/conformance/layout/fetch.py --suite yoga
 python3 -I tools/conformance/layout/fetch.py --no-cache        # ignore the cache
@@ -100,7 +134,7 @@ tarballs are opened in memory over a `BytesIO`, member paths are validated
 (absolute paths, `..` and anything that is not a regular file are refused),
 nothing from them is imported or run, and no interpreter or build tool is
 pointed at them. The data is **never committed** — every output above, the
-combined files, the indexes and all 7782 case files alike, lands under
+combined files, the indexes and all 7795 case files alike, lands under
 `tools/conformance/data`, which `.gitignore` excludes. Only `fetch.py` and this
 file are in the repository.
 
@@ -110,6 +144,7 @@ file are in the repository.
 |---|---|---|
 | `yoga` | [facebook/yoga](https://github.com/facebook/yoga) | `3a201ff472877df6558e05a1719edd273c2373e7` |
 | `taffy` | [DioxusLabs/taffy](https://github.com/DioxusLabs/taffy) | `497de49c200daee81a18ce627bec98d5340ae57a` |
+| `wpt` | [web-platform-tests/wpt](https://github.com/web-platform-tests/wpt) | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (the same as `text/fetch.py`'s) |
 
 To raise one: put the new **full** commit sha in `YOGA_REVISION` or
 `TAFFY_REVISION` at the top of `fetch.py`, re-run the script, and say in the
