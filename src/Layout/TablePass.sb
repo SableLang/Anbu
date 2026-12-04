@@ -1,0 +1,721 @@
+module Anbu.Layout
+
+// The table pass: CSS 2.1 § 17 in the separated-borders model, over the
+// same store the other passes run on. Ported from Vixen's
+// `LayoutTree.Table.cs`.
+//
+// A cell needs a width and an offset from its COLUMN before anything
+// inside it can be laid out, and its height from its ROW, which is the
+// tallest of the cells beside it. So the table decides every column, then
+// measures every cell at its column's width to decide every row, then
+// lays each row out at its row's height: three passes, in that order,
+// because each consumes the one before.
+//
+// A row is laid out through `layoutInternal` like any other child, so it
+// gets a rectangle, a cache entry and its new-layout flag, and it reads
+// the columns off the table that is laying it out (`TableScratch`'s active
+// table), which is an input its cache key does not carry. The key is the
+// row's own size, and a second row whose width and height did not move
+// would answer from the cache while a change to the first row's first
+// cell moved every column under it. So the row's cached answers are
+// forgotten before each visit.
+//
+// What is NOT here: anonymous boxes (a child of a table that is not a row
+// is its own one-cell row in the first column, and a child of a row that
+// is not a cell is a cell where it stands; § 17.2.1 would wrap a run of
+// them in ONE anonymous box), `border-collapse: collapse`, captions,
+// column and row-group boxes, `inline-table`, spans, and `vertical-align`
+// in a cell, whose content sits at the top of its row.
+struct TablePass {
+    let pass: FlexPass
+    let tree: LayoutTree
+    let scratch: TableScratch
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        tree = pass.tree
+        scratch = pass.tree.tableWorkspace()
+    }
+
+    // ── The entry ───────────────────────────────────────────────────────
+
+    // Lays a table out. The scratch comes back to where it was however
+    // this leaves, since a table nested in a cell pushes its columns above
+    // its ancestor's while the ancestor is still laying out its row.
+    fn layout(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let mark = scratch.top
+        layOutTable(
+            index,
+            availableWidth,
+            availableHeight,
+            direction,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            performLayout,
+            currentDepth,
+            marginAxisRow,
+            marginAxisColumn
+        )
+        scratch.top = mark
+    }
+
+    private fn layOutTable(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let style = tree.styles[index]
+        let insetLeft = tree.results[index].padding[Edge.Left.slot]
+            + tree.results[index].border[Edge.Left.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Left, direction)
+        let insetRight = tree.results[index].padding[Edge.Right.slot]
+            + tree.results[index].border[Edge.Right.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Row, .Right, direction)
+        let insetTop = tree.results[index].padding[Edge.Top.slot]
+            + tree.results[index].border[Edge.Top.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Top, direction)
+        let insetBottom = tree.results[index].padding[Edge.Bottom.slot]
+            + tree.results[index].border[Edge.Bottom.slot]
+            + StyleResolution.scrollbarGutterAtEdge(style, .Column, .Bottom, direction)
+        let insetRow = insetLeft + insetRight
+        let insetColumn = insetTop + insetBottom
+        let tableStyle = tree.tableStyleAt(index)
+        let spacingX = tableStyle.spacing(.Width)
+        let spacingY = tableStyle.spacing(.Height)
+
+        // ── The grid of slots: a row per in-flow child, as many columns as
+        // the widest row ────────────────────────────────────────────────
+        var rowCount = 0
+        var columnCount = 0
+        var firstRow = -1
+        let childCount = tree.links[index].childCount
+        var at = 0
+        while at < childCount {
+            let child = tree.documentChildAt(index, at)
+            at += 1
+            if tree.styles[child].display == .None {
+                if performLayout {
+                    pass.zeroOutLayoutRecursively(child)
+                }
+
+                continue
+            }
+
+            if !pass.isInFlow(child) {
+                continue
+            }
+
+            if firstRow < 0 {
+                firstRow = child
+            }
+
+            rowCount += 1
+            columnCount = columnCount.max(other: cellCount(child))
+        }
+
+        // § 17.6.1: the spacing sits between the columns AND between the
+        // outer columns and the table's padding edge, so n columns have
+        // n + 1 of it. A table with no columns has none.
+        let horizontalSpacing = columnCount > 0 ? (columnCount + 1) as F32 * spacingX : 0
+        let verticalSpacing = rowCount > 0 ? (rowCount + 1) as F32 * spacingY : 0
+
+        // ── What the table knows about its own width ────────────────────
+        let statedWidth = resolvedBoundedDimension(index, .Width, direction, ownerWidth, ownerHeight)
+        let offeredWidth = widthSizingMode == .StretchFit || widthSizingMode == .FitContent
+            ? availableWidth - marginAxisRow
+            : F32.nan
+
+        // Every read and write below goes through `scratch.values[at + i]`
+        // and never through a view held across a layout call: measuring a
+        // cell can lay out a table nested in it, and that table's columns
+        // can grow the array this one's live in.
+        let columnsAt = scratch.push(columnCount * 2)
+
+        // § 17.5.2.1 needs a width to share out, so an `auto`-width table
+        // is laid out automatically whatever its `table-layout` says: CSS
+        // Tables 3 and every engine agree.
+        let isFixed = tableStyle.layout == .Fixed && !statedWidth.isNaN
+        var outerWidth: F32 = 0
+        if isFixed {
+            // A stated width is the table's border box, and under
+            // StretchFit the parent has already resolved the same
+            // declaration into the offer.
+            let target = widthSizingMode == .StretchFit && !offeredWidth.isNaN
+                ? pass.boundAxis(index, .Row, direction, offeredWidth, ownerWidth, ownerWidth)
+                : statedWidth
+            let used = fixedColumns(
+                firstRow,
+                columnsAt,
+                columnCount,
+                LayoutMath.larger(0, target - insetRow - horizontalSpacing),
+                direction
+            )
+            outerWidth = LayoutMath.larger(target, used + horizontalSpacing + insetRow)
+        } else {
+            let room = !statedWidth.isNaN
+                ? statedWidth - insetRow - horizontalSpacing
+                : offeredWidth.isNaN
+                ? F32.nan
+                : pass.boundAxis(index, .Row, direction, offeredWidth, ownerWidth, ownerWidth)
+                - insetRow
+                - horizontalSpacing
+            let used = automaticColumns(index, columnsAt, columnCount, room, !statedWidth.isNaN, direction, currentDepth)
+            outerWidth = LayoutMath.larger(statedWidth.isNaN ? 0 : statedWidth, used + horizontalSpacing + insetRow)
+        }
+
+        outerWidth = LayoutMath.larger(
+            outerWidth,
+            StyleResolution.paddingAndBorderForAxis(style, .Row, direction, ownerWidth)
+        )
+        let innerWidth = LayoutMath.larger(0, outerWidth - insetRow)
+        var rowWidth: F32 = 0
+        var column = 0
+        while column < columnCount {
+            rowWidth += scratch.values[columnsAt + column]
+            column += 1
+        }
+
+        rowWidth += columnCount > 1 ? (columnCount - 1) as F32 * spacingX : 0
+
+        // ── Rows: the tallest cell, or the row's own height ─────────────
+        let rowsAt = scratch.push(rowCount)
+        var contentHeight = verticalSpacing
+        var rowAt = 0
+        at = 0
+        while at < childCount {
+            let row = tree.documentChildAt(index, at)
+            at += 1
+            if !pass.isInFlow(row) {
+                continue
+            }
+
+            var height: F32 = 0
+            if tree.styles[row].display == .TableRow {
+                let stated = pass.resolvedDimension(row, .Height, F32.nan, innerWidth, direction)
+                if !stated.isNaN {
+                    height = stated
+                }
+            }
+
+            let cells = cellCount(row)
+            var cellAt = 0
+            while cellAt < cells {
+                let cell = cellOf(row, cellAt)
+                let width = scratch.values[columnsAt + cellAt]
+                cellAt += 1
+                let marginRow = partMargin(cell, .Row, width)
+                let marginColumn = partMargin(cell, .Column, width)
+                // The cell's own `height` is resolved HERE, because the
+                // store's convention is that the caller resolves a child's
+                // stated size: a childless box answers a max-content
+                // request with its padding and border and nothing else, so
+                // an empty `height: 20px` cell would measure zero and its
+                // row would collapse. A percentage has no table height to
+                // resolve against yet.
+                var cellHeight = pass.resolvedDimension(cell, .Height, F32.nan, width, direction)
+                if !cellHeight.isNaN {
+                    cellHeight = pass.boundAxisWithinMinAndMax(cell, direction, .Column, cellHeight, F32.nan, width)
+                }
+
+                _ = pass.layoutInternal(
+                    cell,
+                    width,
+                    cellHeight.isNaN ? F32.nan : cellHeight + marginColumn,
+                    direction,
+                    .StretchFit,
+                    cellHeight.isNaN ? SizingMode.MaxContent : SizingMode.StretchFit,
+                    LayoutMath.larger(0, width - marginRow),
+                    F32.nan,
+                    false,
+                    currentDepth
+                )
+                height = LayoutMath.larger(
+                    height,
+                    tree.results[cell].measuredDimensions[Dimension.Height.slot] + marginColumn
+                )
+            }
+
+            scratch.values[rowsAt + rowAt] = height
+            rowAt += 1
+            contentHeight += height
+        }
+
+        // ── The table's height: a stated one is a minimum, and what it
+        // adds goes to the rows ────────────────────────────────────────
+        let statedHeight = heightSizingMode == .StretchFit
+            ? pass.boundAxis(index, .Column, direction, availableHeight - marginAxisColumn, ownerHeight, ownerWidth)
+            : resolvedBoundedDimension(index, .Height, direction, ownerWidth, ownerHeight)
+        var outerHeight = LayoutMath.larger(
+            contentHeight + insetColumn,
+            StyleResolution.paddingAndBorderForAxis(style, .Column, direction, ownerWidth)
+        )
+        if !statedHeight.isNaN && statedHeight > outerHeight {
+            // § 17.5.3 leaves the distribution undefined; engines share
+            // the extra in proportion to each row's height, and evenly
+            // when every row is empty.
+            let extra = statedHeight - outerHeight
+            let sum = contentHeight - verticalSpacing
+            var i = 0
+            while i < rowCount {
+                scratch.values[rowsAt + i] += sum > 0
+                    ? extra * scratch.values[rowsAt + i] / sum
+                    : extra / rowCount as F32
+                i += 1
+            }
+
+            outerHeight = statedHeight
+        }
+
+        pass.writeMeasuredDimension(index, .Width, outerWidth, outerWidth)
+        pass.writeMeasuredDimension(index, .Height, outerHeight, outerHeight)
+        if !performLayout {
+            return
+        }
+
+        // ── Placement ───────────────────────────────────────────────────
+        // RTL mirrors the columns and nothing else: § 17.5 puts the first
+        // column at the right edge of a table whose `direction` is `rtl`,
+        // and the rows still run top to bottom.
+        let innerHeight = LayoutMath.larger(0, outerHeight - insetColumn)
+        var y = insetTop + spacingY
+        rowAt = 0
+        at = 0
+        while at < childCount {
+            let row = tree.documentChildAt(index, at)
+            at += 1
+            if !pass.isInFlow(row) {
+                continue
+            }
+
+            let height = scratch.values[rowsAt + rowAt]
+            rowAt += 1
+            let rowLeft = insetLeft + spacingX
+            if tree.styles[row].display == .TableRow {
+                let saved = scratch.active
+                scratch.active = (table: index, columnsAt: columnsAt, columnCount: columnCount, spacing: spacingX)
+                // The columns are an input to this row its cache key
+                // lacks: see the type's comment.
+                tree.results[row].nextCachedMeasurementsIndex = 0
+                tree.results[row].cachedLayout = CachedMeasurement.unanswered()
+                _ = pass.layoutInternal(
+                    row,
+                    rowWidth,
+                    height,
+                    direction,
+                    .StretchFit,
+                    .StretchFit,
+                    innerWidth,
+                    innerHeight,
+                    true,
+                    currentDepth
+                )
+                scratch.active = saved
+                tree.results[row].position[Edge.Left.slot] = rowLeft
+                tree.results[row].position[Edge.Top.slot] = y
+            } else {
+                // A stray child is its own one-cell row, in the first
+                // column.
+                let width = columnCount > 0 ? scratch.values[columnsAt] : 0
+                let left = direction == .Rtl ? rowLeft + rowWidth - width : rowLeft
+                placeCell(row, width, height, left, y, direction, currentDepth)
+            }
+
+            y += height + spacingY
+        }
+
+        if style.isAbsoluteContainingBlock || currentDepth == 1 {
+            _ = AbsolutePass(pass).layoutDescendants(index, index, widthSizingMode, direction, currentDepth, 0, 0)
+        }
+    }
+
+    // Lays a row of a table out: each cell at its column's width and the
+    // row's height. Reached only while the table is laying this row out,
+    // because the columns are the table's and not the row's; anywhere
+    // else a row is a block (`FlexPass.layoutBox`).
+    fn layoutRow(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let active = scratch.active
+        let rowWidth = LayoutMath.larger(0, availableWidth - marginAxisRow)
+        let rowHeight = LayoutMath.larger(0, availableHeight - marginAxisColumn)
+        pass.writeMeasuredDimension(index, .Width, rowWidth, rowWidth)
+        pass.writeMeasuredDimension(index, .Height, rowHeight, rowHeight)
+        if !performLayout {
+            return
+        }
+
+        var offset: F32 = 0
+        var column = 0
+        let childCount = tree.links[index].childCount
+        var at = 0
+        while at < childCount {
+            let cell = tree.documentChildAt(index, at)
+            at += 1
+            if tree.styles[cell].display == .None {
+                pass.zeroOutLayoutRecursively(cell)
+                continue
+            }
+
+            if !pass.isInFlow(cell) {
+                continue
+            }
+
+            // Read from the array every time: laying a cell out can lay a
+            // nested table out, and that table's columns can grow it.
+            let width = column < active.columnCount ? scratch.values[active.columnsAt + column] : 0
+            let left = direction == .Rtl ? rowWidth - offset - width : offset
+            placeCell(cell, width, rowHeight, left, 0, direction, currentDepth)
+            offset += width + active.spacing
+            column += 1
+        }
+
+        if tree.styles[index].isAbsoluteContainingBlock || currentDepth == 1 {
+            _ = AbsolutePass(pass).layoutDescendants(index, index, .StretchFit, direction, currentDepth, 0, 0)
+        }
+    }
+
+    // ── Rows and cells ──────────────────────────────────────────────────
+
+    // How many in-flow children a row lines up in its columns. A child of
+    // a table that is not a row is its own one-cell row, so it counts one.
+    private fn cellCount(_ row: Int) -> Int {
+        if tree.styles[row].display != .TableRow {
+            return 1
+        }
+
+        var count = 0
+        let childCount = tree.links[row].childCount
+        var at = 0
+        while at < childCount {
+            if pass.isInFlow(tree.documentChildAt(row, at)) {
+                count += 1
+            }
+
+            at += 1
+        }
+
+        return count
+    }
+
+    // The `column`-th in-flow cell of a row, or the stray child standing
+    // in for one, or -1.
+    private fn cellOf(_ row: Int, _ column: Int) -> Int {
+        if tree.styles[row].display != .TableRow {
+            return column == 0 ? row : -1
+        }
+
+        var found = 0
+        let childCount = tree.links[row].childCount
+        var at = 0
+        while at < childCount {
+            let child = tree.documentChildAt(row, at)
+            at += 1
+            if !pass.isInFlow(child) {
+                continue
+            }
+
+            if found == column {
+                return child
+            }
+
+            found += 1
+        }
+
+        return -1
+    }
+
+    // A margin of a table's child: none for a real row or cell, § 17's own
+    // rule, and the declared one for a stray child, which keeps it inside
+    // the slot it stands in.
+    private fn partMargin(_ child: Int, _ axis: FlexDirection, _ widthSize: F32) -> F32 =>
+        tree.isTablePart(child) ? 0 : StyleResolution.marginForAxis(tree.styles[child], axis, widthSize)
+
+    // Lays one cell out at its slot's size and puts it at its slot's
+    // origin.
+    private fn placeCell(
+        _ cell: Int,
+        _ width: F32,
+        _ height: F32,
+        _ left: F32,
+        _ top: F32,
+        _ direction: WritingDirection,
+        _ currentDepth: Int
+    ) {
+        let marginRow = partMargin(cell, .Row, width)
+        let marginColumn = partMargin(cell, .Column, width)
+        _ = pass.layoutInternal(
+            cell,
+            width,
+            height,
+            direction,
+            .StretchFit,
+            .StretchFit,
+            LayoutMath.larger(0, width - marginRow),
+            LayoutMath.larger(0, height - marginColumn),
+            true,
+            currentDepth
+        )
+        let isPart = tree.isTablePart(cell)
+        let marginLeft = isPart ? 0 : tree.results[cell].margin[Edge.Left.slot]
+        let marginTop = isPart ? 0 : tree.results[cell].margin[Edge.Top.slot]
+        tree.results[cell].position[Edge.Left.slot] = left + marginLeft
+        tree.results[cell].position[Edge.Top.slot] = top + marginTop
+    }
+
+    // ── The two column algorithms ───────────────────────────────────────
+
+    // § 17.5.2.1: the fixed layout's columns, as border-box widths.
+    // Returns their sum.
+    //
+    // A first-row cell whose `width` is not `auto` decides its column, as
+    // its border box; every other column shares what is left of `room`
+    // equally. Cells in later rows decide nothing, which is the point of
+    // the algorithm: the columns are known once the first row is. Two
+    // cases that sentence does not cover: when every column is decided and
+    // they sum to less than the room, the room is shared in proportion to
+    // their widths, as every engine does (§ 17.5.2.1 says only that the
+    // table is "at least" its width); when they sum to more, nothing
+    // shrinks and the table grows past its `width`, which is § 17.5.2.1's
+    // "the greater of".
+    private fn fixedColumns(
+        _ firstRow: Int,
+        _ columnsAt: Int,
+        _ columnCount: Int,
+        _ room: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        var decided: F32 = 0
+        var undecided = 0
+        var column = 0
+        while column < columnCount {
+            let cell = firstRow < 0 ? -1 : cellOf(firstRow, column)
+            var width = F32.nan
+            if cell >= 0 {
+                width = pass.resolvedDimension(cell, .Width, room, room, direction)
+                if !width.isNaN {
+                    width = LayoutMath.larger(
+                        width,
+                        StyleResolution.paddingAndBorderForAxis(tree.styles[cell], .Row, direction, room)
+                    )
+                }
+            }
+
+            scratch.values[columnsAt + column] = width
+            if width.isNaN {
+                undecided += 1
+            } else {
+                decided += width
+            }
+
+            column += 1
+        }
+
+        if undecided > 0 {
+            let share = LayoutMath.larger(0, room - decided) / undecided as F32
+            column = 0
+            while column < columnCount {
+                if scratch.values[columnsAt + column].isNaN {
+                    scratch.values[columnsAt + column] = share
+                }
+
+                column += 1
+            }
+
+            return decided + share * undecided as F32
+        }
+
+        if decided < room && columnCount > 0 {
+            column = 0
+            while column < columnCount {
+                scratch.values[columnsAt + column] = decided > 0
+                    ? scratch.values[columnsAt + column] * room / decided
+                    : room / columnCount as F32
+                column += 1
+            }
+
+            return room
+        }
+
+        return decided
+    }
+
+    // The automatic layout's columns, as border-box widths. Returns their
+    // sum.
+    //
+    // Each column's range runs from the widest min-content of its cells to
+    // the widest max-content, a cell with a stated width contributing that
+    // width (or its min-content, if wider) to both ends. Then, against the
+    // room: at or below the min-content sum every column is its minimum;
+    // between the two sums each column gets its minimum plus the same
+    // fraction of its own range; above the max-content sum (only for a
+    // table with a stated width) the extra goes to the columns in
+    // proportion to their maxima. An `auto`-width table stops at the
+    // max-content sum, which is its shrink-to-fit.
+    //
+    // Non-normative ground: § 17.5.2.2 is explicitly not a specification,
+    // and CSS Tables 3's automatic layout tells percentage and fixed
+    // columns apart, which this store has no way to write yet. The three
+    // branches agree with it where every column is `auto` or a length.
+    private fn automaticColumns(
+        _ index: Int,
+        _ columnsAt: Int,
+        _ columnCount: Int,
+        _ room: F32,
+        _ hasStatedWidth: Bool,
+        _ direction: WritingDirection,
+        _ currentDepth: Int
+    ) -> F32 {
+        // The minima in the first half of the block and the maxima in the
+        // second.
+        let maximaAt = columnsAt + columnCount
+        var column = 0
+        while column < columnCount {
+            scratch.values[columnsAt + column] = 0
+            scratch.values[maximaAt + column] = 0
+            column += 1
+        }
+
+        let childCount = tree.links[index].childCount
+        var at = 0
+        while at < childCount {
+            let row = tree.documentChildAt(index, at)
+            at += 1
+            if !pass.isInFlow(row) {
+                continue
+            }
+
+            let cells = cellCount(row)
+            var cellAt = 0
+            while cellAt < cells {
+                let cell = cellOf(row, cellAt)
+                let margin = partMargin(cell, .Row, F32.nan)
+                // CSS Sizing's two contributions, asked the way
+                // `IntrinsicSizes` asks them: the max-content size with
+                // nothing on offer, the min-content size as a fit into
+                // zero.
+                _ = pass.layoutInternal(
+                    cell,
+                    F32.nan,
+                    F32.nan,
+                    direction,
+                    .MaxContent,
+                    .MaxContent,
+                    F32.nan,
+                    F32.nan,
+                    false,
+                    currentDepth
+                )
+                var maxContent = tree.results[cell].measuredDimensions[Dimension.Width.slot] + margin
+                _ = pass.layoutInternal(
+                    cell,
+                    margin,
+                    F32.nan,
+                    direction,
+                    .FitContent,
+                    .MaxContent,
+                    F32.nan,
+                    F32.nan,
+                    false,
+                    currentDepth
+                )
+                var minContent = tree.results[cell].measuredDimensions[Dimension.Width.slot] + margin
+                let stated = pass.resolvedDimension(cell, .Width, F32.nan, F32.nan, direction)
+                if !stated.isNaN {
+                    minContent = LayoutMath.larger(minContent, stated + margin)
+                    maxContent = minContent
+                }
+
+                let slot = columnsAt + cellAt
+                scratch.values[slot] = LayoutMath.larger(scratch.values[slot], minContent)
+                scratch.values[maximaAt + cellAt] = LayoutMath.larger(
+                    scratch.values[maximaAt + cellAt],
+                    LayoutMath.larger(minContent, maxContent)
+                )
+                cellAt += 1
+            }
+        }
+
+        var minSum: F32 = 0
+        var maxSum: F32 = 0
+        column = 0
+        while column < columnCount {
+            minSum += scratch.values[columnsAt + column]
+            maxSum += scratch.values[maximaAt + column]
+            column += 1
+        }
+
+        let target = room.isNaN ? maxSum : hasStatedWidth ? room : LayoutMath.smaller(room, maxSum)
+        if target <= minSum {
+            return minSum
+        }
+
+        if target <= maxSum {
+            let fraction = maxSum > minSum ? (target - minSum) / (maxSum - minSum) : 0
+            column = 0
+            while column < columnCount {
+                let minimum = scratch.values[columnsAt + column]
+                scratch.values[columnsAt + column] = minimum + (scratch.values[maximaAt + column] - minimum) * fraction
+                column += 1
+            }
+
+            return target
+        }
+
+        column = 0
+        while column < columnCount {
+            let maximum = scratch.values[maximaAt + column]
+            scratch.values[columnsAt + column] = maxSum > 0
+                ? maximum + (target - maxSum) * maximum / maxSum
+                : target / columnCount as F32
+            column += 1
+        }
+
+        return columnCount > 0 ? target : 0
+    }
+
+    // A node's own stated size on an axis, clamped, or NaN where it has
+    // none: `GridPass.resolvedBoundedDimension`'s.
+    private fn resolvedBoundedDimension(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> F32 {
+        let axis = dimension == .Width ? FlexDirection.Row : FlexDirection.Column
+        let reference = dimension == .Width ? ownerWidth : ownerHeight
+        let stated = pass.resolvedDimension(index, dimension, reference, ownerWidth, direction)
+        return stated.isNaN ? F32.nan : pass.boundAxis(index, axis, direction, stated, reference, ownerWidth)
+    }
+}
