@@ -4,6 +4,7 @@ import Anbu
 import Anbu.Markup
 import Anbu.Reactive
 import Anbu.Styling
+import Sable.Interop
 import Sable.IO
 import Sable.Syntax
 
@@ -87,14 +88,52 @@ import Sable.Syntax
 /// can find — a path the scope has no value for — is reported and the rest
 /// applied, as a build always is.
 ///
-/// **A `.sb` file** is reported as not reloaded: reloading Sable code waits
-/// on the compiler (Anbu #19, Rikarin/Sable#324).
+/// **A document registered as an element type** (`register`) is reloaded
+/// the same way inside every element of the type: its own content is
+/// matched and kept, and the element, with its parameters and what its tag
+/// put in its slots, stays where it is.
+///
+/// **Code** is reloaded as Sable reloads it (`sable run --hot`, Sable's
+/// `HotReload`): each save of a `.sb` file is built into a patch that gives
+/// the program's functions their new bodies, a type keeping its identity and
+/// its fields. An element that exists runs its methods' new bodies from the
+/// next call on, but what its `init` made — its parts, its defaults — was
+/// made by the old one. So once a patch is applied (`applyPendingCode`, or
+/// `reloadCode` after the program applied one itself), every mount is built
+/// again and matched as a markup reload is, and the elements of the types
+/// named are **remade**: the new build's element, made by the type's new
+/// `init`, takes the old one's place, and what the program gave the old one
+/// is carried onto it —
+///
+///   - each property set on it that the document did not set to that value,
+///     by the property's name (Vixen's `[HotReloadState]`, which an element
+///     property is here: the state worth keeping is declared as one);
+///   - the classes and attributes the program added or took away;
+///   - the elements of the document inside it, kept with all they have, in
+///     the place the new one's build puts them;
+///   - the focus, as a markup reload keeps it.
+///
+/// Every element of the document then owes a style pass and a measure, so
+/// that the new bodies of what draws and lays out run.
+///
+/// What cannot be reloaded is what the patch cannot change, and is said so
+/// by Sable as the patch is refused (the report is not applied): a changed
+/// signature, a type's fields, a new type or global. Restart the program to
+/// run it. What is not carried onto a remade element is what is not one of
+/// the above: a stored property that is not an element property, a child the
+/// program put in it, a handler the program added to it, a signal it made
+/// itself. An element the program made in code, not from a document mounted
+/// here, is not remade (its methods still run their new bodies). And what
+/// Sable does not replace stays as it was: a closure made before the patch
+/// (an `ElementType`'s own `make`, a handler) runs its old body, though what
+/// it calls runs the new one, and a generic function's instance keeps its.
 public final class HotReloadHost {
     /// The document the files are reapplied to.
     public let document: Document
 
-    /// What a markup document's capitalised tags are looked up in.
-    public let types: ElementTypes
+    /// What a markup document's capitalised tags are looked up in, with the
+    /// documents registered here as types (`register`).
+    public internal(set) var types: ElementTypes
 
     /// What the bindings of the markup it mounts run on: a document's
     /// expressions that read signals (`MarkupScope.set(_:signal:)`).
@@ -105,6 +144,11 @@ public final class HotReloadHost {
 
     var sheets: BoundSheet[>..] = []
     var documents: BoundDocument[>..] = []
+
+    // The elements a code reload remakes, by their type and tag: empty but
+    // while one runs.
+    var remakeKinds: Type[>..] = []
+    var remakeTags: String[>..] = []
 
     /// A host over a document, with the element types its markup names and
     /// the scheduler its bindings run on.
@@ -191,9 +235,70 @@ public final class HotReloadHost {
         return built
     }
 
+    /// Registers a markup document as an element type in `types`, under a
+    /// name (`ElementType(_:template:scope:)`), and remembers the file it
+    /// came from; the type.
+    ///
+    /// A reload of the file builds the elements made from then on from the
+    /// new version, and rebuilds every element of the type made before it
+    /// in place, as a mounted document's are: each element its document
+    /// made is matched to one of the new version's and kept, with its
+    /// state, and changed by what the version changed and nothing else.
+    /// The element itself is kept — its parameters, what its tag put in its
+    /// slots, and where it is. Register a document before mounting one that
+    /// names it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let host = HotReloadHost(document: document)
+    /// let field = FilePath("ui/Field.axml")
+    /// _ = host.register(field, "@param label: String\n<caption>@label</caption>", as: "Field")
+    /// let built = host.mount(FilePath("ui/panel.axml"), "<panel><Field label=\"Size\"/></panel>", in: document.root)
+    /// let made = built.roots[0].child(at: 0)
+    /// let caption = made.child(at: 0)
+    /// assert(caption.child(at: 0).text == "Size")
+    /// let report = host.reload(field, "@param label: String\n<caption class=\"wide\">@label</caption>")!
+    /// assert(report.applied && report.kept == 2)
+    /// assert(made.child(at: 0) === caption && caption.hasClass("wide"))
+    /// ```
+    public fn register(_ path: FilePath, _ text: String, as name: String, scope: @escaping () -> MarkupScope = { MarkupScope() }) -> ElementType {
+        let key = HotReloadHost.normalized(path)
+        var found: BoundDocument? = none
+        for bound in documents {
+            if bound.path == key {
+                found = bound
+            }
+        }
+
+        if let bound = found {
+            if bound.text != text {
+                _ = reload(path, text)
+            }
+        } else {
+            let tree = AxmlParser.parse(text, path: HotReloadHost.display(path))
+            let made = BoundDocument(path: key, text: text, tree: tree, template: MarkupTemplate.bind(tree, types: types))
+            documents.append(made)
+            found = made
+        }
+
+        let bound = found!
+        if let type = bound.component {
+            return type
+        }
+
+        let type = ElementType(name, template: bound.template, on: scheduler, scope: scope, made: (component: MarkupComponent) => {
+            bound.keep(component)
+        })
+
+        bound.component = type
+        types.register(type)
+        restyleDocument(bound, bound.template)
+        return type
+    }
+
     /// Whether a change to the file has something here to reapply: a
     /// stylesheet loaded or bound from it, or a markup document mounted from
-    /// it.
+    /// it or registered as a type.
     public fn watches(_ path: FilePath) -> Bool {
         let key = HotReloadHost.normalized(path)
         for bound in sheets {
@@ -234,14 +339,19 @@ public final class HotReloadHost {
     // ---- Reloading ------------------------------------------------------------
 
     /// Reapplies a file's new text; what happened, or none for a file nothing
-    /// here came from. A `.sb` file is never none: it is reported as code
-    /// that cannot be reloaded.
+    /// here came from.
+    ///
+    /// A `.sb` file's text is not what is reloaded: its patch is, which
+    /// `sable run --hot` builds as it is saved. So a `.sb` file applies the
+    /// patches that have come (`applyPendingCode`); none where none has yet.
+    /// In a program `sable run --hot` did not start, no patch comes, and the
+    /// report says so.
     ///
     /// ```sable
     /// let host = HotReloadHost(document: Document())
     /// let report = host.reload(FilePath("src/Panel.sb"), "struct Panel {}")!
     /// assert(!report.applied && report.kind == ReloadKind.Code)
-    /// assert(report.message.contains("not supported"))
+    /// assert(report.message.contains("sable run --hot"))
     /// assert(host.reload(FilePath("ui/other.acss"), "") == none)
     /// ```
     public fn reload(_ path: FilePath, _ text: String) -> ReloadReport? {
@@ -249,11 +359,22 @@ public final class HotReloadHost {
             return none
         }
 
+        if kind == .Code {
+            if let applied = applyPendingCode() {
+                return applied
+            }
+
+            if Environment.variable(HotReloadHost.patches) != none {
+                // Started by 'sable run --hot': the patch is being built.
+                return none
+            }
+
+            return tell(HotReloadHost.codeNotReloaded(path))
+        }
+
         let key = HotReloadHost.normalized(path)
         var report: ReloadReport? = none
-        if kind == .Code {
-            report = HotReloadHost.codeNotReloaded(path)
-        } else if kind == .Stylesheet {
+        if kind == .Stylesheet {
             for bound in sheets {
                 if bound.path == key {
                     report = reloadSheet(bound, text, path)
@@ -270,22 +391,190 @@ public final class HotReloadHost {
         }
 
         if let made = report {
-            if let tell = reloaded {
-                tell(made)
-            }
+            return tell(made)
+        }
+
+        return none
+    }
+
+    // Hands a report to 'reloaded', and back.
+    fn tell(_ report: ReloadReport) -> ReloadReport {
+        if let told = reloaded {
+            told(report)
         }
 
         return report
     }
 
-    /// What a changed `.sb` file is told.
+    // Where 'sable run --hot' writes its patches.
+    static let patches = "SABLE_HOT_PATCHES"
+
+    /// What a changed `.sb` file is told in a program no patch comes to.
     static fn codeNotReloaded(_ path: FilePath) -> ReloadReport {
         return ReloadReport(
             path: path,
             kind: .Code,
             applied: false,
-            message: "'\(HotReloadHost.display(path))' changed, and reloading Sable code is not supported (Anbu #19, waiting on Rikarin/Sable#324): restart the program to run it"
+            message: "'\(HotReloadHost.display(path))' changed, and code is reloaded only in a program 'sable run --hot' started: restart the program to run it"
         )
+    }
+
+    // ---- Code -------------------------------------------------------------------
+
+    /// Applies the patches `sable run --hot` has built since the last call
+    /// (Sable's `HotReload.applyPending()`) and brings the tree up to them
+    /// (`reloadCode`), remaking the elements of the types named, or of every
+    /// type `types` registers where `remaking` is none (but a document's, which
+    /// is reloaded as its document is); none where no patch
+    /// has come, as in a program `sable run --hot` did not start.
+    ///
+    /// A patch Sable refuses — one that changes a declaration — is reported,
+    /// not applied, and the tree is left as it was.
+    ///
+    /// ```sable
+    /// let host = HotReloadHost(document: Document())
+    /// // A frame loop's, between frames; here no patch comes.
+    /// assert(host.applyPendingCode() == none)
+    /// ```
+    public fn applyPendingCode(remaking names: String[:]? = none) -> ReloadReport? {
+        var functions = 0
+        do {
+            functions = try Sable.Interop.HotReload.applyPending()
+        } catch {
+            let directory = FilePath(Environment.variable(HotReloadHost.patches) ?? "")
+            return tell(ReloadReport(
+                path: directory,
+                kind: .Code,
+                applied: false,
+                message: "a patch of the code was refused, and the code is as it was: \(error.description()); restart the program to run it"
+            ))
+        }
+
+        if functions == 0 {
+            return none
+        }
+
+        var all: String[>..] = []
+        if let named = names {
+            all = named.toArray()
+        } else {
+            for each in types.types {
+                // A document's type is its document, which reloads as one.
+                if each.template == none {
+                    all.append(each.name)
+                }
+            }
+        }
+
+        let directory = FilePath(Environment.variable(HotReloadHost.patches) ?? "")
+        return reloadCode(directory, remaking: all)
+    }
+
+    /// Brings the live tree up to code whose functions have new bodies: a
+    /// patch the program applied (Sable's `HotReload.apply(patch:)`), from
+    /// `path`. Every mount, and the content of every element of a document
+    /// registered as a type (`register`), is built again and matched to the
+    /// live elements; the elements of the types named in `remaking` (by the
+    /// names `types` registers them under; a document's type is not one, and
+    /// is passed over) are remade with what the program gave them carried
+    /// over, every other element is kept, and the whole document owes a
+    /// style pass and a measure.
+    ///
+    /// ```sable
+    /// // What a gauge's code makes when it makes one.
+    /// var needles = 1
+    /// var types = ElementTypes()
+    /// types.register(ElementType("Gauge") {
+    ///     let gauge = Element("gauge")
+    ///     for _ in 0..<needles {
+    ///         gauge.append(Element("needle"))
+    ///     }
+    ///
+    ///     return gauge
+    /// })
+    /// let document = Document()
+    /// let host = HotReloadHost(document: document, types: types)
+    /// _ = host.mount(FilePath("ui/panel.axml"), "<panel><Gauge class=\"big\"/></panel>", in: document.root)
+    /// let old = document.root.child(at: 0).child(at: 0)
+    /// _ = old.addClass("lit")
+    /// // A patch of that code makes two.
+    /// needles = 2
+    /// let report = host.reloadCode(FilePath("src/Gauge.sb"), remaking: ["Gauge"])
+    /// let now = document.root.child(at: 0).child(at: 0)
+    /// assert(report.applied && report.remade == 1 && now !== old)
+    /// assert(now.childCount == 2 && now.hasClass("big") && now.hasClass("lit"))
+    /// ```
+    public fn reloadCode(_ path: FilePath, remaking names: String[:]) -> ReloadReport {
+        for name in names {
+            guard let named = types.type(named: name) else {
+                continue
+            }
+
+            // A document's type is remade by reloading its document.
+            if named.template != none {
+                continue
+            }
+
+            // What the type makes now, as the new build will make it.
+            let prototype = named.make()
+            remakeKinds.append(type(of: prototype))
+            remakeTags.append(prototype.tag)
+        }
+
+        var diagnostics: Diagnostic[>..] = []
+        var tally = ReloadTally()
+        for bound in documents {
+            for mount in bound.mounts {
+                reconcile(mount, bound.template, &diagnostics, &tally)
+            }
+
+            if bound.component != none {
+                rebuildComponents(bound, bound.template, &diagnostics, &tally)
+            }
+        }
+
+        remakeKinds = []
+        remakeTags = []
+        HotReloadHost.invalidate(document.root)
+        return tell(ReloadReport(
+            path: path,
+            kind: .Code,
+            applied: true,
+            message: "brought the tree up to '\(HotReloadHost.display(path))': \(tally.remade) remade, \(tally.kept) kept, \(tally.made) made, \(tally.removed) removed",
+            diagnostics: diagnostics,
+            kept: tally.kept,
+            made: tally.made,
+            removed: tally.removed,
+            remade: tally.remade,
+            focusKept: tally.focusKept
+        ))
+    }
+
+    // Says that everything under an element, and it, owes a style pass and a
+    // measure: what new bodies of code may have changed.
+    static fn invalidate(_ top: Element) {
+        var stack: Element[>..] = [top]
+        while !stack.isEmpty {
+            let next = stack.removeLast()
+            next.invalidate([.Style, .Measure])
+            for child in next.children {
+                stack.append(child)
+            }
+        }
+    }
+
+    // Whether a code reload remakes the element a record is of.
+    fn remakes(_ record: MarkupRecord) -> Bool {
+        var at = 0
+        while at < remakeKinds.count {
+            if remakeKinds[at] == record.kind && remakeTags[at] == record.tag {
+                return true
+            }
+
+            at += 1
+        }
+
+        return false
     }
 
     fn reloadSheet(_ bound: BoundSheet, _ text: String, _ path: FilePath) -> ReloadReport {
@@ -390,6 +679,11 @@ public final class HotReloadHost {
             reconcile(mount, template, &diagnostics, &tally)
         }
 
+        if let type = bound.component {
+            type.replace(template: template)
+            rebuildComponents(bound, template, &diagnostics, &tally)
+        }
+
         restyleDocument(bound, template)
         return ReloadReport(
             path: path,
@@ -402,6 +696,27 @@ public final class HotReloadHost {
             removed: tally.removed,
             focusKept: tally.focusKept
         )
+    }
+
+    // Every element of a registered document's type still alive, rebuilt in
+    // place from its new version: its parameters first, then its content
+    // matched as a mount's is, then the element takes it.
+    fn rebuildComponents(_ bound: BoundDocument, _ template: MarkupTemplate, _ diagnostics: inout Diagnostic[>..], _ tally: inout ReloadTally) {
+        var live: BoundComponent[>..] = []
+        for entry in bound.components {
+            guard let element = entry.element else {
+                continue
+            }
+
+            live.append(entry)
+            element.declare(template)
+            let mount = MarkupMount(parent: element, scope: element.scope, records: entry.records, built: element.content)
+            reconcile(mount, template, &diagnostics, &tally)
+            element.adopt(template, mount.built)
+            entry.records = mount.records
+        }
+
+        bound.components = live
     }
 
     // The document's '<style>' blocks, as one sheet: loaded the first time
@@ -560,6 +875,19 @@ public final class HotReloadHost {
 
             taken[found] = true
             let kept = old[found]
+            if remakes(kept) {
+                // The new build's element takes the old one's place, with
+                // what the program gave the old one.
+                remake(kept, record, &tally, &replaced)
+                if kept.isChild(of: parent) {
+                    parent.remove(kept.element)
+                } else {
+                    record.dropped = true
+                }
+
+                continue
+            }
+
             kept.patch(to: record)
             let made = record.element
             record.made = made
@@ -590,6 +918,11 @@ public final class HotReloadHost {
         var cursor = anchor
         for record in new {
             let element = record.element
+            if record.dropped {
+                // Remade in place of an element the program took out.
+                continue
+            }
+
             if record.made == none {
                 // Made by this build, and still inside what the build made
                 // around it, or at its top.
@@ -602,6 +935,81 @@ public final class HotReloadHost {
 
                 cursor += 1
             }
+        }
+
+        return new
+    }
+
+    // Remakes an element: the new record's element, which the new build made,
+    // is given what the program gave the old one, and the old one's children
+    // of the document are kept in its subtree.
+    fn remake(_ old: MarkupRecord, _ new: MarkupRecord, _ tally: inout ReloadTally, _ replaced: inout MarkupRecord[>..]) {
+        old.carry(onto: new)
+        tally.remade += 1
+        new.children = keepInside(old.children, new.children, from: old.element, &tally, &replaced)
+    }
+
+    // Matches the old records of a remade element's children to those its new
+    // element was built with, as 'pair' does, but the other way about: the new
+    // subtree stays, and each old element that matches takes the place of the
+    // one built for it, with everything it has.
+    fn keepInside(_ old: MarkupRecord[:], _ new: MarkupRecord[>..], from remade: Element, _ tally: inout ReloadTally, _ replaced: inout MarkupRecord[>..]) -> MarkupRecord[>..] {
+        var taken: Bool[>..] = []
+        for _ in old {
+            taken.append(false)
+        }
+
+        for record in new {
+            var found = -1
+            var at = 0
+            while at < old.count {
+                if !taken[at] && old[at].matches(record) {
+                    found = at
+                    break
+                }
+
+                at += 1
+            }
+
+            if found < 0 {
+                tally.made += record.count
+                continue
+            }
+
+            taken[found] = true
+            let kept = old[found]
+            if remakes(kept) {
+                remake(kept, record, &tally, &replaced)
+                continue
+            }
+
+            let made = record.element
+            // What the program took out of the old element stays out.
+            let inside = kept.element.parent != none && remade.contains(kept.element)
+            if let holder = made.parent {
+                let place = made.indexInParent
+                holder.remove(made)
+                if inside {
+                    holder.insert(kept.element, at: place)
+                }
+            }
+
+            kept.patch(to: record)
+            record.made = made
+            record.element = kept.element
+            replaced.append(record)
+            tally.kept += 1
+            record.children = pair(kept.children, record.children, under: kept.element, &tally, &replaced)
+        }
+
+        var at = 0
+        while at < old.count {
+            if !taken[at] {
+                // Gone with the element it was in.
+                tally.removed += old[at].count
+            }
+
+            at += 1
         }
 
         return new
@@ -630,6 +1038,7 @@ struct ReloadTally {
     var kept: Int = 0
     var made: Int = 0
     var removed: Int = 0
+    var remade: Int = 0
     var focusKept: Bool = true
 }
 
@@ -658,11 +1067,47 @@ final class BoundDocument {
     var styleSheet: Int = -1
     var styleText: String = ""
 
+    // The type it is registered as, and the elements of it made so far.
+    var component: ElementType? = none
+    var components: BoundComponent[>..] = []
+    var pruneAt: Int = 8
+
     init(path: FilePath, text: String, tree: SyntaxTree, template: MarkupTemplate) {
         self.path = path
         self.text = text
         self.tree = tree
         self.template = template
+    }
+
+    // Keeps an element of its type with the records of what its document
+    // made, forgetting those gone since the list last doubled.
+    fn keep(_ component: MarkupComponent) {
+        if components.count >= pruneAt {
+            var live: BoundComponent[>..] = []
+            for entry in components {
+                if entry.element != none {
+                    live.append(entry)
+                }
+            }
+
+            components = live
+            pruneAt = live.count * 2 + 8
+        }
+
+        components.append(BoundComponent(component, records: MarkupRecord.read(component.content)))
+    }
+}
+
+// An element of a registered document's type, held weakly so that it goes
+// when the program lets go of it, and the records of what its document last
+// made in it.
+final class BoundComponent {
+    weak var element: MarkupComponent?
+    var records: MarkupRecord[>..]
+
+    init(_ element: MarkupComponent, records: MarkupRecord[>..]) {
+        self.element = element
+        self.records = records
     }
 }
 
@@ -693,6 +1138,9 @@ final class MarkupMount {
 final class MarkupRecord {
     var element: Element
     var made: Element? = none
+
+    // Remade in place of an element the program had taken out: not put in.
+    var dropped: Bool = false
     let tag: String
     let kind: Type
     let key: (any Any)?
@@ -887,6 +1335,64 @@ final class MarkupRecord {
         for property in properties {
             if new.value(of: property) == none {
                 property.clear(on: live)
+            }
+        }
+    }
+
+    // Gives a new record's element, made in place of this one's, what the
+    // program gave this one since it was built: each property set that the
+    // document did not set to that value, by name; the classes and the
+    // attributes it added or took away. What the program cleared is cleared.
+    fn carry(onto new: MarkupRecord) {
+        let live = element
+        let into = new.element
+        for name in live.classes {
+            if !classes.contains(name) {
+                _ = into.addClass(name)
+            }
+        }
+
+        for name in classes {
+            if !live.hasClass(name) {
+                _ = into.removeClass(name)
+            }
+        }
+
+        for name in live.attributeNames {
+            let now = live.attribute(name)
+            if attributeValue(name) != now {
+                into.setAttribute(name, now ?? "")
+            }
+        }
+
+        for name in attributeNames {
+            if live.attribute(name) == none {
+                _ = into.removeAttribute(name)
+            }
+        }
+
+        for property in live.properties() {
+            if !property.isSet(on: live) {
+                continue
+            }
+
+            let now = property.boxedValue(of: live)
+            if let was = value(of: property) {
+                if property.same(was, now) {
+                    continue
+                }
+            }
+
+            if let target = ElementPropertyKey.find(property.name, on: into) {
+                _ = target.setBoxed(now, on: into)
+            }
+        }
+
+        for property in properties {
+            if !property.isSet(on: live) {
+                if let target = ElementPropertyKey.find(property.name, on: into) {
+                    target.clear(on: into)
+                }
             }
         }
     }
