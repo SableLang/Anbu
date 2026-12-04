@@ -1,8 +1,9 @@
 // Port of draw-record.sb: the same screenful of controls recorded into the
 // same shape of draw list, laid out as a .NET toolkit would lay it out —
 // struct commands in a List<T> with its room reserved, the paths in two
-// lists of their own, the paints, strokes, images and glyphs in pools, and
-// the recorder reused between frames.
+// lists of their own, the paints, strokes, image handles and glyphs in
+// pools, and the recorder reused between frames. An image is a handle into a
+// table of decoded images, as Anbu's is, and the list holds each handle once.
 //
 // There is no Vixen original to port here: Vixen had no draw list, it drew
 // straight through its renderer. This is the comparison AGENTS.md asks for
@@ -25,7 +26,11 @@ using System.Runtime.CompilerServices;
 const int Rows = 40;
 
 var glyphs = Label(12);
-var icon = Icon();
+// The Sable benchmark adds the icon as a PNG, decoded once; .NET has no PNG
+// codec of its own, so it is added decoded here. Neither is measured.
+var images = new ImageTable();
+images.Add(Icon(), "icon");
+var icon = images.Handle("icon")!.Value;
 var recorder = new DrawRecorder(new RectF(0, 0, 1280, 800));
 recorder.Reserve(512);
 
@@ -79,7 +84,7 @@ static Image Icon() {
     return new Image(12, 12, pixels);
 }
 
-static void Screenful(ref DrawRecorder recorder, PositionedGlyph[] glyphs, Image icon) {
+static void Screenful(ref DrawRecorder recorder, PositionedGlyph[] glyphs, ImageHandle icon) {
     var background = Paint.Solid(0xFF1E1E22);
     var border = Paint.Solid(0xFF3A3A42);
     var accent = Paint.Solid(0xFF3366FF);
@@ -138,6 +143,28 @@ sealed class Image(int width, int height, uint[] pixels) {
     public int Width => width;
     public int Height => height;
     public uint[] Pixels => pixels;
+}
+
+// What a list records of an image: which, and its size.
+readonly record struct ImageHandle(ulong Id, int Width, int Height);
+
+// The images handles name, each decoded once; a back end resolves handles
+// through it.
+sealed class ImageTable {
+    readonly Dictionary<ulong, Image> images = [];
+    readonly Dictionary<string, ImageHandle> named = [];
+    ulong next = 1;
+
+    public ImageHandle Add(Image image, string name) {
+        var handle = new ImageHandle(next++, image.Width, image.Height);
+        images[handle.Id] = image;
+        named[name] = handle;
+        return handle;
+    }
+
+    public ImageHandle? Handle(string name) => named.TryGetValue(name, out var handle) ? handle : null;
+
+    public Image? Image(ImageHandle handle) => images.GetValueOrDefault(handle.Id);
 }
 
 // C# has no union with payloads, so a command is one struct with the fields
@@ -256,7 +283,8 @@ sealed class DrawList {
     public readonly DrawGeometry Shapes = new();
     public readonly List<Paint> Paints = [];
     public readonly List<Stroke> Strokes = [];
-    public readonly List<Image> Images = [];
+    public readonly List<ImageHandle> Images = [];
+    public readonly Dictionary<ImageHandle, int> ImageSlots = [];
     public readonly List<PositionedGlyph> Glyphs = [];
 
     public void Reserve(int commands, int verbs, int points) {
@@ -273,6 +301,10 @@ sealed class DrawList {
         Paints.Clear();
         Strokes.Clear();
         Images.Clear();
+        if (ImageSlots.Count > 0) {
+            ImageSlots.Clear();
+        }
+
         Glyphs.Clear();
     }
 }
@@ -322,10 +354,9 @@ struct DrawRecorder(RectF surface) {
         }, Outset(recorded.Shapes.Bounds(path), reach));
     }
 
-    public void DrawImage(Image image, RectF destination) {
-        recorded.Images.Add(image);
+    public void DrawImage(ImageHandle image, RectF destination) {
         Append(new DrawCommand {
-            Kind = DrawCommandKind.DrawImage, Image = recorded.Images.Count - 1,
+            Kind = DrawCommandKind.DrawImage, Image = Intern(image),
             Source = new RectF(0, 0, image.Width, image.Height), Destination = destination, Opacity = 1, Filter = 0,
         }, destination);
     }
@@ -431,6 +462,30 @@ struct DrawRecorder(RectF surface) {
 
         recorded.Paints.Add(paint);
         return recorded.Paints.Count - 1;
+    }
+
+    // Each handle once: the last one, or the slot of one seen before, which
+    // is kept from the second image on.
+    readonly int Intern(ImageHandle image) {
+        var count = recorded.Images.Count;
+        if (count > 0 && recorded.Images[count - 1] == image) {
+            return count - 1;
+        }
+
+        if (count > 1 && recorded.ImageSlots.TryGetValue(image, out var slot)) {
+            return slot;
+        }
+
+        recorded.Images.Add(image);
+        if (count == 1) {
+            recorded.ImageSlots[recorded.Images[0]] = 0;
+        }
+
+        if (count > 0) {
+            recorded.ImageSlots[image] = count;
+        }
+
+        return count;
     }
 
     readonly int Intern(Stroke stroke) {
