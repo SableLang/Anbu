@@ -407,13 +407,18 @@ struct InlinePass {
         var node = index
         var i = childStart
         var end = childEnd
+        // The `Open` of the box being gone through, or -1 at the top: the
+        // box of every item written inside it, and its own was written
+        // with it, so a `Close` steps back out without a stack of its own.
+        var inside = -1
         while true {
             if i >= end {
                 if tree.walkStack.count == base {
                     return start
                 }
 
-                scratch.appendItem(InlineItem(node, .Close))
+                scratch.appendItem(InlineItem(node, .Close, inside))
+                inside = scratch.items[inside].box as Int
                 let resume = tree.walkStack.removeLast()
                 node = LayoutTree.resumeNode(resume)
                 i = LayoutTree.resumeChild(resume)
@@ -432,26 +437,28 @@ struct InlinePass {
             // out-of-flow child in SOURCE ORDER to know where its
             // hypothetical box would have gone.
             if style.positionType == .Absolute {
-                scratch.appendItem(InlineItem(child, .OutOfFlow))
+                scratch.appendItem(InlineItem(child, .OutOfFlow, inside))
                 continue
             }
 
             // Before the flattening test: a floated `inline-block` is
             // inline-level by its `display` and must still reach § 9.5.
             if style.float != .None {
-                scratch.appendItem(InlineItem(child, .Float))
+                scratch.appendItem(InlineItem(child, .Float, inside))
                 continue
             }
 
             if splitsText && isTextLeaf(child) {
-                scratch.appendItem(InlineItem(child, .Open))
-                scratch.appendItem(InlineItem(child, .Text))
-                scratch.appendItem(InlineItem(child, .Close))
+                scratch.appendItem(InlineItem(child, .Open, inside))
+                let leaf = scratch.itemTop - 1
+                scratch.appendItem(InlineItem(child, .Text, leaf))
+                scratch.appendItem(InlineItem(child, .Close, leaf))
                 continue
             }
 
             if isNonAtomicInline(child) {
-                scratch.appendItem(InlineItem(child, .Open))
+                scratch.appendItem(InlineItem(child, .Open, inside))
+                inside = scratch.itemTop - 1
                 tree.walkStack.append(LayoutTree.resume(node, i))
                 node = child
                 i = 0
@@ -461,7 +468,7 @@ struct InlinePass {
 
             // Only inside a flattened box: a container's own children here
             // are all inline-level, or they would not be on lines.
-            scratch.appendItem(InlineItem(child, style.display.isInlineLevel ? .Atomic : .Block))
+            scratch.appendItem(InlineItem(child, style.display.isInlineLevel ? .Atomic : .Block, inside))
         }
     }
 
@@ -532,6 +539,7 @@ struct InlinePass {
             if item.kind == .Atomic {
                 layoutItem(item.node, direction, innerWidth, innerHeightForPercentages, performLayout, currentDepth)
             } else if item.kind == .Open {
+                resolveSpanAlignment(at - 1, item, strut)
                 resolveInlineBoxMetrics(item.node, direction, innerWidth)
                 hideAndPositionOutOfFlow(
                     item.node,
@@ -649,7 +657,10 @@ struct InlinePass {
 
                 zeroHeight = placed == 0 && !hasNonZeroInlineBoxEdge(lineStart, lineEnd)
                 if !zeroHeight {
-                    metrics = measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                    metrics = measureLine(lineStart, lineEnd, direction, innerWidth, strut)
+                } else if performLayout {
+                    // No height, but its boxes still get fragments.
+                    _ = measureExtents(lineStart, lineEnd, direction, innerWidth, strut)
                 }
             } else {
                 // § 9.5: the band a line gets depends on how tall the line
@@ -676,7 +687,7 @@ struct InlinePass {
                         break
                     }
 
-                    metrics = measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                    metrics = measureLine(lineStart, lineEnd, direction, innerWidth, strut)
                     // § 9.5.1's rules 5 and 6: a float written between two
                     // items may not start above the top of the line box
                     // holding what came before it. Placed here, it
@@ -728,9 +739,14 @@ struct InlinePass {
                     }
 
                     zeroHeight = !hasNonZeroInlineBoxEdge(lineStart, lineEnd)
-                    metrics = zeroHeight
-                        ? (ascent: F32(0), height: F32(0))
-                        : measureLine(index, lineStart, lineEnd, direction, innerWidth, strut)
+                    if zeroHeight {
+                        metrics = (ascent: F32(0), height: F32(0))
+                        if performLayout {
+                            _ = measureExtents(lineStart, lineEnd, direction, innerWidth, strut)
+                        }
+                    } else {
+                        metrics = measureLine(lineStart, lineEnd, direction, innerWidth, strut)
+                    }
                 }
             }
 
@@ -1792,23 +1808,30 @@ struct InlinePass {
     // hanging lower must grow the line downward AND be raised to clear the
     // strut's ascent.
     private fn measureLine(
-        _ container: Int,
         _ lineStart: Int,
         _ lineEnd: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32,
         _ strut: StrutMetrics
     ) -> (ascent: F32, height: F32) {
-        let extent = alignedSubtreeExtent(container, container, lineStart, lineEnd, direction, innerWidth, strut)
+        let extent = measureExtents(lineStart, lineEnd, direction, innerWidth, strut)
         var ascent = extent.ascent
         var descent = extent.descent
+        // Round two, in the order the boxes are first met: an item's own
+        // box where it is `top` or `bottom`, then, at the line's first
+        // item, every box open from the line's start, innermost first — a
+        // span opened on an earlier line has a fragment here and no
+        // `Open`. Each later box has its `Open` on the line. The order
+        // matters: a `top` box and a `bottom` one share the slack between
+        // them by which grows the line first.
+        var outerMet = false
         var i = lineStart
         while i < lineEnd {
             let item = scratch.items[i]
             i += 1
             if item.kind == .Atomic {
                 let child = item.node
-                let alignment = effectiveVerticalAlign(child, parentStrut(child, container, strut))
+                let alignment = atomicAlign(child, item.box as Int, strut)
                 if alignment.isEdge {
                     let margins = verticalMargins(child, direction, innerWidth)
                     let outer = tree.results[child].measuredDimensions[Dimension.Height.slot] + margins.top + margins.bottom
@@ -1822,21 +1845,29 @@ struct InlinePass {
                 continue
             }
 
-            // Every span this item is inside, for the continuation's sake:
-            // a span opened on an earlier line has a fragment here and no
-            // entry. Growing again finds no slack, so a span met once per
-            // item it encloses costs only the walk.
-            var span = item.kind == .Atomic ? tree.layoutParent(item.node) : item.node
-            while span >= 0 && span != container {
-                let alignment = spanVerticalAlign(span, container, strut)
-                if alignment.isEdge {
-                    let subtree = alignedSubtreeExtent(span, container, lineStart, lineEnd, direction, innerWidth, strut)
-                    let grown = growForEdgeAligned(ascent, descent, alignment, subtree.ascent + subtree.descent)
+            if item.kind == .Open {
+                let span = scratch.spans[i - 1]
+                if span.align.isEdge {
+                    let grown = growForEdgeAligned(ascent, descent, span.align, span.lineAscent + span.lineDescent)
                     ascent = grown.ascent
                     descent = grown.descent
                 }
+            }
 
-                span = tree.layoutParent(span)
+            if !outerMet {
+                outerMet = true
+                var box = extent.outer
+                while box >= 0 {
+                    scratch.spanVisits += 1
+                    let span = scratch.spans[box]
+                    if span.align.isEdge {
+                        let grown = growForEdgeAligned(ascent, descent, span.align, span.lineAscent + span.lineDescent)
+                        ascent = grown.ascent
+                        descent = grown.descent
+                    }
+
+                    box = scratch.items[box].box as Int
+                }
             }
         }
 
@@ -1857,58 +1888,88 @@ struct InlinePass {
             : (ascent: ascent, descent: descent + slack)
     }
 
-    // How far one § 10.8 aligned subtree reaches above and below its
-    // root's baseline, over one line's items: the root's own inline box
-    // (the strut, for the container), then every span and atomic box
-    // anchored to it at its baseline's offset from the root's — the sum of
-    // every shift between them, since § 10.8.1 aligns each box against its
-    // PARENT inline box and a shifted parent carries its children with it.
-    // A box anchored elsewhere — inside a `top` or `bottom` span, or one
-    // itself — is skipped: it reaches the line in round two.
-    private fn alignedSubtreeExtent(
-        _ root: Int,
-        _ container: Int,
+    // How far every § 10.8 aligned subtree on one line reaches above and
+    // below its root's baseline: the container's, which it answers, and
+    // each `top` or `bottom` box's, which it writes to the box's
+    // `InlineBoxAlignment` for the line's placing to read. Also the box
+    // the line's first item is in, every box open from the line's start
+    // being that one or one it is inside (-1 for none).
+    //
+    // A root starts at its own inline box (the strut, for the container);
+    // then every span and atomic box anchored to it reaches it at its
+    // baseline's offset from the root's — the sum of every shift between
+    // them, since § 10.8.1 aligns each box against its PARENT inline box
+    // and a shifted parent carries its children with it. Every box on the
+    // line is met once: those open from its start by one climb, the rest
+    // at their `Open`.
+    //
+    // Run for each line before it is placed, the zero-height ones too,
+    // whose boxes still need fragments.
+    private fn measureExtents(
         _ lineStart: Int,
         _ lineEnd: Int,
         _ direction: WritingDirection,
         _ innerWidth: F32,
         _ strut: StrutMetrics
-    ) -> (ascent: F32, descent: F32) {
-        let rootStrut = root == container ? strut : inlineBoxStrut(root, container, strut)
-        var ascent = rootStrut.ascent
-        var descent = rootStrut.descent
+    ) -> (ascent: F32, descent: F32, outer: Int) {
+        var ascent = strut.ascent
+        var descent = strut.descent
+        // A line of nothing but floats and out-of-flow boxes is inside no
+        // box: none of them is on it.
+        var outer = -1
         var i = lineStart
+        while i < lineEnd {
+            let kind = scratch.items[i].kind
+            if kind != .Float && kind != .OutOfFlow {
+                outer = scratch.items[i].box as Int
+                break
+            }
+
+            i += 1
+        }
+
+        // The roots open from the start first, since a box anchored to one
+        // may be met before it on the climb.
+        var box = outer
+        while box >= 0 {
+            scratch.spanVisits += 1
+            if scratch.spans[box].align.isEdge {
+                scratch.spans[box].lineAscent = scratch.spans[box].strut.ascent
+                scratch.spans[box].lineDescent = scratch.spans[box].strut.descent
+            }
+
+            box = scratch.items[box].box as Int
+        }
+
+        // Every span with a fragment on this line is an inline box ON it,
+        // its line height about its own baseline, an empty one included.
+        box = outer
+        while box >= 0 {
+            scratch.spanVisits += 1
+            let span = scratch.spans[box]
+            if !span.align.isEdge && span.hasFont {
+                reach(span.root, span.strut.ascent - span.drop, span.strut.descent + span.drop, &ascent, &descent)
+            }
+
+            box = scratch.items[box].box as Int
+        }
+
+        i = lineStart
         while i < lineEnd {
             let item = scratch.items[i]
             i += 1
-            if item.kind == .Float || item.kind == .OutOfFlow {
+            if item.kind == .Open {
+                // Its root is open already: the box itself where it is
+                // one, else one it is inside.
+                let span = scratch.spans[i - 1]
+                if span.align.isEdge {
+                    scratch.spans[i - 1].lineAscent = span.strut.ascent
+                    scratch.spans[i - 1].lineDescent = span.strut.descent
+                } else if span.hasFont {
+                    reach(span.root, span.strut.ascent - span.drop, span.strut.descent + span.drop, &ascent, &descent)
+                }
+
                 continue
-            }
-
-            // Every span with a fragment on this line is an inline box ON
-            // it, its line height about its own baseline, an empty one
-            // included.
-            var span = item.kind == .Atomic ? tree.layoutParent(item.node) : item.node
-            while span >= 0 && span != container && span != root {
-                let current = span
-                span = tree.layoutParent(span)
-                if spanVerticalAlign(current, container, strut).isEdge {
-                    continue
-                }
-
-                let anchor = inlineAnchor(current, container, strut)
-                if anchor.node != root {
-                    continue
-                }
-
-                let own = inlineBoxStrut(current, container, strut)
-                if !own.hasFont {
-                    continue
-                }
-
-                let shift = anchor.shift + spanOwnShift(current, container, strut)
-                ascent = LayoutMath.larger(ascent, own.ascent - shift)
-                descent = LayoutMath.larger(descent, own.descent + shift)
             }
 
             // An inline box's own edges are horizontal, and § 10.8 is
@@ -1916,132 +1977,134 @@ struct InlinePass {
             // and border do not affect the line box's height. A piece of
             // text is its glyphs' inline box, on its leaf's baseline: the
             // fonts on it may reach further than the leaf's own strut.
-            if item.kind != .Atomic {
-                if item.kind == .Text {
-                    let piece = scratch.pieces[i - 1]
-                    if piece.holdsText {
-                        let anchor = textAnchor(item.node, container, strut)
-                        if anchor.node == root {
-                            ascent = LayoutMath.larger(ascent, piece.ascent - anchor.shift)
-                            descent = LayoutMath.larger(descent, piece.descent + anchor.shift)
-                        }
-                    }
+            if item.kind == .Text {
+                let piece = scratch.pieces[i - 1]
+                if piece.holdsText {
+                    let leaf = scratch.spans[item.box as Int]
+                    reach(leaf.root, piece.ascent - leaf.drop, piece.descent + leaf.drop, &ascent, &descent)
                 }
 
                 continue
             }
 
-            let child = item.node
-            let parent = parentStrut(child, container, strut)
-            let alignment = effectiveVerticalAlign(child, parent)
-            if alignment.isEdge {
+            if item.kind != .Atomic {
                 continue
             }
 
-            let anchor = inlineAnchor(child, container, strut)
-            if anchor.node != root {
+            let child = item.node
+            let parentBox = item.box as Int
+            let alignment = atomicAlign(child, parentBox, strut)
+            if alignment.isEdge {
                 continue
             }
 
             let margins = verticalMargins(child, direction, innerWidth)
             let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
             let baseline = itemBaseline(child)
+            let anchor = anchorOf(parentBox)
             // Every shift is this with a different offset: each moves the
             // box's own baseline away from its parent's, and none changes
             // which side of the baseline the box's two halves are on.
-            let itemShift = anchor.shift
-                + baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
-            ascent = LayoutMath.larger(ascent, margins.top + baseline - itemShift)
-            descent = LayoutMath.larger(descent, height - baseline + margins.bottom + itemShift)
+            let itemShift = anchor.drop
+                + baselineShift(alignment, boxStrut(parentBox, strut), margins.top + baseline, height - baseline + margins.bottom)
+            reach(anchor.root, margins.top + baseline - itemShift, height - baseline + margins.bottom + itemShift, &ascent, &descent)
         }
 
-        return (ascent: ascent, descent: descent)
+        return (ascent: ascent, descent: descent, outer: outer)
     }
 
-    // The aligned subtree a box hangs from — the first `top` or `bottom`
-    // span above it, or the container — and how far its parent inline
-    // box's baseline sits below that subtree root's, positive down.
-    private fn inlineAnchor(_ node: Int, _ container: Int, _ strut: StrutMetrics) -> (shift: F32, node: Int) {
-        var shift: F32 = 0
-        var span = tree.layoutParent(node)
-        while span >= 0 && span != container {
-            if spanVerticalAlign(span, container, strut).isEdge {
-                return (shift: shift, node: span)
-            }
-
-            shift += spanOwnShift(span, container, strut)
-            span = tree.layoutParent(span)
+    // Grows the aligned subtree at `root` (-1 for the container's, whose
+    // extent is the caller's) to reach `above` and `below` its baseline.
+    @inline(always)
+    private fn reach(_ root: Int, _ above: F32, _ below: F32, _ ascent: inout F32, _ descent: inout F32) {
+        if root < 0 {
+            ascent = LayoutMath.larger(ascent, above)
+            descent = LayoutMath.larger(descent, below)
+            return
         }
 
-        return (shift: shift, node: container)
+        scratch.spans[root].lineAscent = LayoutMath.larger(scratch.spans[root].lineAscent, above)
+        scratch.spans[root].lineDescent = LayoutMath.larger(scratch.spans[root].lineDescent, below)
     }
 
-    // The aligned subtree a text leaf's glyphs hang from, and how far the
-    // leaf's baseline sits below that subtree root's: the leaf itself where
-    // it is `top` or `bottom`, else wherever the leaf is anchored, moved by
-    // the leaf's own shift.
-    private fn textAnchor(_ leaf: Int, _ container: Int, _ strut: StrutMetrics) -> (shift: F32, node: Int) {
-        if spanVerticalAlign(leaf, container, strut).isEdge {
-            return (shift: 0, node: leaf)
+    // The aligned subtree the content of the box at `box` hangs from (-1,
+    // the container, for none), and how far that content's baseline sits
+    // below the subtree root's, positive down.
+    @inline(always)
+    private fn anchorOf(_ box: Int) -> (root: Int, drop: F32) {
+        if box < 0 {
+            return (root: -1, drop: 0)
         }
 
-        let anchor = inlineAnchor(leaf, container, strut)
-        return (shift: anchor.shift + spanOwnShift(leaf, container, strut), node: anchor.node)
+        let span = scratch.spans[box]
+        return (root: span.root, drop: span.drop)
     }
 
-    // The `vertical-align` a flattened span is laid out with, against its
-    // own parent's strut.
-    private fn spanVerticalAlign(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> VerticalAlign {
-        return effectiveVerticalAlign(span, parentStrut(span, container, strut))
-    }
+    // The strut of the inline box at `box`, which § 10.8.1 measures the
+    // boxes inside it against: its own, or the nearest font above it, or
+    // the container's.
+    @inline(always)
+    private fn boxStrut(_ box: Int, _ strut: StrutMetrics) -> StrutMetrics =>
+        box < 0 ? strut : scratch.spans[box].strut
 
-    // How far a flattened span's baseline sits below its parent inline
-    // box's, positive down, and zero for `top` and `bottom`, which are not
-    // shifts. The two halves it centres are its own inline box's, and the
-    // strut it measures against is its PARENT's, as for an atomic box.
-    private fn spanOwnShift(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> F32 {
-        let parent = parentStrut(span, container, strut)
-        let alignment = effectiveVerticalAlign(span, parent)
-        if !alignment.isShift {
-            return 0
-        }
-
-        let own = inlineBoxStrut(span, container, strut)
-        return InlinePass.baselineShift(alignment, parent, own.ascent, own.descent)
-    }
-
-    // The strut a flattened span's own inline box is made of: its own, or
-    // the nearest font above it.
-    private fn inlineBoxStrut(_ span: Int, _ container: Int, _ strut: StrutMetrics) -> StrutMetrics {
-        let own = tree.strutAt(span)
-        return own.hasFont ? own : parentStrut(span, container, strut)
-    }
-
-    // The strut of a box's PARENT inline box, which § 10.8.1 measures
-    // `middle`, `text-top`, `text-bottom`, `sub` and `super` against: the
-    // nearest flattened span between the box and the container that was
-    // given a font, else the container's own.
-    private fn parentStrut(_ child: Int, _ container: Int, _ containerStrut: StrutMetrics) -> StrutMetrics {
-        var span = tree.layoutParent(child)
-        while span >= 0 && span != container {
-            let own = tree.strutAt(span)
-            if own.hasFont {
-                return own
-            }
-
-            span = tree.layoutParent(span)
-        }
-
-        return containerStrut
-    }
-
-    // The `vertical-align` a box is laid out with: the five font-relative
-    // keywords are measured against the parent's font, and where there is
-    // none they fall back to `baseline` — which is what a layout engine
-    // must do with a value it cannot honour.
-    private fn effectiveVerticalAlign(_ child: Int, _ strut: StrutMetrics) -> VerticalAlign {
+    // The `vertical-align` an atomic box is laid out with: the five
+    // font-relative keywords are measured against its parent's font, and
+    // where there is none they fall back to `baseline` — which is what a
+    // layout engine must do with a value it cannot honour.
+    private fn atomicAlign(_ child: Int, _ box: Int, _ strut: StrutMetrics) -> VerticalAlign {
         let requested = tree.verticalAlignAt(child)
-        return requested.isFontRelative && !strut.hasFont ? VerticalAlign.Baseline : requested
+        if !requested.isFontRelative {
+            return requested
+        }
+
+        let hasFont = box < 0 ? strut.hasFont : scratch.spans[box].hasFont
+        return hasFont ? requested : VerticalAlign.Baseline
+    }
+
+    // Works out what § 10.8 needs of the inline box whose `Open` is at
+    // `at` (`InlineBoxAlignment`), from what its parent's says: the
+    // stream writes a box's parent first, so a pass over it top-down
+    // reads each box's parent once and climbs nothing.
+    private fn resolveSpanAlignment(_ at: Int, _ item: InlineItem, _ containerStrut: StrutMetrics) {
+        scratch.spanVisits += 1
+        scratch.reserveSpan(at)
+        let parent = item.box as Int
+        var parentStrut = containerStrut
+        var parentRoot = -1
+        var parentDrop: F32 = 0
+        var parentDisplaced = false
+        var parentHasFont = false
+        if parent >= 0 {
+            let above = scratch.spans[parent]
+            parentStrut = above.strut
+            parentRoot = above.root
+            parentDrop = above.drop
+            parentDisplaced = above.displaced
+            parentHasFont = above.hasFont
+        } else {
+            parentHasFont = containerStrut.hasFont
+        }
+
+        var span = InlineBoxAlignment()
+        let own = tree.strutAt(item.node)
+        let ownHasFont = own.hasFont
+        span.strut = ownHasFont ? own : parentStrut
+        span.hasFont = ownHasFont || parentHasFont
+        let requested = tree.verticalAlignAt(item.node)
+        span.align = requested.isFontRelative && !parentHasFont ? VerticalAlign.Baseline : requested
+        if span.align.isEdge {
+            span.root = at
+        } else {
+            span.root = parentRoot
+            // Its own shift is measured against its PARENT's strut, the
+            // two halves it centres being its own inline box's.
+            span.drop = span.align.isShift
+                ? parentDrop + InlinePass.baselineShift(span.align, parentStrut, span.strut.ascent, span.strut.descent)
+                : parentDrop
+        }
+
+        span.displaced = parentDisplaced || span.align != .Baseline
+        scratch.spans[at] = span
     }
 
     // How far below its parent's baseline a box's own baseline sits, per
@@ -2095,72 +2158,34 @@ struct InlinePass {
     }
 
     // Where an aligned subtree root's baseline sits on a placed line, from
-    // the line's top.
-    private fn anchorBaseline(
-        _ anchor: Int,
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ metrics: (ascent: F32, height: F32),
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ strut: StrutMetrics
-    ) -> F32 {
-        if anchor == container {
+    // the line's top: the container's (-1) at the line's, a `top` box's
+    // its subtree's reach above it, a `bottom` one's its reach above the
+    // line's bottom edge, as `measureExtents` left them.
+    private fn anchorBaseline(_ root: Int, _ metrics: (ascent: F32, height: F32)) -> F32 {
+        if root < 0 {
             return metrics.ascent
         }
 
-        let extent = alignedSubtreeExtent(anchor, container, lineStart, lineEnd, direction, innerWidth, strut)
-        return spanVerticalAlign(anchor, container, strut) == .Bottom
-            ? metrics.height - extent.descent
-            : extent.ascent
+        let span = scratch.spans[root]
+        return span.align == .Bottom ? metrics.height - span.lineDescent : span.lineAscent
     }
 
-    // The vertical extent of a flattened span's fragment on one line: the
-    // whole line box for a span on the line's baseline, or its own inline
-    // box — its line height about its own baseline — for one that is
-    // shifted or inside one that is. A baseline span's line box is what a
-    // span background and a selection have always been drawn against; a
-    // `super` span's box is somewhere else. A span with no font above it
-    // has no height of its own and keeps the line box.
-    private fn fragmentExtent(
-        _ span: Int,
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ strut: StrutMetrics
-    ) -> (top: F32, height: F32) {
-        var displaced = false
-        var s = span
-        while s >= 0 && s != container {
-            if spanVerticalAlign(s, container, strut) != .Baseline {
-                displaced = true
-                break
-            }
-
-            s = tree.layoutParent(s)
-        }
-
-        let own = inlineBoxStrut(span, container, strut)
-        if !displaced || !own.hasFont {
+    // The vertical extent of a flattened span's fragment on one line, by
+    // its `Open`'s index: the whole line box for a span on the line's
+    // baseline, or its own inline box — its line height about its own
+    // baseline — for one that is shifted or inside one that is. A baseline
+    // span's line box is what a span background and a selection have
+    // always been drawn against; a `super` span's box is somewhere else. A
+    // span with no font above it has no height of its own and keeps the
+    // line box.
+    private fn fragmentExtent(_ box: Int, _ lineTop: F32, _ metrics: (ascent: F32, height: F32)) -> (top: F32, height: F32) {
+        let span = scratch.spans[box]
+        if !span.displaced || !span.hasFont {
             return (top: lineTop, height: metrics.height)
         }
 
-        var baseline: F32 = 0
-        if spanVerticalAlign(span, container, strut).isEdge {
-            baseline = anchorBaseline(span, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-        } else {
-            let anchor = inlineAnchor(span, container, strut)
-            baseline = anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-                + anchor.shift
-                + spanOwnShift(span, container, strut)
-        }
-
-        return (top: lineTop + baseline - own.ascent, height: own.ascent + own.descent)
+        let baseline = anchorBaseline(span.root, metrics) + span.drop
+        return (top: lineTop + baseline - span.strut.ascent, height: span.strut.ascent + span.strut.descent)
     }
 
     // ── Placing a line ──────────────────────────────────────────────────
@@ -2290,7 +2315,7 @@ struct InlinePass {
                 let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
                 let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
                 let width = tree.results[child].measuredDimensions[Dimension.Width.slot]
-                let top = atomicTop(child, container, lineStart, lineEnd, lineTop, metrics, direction, innerWidth, strut)
+                let top = atomicTop(child, item.box as Int, lineTop, metrics, direction, innerWidth, strut)
                 // Physical, and mirrored rather than negated: in RTL the first
                 // item on a line is the rightmost. § 9.4.3's relative offsets
                 // are physical even where the flow is not.
@@ -2321,7 +2346,7 @@ struct InlinePass {
             }
 
             if item.kind == .Open {
-                scratch.pushOpen(OpenInlineBox(item.node, x))
+                scratch.pushOpen(OpenInlineBox(item.node, i - 1, x))
                 x += startEdge(item.node, direction, innerWidth)
                 continue
             }
@@ -2331,7 +2356,7 @@ struct InlinePass {
                 // text leaf has nothing in it but its text.
                 let piece = scratch.pieces[i - 1]
                 if piece.holdsText {
-                    let anchor = textAnchor(item.node, container, strut)
+                    let leaf = scratch.spans[item.box as Int]
                     scratch.pendingSlot = scratch.openTop - 1
                     scratch.pendingStart = piece.start
                     scratch.pendingEnd = piece.end
@@ -2339,9 +2364,7 @@ struct InlinePass {
                     scratch.pendingAt = x
                     scratch.pendingWidth = width
                     scratch.pendingSpacing = spacing
-                    scratch.pendingBaseline = lineTop
-                        + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-                        + anchor.shift
+                    scratch.pendingBaseline = lineTop + anchorBaseline(leaf.root, metrics) + leaf.drop
                     x += width
                 }
 
@@ -2354,17 +2377,7 @@ struct InlinePass {
                 // stack. The chain is read before the box is popped.
                 scratch.openTop -= 1
                 let closing = scratch.openTop
-                let extent = fragmentExtent(
-                    item.node,
-                    container,
-                    lineStart,
-                    lineEnd,
-                    lineTop,
-                    metrics,
-                    direction,
-                    innerWidth,
-                    strut
-                )
+                let extent = fragmentExtent(item.box as Int, lineTop, metrics)
                 emitFragment(closing, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, true)
                 commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth)
                 continue
@@ -2376,17 +2389,7 @@ struct InlinePass {
         // first, and every open box ends at the same x.
         var level = scratch.openTop - 1
         while level >= openBase {
-            let extent = fragmentExtent(
-                scratch.openBoxes[level].node,
-                container,
-                lineStart,
-                lineEnd,
-                lineTop,
-                metrics,
-                direction,
-                innerWidth,
-                strut
-            )
+            let extent = fragmentExtent(scratch.openBoxes[level].item, lineTop, metrics)
             emitFragment(level, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, false)
             scratch.openBoxes[level].isFirstFragment = false
             level -= 1
@@ -2400,9 +2403,7 @@ struct InlinePass {
     @inline(always)
     private fn atomicTop(
         _ child: Int,
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
+        _ box: Int,
         _ lineTop: F32,
         _ metrics: (ascent: F32, height: F32),
         _ direction: WritingDirection,
@@ -2411,8 +2412,7 @@ struct InlinePass {
     ) -> F32 {
         let margins = verticalMargins(child, direction, innerWidth)
         let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-        let parent = parentStrut(child, container, strut)
-        let alignment = effectiveVerticalAlign(child, parent)
+        let alignment = atomicAlign(child, box, strut)
         if alignment == .Top {
             return lineTop + margins.top
         }
@@ -2426,12 +2426,12 @@ struct InlinePass {
         // the shift `measureLine` fed the same two sums, so the box lands
         // inside the line measured for it.
         let baseline = itemBaseline(child)
-        let anchor = inlineAnchor(child, container, strut)
+        let anchor = anchorOf(box)
         return lineTop
-            + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-            + anchor.shift
+            + anchorBaseline(anchor.root, metrics)
+            + anchor.drop
             - baseline
-            + InlinePass.baselineShift(alignment, parent, margins.top + baseline, height - baseline + margins.bottom)
+            + InlinePass.baselineShift(alignment, boxStrut(box, strut), margins.top + baseline, height - baseline + margins.bottom)
     }
 
     // Records one fragment of an open box, in the container's coordinates,
@@ -3061,7 +3061,7 @@ struct InlinePass {
                 let style = tree.styles[child]
                 let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
                 let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
-                let top = atomicTop(child, container, lineStart, lineEnd, lineTop, metrics, direction, innerWidth, strut)
+                let top = atomicTop(child, item.box as Int, lineTop, metrics, direction, innerWidth, strut)
                 let relative = pass.relativePosition(child, .Row, direction, innerWidth)
                 let relativeX = direction == .Ltr ? relative : -relative
                 let relativeY = pass.relativePosition(child, .Column, direction, metrics.height)
@@ -3091,7 +3091,7 @@ struct InlinePass {
                 tree.results[item.node].blockStaticLeft = staticLeft(bidi.starts[i - streamBase], bidi, segmentBase, streamBase, lineEdge)
                 tree.results[item.node].blockStaticTop = lineTop
             } else if item.kind == .Open {
-                scratch.pushOpen(OpenInlineBox(item.node, 0))
+                scratch.pushOpen(OpenInlineBox(item.node, i, 0))
                 let slot = scratch.openTop - 1
                 scratch.reserveBox(slot)
                 scratch.boxLeft[slot] = F32.infinity
@@ -3103,7 +3103,7 @@ struct InlinePass {
                 widenOpenBoxes(i, segmentBase, openBase)
                 scratch.openTop -= 1
                 let closing = scratch.openTop
-                emitPlacedFragments(closing, true, i, container, lineStart, lineEnd, lineTop, metrics, direction, innerWidth, strut, segmentBase, lineEdge)
+                emitPlacedFragments(closing, true, i, lineStart, lineTop, metrics, segmentBase, lineEdge)
                 commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth)
             }
 
@@ -3112,7 +3112,7 @@ struct InlinePass {
 
         var level = scratch.openTop - 1
         while level >= openBase {
-            emitPlacedFragments(level, false, lineEnd, container, lineStart, lineEnd, lineTop, metrics, direction, innerWidth, strut, segmentBase, lineEdge)
+            emitPlacedFragments(level, false, lineEnd, lineStart, lineTop, metrics, segmentBase, lineEdge)
             scratch.openBoxes[level].isFirstFragment = false
             level -= 1
         }
@@ -3293,19 +3293,14 @@ struct InlinePass {
         _ slot: Int,
         _ isClosing: Bool,
         _ last: Int,
-        _ container: Int,
         _ lineStart: Int,
-        _ lineEnd: Int,
         _ lineTop: F32,
         _ metrics: (ascent: F32, height: F32),
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ strut: StrutMetrics,
         _ segmentBase: Int,
         _ lineEdge: F32
     ) {
         let box = scratch.openBoxes[slot]
-        let extent = fragmentExtent(box.node, container, lineStart, lineEnd, lineTop, metrics, direction, innerWidth, strut)
+        let extent = fragmentExtent(box.item, lineTop, metrics)
         var left = scratch.boxLeft[slot]
         var right = scratch.boxRight[slot]
         if left > right {
@@ -3343,10 +3338,8 @@ struct InlinePass {
             return
         }
 
-        let anchor = textAnchor(box.node, container, strut)
-        let baseline = lineTop
-            + anchorBaseline(anchor.node, container, lineStart, lineEnd, metrics, direction, innerWidth, strut)
-            + anchor.shift
+        let leaf = scratch.spans[box.item]
+        let baseline = lineTop + anchorBaseline(leaf.root, metrics) + leaf.drop
         k = segmentBase
         while k < scratch.segmentTop {
             let segment = scratch.segments[k]
