@@ -22,6 +22,15 @@ import Sable.Time
 /// end when nothing inside took them; the focus moving to something inside
 /// scrolls it into view. Every move raises `ScrollChangedEvent`.
 ///
+/// **Physics,** on the document's frames (`Document.advance(to:)`): a touch
+/// dragged past a few pixels pans the view and takes the pointer, and let
+/// go moving it carries on — a fling — slowing by `deceleration` until it
+/// stops or reaches an end. Dragged past an end it stretches, less the
+/// further it goes, and springs back when let go (`overscrollTop`,
+/// `overscrollLeft`); `overscroll-behavior: none` holds it at the end
+/// instead. A view that snaps snaps when a fling or a drag ends, and when
+/// its wheel has been still for `snapIdle` — a wheel has no end of its own.
+///
 /// ```sable
 /// let document = Document(width: 200, height: 100)
 /// ControlTheme.install(in: document)
@@ -56,6 +65,25 @@ public final class ScrollView: Control {
     var easing: Bool = false
     var lastTick: Duration? = none
 
+    // A touch on it: which, where it was last, whether it has moved far
+    // enough to pan, and how fast it was moving (pixels a second).
+    var touch: PointerId? = none
+    var touchX: F32 = 0
+    var touchY: F32 = 0
+    var touchAt: Duration = Duration.zero
+    var panning: Bool = false
+    var speedX: F32 = 0
+    var speedY: F32 = 0
+    var flinging: Bool = false
+
+    // How far it has been pulled past an end, before the stretch: negative
+    // past the start.
+    var pullTop: F32 = 0
+    var pullLeft: F32 = 0
+
+    // When the wheel last moved a view that snaps, until it snaps.
+    var wheeledAt: Duration? = none
+
     /// An empty view.
     public init(id: String = "", classes: String[:] = []) {
         content = ScrollContent()
@@ -78,6 +106,10 @@ public final class ScrollView: Control {
             if event.args.gained && !(event.source === view) && view.content.contains(event.source) {
                 view.scrollIntoView(event.source)
             }
+        }
+
+        _ = EventRouter.addHandler(PointerEvent.self, on: self, strategy: .Tunnel) { (element: Element, event: RoutedEvent<PointerEvent>) in
+            (element as! ScrollView).touched(event)
         }
 
         _ = EventRouter.addHandler(ValueChangedEvent<F32>.self, on: self) { (element: Element, event: RoutedEvent<ValueChangedEvent<F32>>) in
@@ -231,33 +263,104 @@ public final class ScrollView: Control {
     /// What it does with a scroll it cannot use: its `overscroll-behavior`.
     public var overscrollBehavior: OverscrollBehavior => OverscrollBehavior.parse(styleOf("overscroll-behavior"))
 
-    /// Whether a smooth scroll is under way.
-    public var isScrolling: Bool => easing
+    /// Whether a smooth scroll, a fling or a spring back is under way.
+    public var isScrolling: Bool => easing || flinging || isOverscrolled
+
+    /// Whether a fling is under way.
+    public var isFlinging: Bool => flinging
+
+    /// How far past the top (negative) or the bottom it is stretched now.
+    public var overscrollTop: F32 => ScrollView.stretch(pullTop, bounds.height)
+
+    /// How far past the left (negative) or the right it is stretched now.
+    public var overscrollLeft: F32 => ScrollView.stretch(pullLeft, bounds.width)
+
+    /// Whether it is stretched past an end.
+    public var isOverscrolled: Bool => pullTop != 0 || pullLeft != 0
+
+    /// How far a touch moves before it pans rather than presses, in pixels.
+    public static let panSlop: F32 = 6
+
+    /// The time, in seconds, a fling takes to lose all but 1/e of its speed.
+    public static let deceleration: F64 = 0.325
+
+    /// The slowest a touch can be let go at and fling, in pixels a second.
+    public static let flingMinimum: F32 = 50
+
+    /// The time, in seconds, a stretch takes to spring back all but 1/e.
+    public static let springBack: F64 = 0.1
+
+    /// How long a wheel is still before a view that snaps snaps.
+    public static let snapIdle: Duration = Duration.milliseconds(125)
+
+    /// How far a pull past an end shows, for a view of a size: all of it at
+    /// first and less the further it goes, never past half the view
+    /// (iOS's rubber band, `(1 - 1 / (x * 0.55 / d + 1)) * d`).
+    ///
+    /// ```sable
+    /// assert(ScrollView.stretch(0, 100) == 0 && ScrollView.stretch(-40, 100) == -ScrollView.stretch(40, 100))
+    /// assert(ScrollView.stretch(40, 100) < 40 && ScrollView.stretch(10000, 100) < 100)
+    /// ```
+    public static fn stretch(_ pull: F32, _ size: F32) -> F32 {
+        if pull == 0 || size <= 0 {
+            return 0
+        }
+
+        let far = pull.abs()
+        let shown = (1 - 1 / (far * 0.55 / size + 1)) * size
+        return pull < 0 ? -shown : shown
+    }
 
     /// How quickly a smooth scroll closes the distance: the time, in
     /// seconds, it takes to close all but 1/e of it.
     public static let smoothing: F64 = 0.075
 
-    /// A frame of a smooth scroll, which asks for frames
-    /// (`Document.requestFrames(for:)`) until it arrives: the first one
-    /// marks the time, and each after moves it a share of the way that grows
-    /// with the time since the last, until it is within half a pixel.
+    /// A frame of a smooth scroll, a fling, a spring back or a wheel
+    /// waiting to snap, which ask for frames (`Document.requestFrames(for:)`)
+    /// until they are done: the first one marks the time, and each after
+    /// moves them on by the time since the last. A smooth scroll closes a
+    /// share of the way that grows with the time, until it is within half a
+    /// pixel.
     public override fn onFrame(_ now: Duration) -> Bool {
+        if let wheeled = wheeledAt {
+            if now - wheeled >= ScrollView.snapIdle && !panning && !flinging {
+                wheeledAt = none
+                scrollTo(top: top, left: left)
+            }
+        }
+
         guard let before = lastTick else {
             lastTick = now
-            return easing
+            return moving
         }
 
         lastTick = now
-        if !easing {
-            return false
-        }
-
         let elapsed = (now - before).inSeconds
-        if elapsed <= 0 {
-            return true
+        if elapsed > 0 {
+            if flinging {
+                coast(elapsed)
+            }
+
+            if !panning && isOverscrolled {
+                springBack(elapsed)
+            }
+
+            if easing {
+                ease(elapsed)
+            }
         }
 
+        if !moving {
+            lastTick = none
+        }
+
+        return moving
+    }
+
+    // Whether anything needs frames.
+    var moving: Bool => easing || flinging || (!panning && isOverscrolled) || wheeledAt != none
+
+    fn ease(_ elapsed: F64) {
         let share = 1 - F32.exp(-F32(elapsed / ScrollView.smoothing))
         var nextTop = top + (wantedTop - top) * share
         var nextLeft = left + (wantedLeft - left) * share
@@ -268,12 +371,70 @@ public final class ScrollView: Control {
         }
 
         place(top: nextTop, left: nextLeft)
-        return easing
     }
 
-    /// Stops a smooth scroll where it is.
+    // A fling's frame: it goes as far as its speed takes it while it slows,
+    // and stops when it is slow or at an end; one that snaps then snaps.
+    fn coast(_ elapsed: F64) {
+        let decay = F32.exp(-F32(elapsed / ScrollView.deceleration))
+        let reach = F32(ScrollView.deceleration) * (1 - decay)
+        let wantedTop = top + speedY * reach
+        let wantedLeft = left + speedX * reach
+        speedX = speedX * decay
+        speedY = speedY * decay
+        place(top: wantedTop, left: wantedLeft)
+        // An end stops the axis that reached it.
+        if top != wantedTop {
+            speedY = 0
+        }
+
+        if left != wantedLeft {
+            speedX = 0
+        }
+
+        if speedX.abs() < 10 && speedY.abs() < 10 {
+            flinging = false
+            speedX = 0
+            speedY = 0
+            snapIfSnapping()
+        }
+    }
+
+    // A spring back's frame: the pull shrinks with the time, and goes once
+    // it shows less than half a pixel.
+    fn springBack(_ elapsed: F64) {
+        let decay = F32.exp(-F32(elapsed / ScrollView.springBack))
+        pullTop = pullTop * decay
+        pullLeft = pullLeft * decay
+        if overscrollTop.abs() < 0.5 {
+            pullTop = 0
+        }
+
+        if overscrollLeft.abs() < 0.5 {
+            pullLeft = 0
+        }
+
+        show()
+    }
+
+    fn snapIfSnapping() {
+        if ScrollSnapAxis.parse(styleOf("scroll-snap-type")) != .None {
+            scrollTo(top: top, left: left)
+        }
+    }
+
+    fn askFrames() {
+        if let document = self.document {
+            document.requestFrames(for: self)
+        }
+    }
+
+    /// Stops a smooth scroll or a fling where it is.
     public fn settle() {
         easing = false
+        flinging = false
+        speedX = 0
+        speedY = 0
         wantedTop = top
         wantedLeft = left
     }
@@ -288,10 +449,15 @@ public final class ScrollView: Control {
 
         top = nextTop
         left = nextLeft
-        content.offset = PointF(x: -left, y: -top)
+        show()
         verticalBar.value = top
         horizontalBar.value = left
         _ = EventRouter.raise(ScrollChangedEvent(top: top, left: left), at: self)
+    }
+
+    // The content moved by minus the scroll and the stretch.
+    fn show() {
+        content.offset = PointF(x: -(left + overscrollLeft), y: -(top + overscrollTop))
     }
 
     fn clampTop(_ wanted: F32) -> F32 {
@@ -320,6 +486,7 @@ public final class ScrollView: Control {
         }
 
         let view = bounds
+        let origin = content.bounds
         var bestTop = wantedTop
         var bestLeft = wantedLeft
         var nearestTop = F32.infinity
@@ -331,9 +498,10 @@ public final class ScrollView: Control {
             }
 
             let box = child.bounds
-            // Where it is in the content, whatever the scroll now.
-            let y = box.y - view.y + top
-            let x = box.x - view.x + left
+            // Where it is in the content, whatever the scroll now or when
+            // it was last laid out.
+            let y = box.y - origin.y
+            let x = box.x - origin.x
             var atTop = y
             var atLeft = x
             if align == .Center {
@@ -413,10 +581,121 @@ public final class ScrollView: Control {
         let beforeLeft = left
         settle()
         place(top: top + args.deltaY * step, left: left + args.deltaX * step)
+        if ScrollSnapAxis.parse(styleOf("scroll-snap-type")) != .None {
+            if let document = self.document {
+                wheeledAt = document.time
+                askFrames()
+            }
+        }
+
         // At an end nothing moved, and a view outside this one may take it,
         // unless this one keeps what it cannot use (`overscroll-behavior`).
         if top != beforeTop || left != beforeLeft || overscrollBehavior != .Auto {
             event.handled = true
+        }
+    }
+
+    // A touch: pressed, it is followed; moved past the slop, it pans and
+    // takes the pointer; let go, it flings, springs back or snaps.
+    fn touched(_ event: RoutedEvent<PointerEvent>) {
+        let args = event.args
+        if args.device != .Touch {
+            return
+        }
+
+        if args.phase == .Down {
+            if touch == none {
+                settle()
+                touch = args.pointer
+                touchX = args.x
+                touchY = args.y
+                touchAt = args.timestamp
+                panning = false
+            }
+
+            return
+        }
+
+        guard let held = touch else {
+            return
+        }
+
+        if args.pointer != held {
+            return
+        }
+
+        if args.phase == .Move {
+            let dx = touchX - args.x
+            let dy = touchY - args.y
+            if !panning {
+                if dx.abs() < ScrollView.panSlop && dy.abs() < ScrollView.panSlop {
+                    return
+                }
+
+                panning = true
+                if let document = self.document {
+                    document.capturePointer(self)
+                }
+            }
+
+            let elapsed = F32((args.timestamp - touchAt).inSeconds)
+            if elapsed > 0 {
+                // Smoothed, so one late sample does not decide a fling.
+                speedX = 0.8 * dx / elapsed + 0.2 * speedX
+                speedY = 0.8 * dy / elapsed + 0.2 * speedY
+            }
+
+            touchX = args.x
+            touchY = args.y
+            touchAt = args.timestamp
+            pan(dx, dy)
+            event.handled = true
+            return
+        }
+
+        if args.phase == .Up || args.phase == .Cancel {
+            touch = none
+            if !panning {
+                return
+            }
+
+            panning = false
+            if let document = self.document {
+                if document.captured === self {
+                    document.releasePointer()
+                }
+            }
+
+            if args.phase == .Up && !isOverscrolled && (speedX.abs() >= ScrollView.flingMinimum || speedY.abs() >= ScrollView.flingMinimum) {
+                flinging = true
+            } else {
+                speedX = 0
+                speedY = 0
+                if !isOverscrolled {
+                    snapIfSnapping()
+                }
+            }
+
+            lastTick = none
+            askFrames()
+            event.handled = true
+        }
+    }
+
+    // A drag's move: the scroll follows the finger, and past an end the
+    // pull grows, unless `overscroll-behavior: none` holds it there.
+    fn pan(_ dx: F32, _ dy: F32) {
+        let elastic = overscrollBehavior != .None
+        let wantedTop = top + pullTop + dy
+        let wantedLeft = left + pullLeft + dx
+        let nextTop = clampTop(wantedTop)
+        let nextLeft = clampLeft(wantedLeft)
+        pullTop = elastic ? wantedTop - nextTop : 0
+        pullLeft = elastic ? wantedLeft - nextLeft : 0
+        if nextTop == top && nextLeft == left {
+            show()
+        } else {
+            place(top: nextTop, left: nextLeft)
         }
     }
 
