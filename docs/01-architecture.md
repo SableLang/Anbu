@@ -9,7 +9,7 @@ that way, and each is a module here with the other side elsewhere:
 |---|---|---|
 | drawing | `Anbu.Draw`: the draw list, and a software back end over `Sable.Drawing` | the GPU back end, in vixen-engine |
 | input | `Anbu.Input`: the event types, as data | the devices that raise them, in vixen-platform |
-| windowing | nothing: an element tree is mounted at a size | the window host, in vixen-platform |
+| windowing | `Surface`, a document's place on a window; `WindowRequest`; and the `Window` and `WindowHost` protocols a host conforms to (#199). Nothing here opens a window | the window host, in vixen-platform |
 
 A dependency may point from vixen-engine or vixen-platform at Anbu. None
 points the other way, and no file here names Vixen outside a comment saying
@@ -49,11 +49,15 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
               Anbu.Controls
                     |
               Anbu.Controls.Advanced   Anbu.Testing   Anbu.HotReload
+                                                       Anbu.Charts <-- Anbu.Charts.Geo
 ```
 
-The bottom three are extensions: nothing in the core imports them.
+The bottom five are extensions: nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
 reflection and its docking layout needs YAML.
+`Anbu.Charts` is built on the controls, and `Anbu.Charts.Geo` on
+`Anbu.Charts`; nothing in the core imports either, and only applications
+import `Anbu.Charts.Geo`.
 
 ## The formats
 

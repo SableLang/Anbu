@@ -12,9 +12,11 @@ import Sable.Syntax
 /// rule it is written in, and that `:is()` of the parent's whole selector
 /// list is what it means — so that is what it compiles to, including the
 /// parent's specificity, which the parser counted as zero because it could
-/// not know it. A nested selector that names no `&` at all gets one
-/// prepended with a descendant combinator, and one that opens with a
-/// combinator (`> .row`) gets one prepended as its subject.
+/// not know it. A nested selector that names no `&` anywhere, its
+/// pseudo-classes' arguments included, gets one prepended with a descendant
+/// combinator, and one that opens with a combinator (`> .row`) gets one
+/// prepended with that combinator. The arguments of `:is()`, `:not()` and
+/// `:nth-child(… of S)` are never given one: they test the element itself.
 ///
 /// **A relative selector is anchored.** The argument of `:has()` is relative
 /// to the element the pseudo-class is on, so it compiles with a `:scope`
@@ -62,20 +64,32 @@ public final class SelectorCompiler {
     }
 
     /// Compiles selector text, as a rule's prelude or a test writes it.
+    /// Under a parent it is read as a nested rule's prelude is, relative, so
+    /// it may open with a combinator.
     ///
     /// ```sable
     /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
     /// assert(compiler.compile("a, b").count == 2)
     /// assert(compiler.compile("li::marker").isEmpty)
+    /// assert(compiler.compile("> b", parent: compiler.compile("a"))[0].count == 2)
     /// ```
     public fn compile(_ text: String, parent: CompiledSelector[:] = []) -> CompiledSelector[>..] {
-        let tree = SelectorParser.parse(text)
-        guard let list = SelectorListSyntax.cast(tree.root) else {
+        let read = parent.isEmpty ? SelectorListSyntax.cast(SelectorParser.parse(text).root) : SelectorCompiler.relative(text)
+        guard let list = read else {
             refuse(text, "is not a selector list")
             return []
         }
 
         return compile(list, parent: parent)
+    }
+
+    // Selector text read as a relative selector list, as a nested rule's
+    // prelude and a scoped one are.
+    static fn relative(_ text: String) -> SelectorListSyntax? {
+        var tokenizer = AcssTokenizer(text)
+        var all = tokenizer.all()
+        _ = all.removeLast()
+        return SelectorListSyntax.cast(SyntaxNode(SelectorParser.list(all, relative: true)))
     }
 
     /// Compiles a parsed selector list, with the enclosing rule's selectors
@@ -116,10 +130,7 @@ public final class SelectorCompiler {
     /// assert(compiler.compileScoped("> span")[0].count == 2)
     /// ```
     public fn compileScoped(_ text: String) -> CompiledSelector[>..] {
-        var tokenizer = AcssTokenizer(text)
-        var all = tokenizer.all()
-        _ = all.removeLast()
-        guard let list = SelectorListSyntax.cast(SyntaxNode(SelectorParser.list(all, relative: true))) else {
+        guard let list = SelectorCompiler.relative(text) else {
             refuse(text, "is not a selector list")
             return []
         }
@@ -164,11 +175,14 @@ public final class SelectorCompiler {
 
     // ---- A complex selector -----------------------------------------------
 
+    // 'argument' is a selector-taking pseudo-class's argument, which tests
+    // the element the pseudo-class is on and so never gets the implicit '&'.
     fn complex(
         _ selector: ComplexSelectorSyntax,
         parent: CompiledSelector[:],
         relative: Bool,
-        scoped: Bool = false
+        scoped: Bool = false,
+        argument: Bool = false
     ) -> CompiledSelector? {
         let source = selector.node.text
         var leading: Combinator? = none
@@ -198,10 +212,16 @@ public final class SelectorCompiler {
             anchor.append(SimpleSelector(kind: .Scope))
             pendings.append(PendingCompound(combinator: none, simples: anchor))
             firstCombinator = leading == none ? .Descendant : leading
+        } else if leading != none && !parent.isEmpty && !argument {
+            // css-nesting-1 § 2: a nested selector opening with a combinator
+            // is relative to the parent, so '> .row' is '& > .row'.
+            pendings.append(PendingCompound(combinator: none, simples: nestingSimples(parent)))
+            firstCombinator = leading
+            implicitSubject = true
         } else if leading != none {
-            refuse(source, "opens with a combinator, and only the argument of ':has()' may")
+            refuse(source, "opens with a combinator, and only a nested rule or the argument of ':has()' may")
             return none
-        } else if !parent.isEmpty && !mentionsNesting(selector) {
+        } else if !parent.isEmpty && !argument && !mentionsNesting(selector) {
             // css-nesting-1 § 2: a nested selector naming no '&' is relative
             // to the parent, which is '& ' in front of it.
             pendings.append(PendingCompound(combinator: none, simples: nestingSimples(parent)))
@@ -243,15 +263,12 @@ public final class SelectorCompiler {
             }
         }
 
-        var specificity = Specificity.of(selector)
-        let ampersands = countNesting(selector) + (implicitSubject ? 1 : 0)
-        if ampersands > 0 && !parent.isEmpty {
-            let share = highest(parent)
-            var at = 0
-            while at < ampersands {
-                specificity = specificity + share
-                at += 1
-            }
+        // Each '&' is charged the parent's specificity wherever it is
+        // written, and an implicit one exactly as a written one is.
+        let share = parent.isEmpty ? Specificity.zero : highest(parent)
+        var specificity = Specificity.of(selector, nesting: share)
+        if implicitSubject {
+            specificity = specificity + share
         }
 
         return emit(pendings, specificity: specificity, pseudoElement: pseudo)
@@ -634,7 +651,7 @@ public final class SelectorCompiler {
     fn arguments(_ list: SelectorListSyntax, parent: CompiledSelector[:], relative: Bool) -> (Int, Int)? {
         var compiled: CompiledSelector[>..] = []
         for selector in list.selectors {
-            guard let one = complex(selector, parent: parent, relative: relative) else {
+            guard let one = complex(selector, parent: parent, relative: relative, argument: true) else {
                 return none
             }
 
@@ -677,7 +694,62 @@ public final class SelectorCompiler {
         return best
     }
 
-    fn mentionsNesting(_ selector: ComplexSelectorSyntax) -> Bool => countNesting(selector) > 0
+    // Whether a selector names '&' anywhere, the arguments of its
+    // pseudo-classes included: css-nesting-1 § 2 asks whether it "contains"
+    // one, so ':not(&)' is not given another.
+    fn mentionsNesting(_ selector: ComplexSelectorSyntax) -> Bool {
+        if mentionsNesting(selector.first) {
+            return true
+        }
+
+        for step in selector.steps {
+            if mentionsNesting(step.selector) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn mentionsNesting(_ selector: CompoundSelectorSyntax) -> Bool {
+        for part in selector.parts {
+            if part.asNestingSelector != none {
+                return true
+            }
+
+            guard let functional = part.asFunctionalPseudoSelector else {
+                continue
+            }
+
+            guard let argument = functional.argument else {
+                continue
+            }
+
+            if let selectors = argument.asSelectorArgument {
+                if mentionsNesting(selectors.selectors) {
+                    return true
+                }
+            } else if let nth = argument.asNthArgument {
+                if let of = nth.selectors {
+                    if mentionsNesting(of) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    fn mentionsNesting(_ list: SelectorListSyntax) -> Bool {
+        for selector in list.selectors {
+            if mentionsNesting(selector) {
+                return true
+            }
+        }
+
+        return false
+    }
 
     // Whether a selector names ':scope' or '&' anywhere in its own
     // compounds, which is what keeps a scoped rule from being made relative.
@@ -709,26 +781,6 @@ public final class SelectorCompiler {
         }
 
         return false
-    }
-
-    fn countNesting(_ selector: ComplexSelectorSyntax) -> Int {
-        var found = countNesting(selector.first)
-        for step in selector.steps {
-            found += countNesting(step.selector)
-        }
-
-        return found
-    }
-
-    fn countNesting(_ selector: CompoundSelectorSyntax) -> Int {
-        var found = 0
-        for part in selector.parts {
-            if part.asNestingSelector != none {
-                found += 1
-            }
-        }
-
-        return found
     }
 
     // ---- The name tables --------------------------------------------------

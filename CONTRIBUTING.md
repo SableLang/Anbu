@@ -82,6 +82,10 @@ python3 -I tools/conformance/text/fetch.py
 ```
 
 ```bash
+python3 -I tools/conformance/scales/fetch.py
+```
+
+```bash
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 
@@ -89,13 +93,17 @@ tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 tools/conformance/markup/collect.sh --vixen ~/Projects/Vixen
 ```
 
+```bash
+tools/conformance/utilities/collect.sh --vixen ~/Projects/Vixen
+```
+
 None of them runs in the unit-test job, and a test that reads a suite skips
-with the reason until its script has been run. The layout, CSS, shaping and text ones run
-nightly in CI, with the golden-image comparisons
-(`.github/workflows/conformance.yml`); the styling and markup ones read a
-Vixen checkout on the machine, so they are local only, and will stay that
-way — a job for either could only skip every case and report success over
-data a runner never had. [tools/conformance/README.md](tools/conformance/README.md)
+with the reason until its script has been run. The layout, CSS, shaping,
+text and scales ones run nightly in CI, with the golden-image comparisons
+(`.github/workflows/conformance.yml`); the styling, markup and utilities
+ones read a Vixen checkout on the machine, so they are local only, and will
+stay that way — a job for any of them could only skip every case and report
+success over data a runner never had. [tools/conformance/README.md](tools/conformance/README.md)
 says what each one fetches, which revision it is at, and where the two
 differ from a browser on purpose.
 

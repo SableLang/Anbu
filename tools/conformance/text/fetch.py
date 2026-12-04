@@ -8,7 +8,7 @@ for WhiteSpaceConformanceTests.
     python3 -I tools/conformance/text/fetch.py --out /some/dir
 
 It downloads LineBreakTest.txt of Unicode 16.0.0, the version of the
-tables Sable 0.6.0's line breaker (Sable.Text's LineBreaks.sb) is built
+tables Sable 0.7.0's line breaker (Sable.Text's LineBreaks.sb) is built
 from, checks its SHA-256, and writes it to <out> (default
 tools/conformance/data/text) with a REVISION file naming the version and
 the digest.

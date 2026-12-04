@@ -103,6 +103,9 @@ public final class LayoutTree {
     private var reorderQueue: Int[>..] = []
     private var orderScratch: Int[>..] = []
 
+    // What `childListSteps` reports.
+    private var listSteps = 0
+
     // Where a walk over a subtree outside the pass is — marking,
     // destroying, settling, forgetting, rounding (`FlexPass`,
     // `PixelGrid`), flattening `display: contents` — rather than the
@@ -234,10 +237,64 @@ public final class LayoutTree {
     /// How many live nodes the tree holds.
     public var nodeCount: Int => liveCount
 
+    /// How many child-list entries the tree has stepped over in its own
+    /// bookkeeping since it was made: building each container's list of
+    /// items (through `display: contents` boxes, sorted by `order`), and
+    /// finding a child to take out. The pass's own reads of those lists are
+    /// not counted. What a test bounds that bookkeeping by, so that work
+    /// which should be linear is not quadratic.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// for _ in 0..<100 {
+    ///     tree.addChild(root, tree.createNode())
+    /// }
+    ///
+    /// tree.destroyRecursive(root)
+    /// assert(tree.childListSteps == 0, "a subtree is destroyed without unlinking it child by child")
+    /// ```
+    public var childListSteps: Int => listSteps
+
     /// How many device pixels there are to a point. The pass rounds every
     /// box to this grid at the end, so that sibling edges meet; zero turns
     /// the rounding off.
-    public var pointScaleFactor: F32 = 1
+    ///
+    /// Changing it, as when a window moves to a display of another scale,
+    /// lays the whole tree out again on the next pass: every box is rounded
+    /// to the new grid, and no answer measured on the old one is reused.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var rootStyle = LayoutStyle()
+    /// rootStyle.setSize(.Width, .points(10))
+    /// let root = tree.createNode()
+    /// tree.setStyle(root, rootStyle)
+    /// var itemStyle = LayoutStyle()
+    /// itemStyle.setSize(.Height, .points(10.3))
+    /// let item = tree.createNode()
+    /// tree.setStyle(item, itemStyle)
+    /// tree.addChild(root, item)
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: item).height == 10)
+    /// tree.pointScaleFactor = 2
+    /// tree.calculateLayout(root, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: item).height == 10.5)
+    /// ```
+    public var pointScaleFactor: F32 {
+        get => scale
+        set {
+            if newValue == scale || (newValue.isNaN && scale.isNaN) {
+                return
+            }
+
+            scale = newValue
+            forgetEveryLayout()
+        }
+    }
+
+    // What `pointScaleFactor` reads and writes.
+    private var scale: F32 = 1
 
     // ── The tree ────────────────────────────────────────────────────────
 
@@ -338,8 +395,18 @@ public final class LayoutTree {
     /// The first `LayoutLimits.walkDepth` levels are walked by recursing,
     /// and anything deeper from `walkStack`, so a subtree as deep as a
     /// generated document makes is not the machine stack's to hold.
+    ///
+    /// Only the node itself is taken out of its parent's list: everything
+    /// under it goes with it, so no child is unlinked one by one, and
+    /// destroying a node with many children is linear in them.
     public fn destroyRecursive(_ node: LayoutNodeId) {
-        destroyBelow(validated(node), 0)
+        let index = validated(node)
+        let parent = links[index].parent
+        if parent >= 0 {
+            _ = removeChild(LayoutNodeId(parent), node)
+        }
+
+        destroyBelow(index, 0)
     }
 
     // A node after everything under it, its children last first.
@@ -383,14 +450,10 @@ public final class LayoutTree {
         }
     }
 
-    // One node destroyed, its children gone already.
+    // One node destroyed, its children gone already. Its parent is going
+    // too, or has let go of it already, so its place in the parent's list
+    // is left as it is.
     private fn destroy(_ index: Int) {
-        let node = LayoutNodeId(index)
-        let parent = links[index].parent
-        if parent >= 0 {
-            _ = removeChild(LayoutNodeId(parent), node)
-        }
-
         children.free(links[index].childOffset, links[index].childCapacity)
         releaseOrderedBlock(index)
         layoutChildOffsets[index] = -1
@@ -513,7 +576,7 @@ public final class LayoutTree {
         // list of the wrong length: the walk reads the document's until
         // the next pass sorts it again.
         layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
-        invalidateChildOrder(parentIndex, styles[childIndex].order)
+        invalidateChildOrder(parentIndex, reorders(childIndex))
         markDirtyAndPropagate(parentIndex)
     }
 
@@ -528,15 +591,18 @@ public final class LayoutTree {
         let parentIndex = validated(parent)
         let childIndex = validated(child)
         let offset = links[parentIndex].childOffset
+        // From the end: what is taken out is most often what was put in
+        // last, and a list emptied from the end is then linear.
         var position = -1
-        var i = 0
-        while i < links[parentIndex].childCount {
+        var i = links[parentIndex].childCount - 1
+        while i >= 0 {
+            listSteps += 1
             if children.at(offset, i) == childIndex {
                 position = i
                 break
             }
 
-            i += 1
+            i -= 1
         }
 
         if position < 0 {
@@ -554,7 +620,7 @@ public final class LayoutTree {
         // As in `insertChild`: a sorted block naming the child just taken
         // out must not be what the walk reads.
         layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
-        invalidateChildOrder(parentIndex, styles[childIndex].order)
+        invalidateChildOrder(parentIndex, reorders(childIndex))
         markDirtyAndPropagate(parentIndex)
         return true
     }
@@ -645,8 +711,21 @@ public final class LayoutTree {
             }
         }
 
-        if styles[index].order != style.order {
-            invalidateChildOrder(links[index].parent, style.order)
+        // `order` is read by the container the node is an item of, and a
+        // `contents` box puts its children in its own place there, so
+        // either change is the container's list's (#325).
+        let wasContents = styles[index].display == .Contents
+        let isContents = style.display == .Contents
+        if styles[index].order != style.order || wasContents != isContents {
+            invalidateChildOrder(links[index].parent, true)
+        }
+
+        if wasContents != isContents {
+            if isContents {
+                releaseOrderedBlock(index)
+            } else if links[index].childCount > 0 {
+                queueChildOrder(index)
+            }
         }
 
         styles[index] = style
@@ -1741,13 +1820,15 @@ public final class LayoutTree {
         return made
     }
 
-    /// How much work the inline pass has spent on vertical alignment since
-    /// the tree was made: each time it worked out a non-atomic inline
-    /// box's strut and alignment, and each step a line's measurement took
-    /// from a box to the one it is inside. For tests and diagnostics: it
-    /// is the one way to see from outside that a line's vertical alignment
-    /// costs what the stream holds and no more, which a chain of spans
-    /// inside spans is what tells apart (#217).
+    /// How much work the inline pass has spent on inline boxes since the
+    /// tree was made: each time it worked out a non-atomic inline box's
+    /// strut and alignment, each step a line's measurement took from a box
+    /// to the one it is inside, and each time a line it reordered widened
+    /// a box by an item or by a box inside it. For tests and diagnostics:
+    /// it is the one way to see from outside that a line's vertical
+    /// alignment and a reordered line's boxes cost what the stream holds
+    /// and no more, which a chain of spans inside spans is what tells
+    /// apart (#217, #279).
     ///
     /// ```sable
     /// let tree = LayoutTree()
@@ -1843,14 +1924,12 @@ public final class LayoutTree {
     // are, in their place — nested, since a `contents` box may hold
     // another.
     //
-    // Flattened on the way out rather than stored, because the storage is
-    // the expensive half: a cached list has to be invalidated by every
-    // tree mutation, and there is no number of `display: contents` boxes
-    // in a real tree that pays for that. With none in the tree these two
-    // ARE the child list, and with some the cost is a scan of one child
-    // list per lookup — which makes a container holding them quadratic in
-    // its own children. That is the trade, said out loud: a rare keyword
-    // pays for itself and nothing else pays for it.
+    // A container that holds one is flattened once, when its list is
+    // built again (`flushChildOrder`), into the same block `order` sorts
+    // into: one list of its items per container, in order-modified
+    // document order over the flattened items (#325). So reading a child
+    // is one load whatever the tree holds (#326), and with no `contents`
+    // box in the tree the count is the child list's own.
 
     // Whether any live node generates no box of its own.
     var hasDisplayContents: Bool => displayContentsCount > 0
@@ -1862,74 +1941,15 @@ public final class LayoutTree {
     fn layoutChildCount(_ index: Int) -> Int =>
         displayContentsCount == 0 ? links[index].childCount : flattenedChildCount(index)
 
-    // The node at a place in that walk.
-    fn layoutChildAt(_ index: Int, _ at: Int) -> Int =>
-        displayContentsCount == 0 ? childAt(index, at) : flattenedChildAt(index, at)
+    // The node at a place in that walk: `childAt`, since the block it
+    // reads is the flattened one where there is one.
+    fn layoutChildAt(_ index: Int, _ at: Int) -> Int => childAt(index, at)
 
-    // The `contents` boxes still to look inside are on `walkStack`, so
-    // that boxes nested deep are counted without recursing.
-    private fn flattenedChildCount(_ index: Int) -> Int {
-        var total = 0
-        let base = walkStack.count
-        walkStack.append(index)
-        while walkStack.count > base {
-            let next = walkStack.removeLast()
-            var i = 0
-            while i < links[next].childCount {
-                let child = childAt(next, i)
-                i += 1
-                if styles[child].display == .Contents {
-                    walkStack.append(child)
-                } else {
-                    total += 1
-                }
-            }
-        }
-
-        return total
-    }
-
-    // The children in order, into each `contents` box as it is met: a walk
-    // whose open boxes and where it is in each are on `walkStack` rather
-    // than the machine's stack, and which passes each box before the one
-    // asked for once rather than counting it and then walking into it.
-    private fn flattenedChildAt(_ index: Int, _ at: Int) -> Int {
-        let base = walkStack.count
-        var remaining = at
-        var node = index
-        var i = 0
-        while true {
-            if i < links[node].childCount {
-                let child = childAt(node, i)
-                i += 1
-                if styles[child].display == .Contents {
-                    walkStack.append(node)
-                    walkStack.append(i)
-                    node = child
-                    i = 0
-                } else if remaining == 0 {
-                    while walkStack.count > base {
-                        _ = walkStack.removeLast()
-                    }
-
-                    return child
-                } else {
-                    remaining -= 1
-                }
-            } else if walkStack.count > base {
-                i = walkStack.removeLast()
-                node = walkStack.removeLast()
-            } else {
-                break
-            }
-        }
-
-        precondition(
-            false,
-            "node \(index) has \(flattenedChildCount(index)) children in its layout, so there is none at \(at)"
-        )
-        return -1
-    }
+    // A container's items, where some `contents` box in the tree makes
+    // its list one that may differ from its children: the block's count
+    // where it has a block, and its own children where it has none.
+    private fn flattenedChildCount(_ index: Int) -> Int =>
+        hasOrderedBlock(index) ? orderedChildren[index].count : links[index].childCount
 
     // The node whose layout this one takes part in: its parent, or the
     // nearest ancestor that generates a box where the ones between do
@@ -2017,6 +2037,26 @@ public final class LayoutTree {
                 flags[i] = (flags[i] | .Dirty) & ~LayoutNodeState.SharesFloats
                 results[i].computedFlexBasis = F32.nan
                 results[i].clearMinContentSizes()
+            }
+
+            i += 1
+        }
+    }
+
+    // Marks every live node dirty and drops what each has cached, for a
+    // change that reaches every box and that no mutation of the tree
+    // says: a new `pointScaleFactor`. The rounding runs only where the
+    // pass visits, and `MeasureCache.canUse` compares sizes on the grid,
+    // so an answer kept from the old scale would be read on the new one.
+    private fn forgetEveryLayout() {
+        var i = 0
+        while i < capacity {
+            if flags[i].contains(.Live) {
+                flags[i] = flags[i] | .Dirty
+                results[i].computedFlexBasis = F32.nan
+                results[i].clearMinContentSizes()
+                results[i].nextCachedMeasurementsIndex = 0
+                results[i].cachedLayout = CachedMeasurement.unanswered()
             }
 
             i += 1
@@ -2119,29 +2159,49 @@ public final class LayoutTree {
     // first time any node sets a non-zero `order`, and a container whose
     // items all defaulted keeps no block even then.
 
-    // Says that a container's order-modified child list is out of date.
+    // Whether a node, put in or taken out, changes its container's list
+    // of items: one in a non-zero ordinal group, or a `contents` box that
+    // puts its own children there.
+    private fn reorders(_ index: Int) -> Bool => styles[index].order != 0 || styles[index].display == .Contents
+
+    // Says that the list of items of the container a node's parent's
+    // children are laid out in is out of date.
     //
     // `order` is a property an ITEM carries and its CONTAINER reads, so
-    // what a change to it invalidates is the parent. A mutation among
-    // items that all defaulted cannot create a reordering, so a tree that
-    // never sets the property never enters the queue — while setting one
-    // back to zero still does, because the parent has a block to give
-    // back and a stale copy to stop reading.
-    private fn invalidateChildOrder(_ parent: Int, _ order: I32) {
-        if parent < 0 || (order == 0 && !hasOrderedBlock(parent)) {
+    // what a change to it invalidates is the parent — or, where the parent
+    // is a `contents` box, the nearest ancestor that is not, whose list
+    // its children are items of (#325). A mutation among items that all
+    // defaulted cannot create a reordering, so a tree that never sets the
+    // property never enters the queue — while setting one back to zero
+    // still does (`forced`), because the parent has a block to give back
+    // and a stale copy to stop reading.
+    private fn invalidateChildOrder(_ parent: Int, _ forced: Bool) {
+        if parent < 0
+            || (!forced && !hasOrderedBlock(parent) && styles[parent].display != .Contents) {
             return
         }
 
+        var container = parent
+        while container >= 0 && styles[container].display == .Contents {
+            container = links[container].parent
+        }
+
+        if container >= 0 {
+            queueChildOrder(container)
+        }
+    }
+
+    private fn queueChildOrder(_ index: Int) {
         // Given back here rather than left to the flush: a sorted list is
         // only ever read between a flush and the next mutation, so the
         // walk never has the chance to read one that is out of date.
-        releaseOrderedBlock(parent)
-        if flags[parent].contains(.ChildOrderStale) {
+        releaseOrderedBlock(index)
+        if flags[index].contains(.ChildOrderStale) {
             return
         }
 
-        flags[parent] = flags[parent] | .ChildOrderStale
-        reorderQueue.append(parent)
+        flags[index] = flags[index] | .ChildOrderStale
+        reorderQueue.append(index)
     }
 
     private fn hasOrderedBlock(_ index: Int) -> Bool =>
@@ -2173,15 +2233,55 @@ public final class LayoutTree {
         reorderQueue.removeAll(keepingCapacity: true)
     }
 
-    // Sorts one container's children into order-modified document order.
+    // Builds one container's list of items: its children, each
+    // `contents` box among them replaced by its own children, in
+    // order-modified document order over those items (§ 5.4). A
+    // `contents` box's own `order` is not read, as it is not an item.
     private fn rebuildChildOrder(_ index: Int) {
         flags[index] = flags[index] & ~LayoutNodeState.ChildOrderStale
-        let count = links[index].childCount
-        if count <= 1 || !anyChildIsOrdered(index, count) {
-            // Every item defaulted, so order-modified document order IS
-            // document order and the block would be a copy of a list that
-            // already exists. Giving it back is what makes `order: 0` on
-            // the last styled item cost nothing afterwards.
+        if styles[index].display == .Contents {
+            // Its children are its container's items, in that list.
+            releaseOrderedBlock(index)
+            return
+        }
+
+        // The items in document order, into each `contents` box as it is
+        // met, the boxes open and where it is in each on `walkStack`.
+        orderScratch.removeAll(keepingCapacity: true)
+        var flattened = false
+        var ordered = false
+        let base = walkStack.count
+        var node = index
+        var i = 0
+        while true {
+            if i < links[node].childCount {
+                let child = documentChildAt(node, i)
+                i += 1
+                listSteps += 1
+                if styles[child].display == .Contents {
+                    flattened = true
+                    walkStack.append(LayoutTree.resume(node, i))
+                    node = child
+                    i = 0
+                } else {
+                    ordered = ordered || styles[child].order != 0
+                    orderScratch.append(child)
+                }
+            } else if walkStack.count > base {
+                let resume = walkStack.removeLast()
+                node = LayoutTree.resumeNode(resume)
+                i = LayoutTree.resumeChild(resume)
+            } else {
+                break
+            }
+        }
+
+        let count = orderScratch.count
+        if !flattened && (count <= 1 || !ordered) {
+            // Every item defaulted and none is inside a `contents` box, so
+            // the list IS the document's and the block would be a copy of
+            // one that already exists. Giving it back is what makes
+            // `order: 0` on the last styled item cost nothing afterwards.
             releaseOrderedBlock(index)
             return
         }
@@ -2194,15 +2294,13 @@ public final class LayoutTree {
         // arrangement the partitioning happened to reach — the classic
         // bug in this property, and one that hides until a list is long
         // enough to take the quicksort path.
-        orderScratch.removeAll(keepingCapacity: true)
-        var i = 0
-        while i < count {
-            orderScratch.append(documentChildAt(index, i))
-            i += 1
+        if ordered && count > 1 {
+            orderScratch.sort(by: { left, right in self.styles[left].order < self.styles[right].order })
         }
 
-        orderScratch.sort(by: { left, right in self.styles[left].order < self.styles[right].order })
-        ensureOrderedCapacity(index, count)
+        // At least one entry, so that a container whose only children are
+        // empty `contents` boxes still has a block saying it has no items.
+        ensureOrderedCapacity(index, count.max(other: 1))
         let offset = orderedChildren[index].offset
         var j = 0
         while j < count {
@@ -2210,20 +2308,8 @@ public final class LayoutTree {
             j += 1
         }
 
+        orderedChildren[index].count = count
         layoutChildOffsets[index] = offset
-    }
-
-    private fn anyChildIsOrdered(_ index: Int, _ count: Int) -> Bool {
-        var i = 0
-        while i < count {
-            if styles[documentChildAt(index, i)].order != 0 {
-                return true
-            }
-
-            i += 1
-        }
-
-        return false
     }
 
     private fn ensureOrderedCapacity(_ index: Int, _ count: Int) {

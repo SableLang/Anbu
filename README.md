@@ -18,11 +18,13 @@ Tracked upstream as Sable
 
 ## Status
 
-`Anbu.Reactive`, `Anbu.Input`, `Anbu.Styling` and `Anbu.Layout` are ported
-— the last of them passing Yoga's and Taffy's own fixtures
-([#4](https://github.com/SableLang/Anbu/issues/4)). Every other module below
-exists, compiles, is tested and is formatted, but holds the few types its
-port starts from rather than the port.
+Every module below is ported or written, compiles, is tested and is
+formatted; none is published yet (`publish: false` in `package.sb`).
+`Anbu.Layout` passes Yoga's and Taffy's own fixtures
+([#4](https://github.com/SableLang/Anbu/issues/4)), and the conformance
+suites under `tools/conformance/` hold the CSS parser, the text and the
+chart scales to theirs. What each module still lacks is an open issue,
+labelled by module.
 
 [#1](https://github.com/SableLang/Anbu/issues/1) tracks the work module by
 module, in the order it has to happen, and lists what is waiting on Sable.

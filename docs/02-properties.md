@@ -51,6 +51,15 @@ declared as a `static let` is there before any element can ask. A key made
 elsewhere — in a local, as tests and examples do — is held weakly and listed
 only while it lives.
 
+The list itself is the exception, and only until Rikarin/Sable#522 is fixed.
+Sable orders a static before `main` by what its initial value names, and no
+key's initial value names the list each key adds itself to: as a `static
+var` with an initial value it was made after some of the keys and emptied
+them out, and markup's attributes found no property (#242). So
+`ElementPropertyKey` keeps the list in a static with no initial value, made
+by the first key or the first look (SableLang/Anbu#330 lists that site and
+the others like it).
+
 What it costs: no bytes per element. Per key, a weak reference in the list
 of keys. Per type of element, the places of its keys in that list, worked
 out the first time an element of that type is asked and kept until another
@@ -61,18 +70,18 @@ key is made. `ElementPropertyKey.find(_:on:)` is called when markup is bound
 
 | Spelling | Why not |
 |---|---|
-| A source generator, as Vixen's `UiPropertyGenerator` (`@elementProperty var level: F32 = 0`) | A Sable library with a generator has no compiled interface (Sable docs/05 §5.4): every program that uses Anbu would compile it from source on every warm build. The same reason markup is interpreted (#115). |
-| An attribute of Anbu's own that something reads at run time | Also in docs/05 §5.4's list: "an attribute of its own" makes the library fall back to source. |
-| `willSet`/`didSet` on a stored property | An observed property is in the same list. It would also put a field on every element for every property its type declares, which the sparse values exist to avoid (#117: an element is already ~4× Vixen's bytes). |
+| A source generator, as Vixen's `UiPropertyGenerator` (`@elementProperty var level: F32 = 0`) | Possible since Sable 0.7.0, and not written yet: what a library's source generator writes is in its compiled interface (Rikarin/Sable#471, Sable docs/05 §5.4), where on 0.6.0 it made every program that uses Anbu compile it from source on every warm build. Markup is interpreted for its own reasons (#115). |
+| An attribute of Anbu's own that something reads at run time | In docs/05 §5.4's list: "an attribute of its own" still makes the library fall back to source. |
+| `willSet`/`didSet` on a stored property | An observed property is in the same list, still. It would also put a field on every element for every property its type declares, which the sparse values exist to avoid (#117: an element is already ~4× Vixen's bytes). |
 | A stored property with `field` accessors | Same per-element cost, and no inheritance through the tree, no lookup by name. |
-| A generic `Element.value(of:)`/`set(_:_:)` | A generic method of a class with subclasses cannot be called on Sable 0.6.0 (Rikarin/Sable#446, #106). Even then the accessor is the same four lines with the receiver moved. |
+| A generic `Element.value(of:)`/`set(_:_:)` | Sable 0.6.0 could not call a generic method of a class with subclasses; 0.7.0 can (Rikarin/Sable#446). The accessor would be the same four lines with the receiver moved, so it is a choice of spelling, not a gap, and #106 weighs it. |
 | A subscript on the key, `Gauge.levelProperty[self]` | Saves a few characters, adds a second spelling of `value(of:)`/`set(_:on:)`. |
 | Deriving the list by reflection | `Sable.Core`'s reflection (`TypeInfo`, `Mirror`) sees stored fields and methods, not static members, and needs `@reflectable` on the type. |
 
 So of the three things Vixen's generator wrote — the key's registration, the
 list and the accessor — two need no writing now, and the accessor is what is
-left. Taking it away needs Sable to let a library keep its interface while it
-has a generator: the generated files are ordinary source compiled with the
-library, so their declarations could be in the interface like any other
-file's. That is Rikarin/Sable#471; once it is fixed, a `@elementProperty`
-generator here would write the key and the accessor from one line.
+left. Since Sable 0.7.0 a library keeps its interface while it has a source
+generator (Rikarin/Sable#471): the generated files are ordinary source
+compiled with the library, and their declarations are in its symbols like
+any other file's. So a `@elementProperty` generator here could write the key
+and the accessor from one line; none has been written or tried yet.
