@@ -14,6 +14,7 @@ read, never executed.
 | `styling/` | every stylesheet of Vixen's editor and tests, and what Vixen's cascade resolves from them | ~/Projects/Vixen |
 | `markup/` | every markup document of Vixen's editor, samples and tests | ~/Projects/Vixen |
 | `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
+| `inline/` | shared-line text, the bidirectional order across leaves, `unicode-bidi` and block-in-inline, as Chrome lays our own fixtures out | Chrome on the machine |
 
 A small set of passing cases, and the fonts they need, may live under
 `tests/` where the licence allows it and the size is measured in kilobytes.
@@ -25,7 +26,7 @@ in the unit-test job: the suites run nightly, or when their paths change
 the reason when its data is absent, so `sable test` on a fresh checkout is
 green and says which script to run.
 
-## The seven that exist
+## The eight that exist
 
 | Script | What it does |
 |---|---|
@@ -36,8 +37,10 @@ green and says which script to run.
 | `shaping/fetch.py` | downloads HarfBuzz 10.1.0 (the release Sable's own run of its shaper reads), checks its SHA-256, and digests `test/shape/data`'s in-house, AOTS and text-rendering-tests cases into `cases.tsv`: the cases Sable.Drawing's first two tiers cover (Arabic and Hebrew among them), each in the direction hb-shape is given or guesses, chosen by the same rules as Sable's `tools/conformance/drawing/shape.py` (ported into the script), glyph names made ids from each font's `post`, and each CFF font given a TrueType-flavoured copy as Sable's runner gives one. `skipped.tsv` says what was left out and why. Read by `ShapingConformanceTests`; the cases that disagree on purpose are rows of `tests/ShapingDifferences.txt` |
 | `text/fetch.py` | downloads `LineBreakTest.txt` of Unicode 16.0.0 (the version of Sable 0.6.0's line-breaking tables) and checks its SHA-256. Read by `LineBreakConformanceTests`, which wraps each case at a width of zero, where `LineWrapper` takes every opportunity, and compares the lines' ends with the file's breaks; the cases that disagree on purpose would be rows of `tests/LineBreakDifferences.txt` (there are none). UAX #9's own tests are Sable's: `Anbu.Text` resolves bidi with `Sable.Text`'s `BidiParagraph`, which passes all of `BidiTest.txt` and `BidiCharacterTest.txt` there. It then reads web-platform-tests' `css/css-text/white-space/` at a pinned revision and writes each testharness.js case that compares two spans' `offsetWidth` (text with white space to collapse, and the same text collapsed: equal in any font) to `white-space.tsv`, and each file with its count of cases to `white-space-files.tsv`. Read by `WhiteSpaceConformanceTests`; the files not run (reftests, crash tests) are rows of `tests/WptWhiteSpaceDifferences.txt`, each with its reason |
 | `utilities/collect.sh` | replays Vixen's utility build step over the editor's seven participating assemblies: copies the `.cs`, `.vxml` and `.vcss` each scans and the editor's `@theme`, then builds Vixen's `Vixen.Ui.Styling.Utilities` from the checkout and runs its generator (`VixenUtilities.cs`) on every candidate one at a time (`CANDIDATES`, `RULES`), and on a probe of every family and variant under the default theme (`SURFACE`) |
+| `inline/measure.py` | serves the repository on a loopback port and opens `inline/measure.html` in headless Chrome (`--chrome`, `CHROME`, or the usual install paths), which builds each of our fixtures — a paragraph of text leaves, mixed directions, every `unicode-bidi` value, blocks inside spans — in `tests/fonts`' TestMono and KufiTestArabic and prints every box's rectangles: a span's `getClientRects()`, a block's border box. The script writes what the page printed to `tests/InlineChromeCases.tsv`, which is committed — it is ours, small, and no CI runner has a browser to make it. Read by `InlineConformanceTests`; the fixtures that disagree are rows of `tests/InlineChromeDifferences.txt`, each excusing `all` of a fixture or only its boxes' `height` |
 
-`css/fetch.sh`, `layout/fetch.py`, `shaping/fetch.py` and `text/fetch.py` run in CI; `styling/collect.sh`,
+`css/fetch.sh`, `layout/fetch.py`, `shaping/fetch.py` and `text/fetch.py` run in CI; `inline/measure.py`
+needs a Chrome, so its output is committed and only the comparison runs in CI; `styling/collect.sh`,
 `markup/collect.sh` and `utilities/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
@@ -58,6 +61,7 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 | `shaping/` | `RELEASE` and `SHA256` in `shaping/fetch.py` | HarfBuzz 10.1.0, `c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88`: 5,923 cases, 2,686 kept by the first two tiers' rules (527 of them right to left), 2,171 of those in fonts `Font` does not read (skipped at run time, as Sable's runner skips them), 515 shaped: 494 agree, 21 differ as `tests/ShapingDifferences.txt` enumerates (Sable's seven, four whose Arabic punctuation UAX #9 orders right to left in a left-to-right paragraph, and ten AOTS cases a paragraph separator cuts) |
 | `text/` | `VERSION` and `SHA256` in `text/fetch.py` | Unicode 16.0.0, `910759a611a479f37df4f535d2e64d7589be3c5ac5f7491cf1fb4fa4cdb211e9`: 16,672 cases, all agree |
 | `text/` white space | `WPT_REVISION` in `text/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (2026-12-02): 489 files, 145 width cases from 22 of them, all agree; the other 467 enumerated in `tests/WptWhiteSpaceDifferences.txt` |
+| `inline/` | the Chrome that measured it, named in the file's header | Chromium 156.0.8078.100 (the Claude desktop app's browser pane: there was no Chrome on the machine, so `measure.py` itself was not run): 38 fixtures, 152 boxes: 24 agree, 11 differ only in the height of a fragment (#269) and 3 by an empty fragment (#270), as `tests/InlineChromeDifferences.txt` enumerates |
 
 The goldens of the image comparisons are not a revision of anything: the nine
 PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
