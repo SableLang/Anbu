@@ -148,11 +148,10 @@ struct InlinePass {
     // Not a box with a measure function, which is a leaf: an inline box
     // holding TEXT is split by `isTextLeaf` where it can be, and is one
     // atomic item otherwise. Not an out-of-flow box, which is on no line.
-    // And not a box with a floated child: a float is placed in the
-    // CONTAINER's coordinates and a flattened box's children are rebased
-    // into the box's own on the way out, so a float inside one would be
-    // moved by the box's origin twice. Such a box stays atomic and lays
-    // its float out against itself — un-split, rather than misplaced.
+    // A floated child is in the stream as any float is (CSS 2.1 § 9.5.1's
+    // rules 5 and 6 put it on the line it was written on), placed in the
+    // container's coordinates, and rebased into the box's own with its
+    // other children when the box closes (`commitFragments`).
     //
     // An EMPTY inline box is flattened: § 10.8.1 still gives it an inline
     // box on its line, its line height about its baseline, and its strut
@@ -163,21 +162,7 @@ struct InlinePass {
             return false
         }
 
-        if tree.flags[index].contains(.HasMeasureFunction) {
-            return false
-        }
-
-        let childCount = tree.layoutChildCount(index)
-        var i = 0
-        while i < childCount {
-            if tree.styles[tree.layoutChildAt(index, i)].float != .None {
-                return false
-            }
-
-            i += 1
-        }
-
-        return true
+        return !tree.flags[index].contains(.HasMeasureFunction)
     }
 
     // Whether a leaf's text joins its parent's lines a piece at a time: an
@@ -294,6 +279,16 @@ struct InlinePass {
             scope = tree.floatWorkspace().begin(insetLeft, insetTop, innerWidth)
         }
 
+        // § 8.3.1, as `BlockPass.containerSizes` reads it: the first
+        // block-in-inline box's top margin and the last one's bottom margin
+        // adjoin the container's own where nothing separates them — no
+        // border, no padding, no formatting context of its own, no line
+        // with anything on it, and below, no stated height.
+        let collapsible = BlockPass(pass).marginsCollapsibleWithParent(index)
+        let collapseWithFirst = collapsible && insetTop == 0
+        let collapseWithLast = collapsible
+            && insetBottom == 0
+            && pass.resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction).isNaN
         let walk = walkLines(
             index,
             0,
@@ -305,6 +300,7 @@ struct InlinePass {
             insetLeft,
             insetRight,
             insetTop,
+            collapseWithFirst,
             performLayout,
             currentDepth
         )
@@ -312,17 +308,30 @@ struct InlinePass {
             tree.floatWorkspace().end(scope)
         }
 
-        let intrinsicHeight = walk.contentHeight + insetBottom
+        let trailing = collapseWithLast ? walk.trailing.collapsed : 0
+        let intrinsicHeight = walk.contentHeight - trailing + insetBottom
         let rawHeight = heightSizingMode == .StretchFit ? availableHeight - marginAxisColumn : intrinsicHeight
         let outerHeight = pass.boundAxis(index, .Column, direction, rawHeight, ownerHeight, ownerWidth)
         pass.writeMeasuredDimension(index, .Width, outerWidth, LayoutMath.larger(rawWidth, paddingBorderRow))
         pass.writeMeasuredDimension(index, .Height, outerHeight, LayoutMath.larger(rawHeight, paddingBorderColumn))
 
-        // An inline formatting context is a barrier to margin collapsing
-        // both ways — § 8.3.1 collapses only BLOCK-level boxes' margins —
+        // An inline formatting context's lines are a barrier to margin
+        // collapsing — § 8.3.1 collapses only BLOCK-level boxes' margins —
         // and `FlexPass.layoutImpl` has already written "my own margin,
-        // and no". What only this walk can report is where the lines put
-        // their baselines.
+        // and no". A block-in-inline box at either end is block-level,
+        // and its margin goes out through the edge it adjoins, as
+        // `BlockPass.settleContainer` lets a block child's out; below, only
+        // where the box did not grow past its content to make room for it.
+        if collapsible {
+            if collapseWithFirst {
+                tree.results[index].topCollapsibleMargin = walk.leading
+            }
+
+            if collapseWithLast && !(outerHeight > intrinsicHeight && !LayoutMath.inexact(outerHeight, intrinsicHeight)) {
+                tree.results[index].bottomCollapsibleMargin = walk.trailing
+            }
+        }
+
         tree.setLineBaselines(index, walk.firstBaseline, walk.lastBaseline)
         if !performLayout {
             return
@@ -485,9 +494,16 @@ struct InlinePass {
         _ insetLeft: F32,
         _ insetRight: F32,
         _ contentTop: F32,
+        _ collapseWithFirst: Bool,
         _ performLayout: Bool,
         _ currentDepth: Int
-    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32) {
+    ) -> (
+        contentHeight: F32,
+        firstBaseline: F32,
+        lastBaseline: F32,
+        leading: CollapsibleMargin,
+        trailing: CollapsibleMargin
+    ) {
         let streamBase = scratch.itemTop
         let fragmentBase = scratch.fragmentTop
         let openBase = scratch.openTop
@@ -565,12 +581,20 @@ struct InlinePass {
         // through the empty anonymous block box between two).
         var blockEnd = F32.nan
         var blockMargin = CollapsibleMargin.zero
+        // Whether a block's top margin may still go out through the
+        // container's top edge (§ 8.3.1): nothing has moved the walk since
+        // that edge, and every block so far let its margins through, and
+        // what went out.
+        var escaping = collapseWithFirst
+        var leading = CollapsibleMargin.zero
         while cursor < streamEnd {
             if scratch.items[cursor].kind == .Block {
                 let block = placeBlock(
+                    index,
                     scratch.items[cursor].node,
                     y,
                     y == blockEnd ? blockMargin : CollapsibleMargin.zero,
+                    escaping && y == contentTop,
                     direction,
                     innerWidth,
                     innerHeightForPercentages,
@@ -586,6 +610,11 @@ struct InlinePass {
                     lastBaseline = block.lastBaseline
                 }
 
+                if block.escaped {
+                    leading = leading.with(block.leading)
+                }
+
+                escaping = block.escaped && block.collapsesThrough
                 y = block.end
                 blockEnd = block.end
                 blockMargin = block.margin
@@ -768,7 +797,15 @@ struct InlinePass {
         scratch.itemTop = streamBase
         scratch.fragmentTop = fragmentBase
         scratch.openTop = openBase
-        return (contentHeight: y, firstBaseline: firstBaseline, lastBaseline: lastBaseline)
+        // The last block's bottom margin, where nothing below it moved the
+        // walk on: the container may let it out through its bottom edge.
+        return (
+            contentHeight: y,
+            firstBaseline: firstBaseline,
+            lastBaseline: lastBaseline,
+            leading: leading,
+            trailing: y == blockEnd ? blockMargin : CollapsibleMargin.zero
+        )
     }
 
     // The static position of the out-of-flow boxes after the last line —
@@ -879,71 +916,125 @@ struct InlinePass {
     // ── Block-in-inline ─────────────────────────────────────────────────
 
     // Lays out and places a block-level box an inline box holds (CSS 2.1
-    // § 9.2.1.1) from `top` down, as block layout places an in-flow child:
+    // § 9.2.1.1) from `top` down, as `BlockPass` places an in-flow child:
     // § 10.3.3's width across the container's content box, `auto` inline
-    // margins sharing what is left, and its top margin collapsing with
-    // `previous`, the bottom margin of a block-in-inline box just above it
-    // with nothing between them but empty lines. Where the container has
-    // floats it is put below the ones its `clear` names, and a box that
-    // keeps clear of floats is put beside or below them, as block layout
-    // puts one; a box that shares them is laid out where its border box
-    // ends up, its first child's margin joined to its own, so that its
-    // floats are placed from there. Its position is in the
-    // container's coordinates, as an atomic item's is, and the boxes it is
-    // in rebase it when they close. Answers where its bottom margin ends,
-    // that margin, and its baselines from the container's top.
+    // margins sharing what is left, `justify-self` (CSS Box Alignment 3
+    // § 6.2) or the container's legacy `-webkit-` alignment, and an
+    // `aspect-ratio` height on a stretched box. Its top margin collapses
+    // with `previous`, the bottom margin of a block-in-inline box just
+    // above it with nothing between them but empty lines, or, where
+    // `escapes` says nothing has moved the walk since the container's top
+    // edge and that edge lets it through, goes out through it (`leading`).
+    // A box whose margins collapse through it moves the walk on by
+    // nothing. Where the container has floats it is put below the ones its
+    // `clear` names, and a box that keeps clear of floats is put beside or
+    // below them, as block layout puts one; a box that shares them is laid
+    // out where its border box ends up, its first child's margin joined to
+    // its own, so that its floats are placed from there. Its position is in
+    // the container's coordinates, as an atomic item's is, and the boxes it
+    // is in rebase it when they close. Answers where its bottom margin
+    // ends, that margin, what went out through the top edge, and its
+    // baselines from the container's top.
     //
     // Never inlined: the walk tests for one at the top of each line, and
     // pays for no more than that test where there is none.
     @inline(never)
     private fn placeBlock(
+        _ container: Int,
         _ child: Int,
         _ top: F32,
         _ previous: CollapsibleMargin,
+        _ escapes: Bool,
         _ direction: WritingDirection,
         _ innerWidth: F32,
         _ innerHeightForPercentages: F32,
         _ insetLeft: F32,
         _ performLayout: Bool,
         _ currentDepth: Int
-    ) -> (end: F32, margin: CollapsibleMargin, firstBaseline: F32, lastBaseline: F32) {
+    ) -> (
+        end: F32,
+        margin: CollapsibleMargin,
+        escaped: Bool,
+        collapsesThrough: Bool,
+        leading: CollapsibleMargin,
+        firstBaseline: F32,
+        lastBaseline: F32
+    ) {
         let style = tree.styles[child]
-        let marginStartIsAuto = StyleResolution.inlineStartMarginIsAuto(style, .Row, direction)
-        let marginEndIsAuto = StyleResolution.inlineEndMarginIsAuto(style, .Row, direction)
-        let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
-        let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
-        let marginTop = StyleResolution.inlineStartMargin(style, .Column, direction, innerWidth)
-        let marginBottom = StyleResolution.inlineEndMargin(style, .Column, direction, innerWidth)
         let blockPass = BlockPass(pass)
-        let box = blockPass.resolveChildBox(child, direction, innerWidth, innerHeightForPercentages)
-        let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
-        let stretchWidth = LayoutMath.larger(0, innerWidth - marginStart - marginEnd)
-        var childWidth = LayoutMath.larger(
-            LayoutMath.clamped(box.width.isNaN ? stretchWidth : box.width, minimum: box.minWidth, maximum: box.maxWidth),
-            paddingAndBorder
-        )
-        var childHeight = F32.nan
-        var heightMode = SizingMode.MaxContent
-        if !box.height.isNaN {
-            childHeight = LayoutMath.clamped(box.height, minimum: box.minHeight, maximum: box.maxHeight)
-                + marginTop
-                + marginBottom
-            heightMode = .StretchFit
+        let item = blockPass.blockChildItem(container, child, direction, innerWidth, innerHeightForPercentages)
+        let marginStart = item.marginStart
+        let marginEnd = item.marginEnd
+        let marginTop = item.marginTop
+        let marginBottom = item.marginBottom
+        // § 6.2: a justified box's `auto` width is § 10.3.9's shrink-to-fit
+        // rather than § 10.3.3's fill, as `BlockPass.walkChildren` reads it.
+        var unconstrainedWidth = item.box.width.isNaN ? item.stretchWidth : item.box.width
+        if item.box.width.isNaN && item.isJustified {
+            _ = pass.layoutInternal(
+                child,
+                innerWidth,
+                F32.nan,
+                direction,
+                .FitContent,
+                .MaxContent,
+                innerWidth,
+                innerHeightForPercentages,
+                false,
+                currentDepth
+            )
+            unconstrainedWidth = tree.results[child].measuredDimensions[Dimension.Width.slot]
         }
 
-        let free = LayoutMath.larger(0, stretchWidth - childWidth)
-        let autoCount = (marginStartIsAuto ? 1 : 0) + (marginEndIsAuto ? 1 : 0)
-        let autoInline = autoCount > 0 ? free / (autoCount as F32) : 0
-        let usedStart = marginStartIsAuto ? autoInline : marginStart
-        let usedEnd = marginEndIsAuto ? autoInline : marginEnd
-        var offsetFromLeft = direction == .Ltr ? usedStart : innerWidth - childWidth - usedStart
+        var size = blockPass.blockChildSize(child, item, unconstrainedWidth, direction, innerWidth)
+        if size.floorByContent {
+            // An `aspect-ratio` height never shrinks the box below its
+            // content (CSS Sizing 4 § 5.1).
+            _ = pass.layoutInternal(
+                child,
+                size.width + marginStart + marginEnd,
+                F32.nan,
+                direction,
+                .StretchFit,
+                .MaxContent,
+                innerWidth,
+                innerHeightForPercentages,
+                false,
+                currentDepth
+            )
+            size.height = LayoutMath.larger(size.height, tree.results[child].measuredDimensions[Dimension.Height.slot])
+        }
+
+        let paddingAndBorder = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
+        var childWidth = size.width
+        let childHeight = size.height.isNaN ? F32.nan : size.height + marginTop + marginBottom
+        let heightMode = size.heightMode
+        let textAlign = tree.styles[container].textAlign
+        let planned = BlockPass.inlinePlacement(
+            direction,
+            innerWidth,
+            item.stretchWidth,
+            childWidth,
+            marginStart,
+            marginEnd,
+            item.marginStartIsAuto,
+            item.marginEndIsAuto,
+            item.isJustified,
+            item.justification,
+            item.justificationOverflow,
+            textAlign.movesBlockChildren ? textAlign : LineAlign.Start
+        )
+        let usedStart = planned.usedStart
+        let usedEnd = planned.usedEnd
+        var offsetFromLeft = planned.offsetFromLeft
         // Where the walk is, the margin before the box set aside, and how
         // far below that its border box goes: its top margin collapsed with
         // the one before it, until it is laid out and its first child's
-        // may join them. That is the origin a box that shares the
+        // may join them — or nothing, where it goes out through the
+        // container's top edge. That is the origin a box that shares the
         // context's floats reads them from.
         let committed = top - previous.collapsed
-        var advance = previous.with(marginTop).collapsed
+        var advance = escapes ? 0 : previous.with(marginTop).collapsed
         let sharesFloats = tree.hasFloats && tree.flags[child].contains(.SharesFloats)
         let context = tree.floatWorkspace()
         let containerOriginX = context.originX
@@ -953,12 +1044,15 @@ struct InlinePass {
         // `BlockPass` places them: laid out once to learn its margins and
         // height, then put below the floats it clears, and beside or below
         // the ones it meets, narrowed to the room beside them where its
-        // width is `auto`.
+        // width is `auto`. Such a box's margins are spent here, never let
+        // out through the container's edge.
         let clear = tree.hasFloats ? style.clear.resolved(direction) : Clear.None
         let avoids = tree.hasFloats && blockPass.avoidsFloats(child)
         var placedApart = false
+        var clearanceApplied = false
         if avoids || clear != .None {
             placedApart = true
+            advance = previous.with(marginTop).collapsed
             let mark = context.mark
             context.originX = containerOriginX + insetLeft + offsetFromLeft
             context.originY = containerOriginY + committed + advance
@@ -984,6 +1078,7 @@ struct InlinePass {
             let clearPoint = context.clearancePoint(clear)
             if !clearPoint.isNaN && committed + advance < clearPoint {
                 advance = clearPoint - committed
+                clearanceApplied = true
             }
 
             if avoids {
@@ -991,7 +1086,7 @@ struct InlinePass {
                 let avoided = context.avoid(
                     direction,
                     committed + advance,
-                    box.width.isNaN ? F32.nan : childWidth,
+                    item.box.width.isNaN ? F32.nan : childWidth,
                     paddingAndBorder,
                     tree.results[child].measuredDimensions[Dimension.Height.slot],
                     direction == .Ltr ? usedStart : usedEnd,
@@ -1002,13 +1097,14 @@ struct InlinePass {
                 advance = avoided.top - committed
                 if !avoided.left.isNaN {
                     offsetFromLeft = avoided.left
-                    if box.width.isNaN {
+                    if item.box.width.isNaN {
                         childWidth = LayoutMath.larger(avoided.width, paddingAndBorder)
                     }
                 }
             }
         }
 
+        let escaped = escapes && !placedApart
         let mark = context.mark
         if sharesFloats || placedApart {
             // A cache hit places no floats: see `BlockPass.forgetCachedAnswers`.
@@ -1037,7 +1133,7 @@ struct InlinePass {
             // Laid out at the origin its own top margin gave it; where a
             // margin from inside it joins that one, its floats were placed
             // too high, and it is laid out again where it is.
-            let laid = previous.with(topSet).collapsed
+            let laid = escaped ? 0 : previous.with(topSet).collapsed
             if sharesFloats && laid != advance {
                 context.rollBack(to: mark)
                 context.originY = containerOriginY + committed + laid
@@ -1065,6 +1161,10 @@ struct InlinePass {
         }
 
         let bottomSet = tree.results[child].bottomCollapsibleMargin.with(marginBottom)
+        // § 8.3.1: a box with nothing between its two margins is no
+        // barrier, and they join the running set without moving the walk —
+        // unless clearance put something between them.
+        let collapsesThrough = tree.results[child].marginsCollapseThrough && !clearanceApplied
         let boxTop = committed + advance
         if performLayout {
             let relative = pass.relativePosition(child, .Row, direction, innerWidth)
@@ -1078,9 +1178,21 @@ struct InlinePass {
 
         let first = tree.firstLineBaseline(child)
         let last = tree.lastLineBaseline(child)
+        var end = boxTop + tree.results[child].measuredDimensions[Dimension.Height.slot] + bottomSet.collapsed
+        var margin = bottomSet
+        if collapsesThrough {
+            // Gone out through the top edge, the set is spent: none of it
+            // is left below (`BlockPass.stackChild` says why).
+            margin = escaped ? CollapsibleMargin.zero : previous.with(topSet).with(bottomSet)
+            end = committed + margin.collapsed
+        }
+
         return (
-            end: boxTop + tree.results[child].measuredDimensions[Dimension.Height.slot] + bottomSet.collapsed,
-            margin: bottomSet,
+            end: end,
+            margin: margin,
+            escaped: escaped,
+            collapsesThrough: collapsesThrough,
+            leading: escaped ? (collapsesThrough ? topSet.with(bottomSet) : topSet) : CollapsibleMargin.zero,
             firstBaseline: first.isNaN ? first : boxTop + first,
             lastBaseline: last.isNaN ? last : boxTop + last
         )
@@ -1106,21 +1218,13 @@ struct InlinePass {
         }
 
         // Offered no room at all, a box shrinks to fit its min-content
-        // width (§ 10.3.9).
+        // width (§ 10.3.9): `IntrinsicSizes`' answer, as
+        // `ContentSizing.minContentWidth` reads it, and not a layout at zero
+        // room, which clamps a container to the room and answers zero for
+        // anything that is not a leaf.
         let margin = StyleResolution.marginForAxis(tree.styles[child], .Row, LayoutMath.orZero(availableInnerWidth))
-        _ = pass.layoutInternal(
-            child,
-            margin,
-            F32.nan,
-            direction,
-            .FitContent,
-            .MaxContent,
-            ownerWidth,
-            ownerHeight,
-            false,
-            currentDepth
-        )
-        return (preferred: preferred, minimum: tree.results[child].measuredDimensions[Dimension.Width.slot] + margin)
+        let least = ContentSizing(pass).minContentWidth(child, ownerWidth, ownerHeight, direction)
+        return (preferred: preferred, minimum: LayoutMath.smaller(least, preferred) + margin)
     }
 
     // ── Inline boxes' edges ─────────────────────────────────────────────
