@@ -3,7 +3,8 @@ module Anbu.Styling
 import Sable.Syntax
 
 /// Puts a custom property's value where a `var()` asked for it, over the
-/// component values rather than over text.
+/// component values rather than over text, for one element's custom
+/// properties.
 ///
 /// The parser hands a value on as component values and resolves nothing, so a
 /// substitution here is a **splice**: the `var()` function is taken out and
@@ -11,28 +12,264 @@ import Sable.Syntax
 /// deep as they were written. Nothing is re-tokenized, and a value that needs
 /// no substitution is handed back untouched.
 ///
-/// A substituted value can itself hold a `var()`, which is where a cycle
-/// shows up — as a depth that never comes back down. `maximumDepth` is what
-/// stops it, and a value that runs past it is invalid at computed-value time,
-/// which is a *different outcome* from an empty substitution:
-/// `var(--missing,)` is legally the empty token stream, and
-/// `var(--missing)` with nothing declared is the property behaving as though
-/// nothing had set it at all.
+/// A custom property's value can itself hold a `var()`, so the custom
+/// properties are substituted in **dependency order** (CSS Variables 1 § 2.3):
+/// each one after every one it refers to, each one once, and its answer kept
+/// for every value that asks again. A reference in a fallback is a dependency
+/// too, used or not. Every property in a cycle — `--a: var(--b)` with
+/// `--b: var(--a)`, or `--a` naming itself — is **guaranteed-invalid**, as
+/// though it had never been declared, so a `var(--a, red)` takes its
+/// fallback. That is a *different outcome* from an empty substitution:
+/// `var(--missing,)` is legally the empty token stream, and `var(--missing)`
+/// is invalid at computed-value time — the property behaving as though nothing
+/// had set it at all.
+///
+/// A substituted value longer than `maximumLength` is invalid too, which is
+/// the limit the specification asks for: `--l1: var(--l0) var(--l0)` doubled
+/// thirty times would otherwise be a billion tokens from one short sheet.
 ///
 /// ```sable
 /// let properties = NameTable()
 /// let values = ValueTable()
 /// var custom: [Int: Int] = [:]
 /// custom[properties.intern("--accent")] = values.intern(text: "oklch(0.7 0.2 250)")
+/// custom[properties.intern("--a")] = values.intern(text: "var(--b)")
+/// custom[properties.intern("--b")] = values.intern(text: "var(--a)")
 /// let written = values.intern(text: "1px solid var(--accent)")
 /// assert(VarSubstitution.needsSubstitution(values, written))
-/// let resolved = VarSubstitution.substitute(values, written, custom: custom, properties: properties)!
+/// let substitution = VarSubstitution(values: values, custom: custom, properties: properties)
+/// let resolved = substitution.substitute(written)!
 /// assert(values.text(of: resolved) == "1px solid oklch(0.7 0.2 250)")
+/// // '--a' and '--b' are a cycle, so the fallback is taken.
+/// assert(values.text(of: substitution.substitute(values.intern(text: "var(--a, red)"))!) == "red")
+/// assert(substitution.value(of: properties.lookup("--a")) == none)
 /// ```
-public struct VarSubstitution {
-    /// How deep a chain of substitutions may go before it is taken to be a
-    /// cycle. CSS Variables 1 § 3 leaves the number to the engine.
-    public static var maximumDepth: Int => 32
+public final class VarSubstitution {
+    let values: ValueTable
+    let custom: [Int: Int]
+    let properties: NameTable
+
+    // Each custom property's substituted value once it is known, -1 for one
+    // that is guaranteed-invalid.
+    var resolved: [Int: Int] = [:]
+
+    // The walk 'order' makes, kept and emptied rather than made per walk.
+    var discovered: [Int: Int] = [:]
+    var lowest: [Int: Int] = [:]
+    var looped: [Int: Bool] = [:]
+    var pending: Int[>..] = []
+    var frames: Int[>..] = []
+    var edges: Int[>..][>..] = []
+    var nextEdge: Int[>..] = []
+
+    /// How many bytes of component values have been spliced in, all told:
+    /// what `maximumLength` bounds.
+    public var spliced: Int = 0
+
+    /// How long a substituted value may be, in bytes of its text, before it
+    /// is invalid at computed-value time. CSS Variables 1 § 3 leaves the
+    /// number to the engine and asks that there be one.
+    public static var maximumLength: Int => 65536
+
+    /// A substitution over one element's custom properties: `custom` maps an
+    /// interned custom-property name to the interned value it won with —
+    /// which is the cascade's own answer for this element, so a `var()` sees
+    /// what the element's own `--x` was declared as and not what any sheet
+    /// wrote.
+    public init(values: ValueTable, custom: [Int: Int], properties: NameTable) {
+        self.values = values
+        self.custom = custom
+        self.properties = properties
+    }
+
+    /// The value with every `var()` in it replaced, interned; or none where it
+    /// is invalid at computed-value time.
+    ///
+    /// ```sable
+    /// let properties = NameTable()
+    /// let values = ValueTable()
+    /// var custom: [Int: Int] = [:]
+    /// custom[properties.intern("--pad")] = values.intern(text: "4px")
+    /// let substitution = VarSubstitution(values: values, custom: custom, properties: properties)
+    /// let resolved = substitution.substitute(values.intern(text: "var(--missing, 8px)"))!
+    /// assert(values.text(of: resolved) == "8px")
+    /// // Nothing declared and no fallback: invalid at computed-value time.
+    /// assert(substitution.substitute(values.intern(text: "var(--missing)")) == none)
+    /// // An empty fallback is legally the empty token stream.
+    /// let empty = substitution.substitute(values.intern(text: "var(--missing,)"))!
+    /// assert(values.count(of: empty) == 0)
+    /// ```
+    public fn substitute(_ value: Int) -> Int? {
+        if !VarSubstitution.needsSubstitution(values, value) {
+            return value
+        }
+
+        guard let built = run(values.greens(of: value)) else {
+            return none
+        }
+
+        return values.intern(greens: built)
+    }
+
+    /// A custom property's own value with its `var()`s substituted, interned;
+    /// or none where it is guaranteed-invalid: not declared, in a cycle, or
+    /// invalid once substituted.
+    ///
+    /// ```sable
+    /// let properties = NameTable()
+    /// let values = ValueTable()
+    /// var custom: [Int: Int] = [:]
+    /// custom[properties.intern("--brand")] = values.intern(text: "red")
+    /// custom[properties.intern("--accent")] = values.intern(text: "var(--brand)")
+    /// custom[properties.intern("--self")] = values.intern(text: "var(--self, red)")
+    /// let substitution = VarSubstitution(values: values, custom: custom, properties: properties)
+    /// assert(values.text(of: substitution.value(of: properties.lookup("--accent"))!) == "red")
+    /// // A property that names itself is a cycle of one, fallback or not.
+    /// assert(substitution.value(of: properties.lookup("--self")) == none)
+    /// ```
+    public fn value(of property: Int) -> Int? {
+        if let held = resolved[property] {
+            return held < 0 ? none : held
+        }
+
+        guard let declared = custom[property] else {
+            return none
+        }
+
+        if !VarSubstitution.needsSubstitution(values, declared) {
+            resolved[property] = declared
+            return declared
+        }
+
+        order(from: property)
+        let held = resolved[property] ?? -1
+        return held < 0 ? none : held
+    }
+
+    // Tarjan's walk over the references, from one custom property, without
+    // recursion: a chain of a thousand properties is not the stack's. A
+    // group of properties that refer to each other is finished all at once,
+    // after every group it refers to, which is the dependency order; a group
+    // of more than one, or of one that refers to itself, is a cycle.
+    fn order(from root: Int) {
+        discovered.removeAll(keepingCapacity: true)
+        lowest.removeAll(keepingCapacity: true)
+        looped.removeAll(keepingCapacity: true)
+        pending.removeAll(keepingCapacity: true)
+        enter(root)
+        while frames.count > 0 {
+            let top = frames.count - 1
+            let node = frames[top]
+            if nextEdge[top] < edges[top].count {
+                let target = edges[top][nextEdge[top]]
+                nextEdge[top] += 1
+                if resolved[target] != none || custom[target] == none {
+                    // Finished in an earlier group, or not declared at all.
+                    continue
+                }
+
+                if let seen = discovered[target] {
+                    // Still pending, so in this node's group — itself among
+                    // them, which is a cycle of one.
+                    if seen < lowest[node]! {
+                        lowest[node] = seen
+                    }
+
+                    if target == node {
+                        looped[node] = true
+                    }
+
+                    continue
+                }
+
+                enter(target)
+                continue
+            }
+
+            _ = frames.removeLast()
+            _ = edges.removeLast()
+            _ = nextEdge.removeLast()
+            let low = lowest[node]!
+            if frames.count > 0 {
+                let parent = frames[frames.count - 1]
+                if low < lowest[parent]! {
+                    lowest[parent] = low
+                }
+            }
+
+            if low < discovered[node]! {
+                continue
+            }
+
+            // The node heads its group: everything pending above it.
+            var members = 0
+            while pending.count > 0 {
+                let member = pending.removeLast()
+                members += 1
+                resolved[member] = -1
+                if member == node {
+                    break
+                }
+            }
+
+            if members == 1 && looped[node] == none {
+                resolved[node] = substituteDeclared(node)
+            }
+        }
+    }
+
+    fn enter(_ property: Int) {
+        discovered[property] = discovered.count
+        lowest[property] = discovered[property]!
+        pending.append(property)
+        frames.append(property)
+        var references: Int[>..] = []
+        if let declared = custom[property] {
+            VarSubstitution.references(values.greens(of: declared), properties, &references)
+        }
+
+        edges.append(references)
+        nextEdge.append(0)
+    }
+
+    fn substituteDeclared(_ property: Int) -> Int {
+        guard let declared = custom[property] else {
+            return -1
+        }
+
+        return substitute(declared) ?? -1
+    }
+
+    // Every custom property a value names in a 'var()', its fallbacks
+    // included.
+    static fn references(_ greens: GreenNode[:], _ properties: NameTable, _ into: inout Int[>..]) {
+        for green in greens {
+            if !VarSubstitution.mentionsVar(green) {
+                continue
+            }
+
+            let arguments = VarSubstitution.argumentsOf(green)
+            if VarSubstitution.isVar(green) {
+                if let reference = VarSubstitution.parse(arguments) {
+                    into.append(properties.lookup(reference.0))
+                    if reference.1 >= 0 {
+                        var fallback: GreenNode[>..] = []
+                        var at = reference.1 + 1
+                        while at < arguments.count {
+                            fallback.append(arguments[at])
+                            at += 1
+                        }
+
+                        VarSubstitution.references(fallback, properties, &into)
+                    }
+                }
+
+                continue
+            }
+
+            VarSubstitution.references(arguments, properties, &into)
+        }
+    }
 
     /// Whether a value mentions `var()` anywhere in it, at any depth.
     ///
@@ -60,65 +297,18 @@ public struct VarSubstitution {
         return false
     }
 
-    /// The value with every `var()` in it replaced, interned; or none where it
-    /// is invalid at computed-value time.
-    ///
-    /// `custom` maps an interned custom-property name to the interned value it
-    /// won with — which is the cascade's own answer for this element, so a
-    /// `var()` sees what the element's own `--x` resolved to and not what any
-    /// sheet wrote.
-    ///
-    /// ```sable
-    /// let properties = NameTable()
-    /// let values = ValueTable()
-    /// var custom: [Int: Int] = [:]
-    /// custom[properties.intern("--pad")] = values.intern(text: "4px")
-    /// let fallback = values.intern(text: "var(--missing, 8px)")
-    /// let resolved = VarSubstitution.substitute(values, fallback, custom: custom, properties: properties)!
-    /// assert(values.text(of: resolved) == "8px")
-    /// // Nothing declared and no fallback: invalid at computed-value time.
-    /// assert(VarSubstitution.substitute(values, values.intern(text: "var(--missing)"), custom: custom, properties: properties) == none)
-    /// // An empty fallback is legally the empty token stream.
-    /// let empty = VarSubstitution.substitute(values, values.intern(text: "var(--missing,)"), custom: custom, properties: properties)!
-    /// assert(values.count(of: empty) == 0)
-    /// ```
-    public static fn substitute(
-        _ values: ValueTable,
-        _ value: Int,
-        custom: [Int: Int],
-        properties: NameTable
-    ) -> Int? {
-        if !VarSubstitution.needsSubstitution(values, value) {
-            return value
-        }
-
-        guard let spliced = VarSubstitution.run(values, values.greens(of: value), custom, properties, 0) else {
-            return none
-        }
-
-        return values.intern(greens: spliced)
-    }
-
-    static fn run(
-        _ values: ValueTable,
-        _ greens: GreenNode[:],
-        _ custom: [Int: Int],
-        _ properties: NameTable,
-        _ depth: Int
-    ) -> GreenNode[>..]? {
-        if depth > VarSubstitution.maximumDepth {
-            return none
-        }
-
+    fn run(_ greens: GreenNode[:]) -> GreenNode[>..]? {
         var built: GreenNode[>..] = []
+        var length = 0
         for green in greens {
             if !VarSubstitution.mentionsVar(green) {
                 built.append(green)
+                length += green.width
                 continue
             }
 
             if VarSubstitution.isVar(green) {
-                guard let replacement = VarSubstitution.expand(values, green, custom, properties, depth) else {
+                guard let replacement = expand(green) else {
                     return none
                 }
 
@@ -128,31 +318,59 @@ public struct VarSubstitution {
                 // the whitespace the 'var()' carried nobody's business here.
                 for piece in replacement {
                     built.append(piece)
+                    length += piece.width
+                    spliced += piece.width
+                }
+            } else {
+                // A function or a block with a 'var()' somewhere inside it:
+                // the arguments are substituted and the node rebuilt around
+                // them.
+                guard let inner = run(VarSubstitution.argumentsOf(green)) else {
+                    return none
                 }
 
-                continue
+                let rebuilt = green.replacing(slot: 1, with: GreenNode.list(inner))
+                built.append(rebuilt)
+                length += rebuilt.width
             }
 
-            // A function or a block with a 'var()' somewhere inside it: the
-            // arguments are substituted and the node rebuilt around them.
-            guard let inner = VarSubstitution.run(values, VarSubstitution.argumentsOf(green), custom, properties, depth) else {
+            if length > VarSubstitution.maximumLength {
                 return none
             }
-
-            built.append(green.replacing(slot: 1, with: GreenNode.list(inner)))
         }
 
         return built
     }
 
-    static fn expand(
-        _ values: ValueTable,
-        _ green: GreenNode,
-        _ custom: [Int: Int],
-        _ properties: NameTable,
-        _ depth: Int
-    ) -> GreenNode[>..]? {
+    fn expand(_ green: GreenNode) -> GreenNode[>..]? {
         let arguments = VarSubstitution.argumentsOf(green)
+        guard let reference = VarSubstitution.parse(arguments) else {
+            return none
+        }
+
+        if let found = value(of: properties.lookup(reference.0)) {
+            return values.greens(of: found)
+        }
+
+        if reference.1 < 0 {
+            // No value and no fallback: invalid at computed-value time, which
+            // is not the same as an empty one.
+            return none
+        }
+
+        var fallback: GreenNode[>..] = []
+        var at = reference.1 + 1
+        while at < arguments.count {
+            fallback.append(arguments[at])
+            at += 1
+        }
+
+        return run(fallback)
+    }
+
+    // A 'var()''s name and where its comma is (-1 for none), or none where
+    // what it holds is not a 'var()' at all.
+    static fn parse(_ arguments: GreenNode[:]) -> (String, Int)? {
         var name = ""
         var comma = -1
         var at = 0
@@ -182,26 +400,7 @@ public struct VarSubstitution {
             return none
         }
 
-        if let declared = custom[properties.lookup(name)] {
-            // What was substituted in can itself hold a 'var()', and this is
-            // where a cycle becomes a depth that never comes back down.
-            return VarSubstitution.run(values, values.greens(of: declared), custom, properties, depth + 1)
-        }
-
-        if comma < 0 {
-            // No value and no fallback: invalid at computed-value time, which
-            // is not the same as an empty one.
-            return none
-        }
-
-        var fallback: GreenNode[>..] = []
-        at = comma + 1
-        while at < arguments.count {
-            fallback.append(arguments[at])
-            at += 1
-        }
-
-        return VarSubstitution.run(values, fallback, custom, properties, depth + 1)
+        return (name, comma)
     }
 
     static fn argumentsOf(_ green: GreenNode) -> GreenNode[>..] {
