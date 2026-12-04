@@ -16,6 +16,7 @@ read, never executed.
 | `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
 | `inline/` | shared-line text, the bidirectional order across leaves, `unicode-bidi` and block-in-inline, as Chrome lays our own fixtures out | Chrome on the machine |
 | `scales/` | d3's tick and nice tests, through `Anbu.Charts`' scales | d3/d3-array, d3/d3-scale |
+| `painting/` | `box-shadow` scenes and text decorations, as Chrome draws our own fixtures | Chrome on the machine |
 
 A small set of passing cases, and the fonts they need, may live under
 `tests/` where the licence allows it and the size is measured in kilobytes.
@@ -41,8 +42,9 @@ green and says which script to run.
 | `utilities/collect.sh` | replays Vixen's utility build step over the editor's seven participating assemblies: copies the `.cs`, `.vxml` and `.vcss` each scans and the editor's `@theme`, then builds Vixen's `Vixen.Ui.Styling.Utilities` from the checkout and runs its generator (`VixenUtilities.cs`) on every candidate one at a time (`CANDIDATES`, `RULES`), and on a probe of every family and variant under the default theme (`SURFACE`) |
 | `inline/measure.py` | serves the repository on a loopback port and opens `inline/measure.html` in headless Chrome (`--chrome`, `CHROME`, or the usual install paths), which builds each of our fixtures — a paragraph of text leaves, mixed directions, every `unicode-bidi` value, blocks inside spans — in `tests/fonts`' TestMono and KufiTestArabic and prints every box's rectangles: a span's `getClientRects()`, a block's border box. The script writes what the page printed to `tests/InlineChromeCases.tsv`, which is committed — it is ours, small, and no CI runner has a browser to make it. Read by `InlineConformanceTests`; the fixtures that disagree are rows of `tests/InlineChromeDifferences.txt`, each excusing `all` of a fixture or only its boxes' `height` |
 
+| `painting/shadows.py` | serves the repository on a loopback port and screenshots each scene of `painting/shadows.html` — the `box-shadow` scenes `BoxShadowTests` records (blur, spread, radii, inset, a list), drawn with CSS — in headless Chrome at 200 by 80, one device pixel to a pixel, in sRGB, to `tests/golden/chrome/<scene>.png`, committed. Read by `BoxShadowTests`, which compares the software back end with each within a stated tolerance |
 `css/fetch.sh`, `layout/fetch.py`, `scales/fetch.py`, `shaping/fetch.py` and `text/fetch.py` run in CI; `inline/measure.py`
-needs a Chrome, so its output is committed and only the comparison runs in CI; `styling/collect.sh`,
+and `painting/shadows.py` need a Chrome, so their output is committed and only the comparison runs in CI; `styling/collect.sh`,
 `markup/collect.sh` and `utilities/collect.sh` read a Vixen checkout on the machine (`--vixen`, or
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
