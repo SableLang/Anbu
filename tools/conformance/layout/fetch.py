@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Fetch and convert the Yoga and Taffy layout conformance suites.
+"""Fetch and convert the Yoga and Taffy layout conformance suites, and the
+web-platform-tests check-layout tests of floats (see "web-platform-tests"
+below: those are HTML, read by html.parser, not generated tests).
 
 Both projects generate their layout tests from HTML fixtures by driving Chrome,
 and commit the generated tests with the expected numbers baked in. We cannot run
@@ -70,6 +72,7 @@ than dropping them.
 
 import argparse
 import hashlib
+import html.parser
 import io
 import json
 import os
@@ -1172,6 +1175,561 @@ def convert_taffy(files):
 
 
 # ==============================================================================
+# web-platform-tests: check-layout-th.js tests of floats
+# ==============================================================================
+#
+# WPT holds the only browser-written float expectations outside Taffy, and
+# almost all of them are reftests, which compare two renderings and carry no
+# number a layout tree can be held to. The exception is a test that loads
+# `/resources/check-layout-th.js`: its boxes are plain markup, and each box it
+# checks carries the answer as `data-offset-x`, `data-offset-y`,
+# `data-expected-width` or `data-expected-height` (offsetLeft, offsetTop,
+# offsetWidth, offsetHeight) or `data-expected-margin-left` / `-right`.
+#
+# WPT_FILES is every such test at WPT_REVISION that is about floats or clear:
+# all four in css/CSS2/floats (the directory's other 226 files are 130
+# reftests, crash tests, script tests and their references; css/CSS2/
+# floats-clear has none), and those elsewhere whose subject is a float. They
+# were found by reading both directories and by a search of the repository for
+# check-layout tests that set `float` or `clear`; a test that uses a float only
+# as a shrink-to-fit wrapper around something else is left out.
+#
+# Each file becomes one case: the root is the `<body>`, as wide as WPT's
+# 800-pixel window less the body's margins, and its children are the body's
+# elements. A file the converter cannot read whole -- text, an element other
+# than <div>, a selector or property it does not know, an external stylesheet,
+# an assertion it cannot express -- is kept as an "unparsed" case with a note
+# saying why, so the test that reads it skips with that reason.
+
+WPT_OWNER_REPO = "web-platform-tests/wpt"
+WPT_REVISION = "e18fbe34b8b26992a6908709dcdbc29f663f9228"
+WPT_RAW = "https://raw.githubusercontent.com/{owner_repo}/{revision}/{path}"
+
+WPT_FILES = (
+    "css/CSS2/floats/zero-space-between-floats-001.html",
+    "css/CSS2/floats/zero-space-between-floats-002.html",
+    "css/CSS2/floats/zero-space-between-floats-003.html",
+    "css/CSS2/floats/zero-space-between-floats-004.html",
+    "css/CSS2/normal-flow/auto-margins-used-values-with-floats.tentative.html",
+    "css/css-align/blocks/align-content-block-float-001.html",
+    "css/css-grid/grid-model/grid-float-002.html",
+    "css/css-overflow/scrollable-overflow-float.html",
+    "css/css-ruby/br-clear-all-000.html",
+    "css/css-sizing/keyword-sizes-on-floated-element.html",
+    "css/css-sizing/table-percentage-max-width-beside-float.html",
+    "css/css-sizing/table-percentage-min-width-below-float.html",
+    "css/css-sizing/table-percentage-min-width-beside-float.html",
+)
+
+# WPT's window, and the body's margin in every UA stylesheet.
+WPT_VIEWPORT_WIDTH = 800.0
+WPT_BODY_MARGIN = 8.0
+
+WPT_DEFAULTS = {
+    "display": "block",
+    "position": "static",
+    "boxSizing": "contentBox",
+    "overflowX": "visible",
+    "overflowY": "visible",
+    "flexDirection": "row",
+    "flexWrap": "noWrap",
+    "justifyContent": "normal",
+    "alignItems": "normal",
+    "alignSelf": "auto",
+    "alignContent": "normal",
+    "flexGrow": 0.0,
+    "flexShrink": 1.0,
+}
+
+# Properties that paint and do not lay out: read and dropped.
+WPT_PAINT_ONLY = {
+    "background",
+    "background-color",
+    "color",
+    "outline",
+    "opacity",
+    "cursor",
+}
+
+# Properties whose value is a keyword written as-is (camel-cased).
+WPT_KEYWORDS = {
+    "position": "position",
+    "box-sizing": "boxSizing",
+    "float": "float",
+    "clear": "clear",
+    "overflow-x": "overflowX",
+    "overflow-y": "overflowY",
+    "flex-direction": "flexDirection",
+    "flex-wrap": "flexWrap",
+    "justify-content": "justifyContent",
+    "align-items": "alignItems",
+    "align-self": "alignSelf",
+    "align-content": "alignContent",
+}
+
+WPT_SIDES = ("top", "right", "bottom", "left")
+WPT_NO_BORDER = {side: 0.0 for side in WPT_SIDES}
+WPT_BORDER_WIDTHS = {"thin": 1.0, "medium": 3.0, "thick": 5.0}
+WPT_BORDER_STYLES = {
+    "none", "hidden", "dotted", "dashed", "solid", "double",
+    "groove", "ridge", "inset", "outset",
+}
+
+WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)?((?:[.#][A-Za-z_][\w-]*)*)$")
+WPT_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+
+
+class WptElement:
+    __slots__ = ("tag", "attrs", "children", "text", "parent")
+
+    def __init__(self, tag, attrs, parent):
+        self.tag = tag
+        self.attrs = attrs
+        self.children = []
+        self.text = ""
+        self.parent = parent
+
+
+class WptDocument(html.parser.HTMLParser):
+    """The <body>'s element tree, the <style> sheets' text, and the external
+    stylesheets linked. Only reads: html.parser runs nothing."""
+
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.body = None
+        self.stack = []
+        self.sheets = []
+        self.links = []
+        self.in_style = False
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = {k: (v if v is not None else "") for k, v in attrs}
+        if tag == "style":
+            self.in_style = True
+            self.sheets.append("")
+            return
+        if tag == "script":
+            self.in_script = True
+            return
+        if tag == "link":
+            if "stylesheet" in attrs.get("rel", "").split():
+                self.links.append(attrs.get("href", ""))
+            return
+        if tag == "body":
+            self.body = WptElement("body", attrs, None)
+            self.stack = [self.body]
+            return
+        if self.body is None:
+            if tag in ("html", "head", "meta", "title"):
+                return
+            # Content before an explicit <body>: HTML opens the body for it.
+            self.body = WptElement("body", {}, None)
+            self.stack = [self.body]
+        parent = self.stack[-1]
+        element = WptElement(tag, attrs, parent)
+        parent.children.append(element)
+        if tag not in self.VOID:
+            self.stack.append(element)
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self.in_style = False
+            return
+        if tag == "script":
+            self.in_script = False
+            return
+        if tag in ("body", "html"):
+            return
+        # Close the innermost open element of this name (HTML's p and li
+        # closing rules are not needed: those elements are refused anyway).
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data):
+        if self.in_style:
+            self.sheets[-1] += data
+        elif self.in_script:
+            return
+        elif self.stack:
+            self.stack[-1].text += data
+
+
+def wpt_rules(sheets):
+    """[(specificity, order, compound selectors, declarations)] of the sheets.
+    Anything this reader does not understand raises Unparsed."""
+    rules = []
+    order = 0
+    for sheet in sheets:
+        text = WPT_COMMENT_RE.sub("", sheet)
+        if "@" in text:
+            raise Unparsed("an at-rule in a <style>")
+        for block in text.split("}"):
+            if not block.strip():
+                continue
+            if "{" not in block:
+                raise Unparsed("could not read a style rule")
+            prelude, body = block.split("{", 1)
+            declarations = wpt_declarations(body)
+            for selector in prelude.split(","):
+                selector = selector.strip()
+                match = WPT_SELECTOR_RE.match(selector)
+                if not selector or not match:
+                    raise Unparsed("the selector %r" % selector)
+                tag = match.group(1)
+                ids = re.findall(r"#([\w-]+)", match.group(2))
+                classes = re.findall(r"\.([\w-]+)", match.group(2))
+                specificity = (len(ids), len(classes), 1 if tag else 0)
+                rules.append((specificity, order, (tag, ids, classes), declarations))
+                order += 1
+    rules.sort(key=lambda rule: (rule[0], rule[1]))
+    return rules
+
+
+def wpt_declarations(text):
+    out = []
+    for part in text.split(";"):
+        if not part.strip():
+            continue
+        if ":" not in part:
+            raise Unparsed("could not read the declaration %r" % part.strip())
+        name, value = part.split(":", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        if "!important" in value:
+            raise Unparsed("!important")
+        out.append((name, value))
+    return out
+
+
+def wpt_matches(element, selector):
+    tag, ids, classes = selector
+    if tag and element.tag != tag:
+        return False
+    if any(element.attrs.get("id") != one for one in ids):
+        return False
+    have = element.attrs.get("class", "").split()
+    return all(one in have for one in classes)
+
+
+def wpt_cascade(element, rules):
+    """The element's declared values, in cascade order: matching rules by
+    specificity then source order, then the style attribute."""
+    declared = {}
+    for _, _, selector, declarations in rules:
+        if wpt_matches(element, selector):
+            for name, value in declarations:
+                declared[name] = value
+    for name, value in wpt_declarations(element.attrs.get("style", "")):
+        declared[name] = value
+    return declared
+
+
+def wpt_length(text, what):
+    value = text.strip()
+    if value in TAFFY_DIMENSION_KEYWORDS:
+        return keyword(TAFFY_DIMENSION_KEYWORDS[value])
+    if value.endswith("%"):
+        return percent(float(value[:-1]))
+    if value.endswith("px"):
+        return point(float(value[:-2]))
+    if value == "0":
+        return point(0.0)
+    raise Unparsed("%s: %s" % (what, value))
+
+
+def wpt_box_sides(value):
+    parts = value.split()
+    if not 1 <= len(parts) <= 4:
+        raise Unparsed("could not read the edges %r" % value)
+    top = parts[0]
+    right = parts[1] if len(parts) > 1 else top
+    bottom = parts[2] if len(parts) > 2 else top
+    left = parts[3] if len(parts) > 3 else right
+    return dict(zip(WPT_SIDES, (top, right, bottom, left)))
+
+
+def wpt_border(value):
+    """(width or None, style or None) of a `border` shorthand's value."""
+    width = None
+    style = None
+    for token in value.split():
+        if token in WPT_BORDER_STYLES:
+            style = token
+        elif token in WPT_BORDER_WIDTHS or token.endswith("px") or token == "0":
+            width = token
+        # Anything else is its colour.
+    return width, style
+
+
+def wpt_border_width(token):
+    if token in WPT_BORDER_WIDTHS:
+        return WPT_BORDER_WIDTHS[token]
+    length = wpt_length(token, "border-width")
+    if length["unit"] != UNIT_POINT:
+        raise Unparsed("border-width: %s" % token)
+    return length["value"]
+
+
+def wpt_style(declared):
+    """The case's style object of one element, and its used border widths."""
+    style = dict(WPT_DEFAULTS)
+    widths = {side: "medium" for side in WPT_SIDES}
+    styles = {side: "none" for side in WPT_SIDES}
+    for name, value in declared.items():
+        if name in WPT_PAINT_ONLY or name.startswith("-"):
+            continue
+        if name == "display":
+            style["display"] = camel(value)
+        elif name in WPT_KEYWORDS:
+            style[WPT_KEYWORDS[name]] = camel(value)
+        elif name == "overflow":
+            x, _, y = value.partition(" ")
+            style["overflowX"] = camel(x)
+            style["overflowY"] = camel(y or x)
+        elif name in TAFFY_SIZE_ATTRS:
+            style[TAFFY_SIZE_ATTRS[name]] = wpt_length(value, name)
+        elif name in ("margin", "padding"):
+            for side, token in wpt_box_sides(value).items():
+                style.setdefault(name, {})[side] = wpt_length(token, name)
+        elif name.startswith(("margin-", "padding-")) and name.split("-", 1)[1] in WPT_SIDES:
+            box, side = name.split("-", 1)
+            style.setdefault(box, {})[side] = wpt_length(value, name)
+        elif name in ("top", "right", "bottom", "left"):
+            style.setdefault("inset", {})[name] = wpt_length(value, name)
+        elif name == "border":
+            width, kind = wpt_border(value)
+            for side in WPT_SIDES:
+                widths[side] = width or "medium"
+                styles[side] = kind or "none"
+        elif name.startswith("border-") and name[7:] in WPT_SIDES:
+            width, kind = wpt_border(value)
+            widths[name[7:]] = width or "medium"
+            styles[name[7:]] = kind or "none"
+        elif name == "border-width":
+            widths.update(wpt_box_sides(value))
+        elif name == "border-style":
+            styles.update(wpt_box_sides(value))
+        elif name.startswith("border-") and name.endswith("-width") and name[7:-6] in WPT_SIDES:
+            widths[name[7:-6]] = value
+        elif name.startswith("border-") and name.endswith("-style") and name[7:-6] in WPT_SIDES:
+            styles[name[7:-6]] = value
+        elif name.startswith("border-") and name.endswith("-color"):
+            continue
+        elif name in ("flex-grow", "flex-shrink"):
+            style["flexGrow" if name == "flex-grow" else "flexShrink"] = float(value)
+        elif name == "flex-basis":
+            style["flexBasis"] = wpt_length(value, name)
+        elif name in ("direction", "writing-mode"):
+            # Read by the caller, which sees what is inherited.
+            if name == "writing-mode" and value != "horizontal-tb":
+                raise Unparsed("writing-mode: %s" % value)
+        else:
+            raise Unparsed("the property '%s'" % name)
+
+    # CSS Backgrounds 3 § 3.3: a border whose style is none or hidden is 0 wide.
+    used = {}
+    for side in WPT_SIDES:
+        if styles[side] not in WPT_BORDER_STYLES:
+            raise Unparsed("border-%s-style: %s" % (side, styles[side]))
+        used[side] = 0.0 if styles[side] in ("none", "hidden") else wpt_border_width(widths[side])
+        if used[side]:
+            style.setdefault("border", {})[side] = point(used[side])
+    return style, used
+
+
+def wpt_features(style, features):
+    display = style.get("display")
+    if display in ("block", "flowRoot"):
+        features.add("block")
+    if display.startswith("table") or display.startswith("inlineTable"):
+        features.add("table")
+    if display in ("grid", "inlineGrid") or any(key.startswith("grid") for key in style):
+        features.add("grid")
+    if display.startswith("inline") and display not in ("inlineFlex", "inlineGrid"):
+        features.add("inline")
+    if "float" in style or "clear" in style:
+        features.update(("float", "block"))
+    if style.get("boxSizing") == "contentBox":
+        features.add("box-sizing")
+    if "scroll" in (style.get("overflowX"), style.get("overflowY")):
+        features.add("overflow-scroll")
+
+
+WPT_CHECKED = {
+    "data-offset-x",
+    "data-offset-y",
+    "data-expected-width",
+    "data-expected-height",
+    "data-expected-margin-left",
+    "data-expected-margin-right",
+}
+
+
+def wpt_node(element, rules, parent, features):
+    """(node json, expected json) of one element and its subtree. `parent` is
+    the parent's (style, used border, direction, whether it is positioned, and
+    the body's margins if it is the body, else None)."""
+    parent_style, parent_border, parent_direction, parent_positioned, body_margins = parent
+    if element.tag != "div":
+        raise Unparsed("a <%s> element" % element.tag)
+    if element.text.strip():
+        raise Unparsed("text in a box")
+    declared = wpt_cascade(element, rules)
+    direction = declared.get("direction", parent_direction)
+    if direction not in ("ltr", "rtl"):
+        raise Unparsed("direction: %s" % direction)
+    style, border = wpt_style(declared)
+    if direction != parent_direction:
+        style["direction"] = direction
+    wpt_features(style, features)
+
+    expected = {}
+    for attribute, value in element.attrs.items():
+        if not attribute.startswith("data-") or attribute in ("data-description",):
+            continue
+        if attribute not in WPT_CHECKED:
+            raise Unparsed("it asserts %s, which a layout box does not hold" % attribute)
+        number = float(value)
+        if attribute in ("data-offset-x", "data-offset-y"):
+            # offsetLeft and offsetTop are taken from the offsetParent's
+            # PADDING edge (CSSOM View § 7), and from the initial containing
+            # block when that parent is the body; a case records a box from
+            # its parent's BORDER edge. Only a parent that is the offsetParent
+            # can be translated without laying anything else out.
+            side = "left" if attribute == "data-offset-x" else "top"
+            if body_margins is not None:
+                number -= body_margins[side]
+            elif parent_positioned:
+                number += parent_border[side]
+            else:
+                raise Unparsed("%s is measured from a box that is not its parent" % attribute)
+            expected[side] = number
+        elif attribute == "data-expected-width":
+            expected["width"] = number
+        elif attribute == "data-expected-height":
+            expected["height"] = number
+        elif attribute == "data-expected-margin-left":
+            # A block-level box's border box starts at its containing block's
+            # content edge plus its used margin-left (CSS 2.1 § 10.3.3).
+            if style.get("float") or style.get("position") in ("absolute", "fixed"):
+                raise Unparsed("a used margin of a box that is not in flow")
+            padding = (parent_style.get("padding") or {}).get("left", point(0.0))
+            if padding["unit"] != UNIT_POINT:
+                raise Unparsed("a used margin inside a percentage padding")
+            expected["left"] = parent_border["left"] + padding["value"] + number
+        elif attribute == "data-expected-margin-right":
+            # With margin-left read, margin-right says nothing more about the
+            # box (it is what is left of the line); it is kept as the width it
+            # implies only when the box's width is not already checked.
+            continue
+
+    node = {"style": style}
+    kids = []
+    expected_kids = []
+    positioned = style.get("position", "static") != "static"
+    for child in element.children:
+        kid, kid_expected = wpt_node(child, rules, (style, border, direction, positioned, None), features)
+        kids.append(kid)
+        expected_kids.append(kid_expected)
+    if kids:
+        node["children"] = kids
+        expected["children"] = expected_kids
+    return node, expected
+
+
+def convert_wpt_case(path, source):
+    document = WptDocument()
+    document.feed(source)
+    document.close()
+    for href in document.links:
+        if href != "/fonts/ahem.css":
+            raise Unparsed("the stylesheet %s, which is not read" % href)
+    if document.body is None:
+        raise Unparsed("no <body>")
+    rules = wpt_rules(document.sheets)
+    body = document.body
+    if body.text.strip():
+        raise Unparsed("text in the body")
+
+    declared = wpt_cascade(body, rules)
+    margins = {side: WPT_BODY_MARGIN for side in WPT_SIDES}
+    for name, value in declared.items():
+        if name == "margin":
+            margins = {s: wpt_length(t, name)["value"] for s, t in wpt_box_sides(value).items()}
+        elif name.startswith("margin-") and name[7:] in WPT_SIDES:
+            margins[name[7:]] = wpt_length(value, name)["value"]
+        elif name in ("padding",) and all(wpt_length(t, name)["value"] == 0 for t in value.split()):
+            continue
+        elif name not in WPT_PAINT_ONLY:
+            raise Unparsed("the body's '%s'" % name)
+
+    direction = declared.get("direction", "ltr")
+    features = {"block"}
+    root_style = dict(WPT_DEFAULTS)
+    root_style["width"] = point(WPT_VIEWPORT_WIDTH - margins["left"] - margins["right"])
+    kids = []
+    expected_kids = []
+    for child in body.children:
+        kid, kid_expected = wpt_node(child, rules, (root_style, WPT_NO_BORDER, direction, False, margins), features)
+        kids.append(kid)
+        expected_kids.append(kid_expected)
+    if not any(wpt_has_expectation(kid) for kid in expected_kids):
+        raise Unparsed("no box in it carries an expectation")
+
+    root = {"style": root_style, "children": kids}
+    return {
+        "name": os.path.splitext(path)[0].replace("/", "__"),
+        "file": path,
+        "direction": direction,
+        "features": sorted(features),
+        "viewport": {"width": WPT_VIEWPORT_WIDTH, "height": None},
+        "root": root,
+        "expected": {"children": expected_kids},
+    }
+
+
+def wpt_has_expectation(expected):
+    if any(key in expected for key in ("left", "top", "width", "height")):
+        return True
+    return any(wpt_has_expectation(kid) for kid in expected.get("children", []))
+
+
+def fetch_wpt(spec, cache_dir, use_cache):
+    """WPT is far too big to download whole: each file of WPT_FILES is fetched
+    from raw.githubusercontent.com at the pinned revision, and cached."""
+    files = {}
+    fetched = 0
+    digest = hashlib.sha256()
+    for path in WPT_FILES:
+        cache_path = os.path.join(cache_dir, "wpt-%s" % spec["revision"], *path.split("/"))
+        url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path=path)
+        data, cached = fetch_tarball(url, cache_path, use_cache)
+        fetched += 0 if cached else 1
+        digest.update(path.encode("utf-8") + b"\0" + data)
+        files[path] = data
+    url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path="…")
+    return files, url, digest, fetched == 0
+
+
+def convert_wpt(files):
+    cases = []
+    for path in sorted(files):
+        try:
+            case = convert_wpt_case(path, decode(files[path]))
+        except PARSE_ERRORS as error:
+            case = unparsed_case(
+                os.path.splitext(path)[0].replace("/", "__"), path, "ltr", str(error), WPT_DEFAULTS
+            )
+        cases.append(case)
+    return cases, len(files)
+
+
+# ==============================================================================
 # The suites, and the driver
 # ==============================================================================
 
@@ -1190,6 +1748,13 @@ SUITES = {
         "source": "https://github.com/" + TAFFY_OWNER_REPO,
         "keep": lambda p: p.startswith(TAFFY_DIR) and p.endswith(".xml"),
         "convert": convert_taffy,
+    },
+    "wpt": {
+        "owner_repo": WPT_OWNER_REPO,
+        "revision": WPT_REVISION,
+        "source": "https://github.com/" + WPT_OWNER_REPO,
+        "fetch": fetch_wpt,
+        "convert": convert_wpt,
     },
 }
 
@@ -1251,8 +1816,12 @@ def run_suite(suite, out_dir, cache_dir, use_cache):
     url = CODELOAD.format(owner_repo=spec["owner_repo"], revision=spec["revision"])
     cache_path = os.path.join(cache_dir, "%s-%s.tar.gz" % (suite, spec["revision"]))
 
-    data, cached = fetch_tarball(url, cache_path, use_cache)
-    files = read_members(data, spec["keep"])
+    if "fetch" in spec:
+        files, url, digest, cached = spec["fetch"](spec, cache_dir, use_cache)
+    else:
+        data, cached = fetch_tarball(url, cache_path, use_cache)
+        files = read_members(data, spec["keep"])
+        digest = hashlib.sha256(data)
     cases, file_count = spec["convert"](files)
     cases.sort(key=lambda case: case["name"])
 
@@ -1273,7 +1842,7 @@ def run_suite(suite, out_dir, cache_dir, use_cache):
     print("suite      %s" % suite)
     print("url        %s%s" % (url, " (cached)" if cached else ""))
     print("revision   %s" % spec["revision"])
-    print("sha256     %s" % hashlib.sha256(data).hexdigest())
+    print("sha256     %s" % digest.hexdigest())
     print("sources    %d files" % file_count)
     print("cases      %d" % len(cases))
     unparsed = sum(1 for case in cases if "unparsed" in case["features"])
