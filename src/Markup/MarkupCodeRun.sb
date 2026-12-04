@@ -1,0 +1,569 @@
+module Anbu.Markup
+
+import Sable.Syntax
+
+// One run of '@code': a function called, a computed value worked out or a
+// declaration's value read, with the locals its statements declare. A name
+// is a local first — the innermost — and then a name of the scope, where a
+// signal is read through.
+//
+// What goes wrong is reported to the build (`MarkupCodeContext.report`)
+// and ends the run: the rest of the function is not run, and nothing it
+// was to give back is given.
+final class MarkupCodeRun {
+    let context: MarkupCodeContext
+    let scope: MarkupScope
+    var names: String[>..] = []
+    var values: (any Any)[>..] = []
+    var mutables: Bool[>..] = []
+    var returned: (any Any)? = none
+
+    init(_ context: MarkupCodeContext, _ scope: MarkupScope) {
+        self.context = context
+        self.scope = scope
+    }
+
+    // ---- Calls ------------------------------------------------------------
+
+    // Calls a function with what it is given, checked against what it
+    // takes: whether it ran, and what it gave back, if anything.
+    static fn call(_ function: MarkupCodeNode, _ given: (any Any)[:], _ context: MarkupCodeContext, at site: TextSpan) -> (Bool, (any Any)?) {
+        guard let scope = context.scope else {
+            return (false, none)
+        }
+
+        if given.count != function.parameters.count {
+            context.report(AxmlDiagnostics.wrongArguments, site, [function.text, MarkupCodeRun.count(function.parameters.count), MarkupCodeRun.count(given.count)])
+            return (false, none)
+        }
+
+        if context.depth >= MarkupCodeContext.deepest {
+            context.report(AxmlDiagnostics.tooDeep, site, [function.text, "\(MarkupCodeContext.deepest)"])
+            return (false, none)
+        }
+
+        let run = MarkupCodeRun(context, scope)
+        var at = 0
+        while at < given.count {
+            if type(of: given[at]) != function.parameterTypes[at] {
+                context.report(AxmlDiagnostics.wrongValue, site, [function.parameters[at], type(of: given[at]).name, function.text])
+                return (false, none)
+            }
+
+            run.declare(function.parameters[at], given[at], mutable: false)
+            at += 1
+        }
+
+        context.depth += 1
+        let flow = run.run(function.body)
+        context.depth -= 1
+        if flow == .Failed {
+            return (false, none)
+        }
+
+        if let wanted = function.valueType {
+            guard let gave = run.returned else {
+                context.report(AxmlDiagnostics.wrongValue, function.span, [function.text, "Void", "-> \(wanted.name)"])
+                return (false, none)
+            }
+
+            if type(of: gave) != wanted {
+                context.report(AxmlDiagnostics.wrongValue, function.span, [function.text, type(of: gave).name, "-> \(wanted.name)"])
+                return (false, none)
+            }
+        }
+
+        return (true, run.returned)
+    }
+
+    static fn count(_ n: Int) -> String {
+        return n == 1 ? "1 value" : "\(n) values"
+    }
+
+    // ---- Locals -----------------------------------------------------------
+
+    fn declare(_ name: String, _ value: any Any, mutable: Bool) {
+        names.append(name)
+        values.append(value)
+        mutables.append(mutable)
+    }
+
+    // Where a local is, the innermost of the name, or -1.
+    fn local(_ name: String) -> Int {
+        var at = names.count - 1
+        while at >= 0 {
+            if names[at] == name {
+                return at
+            }
+
+            at -= 1
+        }
+
+        return -1
+    }
+
+    // Forgets the locals a block declared.
+    fn leave(_ count: Int) {
+        while names.count > count {
+            _ = names.removeLast()
+            _ = values.removeLast()
+            _ = mutables.removeLast()
+        }
+    }
+
+    // ---- Statements -------------------------------------------------------
+
+    fn run(_ statements: MarkupCodeNode[:]) -> MarkupCodeFlow {
+        let count = names.count
+        defer {
+            leave(count)
+        }
+
+        for statement in statements {
+            let flow = execute(statement)
+            if flow != .Next {
+                return flow
+            }
+        }
+
+        return .Next
+    }
+
+    fn execute(_ statement: MarkupCodeNode) -> MarkupCodeFlow {
+        if statement.kind == .Let {
+            guard let value = evaluate(statement.children[0]) else {
+                return .Failed
+            }
+
+            if let wanted = statement.valueType {
+                if type(of: value) != wanted {
+                    context.report(AxmlDiagnostics.wrongValue, statement.children[0].span, [statement.children[0].written, type(of: value).name, statement.text])
+                    return .Failed
+                }
+            }
+
+            declare(statement.text, value, mutable: statement.mutable)
+            return .Next
+        }
+
+        if statement.kind == .Assign {
+            return assign(statement.children[0], statement.children[1]) ? .Next : .Failed
+        }
+
+        if statement.kind == .If {
+            guard let holds = condition(statement.children[0]) else {
+                return .Failed
+            }
+
+            return run(holds ? statement.body : statement.otherwise)
+        }
+
+        if statement.kind == .Return {
+            if !statement.children.isEmpty {
+                guard let value = evaluate(statement.children[0]) else {
+                    return .Failed
+                }
+
+                returned = value
+            }
+
+            return .Returned
+        }
+
+        // An expression whose value is dropped: a call may give none.
+        let expression = statement.children[0]
+        if expression.kind == .Call {
+            let (ran, _) = invoke(expression)
+            return ran ? .Next : .Failed
+        }
+
+        return evaluate(expression) == none ? .Failed : .Next
+    }
+
+    // Writes a local 'var', or a signal of the scope: a 'var' of the code
+    // or a `Signal` the program gave.
+    fn assign(_ target: MarkupCodeNode, _ source: MarkupCodeNode) -> Bool {
+        guard let value = evaluate(source) else {
+            return false
+        }
+
+        if target.kind == .Name {
+            let at = local(target.text)
+            if at >= 0 {
+                if !mutables[at] {
+                    context.report(AxmlDiagnostics.notAssignable, target.span, [target.written])
+                    return false
+                }
+
+                if type(of: value) != type(of: values[at]) {
+                    context.report(AxmlDiagnostics.wrongValue, source.span, [source.written, type(of: value).name, target.written])
+                    return false
+                }
+
+                values[at] = value
+                return true
+            }
+        }
+
+        guard let held = raw(target) else {
+            return false
+        }
+
+        guard let signal = held as? MarkupSignal else {
+            context.report(AxmlDiagnostics.notAssignable, target.span, [target.written])
+            return false
+        }
+
+        guard let write = signal.write else {
+            context.report(AxmlDiagnostics.notAssignable, target.span, [target.written])
+            return false
+        }
+
+        if !write(value) {
+            context.report(AxmlDiagnostics.wrongValue, source.span, [source.written, type(of: value).name, target.written])
+            return false
+        }
+
+        return true
+    }
+
+    // What a name or a member holds, a signal not read through; none with
+    // a diagnostic where it holds nothing.
+    fn raw(_ node: MarkupCodeNode) -> (any Any)? {
+        if node.kind == .Name {
+            let at = local(node.text)
+            if at >= 0 {
+                return values[at]
+            }
+
+            guard let found = scope.value(named: node.text) else {
+                context.report(AxmlDiagnostics.notInScope, node.span, [node.written])
+                return none
+            }
+
+            return found
+        }
+
+        if node.kind == .Member {
+            guard let base = evaluate(node.children[0]) else {
+                return none
+            }
+
+            if let inner = base as? MarkupScope {
+                if let found = inner.value(named: node.text) {
+                    return found
+                }
+            }
+
+            if let known = MarkupCodeRun.member(node.text, of: base) {
+                return known
+            }
+
+            context.report(AxmlDiagnostics.notInScope, node.span, [node.written])
+            return none
+        }
+
+        return evaluate(node)
+    }
+
+    // What a list or a text knows of itself: 'count' and 'isEmpty'.
+    static fn member(_ name: String, of value: any Any) -> (any Any)? {
+        var count = -1
+        if let text = value as? String {
+            count = text.count
+        } else if let scopes = value as? MarkupScope[>..] {
+            count = scopes.count
+        } else if let texts = value as? String[>..] {
+            count = texts.count
+        } else if let wholes = value as? Int[>..] {
+            count = wholes.count
+        } else if let items = value as? (any Any)[>..] {
+            count = items.count
+        }
+
+        if count < 0 {
+            return none
+        }
+
+        if name == "count" {
+            return count
+        }
+
+        if name == "isEmpty" {
+            return count == 0
+        }
+
+        return none
+    }
+
+    // ---- Expressions ------------------------------------------------------
+
+    // An expression's value; none where it has none, with a diagnostic.
+    fn evaluate(_ node: MarkupCodeNode) -> (any Any)? {
+        if node.kind == .Literal {
+            return node.literal
+        }
+
+        if node.kind == .Name || node.kind == .Member {
+            guard let held = raw(node) else {
+                return none
+            }
+
+            if let signal = held as? MarkupSignal {
+                return signal.read()
+            }
+
+            return held
+        }
+
+        if node.kind == .Call {
+            let (ran, gave) = invoke(node)
+            if !ran {
+                return none
+            }
+
+            guard let given = gave else {
+                context.report(AxmlDiagnostics.wrongValue, node.span, [node.written, "Void", "a value"])
+                return none
+            }
+
+            return given
+        }
+
+        if node.kind == .Unary {
+            guard let operand = evaluate(node.children[0]) else {
+                return none
+            }
+
+            if node.text == "!" {
+                if let holds = operand as? Bool {
+                    return !holds
+                }
+            } else if let whole = operand as? Int {
+                return 0 - whole
+            } else if let real = operand as? F64 {
+                return 0.0 - real
+            }
+
+            context.report(AxmlDiagnostics.wrongValue, node.children[0].span, [node.children[0].written, type(of: operand).name, node.text])
+            return none
+        }
+
+        if node.kind == .Conditional {
+            guard let holds = condition(node.children[0]) else {
+                return none
+            }
+
+            return evaluate(holds ? node.children[1] : node.children[2])
+        }
+
+        return binary(node)
+    }
+
+    // A value that must be a `Bool`.
+    fn condition(_ node: MarkupCodeNode) -> Bool? {
+        guard let found = evaluate(node) else {
+            return none
+        }
+
+        guard let holds = found as? Bool else {
+            context.report(AxmlDiagnostics.wrongValue, node.span, [node.written, type(of: found).name, "a condition"])
+            return none
+        }
+
+        return holds
+    }
+
+    fn binary(_ node: MarkupCodeNode) -> (any Any)? {
+        let operation = node.text
+        let left = node.children[0]
+        let right = node.children[1]
+        if operation == "&&" || operation == "||" {
+            guard let first = condition(left) else {
+                return none
+            }
+
+            if operation == "&&" && !first {
+                return false
+            }
+
+            if operation == "||" && first {
+                return true
+            }
+
+            guard let second = condition(right) else {
+                return none
+            }
+
+            return second
+        }
+
+        guard let a = evaluate(left) else {
+            return none
+        }
+
+        guard let b = evaluate(right) else {
+            return none
+        }
+
+        if operation == "==" {
+            return MarkupCodeRun.same(a, b)
+        }
+
+        if operation == "!=" {
+            return !MarkupCodeRun.same(a, b)
+        }
+
+        if let x = a as? Int {
+            if let y = b as? Int {
+                return whole(node, x, y)
+            }
+        } else if let x = a as? F64 {
+            if let y = b as? F64 {
+                if let made = MarkupCodeRun.real(operation, x, y) {
+                    return made
+                }
+            }
+        } else if let x = a as? String {
+            if let y = b as? String {
+                if let made = MarkupCodeRun.text(operation, x, y) {
+                    return made
+                }
+            }
+        } else {
+            context.report(AxmlDiagnostics.wrongValue, left.span, [left.written, type(of: a).name, operation])
+            return none
+        }
+
+        context.report(AxmlDiagnostics.wrongValue, right.span, [right.written, type(of: b).name, "\(type(of: a).name) \(operation)"])
+        return none
+    }
+
+    fn whole(_ node: MarkupCodeNode, _ x: Int, _ y: Int) -> (any Any)? {
+        let operation = node.text
+        if (operation == "/" || operation == "%") && y == 0 {
+            context.report(AxmlDiagnostics.wrongValue, node.children[1].span, [node.children[1].written, "zero", operation])
+            return none
+        }
+
+        return match operation {
+            case "+"  => x + y
+            case "-"  => x - y
+            case "*"  => x * y
+            case "/"  => x / y
+            case "%"  => x % y
+            case "<"  => x < y
+            case "<=" => x <= y
+            case ">"  => x > y
+            default   => x >= y
+        }
+    }
+
+    // A real number's arithmetic; '%' is a whole number's only.
+    static fn real(_ operation: String, _ x: F64, _ y: F64) -> (any Any)? {
+        return match operation {
+            case "+"  => x + y
+            case "-"  => x - y
+            case "*"  => x * y
+            case "/"  => x / y
+            case "<"  => x < y
+            case "<=" => x <= y
+            case ">"  => x > y
+            case ">=" => x >= y
+            default   => none
+        }
+    }
+
+    static fn text(_ operation: String, _ x: String, _ y: String) -> (any Any)? {
+        return match operation {
+            case "+"  => x + y
+            case "<"  => x < y
+            case "<=" => x <= y
+            case ">"  => x > y
+            case ">=" => x >= y
+            default   => none
+        }
+    }
+
+    // Whether two values are the same text, number or flag.
+    static fn same(_ a: any Any, _ b: any Any) -> Bool {
+        if let x = a as? F64 {
+            return (b as? F64) == x
+        }
+
+        return MarkupBuilder.same(a, b)
+    }
+
+    // A call: of a function the code declares, or of a action the program
+    // put in the scope, which takes one value at most and gives none:
+    // whether it ran, and what it gave back.
+    fn invoke(_ node: MarkupCodeNode) -> (Bool, (any Any)?) {
+        let callee = node.children[0]
+        if callee.kind != .Name && callee.kind != .Member {
+            context.report(AxmlDiagnostics.wrongValue, callee.span, [callee.written, "value", "a call"])
+            return (false, none)
+        }
+
+        guard let held = raw(callee) else {
+            return (false, none)
+        }
+
+        guard let action = held as? MarkupHandler else {
+            context.report(AxmlDiagnostics.wrongValue, callee.span, [callee.written, type(of: held).name, "a call"])
+            return (false, none)
+        }
+
+        var given: (any Any)[>..] = []
+        var at = 1
+        while at < node.children.count {
+            guard let argument = evaluate(node.children[at]) else {
+                return (false, none)
+            }
+
+            given.append(argument)
+            at += 1
+        }
+
+        if let function = action.function {
+            guard let inside = action.context else {
+                return (false, none)
+            }
+
+            return MarkupCodeRun.call(function, given, inside, at: node.span)
+        }
+
+        if given.count > 1 {
+            context.report(AxmlDiagnostics.wrongArguments, node.span, [callee.written, "1 value at most", MarkupCodeRun.count(given.count)])
+            return (false, none)
+        }
+
+        if given.isEmpty {
+            if let wanted = action.payload {
+                context.report(AxmlDiagnostics.wrongArguments, node.span, [callee.written, "a \(wanted.name)", "none"])
+                return (false, none)
+            }
+
+            action.call(())
+            return (true, none)
+        }
+
+        if !action.takes(type(of: given[0])) {
+            context.report(AxmlDiagnostics.wrongHandler, node.span, [callee.written, action.payload!.name, node.written, type(of: given[0]).name])
+            return (false, none)
+        }
+
+        action.call(given[0])
+        return (true, none)
+    }
+}
+
+// How a statement left a run: on to the next, back out of the function
+// with what 'return' gave, or stopped by a diagnostic.
+@derive(Equatable)
+enum MarkupCodeFlow {
+    Next
+
+    Returned
+
+    Failed
+}
