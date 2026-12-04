@@ -4,6 +4,7 @@ import Anbu
 import Anbu.Markup
 import Anbu.Reactive
 import Anbu.Styling
+import Anbu.Styling.Utilities
 import Sable.Interop
 import Sable.IO
 import Sable.Syntax
@@ -127,6 +128,45 @@ import Sable.Syntax
 /// Sable does not replace stays as it was: a closure made before the patch
 /// (an `ElementType`'s own `make`, a handler) runs its old body, though what
 /// it calls runs the new one, and a generic function's instance keeps its.
+///
+/// **Utilities**, where the host is made with `utilities: true`, are
+/// written for the classes its documents name and kept up with them:
+///
+///   - The classes are read from what each mount's build made, and from each
+///     element of a type registered here (`MarkupRecord`), not by scanning
+///     the text, which would find every tag and every word of a comment.
+///     They are generated (`UtilityGenerator.generate(classes:besides:)`)
+///     into one sheet of the document's own, with the `:root`-level rule of
+///     the theme variables the sheets reference (`ThemeTokens.rootRule`). A
+///     class a loaded rule names is not reported even where it looks like a
+///     utility (`bottom-tabs`); one that is neither a utility nor named is,
+///     in `utilityDiagnostics`, with what was probably meant.
+///   - Each sheet it loads — a file's, and a document's `<style>` blocks — is
+///     loaded with its `@theme` blocks read into `theme` and taken out
+///     (`ThemeTokens.strip`), and its `@apply` written out
+///     (`ApplyExpander`). The theme is the default (`ThemeTokens.makeDefault`)
+///     with every sheet's `@theme` over it, in the order they were loaded.
+///   - Every reload does all of it again: a class a document gains has its
+///     utility written; a sheet whose `@theme` changed has every sheet's
+///     `@apply` written out again with the new values.
+///
+/// A class the program adds itself, or one a binding gives an element after
+/// it was built, is not read: the utilities are of what the documents say.
+///
+/// ```sable
+/// let document = Document()
+/// let host = HotReloadHost(document: document, utilities: true)
+/// _ = host.loadStyleSheet(FilePath("ui/app.acss"), "@theme { --spacing: 2px; }\n.card { @apply p-4; }")
+/// let page = FilePath("ui/page.axml")
+/// _ = host.mount(page, "<panel class=\"card\"/>", in: document.root)
+/// _ = document.style()
+/// assert(document.styleText(of: document.root.child(at: 0), "padding-top") == "8px")
+///
+/// _ = host.reload(page, "<panel class=\"card gap-3\"/>")
+/// _ = document.style()
+/// assert(document.styleText(of: document.root.child(at: 0), "column-gap") == "6px")
+/// assert(host.utilityDiagnostics.isEmpty)
+/// ```
 public final class HotReloadHost {
     /// The document the files are reapplied to.
     public let document: Document
@@ -142,8 +182,34 @@ public final class HotReloadHost {
     /// Called with every report, applied or not, after the reload.
     public var reloaded: ((ReloadReport) -> Void)? = none
 
+    /// Whether it writes out the utilities its documents' classes name, and
+    /// reads `@theme` and expands `@apply` in the sheets it loads.
+    public let utilities: Bool
+
+    /// The theme the utilities and `@apply` take their values from: the
+    /// default with every loaded sheet's `@theme` over it. None where the
+    /// host makes no utilities.
+    public internal(set) var theme: ThemeTokens? = none
+
+    /// The handle of the sheet of generated utilities in the document, or
+    /// -1 before there is one.
+    public internal(set) var utilitySheet: Int = -1
+
+    /// What the theme, `@apply` and the generator could not make, as of the
+    /// last load or reload: a `@theme` value with no reading, an `@apply`
+    /// of something that cannot be applied, a class that is neither a
+    /// utility nor named by a rule.
+    public internal(set) var utilityDiagnostics: StyleDiagnostic[>..] = []
+
     var sheets: BoundSheet[>..] = []
     var documents: BoundDocument[>..] = []
+
+    // What the utilities are made with, while 'utilities' is on, and the
+    // text of the sheet they were last written into.
+    var families = UtilityFamilies()
+    var generator: UtilityGenerator? = none
+    var expander: ApplyExpander? = none
+    var utilityText: String = ""
 
     // The elements a code reload remakes, by their type and tag: empty but
     // while one runs.
@@ -151,21 +217,45 @@ public final class HotReloadHost {
     var remakeTags: String[>..] = []
 
     /// A host over a document, with the element types its markup names and
-    /// the scheduler its bindings run on.
-    public init(document: Document, types: ElementTypes = ElementTypes(), scheduler: EffectScheduler = EffectScheduler.shared) {
+    /// the scheduler its bindings run on; with `utilities`, one that writes
+    /// out the utilities its documents' classes name and reads `@theme` and
+    /// `@apply` in the sheets it loads.
+    public init(document: Document, types: ElementTypes = ElementTypes(), scheduler: EffectScheduler = EffectScheduler.shared, utilities: Bool = false) {
         self.document = document
         self.types = types
         self.scheduler = scheduler
+        self.utilities = utilities
+        if utilities {
+            rebuildTheme()
+        }
     }
 
     // ---- What is watched -----------------------------------------------------
 
     /// Loads a stylesheet into the document and remembers the file it came
     /// from; its handle.
+    ///
+    /// Where the host makes utilities, the sheet's `@theme` is read and its
+    /// `@apply` written out before it is loaded.
     public fn loadStyleSheet(_ path: FilePath, _ text: String, origin: StyleOrigin = .Author) -> Int {
-        let sheet = document.load(text, origin: origin)
-        bindStyleSheet(path, sheet: sheet, text: text)
-        return sheet
+        if !utilities {
+            let sheet = document.load(text, origin: origin)
+            _ = bind(path, sheet, text)
+            return sheet
+        }
+
+        // Bound first, so that its own '@theme' is read before it is loaded.
+        let bound = bind(path, -1, text)
+        if text.contains("@theme") {
+            rebuildTheme()
+        }
+
+        let (loaded, applied) = prepared(text)
+        bound.applied = applied
+        bound.sheet = document.load(loaded, origin: origin)
+        bound.loaded = loaded
+        refreshUtilities()
+        return bound.sheet
     }
 
     /// Says that a sheet the document already holds was loaded from a file,
@@ -182,17 +272,36 @@ public final class HotReloadHost {
     /// assert(host.reload(FilePath("theme.acss"), ".a { color: blue }")!.applied)
     /// assert(document.styles.sheetCount == 1)
     /// ```
+    ///
+    /// Where the host makes utilities, the sheet is replaced at once by the
+    /// text with its `@theme` read and its `@apply` written out, if that is
+    /// not what it holds.
     public fn bindStyleSheet(_ path: FilePath, sheet: Int, text: String) {
+        _ = bind(path, sheet, text)
+        if utilities {
+            if text.contains("@theme") {
+                rebuildTheme()
+            }
+
+            refreshUtilities()
+        }
+    }
+
+    // Files a sheet under its path, as holding this text; the binding.
+    fn bind(_ path: FilePath, _ sheet: Int, _ text: String) -> BoundSheet {
         let key = HotReloadHost.normalized(path)
         for bound in sheets {
             if bound.path == key {
                 bound.sheet = sheet
                 bound.text = text
-                return
+                bound.loaded = text
+                return bound
             }
         }
 
-        sheets.append(BoundSheet(path: key, sheet: sheet, text: text))
+        let made = BoundSheet(path: key, sheet: sheet, text: text)
+        sheets.append(made)
+        return made
     }
 
     /// Builds a markup document into a parent, after what it holds, with its
@@ -232,6 +341,7 @@ public final class HotReloadHost {
 
         bound.mounts.append(MarkupMount(parent: parent, scope: scope, records: records, built: built))
         restyleDocument(bound, bound.template)
+        refreshUtilities()
         return built
     }
 
@@ -293,6 +403,7 @@ public final class HotReloadHost {
         bound.component = type
         types.register(type)
         restyleDocument(bound, bound.template)
+        refreshUtilities()
         return type
     }
 
@@ -536,6 +647,7 @@ public final class HotReloadHost {
         remakeKinds = []
         remakeTags = []
         HotReloadHost.invalidate(document.root)
+        refreshUtilities()
         return tell(ReloadReport(
             path: path,
             kind: .Code,
@@ -602,10 +714,11 @@ public final class HotReloadHost {
         }
 
         let before = document.styles.diagnostics
-        document.replace(bound.sheet, text)
+        let old = bound.text
+        load(bound, text, old)
         let introduced = HotReloadHost.introduced(before, document.styles.diagnostics)
         if !introduced.isEmpty {
-            document.replace(bound.sheet, bound.text)
+            load(bound, old, text)
             return ReloadReport(
                 path: path,
                 kind: .Stylesheet,
@@ -616,8 +729,27 @@ public final class HotReloadHost {
             )
         }
 
-        bound.text = text
+        regenerate()
         return ReloadReport(path: path, kind: .Stylesheet, applied: true, message: "restyled from '\(name)'", diagnostics: tree.diagnostics.toArray())
+    }
+
+    // Puts a version of a bound sheet's text in the document in place of
+    // another: as it is, or, where the host makes utilities, with the theme
+    // read again if either version has one, and every sheet's '@apply'
+    // written out again over it.
+    fn load(_ bound: BoundSheet, _ text: String, _ was: String) {
+        bound.text = text
+        if !utilities {
+            document.replace(bound.sheet, text)
+            bound.loaded = text
+            return
+        }
+
+        if text.contains("@theme") || was.contains("@theme") {
+            rebuildTheme()
+        }
+
+        reexpand()
     }
 
     // What is in the second list that the first did not already account for:
@@ -685,6 +817,7 @@ public final class HotReloadHost {
         }
 
         restyleDocument(bound, template)
+        refreshUtilities()
         return ReloadReport(
             path: path,
             kind: .Markup,
@@ -735,13 +868,167 @@ public final class HotReloadHost {
             return
         }
 
-        if bound.styleSheet >= 0 {
-            document.replace(bound.styleSheet, text)
-        } else {
-            bound.styleSheet = document.load(text)
+        let was = bound.styleText
+        bound.styleText = text
+        var loaded = text
+        if utilities {
+            if text.contains("@theme") || was.contains("@theme") {
+                rebuildTheme()
+            }
+
+            let (css, applied) = prepared(text)
+            loaded = css
+            bound.styleApplied = applied
         }
 
-        bound.styleText = text
+        if bound.styleSheet >= 0 {
+            document.replace(bound.styleSheet, loaded)
+        } else {
+            bound.styleSheet = document.load(loaded)
+        }
+
+        bound.styleLoaded = loaded
+    }
+
+    // ---- Utilities --------------------------------------------------------------
+
+    // The theme read again from the start: the default, and every sheet's
+    // '@theme' over it, the files' in the order they were bound and then the
+    // documents' '<style>' blocks.
+    fn rebuildTheme() {
+        let tokens = ThemeTokens.makeDefault()
+        for bound in sheets {
+            tokens.apply(bound.text)
+        }
+
+        for bound in documents {
+            tokens.apply(bound.styleText)
+        }
+
+        theme = tokens
+        generator = UtilityGenerator(tokens: tokens, families: families)
+        expander = ApplyExpander(tokens: tokens, families: families)
+    }
+
+    // A sheet's text as the cascade is given it: its '@theme' taken out and
+    // its '@apply' written out, with what could not be.
+    fn prepared(_ text: String) -> (String, StyleDiagnostic[>..]) {
+        let expanding = expander!
+        let css = expanding.expand(ThemeTokens.strip(text))
+        return (css, expanding.diagnostics)
+    }
+
+    // Every sheet the host loaded, written out again over the theme, and
+    // replaced where that is not what the document holds.
+    fn reexpand() {
+        for bound in sheets {
+            if bound.sheet < 0 {
+                continue
+            }
+
+            let (loaded, applied) = prepared(bound.text)
+            bound.applied = applied
+            if loaded != bound.loaded {
+                document.replace(bound.sheet, loaded)
+                bound.loaded = loaded
+            }
+        }
+
+        for bound in documents {
+            if bound.styleSheet < 0 {
+                continue
+            }
+
+            let (loaded, applied) = prepared(bound.styleText)
+            bound.styleApplied = applied
+            if loaded != bound.styleLoaded {
+                document.replace(bound.styleSheet, loaded)
+                bound.styleLoaded = loaded
+            }
+        }
+    }
+
+    // After a load or a reload, where the host makes utilities: every
+    // sheet's '@apply' over the theme as it now is, and the utilities.
+    fn refreshUtilities() {
+        if !utilities {
+            return
+        }
+
+        reexpand()
+        regenerate()
+    }
+
+    // The sheet of utilities for the classes the documents name now,
+    // replaced where it changed.
+    fn regenerate() {
+        if !utilities {
+            return
+        }
+
+        var seen: [String: Bool] = [:]
+        var classes: String[>..] = []
+        for bound in documents {
+            for mount in bound.mounts {
+                HotReloadHost.gather(mount.records, &seen, &classes)
+            }
+
+            for entry in bound.components {
+                if entry.element != none {
+                    HotReloadHost.gather(entry.records, &seen, &classes)
+                }
+            }
+        }
+
+        let making = generator!
+        let css = making.generate(classes: classes, besides: document.styles.rules)
+        // The variables the utilities and the sheets' '@apply' reference.
+        var referenced = css
+        for bound in sheets {
+            referenced += bound.loaded
+        }
+
+        for bound in documents {
+            referenced += bound.styleLoaded
+        }
+
+        let text = css + theme!.rootRule(for: referenced)
+        var diagnostics: StyleDiagnostic[>..] = theme!.diagnostics
+        for bound in sheets {
+            diagnostics.append(contentsOf: bound.applied)
+        }
+
+        for bound in documents {
+            diagnostics.append(contentsOf: bound.styleApplied)
+        }
+
+        diagnostics.append(contentsOf: making.diagnostics)
+        utilityDiagnostics = diagnostics
+        if text == utilityText {
+            return
+        }
+
+        if utilitySheet >= 0 {
+            document.replace(utilitySheet, text)
+        } else {
+            utilitySheet = document.load(text)
+        }
+
+        utilityText = text
+    }
+
+    // The classes of what records stand for, each once, in the order met.
+    static fn gather(_ records: MarkupRecord[:], _ seen: inout [String: Bool], _ classes: inout String[>..]) {
+        for record in records {
+            for name in record.classes {
+                if seen[name] == none {
+                    seen[name] = true
+                    classes.append(name)
+                }
+            }
+
+            HotReloadHost.gather(record.children, &seen, &classes)
+        }
     }
 
     // ---- Matching a mount to a new build ---------------------------------------
@@ -1048,10 +1335,17 @@ final class BoundSheet {
     var sheet: Int
     var text: String
 
+    // What the document was given for it — the text with its '@theme' and
+    // '@apply' worked out, where the host makes utilities — and what of its
+    // '@apply' could not be.
+    var loaded: String
+    var applied: StyleDiagnostic[>..] = []
+
     init(path: FilePath, sheet: Int, text: String) {
         self.path = path
         self.sheet = sheet
         self.text = text
+        loaded = text
     }
 }
 
@@ -1066,6 +1360,8 @@ final class BoundDocument {
     var mounts: MarkupMount[>..] = []
     var styleSheet: Int = -1
     var styleText: String = ""
+    var styleLoaded: String = ""
+    var styleApplied: StyleDiagnostic[>..] = []
 
     // The type it is registered as, and the elements of it made so far.
     var component: ElementType? = none
