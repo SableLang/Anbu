@@ -51,6 +51,15 @@ declared as a `static let` is there before any element can ask. A key made
 elsewhere — in a local, as tests and examples do — is held weakly and listed
 only while it lives.
 
+The list itself is the exception, and only until Rikarin/Sable#522 is fixed.
+Sable orders a static before `main` by what its initial value names, and no
+key's initial value names the list each key adds itself to: as a `static
+var` with an initial value it was made after some of the keys and emptied
+them out, and markup's attributes found no property (#242). So
+`ElementPropertyKey` keeps the list in a static with no initial value, made
+by the first key or the first look (SableLang/Anbu#330 lists that site and
+the others like it).
+
 What it costs: no bytes per element. Per key, a weak reference in the list
 of keys. Per type of element, the places of its keys in that list, worked
 out the first time an element of that type is asked and kept until another
