@@ -1,0 +1,681 @@
+module Anbu.Text
+
+import Sable.Drawing
+import Sable.IO
+
+/// Faces by family: the fonts registered, and those found in the system's
+/// font directories where it is asked to look, matched by family name,
+/// weight, style and stretch as CSS Fonts 4 § 5.2 matches them.
+///
+/// - A face is registered from a font's bytes or file under every family
+///   name it declares (`FontFace`), or under an alias alone. Names are
+///   matched with case ignored.
+/// - A family's faces are narrowed by stretch, then style, then weight
+///   (`match(_:among:)`); a family's registered faces hide any found on
+///   the system, as `@font-face` families hide installed ones.
+/// - The system's fonts are found only where asked (`searchSystemFonts()`
+///   or `search(in:)`), and lazily: the directories are read the first
+///   time a family is asked for that no registered face has, and a font
+///   found is loaded only when it is matched.
+///
+/// Font collections (`.ttc`, `.otc`) are not read until Sable.Drawing's
+/// `Font` reads them (Rikarin/Sable#555): one registered throws
+/// `.Unsupported`, and the search passes over them.
+///
+/// ```sable
+/// let fonts = FontCollection()
+/// _ = try! fonts.register(File.readBytes("tests/fonts/SableTestSans.ttf"))
+/// _ = try! fonts.register(contentsOf: "tests/fonts/SableTestCid.otf", named: "monospace")
+/// assert(fonts.match("sable test sans")!.font.family == "Sable Test Sans")
+/// let chain = fonts.chain(["Fira Code", "monospace", "Sable Test Sans"])!
+/// assert(chain.count == 2 && chain[0].family == "Sable Test Cid")
+/// ```
+public final class FontCollection {
+    // The faces registered, and of each folded family name the faces in
+    // it, in the order they came.
+    var faces: FontFace[>..] = []
+    var byFamily: [String: Int[>..]] = [:]
+    var names: String[>..] = []
+
+    // The fonts found, likewise; and the directories still to be read.
+    var found: FoundFont[>..] = []
+    var foundByFamily: [String: Int[>..]] = [:]
+    var foundNames: String[>..] = []
+    var pending: FilePath[>..] = []
+    var searched: FilePath[>..] = []
+
+    /// A collection with nothing in it, which looks nowhere.
+    public init() { }
+
+    /// Registers the face in a font's bytes under the families it declares,
+    /// or, given an alias, under the alias alone (QuestPDF's
+    /// `RegisterFontWithCustomName`); the face. What is wrong
+    /// with the font is thrown, as `Font` throws it.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// let face = try! fonts.register(File.readBytes("tests/fonts/SableTestSans.ttf"), named: "Body")
+    /// assert(face.families == ["Body"])
+    /// assert(fonts.match("Sable Test Sans") == none && fonts.match("body") != none)
+    /// ```
+    public fn register(_ bytes: U8[>..], named name: String? = none) throws(FontError) -> FontFace {
+        var face = try FontFace(bytes)
+        if let given = name {
+            face = FontFace(face.font, families: [given], traits: face.traits)
+        }
+
+        add(face)
+        return face
+    }
+
+    /// Registers the face in a font file, as `register(_:named:)` does its
+    /// bytes.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// _ = try! fonts.register(contentsOf: "tests/fonts/TestMono.ttf")
+    /// assert(fonts.families == ["TestMono"])
+    /// ```
+    public fn register(contentsOf path: some PathLike, named name: String? = none) throws(FontError) -> FontFace {
+        var bytes: U8[>..] = []
+        do {
+            bytes = try File.readBytes(path)
+        } catch {
+            throw .Io(error.description())
+        }
+
+        return try register(bytes, named: name)
+    }
+
+    /// Registers a face made already (`FontFace.init(_:families:traits:)`)
+    /// under its families.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// let font = try! Font.load("tests/fonts/SableTestSans.ttf")
+    /// fonts.register(FontFace(font, families: ["Display"], traits: FontTraits(weight: 900)))
+    /// assert(fonts.match("Display", FontTraits(weight: 100))!.traits.weight == 900)
+    /// ```
+    public fn register(_ face: FontFace) {
+        add(face)
+    }
+
+    fn add(_ face: FontFace) {
+        let index = faces.count
+        faces.append(face)
+        for name in face.families {
+            let key = FontCollection.fold(name)
+            if var list = byFamily[key] {
+                list.append(index)
+                byFamily[key] = list
+            } else {
+                byFamily[key] = [index]
+                names.append(name)
+            }
+        }
+    }
+
+    /// The families it has faces of, each once, in the order they came:
+    /// those registered, then those found where it was asked to look
+    /// (which reads the directories not read yet).
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// assert(fonts.families.isEmpty)
+    /// fonts.search(in: [FilePath("tests/fonts")])
+    /// assert(fonts.families.contains("Sable Test Sans"))
+    /// ```
+    public var families: String[>..] {
+        get {
+            searchPending()
+            var all = names
+            for name in foundNames {
+                if byFamily[FontCollection.fold(name)] == none {
+                    all.append(name)
+                }
+            }
+
+            return all
+        }
+    }
+
+    /// Looks for fonts in the directories, and the directories in them,
+    /// when a family no registered face has is first asked for. A `.ttf`
+    /// or `.otf` file is read as far as its names and traits, and loaded
+    /// when it is matched; what cannot be read is passed over.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// fonts.search(in: [FilePath("tests/fonts")])
+    /// assert(fonts.match("TestMono") != none)
+    /// ```
+    public fn search(in directories: FilePath[>..]) {
+        for directory in directories {
+            var known = false
+            for seen in searched {
+                if seen == directory {
+                    known = true
+                    break
+                }
+            }
+
+            if !known {
+                searched.append(directory)
+                pending.append(directory)
+            }
+        }
+    }
+
+    /// Looks for fonts where the system keeps them
+    /// (`FontCollection.systemDirectories()`), as `search(in:)` does.
+    public fn searchSystemFonts() {
+        search(in: FontCollection.systemDirectories())
+    }
+
+    /// Where the system the program runs on keeps its fonts.
+    ///
+    /// ```sable
+    /// #if os(macos)
+    /// assert(FontCollection.systemDirectories().contains(FilePath("/System/Library/Fonts")))
+    /// #endif
+    /// ```
+    public static fn systemDirectories() -> FilePath[>..] {
+        let system = Platform.operatingSystem
+        let home = Environment.homeDirectory ?? FilePath("/")
+        let variables = Environment.variables()
+        var directories = FontCollection.systemDirectories(on: system, home: home, variables: variables)
+        if system == .Linux {
+            // Where fontconfig is told to look, besides its defaults.
+            if let text = try? File.read("/etc/fonts/fonts.conf") {
+                for directory in FontCollection.fontconfigDirectories(text, home: home, variables: variables) {
+                    if !directories.contains(directory) {
+                        directories.append(directory)
+                    }
+                }
+            }
+        }
+
+        return directories
+    }
+
+    /// Where a system keeps its fonts, for a home and the variables given:
+    /// on macOS `/System/Library/Fonts`, `/Library/Fonts` and
+    /// `~/Library/Fonts`; on Linux fontconfig's defaults, the `fonts` of
+    /// each XDG data directory and `~/.fonts` (`/etc/fonts/fonts.conf`'s
+    /// own are `fontconfigDirectories`'); on Windows `%WINDIR%\Fonts` and
+    /// the user's `%LOCALAPPDATA%\Microsoft\Windows\Fonts`; on Android
+    /// `/system/fonts`; nowhere on WASI.
+    ///
+    /// ```sable
+    /// var variables = Dictionary<String, String>()
+    /// variables["XDG_DATA_HOME"] = "/data"
+    /// let home = FilePath("/home/ana", style: .Posix)
+    /// let linux = FontCollection.systemDirectories(on: .Linux, home: home, variables: variables)
+    /// assert(linux[0].string! == "/data/fonts")
+    /// assert(linux.contains(FilePath("/usr/share/fonts", style: .Posix)))
+    /// assert(FontCollection.systemDirectories(on: .Wasi, home: home, variables: variables).isEmpty)
+    /// ```
+    public static fn systemDirectories(on system: OperatingSystem, home: FilePath, variables: Dictionary<String, String>) -> FilePath[>..] {
+        let posix = PathStyle.Posix
+        return match system {
+            case .MacOS => [
+                FilePath("/System/Library/Fonts", style: posix),
+                FilePath("/Library/Fonts", style: posix),
+                FilePath(bytes: home.bytes, style: posix).appending("Library/Fonts"),
+            ]
+            case .IOS     => [FilePath("/System/Library/Fonts", style: posix)]
+            case .Android => [FilePath("/system/fonts", style: posix)]
+            case .Windows => FontCollection.windowsDirectories(home, variables)
+            case .Linux   => FontCollection.linuxDirectories(home, variables)
+            case .Wasi    => []
+        }
+    }
+
+    static fn linuxDirectories(_ home: FilePath, _ variables: Dictionary<String, String>) -> FilePath[>..] {
+        let posix = PathStyle.Posix
+        let root = FilePath(bytes: home.bytes, style: posix)
+        var directories: FilePath[>..] = []
+        if let data = Environment.knownFolder(.Data, on: .Linux, home: root, variables: variables) {
+            directories.append(data.appending("fonts"))
+        }
+
+        directories.append(root.appending(".fonts"))
+        var shared = variables["XDG_DATA_DIRS"] ?? ""
+        if shared.isEmpty {
+            shared = "/usr/local/share:/usr/share"
+        }
+
+        for piece in shared.split(separator: ':') {
+            let directory = FilePath(piece.trimmed().toString(), style: posix)
+            if directory.isAbsolute {
+                let fonts = directory.appending("fonts")
+                if !directories.contains(fonts) {
+                    directories.append(fonts)
+                }
+            }
+        }
+
+        return directories
+    }
+
+    static fn windowsDirectories(_ home: FilePath, _ variables: Dictionary<String, String>) -> FilePath[>..] {
+        let style = PathStyle.Windows
+        let windows = variables["WINDIR"] ?? variables["SystemRoot"] ?? "C:\\Windows"
+        var directories: FilePath[>..] = [FilePath(windows, style: style).appending("Fonts")]
+        if let local = Environment.knownFolder(.Cache, on: .Windows, home: home, variables: variables) {
+            directories.append(local.appending("Microsoft\\Windows\\Fonts"))
+        }
+
+        return directories
+    }
+
+    /// The directories a fontconfig configuration names (its `<dir>`
+    /// elements), as fontconfig reads them: `~` is the home, `prefix="xdg"`
+    /// puts one under the XDG data home, and one neither absolute nor
+    /// prefixed is passed over. `<include>`d files are not read.
+    ///
+    /// ```sable
+    /// let conf = "<fontconfig><dir>/opt/fonts</dir><dir prefix=\"xdg\">fonts</dir><dir>~/.myfonts</dir></fontconfig>"
+    /// let home = FilePath("/home/ana", style: .Posix)
+    /// let found = FontCollection.fontconfigDirectories(conf, home: home, variables: Dictionary<String, String>())
+    /// assert(found.map { $0.string! } == ["/opt/fonts", "/home/ana/.local/share/fonts", "/home/ana/.myfonts"])
+    /// ```
+    public static fn fontconfigDirectories(_ text: String, home: FilePath, variables: Dictionary<String, String>) -> FilePath[>..] {
+        let posix = PathStyle.Posix
+        let root = FilePath(bytes: home.bytes, style: posix)
+        var directories: FilePath[>..] = []
+        for piece in text.split("<dir") {
+            // What follows the tag's name: its attributes, then its text.
+            let rest = piece.toString()
+            guard let close = rest.firstIndex(of: '>') else {
+                continue
+            }
+
+            let attributes = rest[rest.startIndex..<close].toString()
+            if !attributes.isEmpty && !attributes.hasPrefix(" ") && !attributes.hasPrefix("\t") && !attributes.hasPrefix("\n") {
+                // `<directory…>` or the like: not a `<dir>`.
+                continue
+            }
+
+            let body = rest[rest.index(after: close)..<rest.endIndex].toString()
+            guard let end = body.firstIndex(of: '<') else {
+                continue
+            }
+
+            let named = body[body.startIndex..<end].toString().trimmed()
+            if named.isEmpty {
+                continue
+            }
+
+            var path: FilePath? = none
+            if attributes.contains("prefix=\"xdg\"") || attributes.contains("prefix='xdg'") {
+                if let data = Environment.knownFolder(.Data, on: .Linux, home: root, variables: variables) {
+                    path = data.appending(named)
+                }
+            } else if named == "~" {
+                path = root
+            } else if named.hasPrefix("~/") {
+                path = root.appending(named.piece(String.Index(utf8Offset: 2)..<named.endIndex).toString())
+            } else if named.hasPrefix("/") {
+                path = FilePath(named, style: posix)
+            }
+
+            if let made = path {
+                if !directories.contains(made) {
+                    directories.append(made)
+                }
+            }
+        }
+
+        return directories
+    }
+
+    /// The face of a family whose traits match best (`match(_:among:)`):
+    /// a registered face where the family has one, else one found where
+    /// the collection was asked to look; none where the family has no
+    /// face.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// let font = try! Font.load("tests/fonts/SableTestSans.ttf")
+    /// fonts.register(FontFace(font, families: ["Body"], traits: FontTraits(weight: 400)))
+    /// fonts.register(FontFace(font, families: ["Body"], traits: FontTraits(weight: 700)))
+    /// assert(fonts.match("Body", FontTraits(weight: 600))!.traits.weight == 700)
+    /// assert(fonts.match("Body", FontTraits(weight: 450))!.traits.weight == 400)
+    /// assert(fonts.match("Heading") == none)
+    /// ```
+    public fn match(_ family: String, _ traits: FontTraits = FontTraits()) -> FontFace? {
+        if let (face, _) = find(family, traits) {
+            return face
+        }
+
+        return none
+    }
+
+    // The face `match` gives, and which it is: its place among the faces
+    // registered, or minus one less its place among those found.
+    fn find(_ family: String, _ traits: FontTraits) -> (FontFace, Int)? {
+        let key = FontCollection.fold(family)
+        if let list = byFamily[key] {
+            var candidates: FontTraits[>..] = []
+            for index in list {
+                candidates.append(faces[index].traits)
+            }
+
+            if let best = FontCollection.match(traits, among: candidates) {
+                return (faces[list[best]], list[best])
+            }
+        }
+
+        searchPending()
+        while let list = foundByFamily[key] {
+            var candidates: FontTraits[>..] = []
+            for index in list {
+                candidates.append(found[index].traits)
+            }
+
+            guard let best = FontCollection.match(traits, among: candidates) else {
+                return none
+            }
+
+            let index = list[best]
+            if let face = found[index].face {
+                return (face, -1 - index)
+            }
+
+            if let font = try? Font.load(found[index].path) {
+                let face = FontFace(font, families: found[index].families, traits: found[index].traits)
+                found[index].face = face
+                return (face, -1 - index)
+            }
+
+            // It could not be loaded after all: matched again without it.
+            var rest = list
+            _ = rest.remove(at: best)
+            foundByFamily[key] = rest.isEmpty ? none : rest
+        }
+
+        return none
+    }
+
+    /// The fonts of a list of families, first choice first: of each family
+    /// the face that matches the traits best, each face once; none where no
+    /// family has a face. A name may be quoted, as CSS's `font-family`
+    /// writes it.
+    ///
+    /// ```sable
+    /// let fonts = FontCollection()
+    /// _ = try! fonts.register(contentsOf: "tests/fonts/SableTestSans.ttf")
+    /// _ = try! fonts.register(contentsOf: "tests/fonts/SableTestCid.otf")
+    /// let chain = fonts.chain(["\"Sable Test Cid\"", "Missing", "sable test sans"])!
+    /// assert(chain.count == 2 && chain[1].family == "Sable Test Sans")
+    /// assert(fonts.chain(["Missing"]) == none)
+    /// ```
+    public fn chain(_ families: String[:], _ traits: FontTraits = FontTraits()) -> FontChain? {
+        var fonts: Font[>..] = []
+        var taken: Int[>..] = []
+        for family in families {
+            guard let (face, which) = find(family, traits) else {
+                continue
+            }
+
+            if !taken.contains(which) {
+                taken.append(which)
+                fonts.append(face.font)
+            }
+        }
+
+        return fonts.isEmpty ? none : FontChain(fonts)
+    }
+
+    /// Which of a family's faces CSS Fonts 4 § 5.2 chooses for the traits
+    /// asked for: its index, none for no faces.
+    ///
+    /// The faces are narrowed first to those of the nearest stretch (one
+    /// at most 100% looks narrower first, then wider; one above, wider
+    /// first), then of the nearest style, then of the nearest weight:
+    ///
+    /// - Italic takes an italic face, else an oblique one leaning forward
+    ///   (11° and up, nearest first, then those below 11°), else a normal
+    ///   one, else one leaning back.
+    /// - Oblique at 11° or more takes an oblique face of that angle or
+    ///   more, nearest first, then a smaller positive angle, then an
+    ///   italic face, then a normal one, then one leaning back; below 11°,
+    ///   a smaller positive angle first, then a larger. A negative angle
+    ///   is matched the same way mirrored.
+    /// - Normal takes a normal face, else an oblique one leaning forward,
+    ///   least first, else an italic one, else one leaning back.
+    /// - A weight from 400 to 500 takes the weights from it up to 500,
+    ///   then those below it, heaviest first, then those above 500,
+    ///   lightest first; one below 400 takes lighter weights first,
+    ///   heaviest first, then heavier; one above 500 heavier first, then
+    ///   lighter.
+    ///
+    /// Of faces alike in all three, the first.
+    ///
+    /// ```sable
+    /// let family = [FontTraits(weight: 300), FontTraits(weight: 600), FontTraits(weight: 400, style: .Italic)]
+    /// assert(FontCollection.match(FontTraits(weight: 400), among: family) == 0)
+    /// assert(FontCollection.match(FontTraits(weight: 500), among: family) == 0)
+    /// assert(FontCollection.match(FontTraits(weight: 700, style: .Italic), among: family) == 2)
+    /// assert(FontCollection.match(FontTraits(), among: []) == none)
+    /// ```
+    public static fn match(_ wanted: FontTraits, among faces: FontTraits[:]) -> Int? {
+        if faces.isEmpty {
+            return none
+        }
+
+        var left: Int[>..] = []
+        for k in 0..<faces.count {
+            left.append(k)
+        }
+
+        // Stretch, then style, then weight: each keeps the faces of the
+        // value that ranks first.
+        var best = (9, F32.infinity)
+        for k in left {
+            let rank = FontCollection.stretchRank(faces[k].stretch, wanted.stretch)
+            if FontCollection.before(rank, best) {
+                best = rank
+            }
+        }
+
+        left = left.filter { FontCollection.stretchRank(faces[$0].stretch, wanted.stretch) == best }
+
+        best = (9, F32.infinity)
+        for k in left {
+            let rank = FontCollection.styleRank(faces[k].style, wanted.style)
+            if FontCollection.before(rank, best) {
+                best = rank
+            }
+        }
+
+        let style = best
+        left = left.filter { FontCollection.styleRank(faces[$0].style, wanted.style) == style }
+
+        best = (9, F32.infinity)
+        for k in left {
+            let rank = FontCollection.weightRank(faces[k].weight, wanted.weight)
+            if FontCollection.before(rank, best) {
+                best = rank
+            }
+        }
+
+        let weight = best
+        for k in left {
+            if FontCollection.weightRank(faces[k].weight, wanted.weight) == weight {
+                return k
+            }
+        }
+
+        return left[0]
+    }
+
+    // Whether a rank (a tier, then a distance within it) comes before
+    // another.
+    static fn before(_ a: (Int, F32), _ b: (Int, F32)) -> Bool {
+        return a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+    }
+
+    static fn stretchRank(_ face: F32, _ wanted: F32) -> (Int, F32) {
+        if wanted <= 100 {
+            return face <= wanted ? (0, wanted - face) : (1, face - wanted)
+        }
+
+        return face >= wanted ? (0, face - wanted) : (1, wanted - face)
+    }
+
+    static fn weightRank(_ face: Int, _ wanted: Int) -> (Int, F32) {
+        if wanted >= 400 && wanted <= 500 {
+            if face >= wanted && face <= 500 {
+                return (0, F32(face - wanted))
+            }
+
+            return face < wanted ? (1, F32(wanted - face)) : (2, F32(face - wanted))
+        }
+
+        if wanted < 400 {
+            return face <= wanted ? (0, F32(wanted - face)) : (1, F32(face - wanted))
+        }
+
+        return face >= wanted ? (0, F32(face - wanted)) : (1, F32(wanted - face))
+    }
+
+    static fn styleRank(_ face: FontStyle, _ wanted: FontStyle) -> (Int, F32) {
+        // A normal face is oblique at 0°.
+        var italic = false
+        var angle: F32 = 0
+        if case .Italic = face {
+            italic = true
+        } else if case .Oblique(let a) = face {
+            angle = a
+        }
+
+        if case .Oblique(let asked) = wanted {
+            // Leaning back is leaning forward mirrored.
+            var w = asked
+            var a = angle
+            if asked < 0 {
+                w = -asked
+                a = -angle
+            }
+
+            if italic {
+                return (3, 0)
+            }
+
+            if a == w {
+                return (0, 0)
+            }
+
+            if a <= 0 {
+                return (4, -a)
+            }
+
+            if w >= 11 {
+                return a > w ? (1, a - w) : (2, w - a)
+            }
+
+            return a < w ? (1, w - a) : (2, a - w)
+        }
+
+        if case .Italic = wanted {
+            if italic {
+                return (0, 0)
+            }
+
+            if angle >= 11 {
+                return (1, angle - 11)
+            }
+
+            return angle > 0 ? (2, 11 - angle) : (3, -angle)
+        }
+
+        if italic {
+            return (1, 0)
+        }
+
+        return angle >= 0 ? (0, angle) : (2, -angle)
+    }
+
+    // Reads the directories still to be read.
+    fn searchPending() {
+        if pending.isEmpty {
+            return
+        }
+
+        let directories = pending
+        pending = []
+        var options = WalkOptions()
+        options.sorted = true
+        options.skipUnreadable = true
+        options.followLinks = true
+        for directory in directories {
+            guard let walk = try? Directory.walk(directory, options: options) else {
+                continue
+            }
+
+            var entries = walk.makeIterator()
+            while true {
+                var entry: DirEntry? = none
+                do {
+                    entry = try entries.next()
+                } catch {
+                    continue
+                }
+
+                guard let file = entry else {
+                    break
+                }
+
+                let name = file.name.lowercased()
+                if file.isDirectory || !(name.hasSuffix(".ttf") || name.hasSuffix(".otf")) {
+                    continue
+                }
+
+                guard let tables = FontTables.read(file: file.path) else {
+                    continue
+                }
+
+                if tables.families.isEmpty {
+                    continue
+                }
+
+                let index = found.count
+                found.append(FoundFont { path: file.path, families: tables.families, traits: tables.traits, face: none })
+                for family in tables.families {
+                    let key = FontCollection.fold(family)
+                    if var list = foundByFamily[key] {
+                        list.append(index)
+                        foundByFamily[key] = list
+                    } else {
+                        foundByFamily[key] = [index]
+                        foundNames.append(family)
+                    }
+                }
+            }
+        }
+    }
+
+    // A family's name as it is looked up.
+    static fn fold(_ name: String) -> String => FontCollection.unquoted(name).lowercased()
+
+    // A name without the quotes and the space around it.
+    static fn unquoted(_ name: String) -> String {
+        let trimmed = name.trimmed()
+        if trimmed.count >= 2 && ((trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"")) || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))) {
+            return trimmed.piece(String.Index(utf8Offset: 1)..<String.Index(utf8Offset: trimmed.utf8Count - 1)).trimmed()
+        }
+
+        return trimmed
+    }
+}
+
+// A font found on the system: where, what it says of itself, and its face
+// once it was loaded.
+struct FoundFont {
+    var path: FilePath
+    var families: String[>..]
+    var traits: FontTraits
+    var face: FontFace?
+}
