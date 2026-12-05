@@ -5,8 +5,13 @@ import Sable.Syntax
 // Reads the body of an '@code' block into its declarations: the part of
 // Sable the interpreter runs (`MarkupCode` lists it), and a diagnostic for
 // each declaration it cannot read — 'M310' for Sable it does not run,
-// 'M323' for a type it does not know, 'M320' for a name declared twice —
-// which is left out, while the rest are read.
+// 'M321' for a type it does not know, 'M320' for a name declared twice,
+// 'M322' for a 'guard' that does not leave — which is left out, while the
+// rest are read.
+//
+// It also says which local 'var's a closure names (`MarkupCodeNode.captured`),
+// keeping the locals of the function being read and where each closure
+// being read began among them.
 //
 // The body is one token of the document (`Axml`'s 'CodeToken'), so every
 // span here is its offset in the body moved to where the body starts.
@@ -24,6 +29,37 @@ struct MarkupCodeReader {
     var failure: DiagnosticDescriptor? = none
     var failureSpan: TextSpan = TextSpan(start: 0, length: 0)
     var failureText: String = ""
+
+    // The locals of the function being read, innermost last, each with the
+    // 'var' statement that declared it — none for a 'let', a parameter or a
+    // loop's name, which a closure captures by value.
+    var localNames: String[>..] = []
+    var localVars: (MarkupCodeNode?)[>..] = []
+
+    // The closures being read, innermost last: how many locals there were
+    // when each began, and whether it names its parameters '$0', '$1'.
+    var closures: MarkupCodeNode[>..] = []
+    var closureFloors: Int[>..] = []
+    var closureImplicit: Bool[>..] = []
+
+    // The loop counts of the function or closure around each closure being
+    // read, three to a closure, restored when it ends.
+    var closureLoops: Int[>..] = []
+
+    // How many loops, loops or 'switch'es, and 'switch'es the statement
+    // being read is in, in its own function or closure: where 'continue',
+    // 'break' and 'fallthrough' may be.
+    var loops: Int = 0
+    var breakables: Int = 0
+    var cases: Int = 0
+
+    // Whether a '{' after the expression being read opens a statement's
+    // body — after 'if', 'while', 'for', 'switch' — rather than a trailing
+    // closure; brackets lift it.
+    var bodyNext: Bool = false
+
+    // Whether 'name =>' is the arrow of a 'match' arm rather than a closure.
+    var arms: Bool = false
 
     init(tree: SyntaxTree, body: String, at base: Int) {
         self.tree = tree
@@ -48,6 +84,7 @@ struct MarkupCodeReader {
 
             let start = at
             failure = none
+            forget()
             guard let declared = declaration() else {
                 giveUp(from: start)
                 continue
@@ -106,7 +143,30 @@ struct MarkupCodeReader {
         }
     }
 
+    // Starts a declaration with no locals, closures or loops around it.
+    mutating fn forget() {
+        localNames = []
+        localVars = []
+        closures = []
+        closureFloors = []
+        closureImplicit = []
+        closureLoops = []
+        loops = 0
+        breakables = 0
+        cases = 0
+        bodyNext = false
+        arms = false
+    }
+
     mutating fn declaration() -> MarkupCodeNode? {
+        // An access modifier says nothing in a document's code, which is
+        // the document's own: it is read and set aside.
+        if word("private") || word("fileprivate") || word("internal") || word("public") {
+            if next.kind == .Name && (next.text == "let" || next.text == "var" || next.text == "fn") {
+                at += 1
+            }
+        }
+
         if word("let") || word("var") {
             let mutable = word("var")
             let start = current.start
@@ -205,6 +265,7 @@ struct MarkupCodeReader {
 
             node.parameters.append(parameter)
             node.parameterTypes.append(named)
+            declareLocal(parameter, none)
         }
 
         at += 1
@@ -232,6 +293,20 @@ struct MarkupCodeReader {
     mutating fn block() -> MarkupCodeNode[>..]? {
         guard expect("{") else {
             return none
+        }
+
+        return statements()
+    }
+
+    // Statements up to the '}' that ends them, which is taken; the locals
+    // they declare end there.
+    mutating fn statements() -> MarkupCodeNode[>..]? {
+        let count = localNames.count
+        let wasBody = bodyNext
+        bodyNext = false
+        defer {
+            dropLocals(to: count)
+            bodyNext = wasBody
         }
 
         var statements: MarkupCodeNode[>..] = []
@@ -290,11 +365,46 @@ struct MarkupCodeReader {
 
             node.children.append(value)
             finish(node, start)
+            declareLocal(name, node.mutable ? node : none)
             return node
         }
 
         if word("if") {
             return conditional()
+        }
+
+        if word("guard") {
+            return guarded()
+        }
+
+        if word("while") {
+            return loop(.While)
+        }
+
+        if word("repeat") {
+            return loop(.Repeat)
+        }
+
+        if word("for") {
+            return forLoop()
+        }
+
+        if word("switch") {
+            return switched()
+        }
+
+        if word("break") || word("continue") || word("fallthrough") {
+            let token = current
+            let kind: MarkupCodeKind = token.text == "break" ? .Break : token.text == "continue" ? .Continue : .Fallthrough
+            let allowed = kind == .Break ? breakables : kind == .Continue ? loops : cases
+            if allowed == 0 {
+                return fail(AxmlDiagnostics.codeNotRun, token)
+            }
+
+            at += 1
+            let node = MarkupCodeNode(kind, TextSpan(start: 0, length: 0))
+            finish(node, start)
+            return node
         }
 
         if word("return") {
@@ -331,7 +441,7 @@ struct MarkupCodeReader {
         if current.kind == .Symbol && MarkupCodeReader.isAssignment(current.text) {
             let operation = current.text
             let assigned = current
-            if target.kind != .Name && target.kind != .Member {
+            if target.kind != .Name && target.kind != .Member && target.kind != .Index {
                 return fail(AxmlDiagnostics.codeNotRun, target.span, target.written)
             }
 
@@ -372,7 +482,7 @@ struct MarkupCodeReader {
     mutating fn conditional() -> MarkupCodeNode? {
         let start = current.start
         at += 1
-        guard let condition = expression() else {
+        guard let condition = headed() else {
             return none
         }
 
@@ -404,7 +514,327 @@ struct MarkupCodeReader {
         return node
     }
 
+    // 'guard condition else { … }', whose 'else' must leave: end in
+    // 'return', 'break', 'continue' or 'fallthrough' (M322).
+    mutating fn guarded() -> MarkupCodeNode? {
+        let start = current.start
+        let keyword = current
+        at += 1
+        guard let condition = headed() else {
+            return none
+        }
+
+        if !word("else") {
+            return fail(AxmlDiagnostics.codeNotRun, current)
+        }
+
+        at += 1
+        guard let otherwise = block() else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Guard, TextSpan(start: 0, length: 0))
+        node.children.append(condition)
+        node.otherwise = otherwise
+        finish(node, start)
+        let last = otherwise.isEmpty ? MarkupCodeKind.Evaluate : otherwise[otherwise.count - 1].kind
+        if last != .Return && last != .Break && last != .Continue && last != .Fallthrough {
+            return fail(AxmlDiagnostics.guardRunsOn, span(of: keyword), lineText(from: keyword))
+        }
+
+        return node
+    }
+
+    // 'while condition { … }' or 'repeat { … } while condition'.
+    mutating fn loop(_ kind: MarkupCodeKind) -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        let node = MarkupCodeNode(kind, TextSpan(start: 0, length: 0))
+        if kind == .While {
+            guard let condition = headed() else {
+                return none
+            }
+
+            node.children.append(condition)
+        }
+
+        guard let body = loopBody() else {
+            return none
+        }
+
+        node.body = body
+        if kind == .Repeat {
+            if !word("while") {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+
+            at += 1
+            guard let condition = expression() else {
+                return none
+            }
+
+            node.children.append(condition)
+        }
+
+        finish(node, start)
+        return node
+    }
+
+    // A loop's block, where 'break' and 'continue' are the loop's, and
+    // 'fallthrough' no 'switch's.
+    mutating fn loopBody() -> MarkupCodeNode[>..]? {
+        let (wasLoops, wasBreakables, wasCases) = (loops, breakables, cases)
+        loops += 1
+        breakables += 1
+        cases = 0
+        defer {
+            loops = wasLoops
+            breakables = wasBreakables
+            cases = wasCases
+        }
+
+        return block()
+    }
+
+    // 'for name in sequence { … }', with 'where condition' before the
+    // block; the name may be '_'.
+    mutating fn forLoop() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        guard let name = takeName(allowingBlank: true) else {
+            return none
+        }
+
+        if !word("in") {
+            return fail(AxmlDiagnostics.codeNotRun, current)
+        }
+
+        at += 1
+        let node = MarkupCodeNode(.For, TextSpan(start: 0, length: 0))
+        node.text = name
+        guard let sequence = headed() else {
+            return none
+        }
+
+        node.children.append(sequence)
+        let count = localNames.count
+        declareLocal(name, none)
+        defer {
+            dropLocals(to: count)
+        }
+
+        if word("where") {
+            at += 1
+            guard let condition = headed() else {
+                return none
+            }
+
+            node.children.append(condition)
+        }
+
+        guard let body = loopBody() else {
+            return none
+        }
+
+        node.body = body
+        finish(node, start)
+        return node
+    }
+
+    // 'switch value { case a, b: … default: … }': a case ends where the
+    // next begins, and 'break' leaves the 'switch'.
+    mutating fn switched() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        guard let subject = headed() else {
+            return none
+        }
+
+        guard expect("{") else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Switch, TextSpan(start: 0, length: 0))
+        node.children.append(subject)
+        let (wasBreakables, wasCases) = (breakables, cases)
+        breakables += 1
+        cases += 1
+        defer {
+            breakables = wasBreakables
+            cases = wasCases
+        }
+
+        var defaulted = false
+        while true {
+            while symbol(";") {
+                at += 1
+            }
+
+            if symbol("}") {
+                at += 1
+                break
+            }
+
+            let caseStart = current.start
+            let made = MarkupCodeNode(.Case, TextSpan(start: 0, length: 0))
+            if word("default") && !defaulted {
+                defaulted = true
+                at += 1
+            } else if word("case") {
+                at += 1
+                guard caseValues(made) else {
+                    return none
+                }
+            } else {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+
+            guard expect(":") else {
+                return none
+            }
+
+            guard let body = caseBody() else {
+                return none
+            }
+
+            made.body = body
+            finish(made, caseStart)
+            node.body.append(made)
+        }
+
+        finish(node, start)
+        return node
+    }
+
+    // The values of a case, ',' between them: an expression, a range, or
+    // '_' for any.
+    mutating fn caseValues(_ made: MarkupCodeNode) -> Bool {
+        let wasArms = arms
+        arms = true
+        defer {
+            arms = wasArms
+        }
+
+        while true {
+            if word("_") {
+                let blank = MarkupCodeNode(.Name, TextSpan(start: 0, length: 0))
+                blank.text = "_"
+                let start = current.start
+                at += 1
+                finish(blank, start)
+                made.children.append(blank)
+            } else {
+                guard let value = binary(0) else {
+                    return false
+                }
+
+                made.children.append(value)
+            }
+
+            if !symbol(",") {
+                return true
+            }
+
+            at += 1
+        }
+    }
+
+    // The statements of a case, up to the next case or the '}'.
+    mutating fn caseBody() -> MarkupCodeNode[>..]? {
+        let count = localNames.count
+        defer {
+            dropLocals(to: count)
+        }
+
+        var statements: MarkupCodeNode[>..] = []
+        while true {
+            while symbol(";") {
+                at += 1
+            }
+
+            if symbol("}") || word("case") || word("default") {
+                return statements
+            }
+
+            if current.kind == .End {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+
+            guard let made = statement() else {
+                return none
+            }
+
+            statements.append(made)
+            if !symbol("}") && !symbol(";") && !current.lineBefore {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+        }
+    }
+
+    // ---- Locals -------------------------------------------------------------
+
+    mutating fn declareLocal(_ name: String, _ declared: MarkupCodeNode?) {
+        localNames.append(name)
+        localVars.append(declared)
+    }
+
+    mutating fn dropLocals(to count: Int) {
+        while localNames.count > count {
+            _ = localNames.removeLast()
+            _ = localVars.removeLast()
+        }
+    }
+
+    // A name read or written: a 'var' of a function or closure around the
+    // closure being read is one the closure captures.
+    fn named(_ name: String) {
+        if closureFloors.isEmpty {
+            return
+        }
+
+        let floor = closureFloors[closureFloors.count - 1]
+        var at = localNames.count - 1
+        while at >= 0 {
+            if localNames[at] == name {
+                if at < floor {
+                    if let declared = localVars[at] {
+                        declared.captured = true
+                    }
+                }
+
+                return
+            }
+
+            at -= 1
+        }
+    }
+
     // ---- Expressions ------------------------------------------------------
+
+    // The expression after 'if', 'while', 'for … in', 'switch' and the
+    // like, where a '{' is the body that follows.
+    mutating fn headed() -> MarkupCodeNode? {
+        let was = bodyNext
+        bodyNext = true
+        defer {
+            bodyNext = was
+        }
+
+        return expression()
+    }
+
+    // An expression inside brackets, where a '{' is a closure again.
+    mutating fn bracketed() -> MarkupCodeNode? {
+        let (was, wasArms) = (bodyNext, arms)
+        bodyNext = false
+        arms = false
+        defer {
+            bodyNext = was
+            arms = wasArms
+        }
+
+        return expression()
+    }
 
     mutating fn expression() -> MarkupCodeNode? {
         let start = current.start
@@ -443,14 +873,15 @@ struct MarkupCodeReader {
             case "||"                             => 0
             case "&&"                             => 1
             case "==", "!=", "<", "<=", ">", ">=" => 2
-            case "+", "-"                         => 3
-            case "*", "/", "%"                    => 4
+            case "..<", "..."                     => 3
+            case "+", "-"                         => 4
+            case "*", "/", "%"                    => 5
             default                               => -1
         }
     }
 
-    // Operators of at least a precedence, left to right; a comparison does
-    // not chain.
+    // Operators of at least a precedence, left to right; a comparison or a
+    // range does not chain.
     mutating fn binary(_ least: Int) -> MarkupCodeNode? {
         let start = current.start
         guard var left = unary() else {
@@ -475,7 +906,7 @@ struct MarkupCodeReader {
             node.children.append(right)
             finish(node, start)
             left = node
-            if level == 2 && current.kind == .Symbol && MarkupCodeReader.precedence(current.text) == 2 {
+            if (level == 2 || level == 3) && current.kind == .Symbol && MarkupCodeReader.precedence(current.text) == level {
                 return fail(AxmlDiagnostics.codeNotRun, current)
             }
         }
@@ -508,7 +939,12 @@ struct MarkupCodeReader {
             return none
         }
 
+        // Whether the suffix just read was a call's parentheses, which a
+        // trailing closure joins.
+        var called = false
         while true {
+            let wasCalled = called
+            called = false
             if symbol(".") {
                 at += 1
                 guard let member = takeName() else {
@@ -537,7 +973,7 @@ struct MarkupCodeReader {
                         at += 2
                     }
 
-                    guard let argument = expression() else {
+                    guard let argument = bracketed() else {
                         return none
                     }
 
@@ -547,6 +983,39 @@ struct MarkupCodeReader {
                 at += 1
                 finish(node, start)
                 made = node
+                called = true
+            } else if symbol("[") && !current.lineBefore {
+                at += 1
+                guard let index = bracketed() else {
+                    return none
+                }
+
+                guard expect("]") else {
+                    return none
+                }
+
+                let node = MarkupCodeNode(.Index, TextSpan(start: 0, length: 0))
+                node.children.append(made)
+                node.children.append(index)
+                finish(node, start)
+                made = node
+            } else if symbol("{") && !bodyNext && !current.lineBefore {
+                // A trailing closure: the last argument of the call before
+                // it, or of a call of its own.
+                guard let closure = braced() else {
+                    return none
+                }
+
+                if wasCalled {
+                    made.children.append(closure)
+                    finish(made, start)
+                } else {
+                    let node = MarkupCodeNode(.Call, TextSpan(start: 0, length: 0))
+                    node.children.append(made)
+                    node.children.append(closure)
+                    finish(node, start)
+                    made = node
+                }
             } else {
                 return made
             }
@@ -556,6 +1025,10 @@ struct MarkupCodeReader {
     mutating fn primary() -> MarkupCodeNode? {
         let token = current
         let start = token.start
+        if token.kind == .TextHead {
+            return interpolation()
+        }
+
         if token.kind == .Whole || token.kind == .Real || token.kind == .Text {
             at += 1
             let node = MarkupCodeNode(.Literal, TextSpan(start: 0, length: 0))
@@ -573,8 +1046,12 @@ struct MarkupCodeReader {
         }
 
         if symbol("(") {
+            if arrowAfterParentheses() {
+                return closure()
+            }
+
             at += 1
-            guard let inner = expression() else {
+            guard let inner = bracketed() else {
                 return none
             }
 
@@ -585,13 +1062,375 @@ struct MarkupCodeReader {
             return inner
         }
 
+        if symbol("[") {
+            return list()
+        }
+
+        if symbol("{") && !bodyNext {
+            return braced()
+        }
+
+        if word("match") {
+            return matched()
+        }
+
+        if token.kind == .Name && token.text.hasPrefix("$") {
+            return implicitParameter()
+        }
+
+        if token.kind == .Name && next.kind == .Symbol && next.text == "=>" && !arms && !MarkupCodeReader.isReserved(token.text) {
+            return closure()
+        }
+
         guard let named = takeName() else {
             return none
         }
 
+        self.named(named)
         let node = MarkupCodeNode(.Name, TextSpan(start: 0, length: 0))
         node.text = named
         finish(node, start)
+        return node
+    }
+
+    // '"text \(value) text"': the pieces the lexer cut, and an expression
+    // for each hole.
+    mutating fn interpolation() -> MarkupCodeNode? {
+        let start = current.start
+        let node = MarkupCodeNode(.Interpolation, TextSpan(start: 0, length: 0))
+        node.pieces.append(current.value as! String)
+        at += 1
+        while true {
+            guard let hole = bracketed() else {
+                return none
+            }
+
+            node.children.append(hole)
+            let token = current
+            if token.kind != .TextMiddle && token.kind != .TextTail {
+                return fail(AxmlDiagnostics.codeNotRun, token)
+            }
+
+            node.pieces.append(token.value as! String)
+            at += 1
+            if token.kind == .TextTail {
+                finish(node, start)
+                return node
+            }
+        }
+    }
+
+    // '[a, b, c]', a ',' after the last allowed.
+    mutating fn list() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        let node = MarkupCodeNode(.List, TextSpan(start: 0, length: 0))
+        while !symbol("]") {
+            guard let item = bracketed() else {
+                return none
+            }
+
+            node.children.append(item)
+            if symbol(",") {
+                at += 1
+            } else if !symbol("]") {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+        }
+
+        at += 1
+        finish(node, start)
+        return node
+    }
+
+    // 'match value { case a, b => value … default => value }': an
+    // expression, its arms one to a line.
+    mutating fn matched() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        guard let subject = headed() else {
+            return none
+        }
+
+        guard expect("{") else {
+            return none
+        }
+
+        let node = MarkupCodeNode(.Match, TextSpan(start: 0, length: 0))
+        node.children.append(subject)
+        var defaulted = false
+        while true {
+            while symbol(";") || symbol(",") {
+                at += 1
+            }
+
+            if symbol("}") {
+                if node.body.isEmpty {
+                    return fail(AxmlDiagnostics.codeNotRun, current)
+                }
+
+                at += 1
+                finish(node, start)
+                return node
+            }
+
+            let armStart = current.start
+            let arm = MarkupCodeNode(.Case, TextSpan(start: 0, length: 0))
+            if word("default") && !defaulted {
+                defaulted = true
+                at += 1
+            } else if word("case") {
+                at += 1
+                guard caseValues(arm) else {
+                    return none
+                }
+            } else {
+                return fail(AxmlDiagnostics.codeNotRun, current)
+            }
+
+            guard expect("=>") else {
+                return none
+            }
+
+            guard let value = bracketed() else {
+                return none
+            }
+
+            arm.body.append(value)
+            finish(arm, armStart)
+            node.body.append(arm)
+        }
+    }
+
+    // ---- Closures -----------------------------------------------------------
+
+    // Whether the '(' here closes with ')' followed by '=>': a closure's
+    // parameters rather than an expression in parentheses.
+    fn arrowAfterParentheses() -> Bool {
+        var index = at
+        var depth = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            if token.kind == .End {
+                return false
+            }
+
+            if token.kind == .Symbol {
+                if token.text == "(" {
+                    depth += 1
+                } else if token.text == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        return index + 1 < tokens.count && tokens[index + 1].kind == .Symbol && tokens[index + 1].text == "=>"
+                    }
+                }
+            }
+
+            index += 1
+        }
+
+        return false
+    }
+
+    // '(a: Int, b) => value', '(a) => { … }' or 'a => value'.
+    mutating fn closure() -> MarkupCodeNode? {
+        let start = current.start
+        let node = MarkupCodeNode(.Closure, TextSpan(start: 0, length: 0))
+        var names: String[>..] = []
+        var types: (Type?)[>..] = []
+        if symbol("(") {
+            at += 1
+            while !symbol(")") {
+                if !names.isEmpty {
+                    guard expect(",") else {
+                        return none
+                    }
+                }
+
+                guard let name = takeName(allowingBlank: true) else {
+                    return none
+                }
+
+                var named: Type? = none
+                if symbol(":") {
+                    at += 1
+                    guard let given = takeType() else {
+                        return none
+                    }
+
+                    named = given
+                }
+
+                names.append(name)
+                types.append(named)
+            }
+
+            at += 1
+        } else {
+            guard let name = takeName() else {
+                return none
+            }
+
+            names.append(name)
+            types.append(none)
+        }
+
+        guard expect("=>") else {
+            return none
+        }
+
+        let floor = enterClosure(node, implicit: false)
+        defer {
+            leaveClosure(floor)
+        }
+
+        for name in names {
+            declareLocal(name, none)
+        }
+
+        node.parameters = names
+        node.parameterTypes = types
+        if symbol("{") {
+            at += 1
+            guard let body = statements() else {
+                return none
+            }
+
+            node.body = MarkupCodeReader.giving(body)
+        } else {
+            guard let value = bracketed() else {
+                return none
+            }
+
+            node.body.append(MarkupCodeReader.returning(value))
+        }
+
+        finish(node, start)
+        return node
+    }
+
+    // '{ statements }', '{ a, b in statements }' or '{ $0 * 2 }': a closure
+    // whose body, if it is one expression, is what it gives.
+    mutating fn braced() -> MarkupCodeNode? {
+        let start = current.start
+        at += 1
+        let node = MarkupCodeNode(.Closure, TextSpan(start: 0, length: 0))
+        let named = namesBeforeIn()
+        let floor = enterClosure(node, implicit: named.isEmpty)
+        defer {
+            leaveClosure(floor)
+        }
+
+        if !named.isEmpty {
+            at += named.count * 2
+            for name in named {
+                declareLocal(name, none)
+                node.parameters.append(name)
+                node.parameterTypes.append(none)
+            }
+        }
+
+        guard let body = statements() else {
+            return none
+        }
+
+        node.body = MarkupCodeReader.giving(body)
+
+        finish(node, start)
+        return node
+    }
+
+    // The names of 'a, b in' at the start of a braced closure, or none.
+    fn namesBeforeIn() -> String[>..] {
+        var names: String[>..] = []
+        var index = at
+        while index + 1 < tokens.count {
+            let token = tokens[index]
+            if token.kind != .Name || (MarkupCodeReader.isReserved(token.text) && token.text != "_") || token.text.hasPrefix("$") {
+                return []
+            }
+
+            names.append(token.text)
+            let after = tokens[index + 1]
+            if after.kind == .Name && after.text == "in" {
+                return names
+            }
+
+            if after.kind != .Symbol || after.text != "," {
+                return []
+            }
+
+            index += 2
+        }
+
+        return []
+    }
+
+    // '$0', '$1': a parameter of the braced closure being read, which then
+    // takes at least as many.
+    mutating fn implicitParameter() -> MarkupCodeNode? {
+        let token = current
+        guard let index = try? Int.parse(token.text.trimmingPrefix("$")) else {
+            return fail(AxmlDiagnostics.codeNotRun, token)
+        }
+
+        if closures.isEmpty || !closureImplicit[closureImplicit.count - 1] {
+            return fail(AxmlDiagnostics.codeNotRun, token)
+        }
+
+        let closure = closures[closures.count - 1]
+        while closure.parameters.count <= index {
+            closure.parameters.append("$\(closure.parameters.count)")
+            closure.parameterTypes.append(none)
+        }
+
+        at += 1
+        let node = MarkupCodeNode(.Name, TextSpan(start: 0, length: 0))
+        node.text = token.text
+        finish(node, token.start)
+        return node
+    }
+
+    // Begins a closure's body: its own loops, and its own locals above
+    // those around it. How many locals there were, to end it with.
+    mutating fn enterClosure(_ node: MarkupCodeNode, implicit: Bool) -> Int {
+        let floor = localNames.count
+        closures.append(node)
+        closureFloors.append(floor)
+        closureImplicit.append(implicit)
+        closureLoops.append(loops)
+        closureLoops.append(breakables)
+        closureLoops.append(cases)
+        loops = 0
+        breakables = 0
+        cases = 0
+        return floor
+    }
+
+    mutating fn leaveClosure(_ floor: Int) {
+        _ = closures.removeLast()
+        _ = closureFloors.removeLast()
+        _ = closureImplicit.removeLast()
+        cases = closureLoops.removeLast()
+        breakables = closureLoops.removeLast()
+        loops = closureLoops.removeLast()
+        dropLocals(to: floor)
+    }
+
+    // A closure's body: one of a single expression gives its value.
+    static fn giving(_ body: MarkupCodeNode[>..]) -> MarkupCodeNode[>..] {
+        if body.count == 1 && body[0].kind == .Evaluate {
+            return [MarkupCodeReader.returning(body[0].children[0])]
+        }
+
+        return body
+    }
+
+    // 'return value', for a closure's body of one expression.
+    static fn returning(_ value: MarkupCodeNode) -> MarkupCodeNode {
+        let node = MarkupCodeNode(.Return, value.span)
+        node.written = value.written
+        node.children.append(value)
         return node
     }
 
@@ -600,7 +1439,7 @@ struct MarkupCodeReader {
     // A name, not a word Sable keeps for itself; none with a diagnostic.
     mutating fn takeName(allowingBlank: Bool = false) -> String? {
         let token = current
-        if token.kind != .Name || MarkupCodeReader.isReserved(token.text) || (token.text == "_" && !allowingBlank) {
+        if token.kind != .Name || MarkupCodeReader.isReserved(token.text) || (token.text == "_" && !allowingBlank) || token.text.hasPrefix("$") {
             return fail(AxmlDiagnostics.codeNotRun, token)
         }
 
@@ -614,14 +1453,15 @@ struct MarkupCodeReader {
 
     static let reserved: String[>..] = [
         "let", "var", "fn", "if", "else", "return", "true", "false",
-        "for", "while", "repeat", "guard", "switch", "match", "case", "default", "defer", "break", "continue",
+        "for", "while", "repeat", "guard", "switch", "match", "case", "default", "defer", "break", "continue", "fallthrough",
         "throw", "throws", "try", "catch", "do", "await", "async", "in", "is", "as", "where",
         "class", "struct", "enum", "protocol", "extension", "alias", "import", "module", "init", "deinit",
         "public", "internal", "private", "fileprivate", "static", "override", "final", "mutating", "weak", "inout",
         "self", "Self", "super", "none", "nil",
     ]
 
-    // A type a declaration can name: the four a parameter can be.
+    // A type a declaration can name: the four a parameter can be, and a
+    // grow-only array of one of them, 'String[>..]'.
     mutating fn takeType() -> Type? {
         let token = current
         if token.kind != .Name {
@@ -633,6 +1473,14 @@ struct MarkupCodeReader {
         }
 
         at += 1
+        if symbol("[") && next.kind == .Symbol && next.text == ">" && at + 4 < tokens.count {
+            let (dot, other, close) = (tokens[at + 2], tokens[at + 3], tokens[at + 4])
+            if dot.text == "." && other.text == "." && close.text == "]" && dot.kind == .Symbol && other.kind == .Symbol && close.kind == .Symbol {
+                at += 5
+                return MarkupCodeRun.listType(of: named)
+            }
+        }
+
         if symbol("?") || symbol("<") || symbol("[") {
             return fail(AxmlDiagnostics.unknownCodeType, TextSpan(from: span(of: token).start, to: span(of: current).start + span(of: current).length), "\(token.text)\(current.text)")
         }
@@ -730,13 +1578,26 @@ struct MarkupCodeReader {
 
     // Every token of the body, and an 'End' after them.
     mutating fn lex() {
-        var offset = 0
-        var lineBefore = true
+        _ = lexRun(0, hole: false)
+        tokens.append(MarkupCodeToken(kind: .End, start: bytes.count, end: bytes.count, text: "", value: none, lineBefore: true))
+    }
+
+    // The tokens from an offset to the end of the body — or, in a hole of a
+    // string, to the ')' that closes it, which is not a token: the offset
+    // after it, or -1 where the line or the body ends first.
+    mutating fn lexRun(_ from: Int, hole: Bool) -> Int {
+        var offset = from
+        var lineBefore = !hole
+        var depth = 0
         while true {
             // Whitespace and comments.
             while offset < bytes.count {
                 let byte = bytes[offset] as Int
                 if byte == 0x0A {
+                    if hole {
+                        return -1
+                    }
+
                     lineBefore = true
                     offset += 1
                 } else if byte == 0x20 || byte == 0x09 || byte == 0x0D {
@@ -753,11 +1614,28 @@ struct MarkupCodeReader {
             }
 
             if offset >= bytes.count {
-                tokens.append(MarkupCodeToken(kind: .End, start: bytes.count, end: bytes.count, text: "", value: none, lineBefore: true))
-                return
+                return hole ? -1 : offset
+            }
+
+            if bytes[offset] == 0x22 {
+                offset = lexString(offset, lineBefore)
+                lineBefore = false
+                continue
             }
 
             var token = scan(offset)
+            if hole && token.kind == .Symbol {
+                if token.text == "(" {
+                    depth += 1
+                } else if token.text == ")" {
+                    if depth == 0 {
+                        return token.end
+                    }
+
+                    depth -= 1
+                }
+            }
+
             token.lineBefore = lineBefore
             lineBefore = false
             offset = token.end
@@ -816,8 +1694,18 @@ struct MarkupCodeReader {
             return number(start)
         }
 
-        if byte == 0x22 {
-            return string(start)
+        // '$0', '$1': a braced closure's parameters.
+        if byte == 0x24 && MarkupCodeReader.isDigit(peek(start + 1)) {
+            var end = start + 1
+            while MarkupCodeReader.isDigit(peek(end)) {
+                end += 1
+            }
+
+            return MarkupCodeToken(kind: .Name, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+        }
+
+        if byte == 0x2E && peek(start + 1) == 0x2E && (peek(start + 2) == 0x3C || peek(start + 2) == 0x2E) {
+            return MarkupCodeToken(kind: .Symbol, start: start, end: start + 3, text: slice(start, start + 3), value: none, lineBefore: false)
         }
 
         for written in MarkupCodeReader.pairs {
@@ -896,43 +1784,107 @@ struct MarkupCodeReader {
         return MarkupCodeToken(kind: real ? .Real : .Whole, start: start, end: end, text: slice(start, end), value: value, lineBefore: false)
     }
 
-    // '"text"', with the escapes '\n', '\t', '\r', '\0', '\\', '\"' and
-    // '\''. One with a hole ('\('), over lines ('"""') or not closed on its
-    // line is not one the interpreter reads.
-    fn string(_ start: Int) -> MarkupCodeToken {
-        if peek(start + 1) == 0x22 && peek(start + 2) == 0x22 {
-            var end = start + 3
-            while end < bytes.count && !(peek(end) == 0x22 && peek(end + 1) == 0x22 && peek(end + 2) == 0x22) {
-                end += 1
+    // A string from its opening quote, '"text"' or '"""' over lines, with
+    // the escapes '\n', '\t', '\r', '\0', '\\', '\"' and '\'': a 'Text'
+    // token, or — with holes, '\(value)' — a 'TextHead', the tokens of each
+    // hole, a 'TextMiddle' between two and a 'TextTail'. One the interpreter
+    // cannot read — an escape it does not know, one not closed on its line,
+    // a hole not closed on its — ends in a 'Bad' token. The offset after it.
+    //
+    // A string over lines starts on the line after its '"""' and ends on
+    // the line before the one the closing '"""' is on, alone; the
+    // indentation of the closing '"""' is taken off every line.
+    mutating fn lexString(_ start: Int, _ lineBefore: Bool) -> Int {
+        var content = start + 1
+        var end = -1
+        var indent = 0
+        var after = -1
+        let lines = peek(start + 1) == 0x22 && peek(start + 2) == 0x22
+        if lines {
+            var close = start + 3
+            while close < bytes.count && !(peek(close) == 0x22 && peek(close + 1) == 0x22 && peek(close + 2) == 0x22) {
+                close += 1
             }
 
-            end = end + 3 <= bytes.count ? end + 3 : bytes.count
-            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+            after = close + 3 <= bytes.count ? close + 3 : bytes.count
+            var first = start + 3
+            while peek(first) == 0x20 || peek(first) == 0x09 || peek(first) == 0x0D {
+                first += 1
+            }
+
+            var lineStart = close
+            while lineStart > first && (peek(lineStart - 1) == 0x20 || peek(lineStart - 1) == 0x09) {
+                lineStart -= 1
+            }
+
+            if close >= bytes.count || peek(first) != 0x0A || lineStart - 1 < first || peek(lineStart - 1) != 0x0A {
+                tokens.append(MarkupCodeToken(kind: .Bad, start: start, end: after, text: slice(start, after), value: none, lineBefore: lineBefore))
+                return after
+            }
+
+            content = first + 1
+            end = lineStart - 1
+            indent = close - lineStart
         }
 
         var value = ""
-        var run = start + 1
-        var end = start + 1
+        var offset = lines ? skipIndent(content, indent) : content
+        var run = offset
+        var pieceStart = start
+        var holes = 0
         var readable = true
         while true {
-            let byte = peek(end)
-            if byte == -1 || byte == 0x0A {
-                return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
-            }
+            let byte = peek(offset)
+            if lines {
+                if offset >= end {
+                    break
+                }
 
-            if byte == 0x22 {
-                value += slice(run, end)
-                end += 1
-                break
+                if byte == 0x0A {
+                    value += slice(run, offset + 1)
+                    offset = skipIndent(offset + 1, indent)
+                    run = offset
+                    continue
+                }
+            } else {
+                if byte == -1 || byte == 0x0A {
+                    tokens.append(MarkupCodeToken(kind: .Bad, start: pieceStart, end: offset, text: slice(pieceStart, offset), value: none, lineBefore: holes == 0 && lineBefore))
+                    return offset
+                }
+
+                if byte == 0x22 {
+                    break
+                }
             }
 
             if byte != 0x5C {
-                end += 1
+                offset += 1
                 continue
             }
 
-            value += slice(run, end)
-            let escaped = peek(end + 1)
+            value += slice(run, offset)
+            let escaped = peek(offset + 1)
+            if escaped == 0x28 {
+                tokens.append(MarkupCodeToken(kind: holes == 0 ? .TextHead : .TextMiddle, start: pieceStart, end: offset + 2, text: slice(pieceStart, offset + 2), value: value, lineBefore: holes == 0 && lineBefore))
+                let closed = lexRun(offset + 2, hole: true)
+                if closed < 0 {
+                    var stop = offset + 2
+                    while stop < bytes.count && bytes[stop] != 0x0A {
+                        stop += 1
+                    }
+
+                    tokens.append(MarkupCodeToken(kind: .Bad, start: offset, end: stop, text: slice(offset, stop), value: none, lineBefore: false))
+                    return stop
+                }
+
+                holes += 1
+                value = ""
+                offset = closed
+                run = closed
+                pieceStart = closed
+                continue
+            }
+
             if escaped == 0x6E {
                 value += "\n"
             } else if escaped == 0x74 {
@@ -942,20 +1894,40 @@ struct MarkupCodeReader {
             } else if escaped == 0x30 {
                 value += "\0"
             } else if escaped == 0x5C || escaped == 0x22 || escaped == 0x27 {
-                value += slice(end + 1, end + 2)
+                value += slice(offset + 1, offset + 2)
+            } else if escaped == 0x0A && lines {
+                // A '\' at the end of a line joins it to the next.
+                offset = skipIndent(offset + 2, indent)
+                run = offset
+                continue
             } else {
                 readable = false
             }
 
-            end = end + 2 <= bytes.count ? end + 2 : bytes.count
-            run = end
+            offset = offset + 2 <= bytes.count ? offset + 2 : bytes.count
+            run = offset
         }
 
+        value += slice(run, lines ? end : offset)
+        let tokenEnd = lines ? after : offset + 1
         if !readable {
-            return MarkupCodeToken(kind: .Bad, start: start, end: end, text: slice(start, end), value: none, lineBefore: false)
+            tokens.append(MarkupCodeToken(kind: .Bad, start: pieceStart, end: tokenEnd, text: slice(pieceStart, tokenEnd), value: none, lineBefore: holes == 0 && lineBefore))
+        } else {
+            tokens.append(MarkupCodeToken(kind: holes == 0 ? .Text : .TextTail, start: pieceStart, end: tokenEnd, text: slice(pieceStart, tokenEnd), value: value, lineBefore: holes == 0 && lineBefore))
         }
 
-        return MarkupCodeToken(kind: .Text, start: start, end: end, text: slice(start, end), value: value, lineBefore: false)
+        return tokenEnd
+    }
+
+    // Past at most so many spaces or tabs: a line's indentation in a
+    // string over lines.
+    fn skipIndent(_ from: Int, _ indent: Int) -> Int {
+        var offset = from
+        while offset < from + indent && (peek(offset) == 0x20 || peek(offset) == 0x09) {
+            offset += 1
+        }
+
+        return offset
     }
 }
 
@@ -979,6 +1951,14 @@ enum MarkupCodeTokenKind {
     Real
 
     Text
+
+    // The text of a string before its first hole, between two, and after
+    // its last.
+    TextHead
+
+    TextMiddle
+
+    TextTail
 
     Symbol
 
