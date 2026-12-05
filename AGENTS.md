@@ -30,6 +30,9 @@ commands; this file is what to hold to while changing things.
   a type is a domain boundary and the file is that boundary. A private type
   that exists only to serve the public one in the same file may stay with
   it; the moment it is used elsewhere it gets its own file.
+  `python3 -I tools/check-type-files.py`, run by CI, fails when one is
+  named from another file; a use that never names it (an enum's `.Case`
+  passed to a function of its file) is for the reader to catch.
 - **Each module has an index file,** `src/<Module>/<Module>.sb`
   (`src/lib.sb` for `Anbu` itself), holding the module's own comment — what
   belongs in it, what it was ported from, what it is waiting on — and
