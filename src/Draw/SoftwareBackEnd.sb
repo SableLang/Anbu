@@ -28,6 +28,16 @@ import Sable.Math.Geometry
 /// right-to-left run comes out in visual order. A run whose font is not
 /// there is counted in `skippedGlyphRuns` and nothing is drawn for it.
 ///
+/// An image is drawn from the pixels `images` resolves its handle to; one
+/// it cannot resolve is counted in `skippedImages` and nothing is drawn for
+/// it.
+///
+/// A shadow (`BoxShadow`) is drawn by blurring: its shape is filled into a
+/// coverage mask on the surface's pixel grid, the mask is blurred by a
+/// Gaussian of the shadow's sigma (`BoxShadow.sigma(forBlur:)`, scaled as
+/// the transform scales), and the shadow's colour is put down through it,
+/// cut to outside the box (inside it, for an inset one).
+///
 /// ```sable
 /// var recorder = DrawRecorder()
 /// recorder.fill(rect: RectF(x: 1, y: 1, width: 2, height: 2), with: .Solid(Color.red))
@@ -68,6 +78,27 @@ public struct SoftwareBackEnd {
     }
 
     var known: Font[>..] = []
+
+    /// How many images it has been given that `images` does not resolve.
+    /// Nothing is drawn for them.
+    public var skippedImages: Int = 0
+
+    /// What the lists' image handles are resolved through: a document's
+    /// lists through `Document.images`, a recorder's through its own
+    /// (`DrawRecorder.images`). None draws no image.
+    ///
+    /// ```sable
+    /// let table = ImageTable()
+    /// let blue = table.add(Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 0, g: 0, b: 255)))
+    /// var recorder = DrawRecorder()
+    /// recorder.drawImage(blue, into: RectF(x: 0, y: 0, width: 2, height: 2))
+    /// var back = SoftwareBackEnd()
+    /// _ = back.render(recorder.list, width: 2, height: 2)
+    /// assert(back.skippedImages == 1)
+    /// back.images = table
+    /// assert(back.render(recorder.list, width: 2, height: 2)[1, 1].b == 255)
+    /// ```
+    public var images: (any ImageResolver)? = none
 
     /// Each glyph's outline as its font has it, in font units, y up, under
     /// the font's place in `fonts` and the glyph's id: read once, so that
@@ -177,12 +208,17 @@ public struct SoftwareBackEnd {
                 list.geometry.path(path, into: &played)
                 canvas.stroke(played, list.stroke(at: stroke), with: list.paint(at: paint))
             }
-            case .DrawGlyphs(let run, let font, let size, let paint) => {
+            case .DrawGlyphs(let run, let font, let size, let paint, _) => {
                 drawGlyphs(run, font, size, list.paint(at: paint), list, &canvas)
             }
             case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
-                drawImage(list.image(at: image), source, destination, opacity, filter, &canvas)
+                if let pixels = resolve(list.image(at: image)) {
+                    drawImage(pixels, source, destination, opacity, filter, &canvas)
+                } else {
+                    skippedImages += 1
+                }
             }
+            case .DrawShadow(let shadow) => drawShadow(list.shadow(at: shadow), &canvas)
             case .PushClip(let path, let rule) => {
                 canvas.save()
                 list.geometry.path(path, into: &played)
@@ -195,7 +231,8 @@ public struct SoftwareBackEnd {
                 canvas.save()
                 canvas.transform = matrix * canvas.transform
             }
-            case .PopTransform => canvas.restore()
+            case .PopTransform              => canvas.restore()
+            case .PushMarker(_), .PopMarker => { }
         }
     }
 
@@ -259,6 +296,69 @@ public struct SoftwareBackEnd {
     }
 
     static fn place(_ p: PointF, _ scale: F32, _ origin: PointF) -> PointF => PointF(x: origin.x + p.x * scale, y: origin.y - p.y * scale)
+
+    /// The pixels the handle names, or none where nothing resolves it.
+    fn resolve(_ handle: ImageHandle) -> Image<Rgba8>? {
+        guard let resolver = images else {
+            return none
+        }
+
+        return resolver.image(for: handle)
+    }
+
+    /// The shadow, drawn by blurring a mask of its shape on the surface's
+    /// pixel grid: the mask covers what the shadow can reach and as far
+    /// again as the blur reads past it, so that the blur's edges, which take
+    /// the edge pixel again, read what is truly there.
+    fn drawShadow(_ shadow: BoxShadow, _ canvas: inout Canvas) {
+        if !shadow.isVisible {
+            return
+        }
+
+        let placing = canvas.transform
+        // The transform's scale, which a blur in pixels grows by.
+        let scale = (placing.m11 * placing.m22 - placing.m12 * placing.m21).abs().squareRoot()
+        let sigma = shadow.sigma * scale
+        let margin = (3 * sigma).ceiling() + 1
+        let reach = placing.transform(shadow.bounds)
+        let left = SoftwareBackEnd.clampTo(reach.minX.floor(), -margin, F32(canvas.width) + margin)
+        let top = SoftwareBackEnd.clampTo(reach.minY.floor(), -margin, F32(canvas.height) + margin)
+        let right = SoftwareBackEnd.clampTo(reach.maxX.ceiling(), -margin, F32(canvas.width) + margin)
+        let bottom = SoftwareBackEnd.clampTo(reach.maxY.ceiling(), -margin, F32(canvas.height) + margin)
+        // Room on every side for the blur to read.
+        let x0 = left - margin
+        let y0 = top - margin
+        let width = Int(right - left + 2 * margin)
+        let height = Int(bottom - top + 2 * margin)
+        if width <= 2 * Int(margin) || height <= 2 * Int(margin) {
+            return
+        }
+
+        var mask = Canvas(width: width, height: height, background: Color.transparent)
+        mask.tolerance = canvas.tolerance
+        mask.transform = placing * Matrix3x2(translation: Vector2(-x0, -y0))
+        mask.fill(shadow.shapePath, with: .Solid(Color.white), rule: shadow.shapeRule)
+        let covered = mask.premultipliedImage
+        var coverage = Image<L8>(width: width, height: height) { x, y in L8(value: covered[x, y].a) }
+        if sigma > 0 {
+            coverage = coverage.gaussianBlurred(sigma: sigma, space: .Srgb)
+        }
+
+        let ink = shadow.colour.rgba8
+        let tinted = Image<Rgba8>(width: width, height: height) { x, y in
+            let a = (U32(coverage[x, y].value) * U32(ink.a) + 127) / 255
+            return Rgba8(r: ink.r, g: ink.g, b: ink.b, a: U8(a))
+        }
+
+        canvas.save()
+        canvas.clip(shadow.clipPath, rule: shadow.clipRule)
+        canvas.transform = Matrix3x2.identity
+        let paint = Paint.Pattern(ImagePattern(tinted, filter: .Nearest, transform: Matrix3x2(translation: Vector2(x0, y0))))
+        canvas.fill(Path2D.rect(RectF(x: x0, y: y0, width: F32(width), height: F32(height))), with: paint)
+        canvas.restore()
+    }
+
+    static fn clampTo(_ value: F32, _ low: F32, _ high: F32) -> F32 => value < low ? low : value > high ? high : value
 
     /// The image's source rectangle painted into the destination, as a
     /// pattern that maps the one onto the other. An opacity of less than one
