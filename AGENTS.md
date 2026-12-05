@@ -73,7 +73,19 @@ sable fmt --check
 
 - `expect`, `require`, `expectThrows`, cases with `@test(arguments:)`,
   fixtures, `forAll`. One test file per type, named `<Type>Tests.sb` in
-  `tests/`, its module `<Type>Tests`.
+  `tests/`, its module `<Type>Tests`. A type's tests are in that one file,
+  in sections (`// ---- ... ----`) where it has many, never split across
+  `<Type><Topic>Tests.sb` files beside it.
+- Three kinds of suite are allowed beside that rule, each named for what
+  it tests rather than for a type: a **feature** suite, for behaviour no
+  one type owns, `<Feature>Tests.sb` (`AccessibilityTests`,
+  `KeyboardNavigationTests`, `OrderTests`, and inline layout's
+  `Inline<Topic>Tests`); a **conformance** suite, reading an outside
+  suite's data, `<Area>ConformanceTests.sb` (`CascadeConformanceTests`,
+  `ShapingConformanceTests`); and a **protocol**'s, which is tested through
+  the types that conform to it, in their files (`Window` and `WindowHost`
+  in `SurfaceTests`), and has a `<Protocol>Tests.sb` only where it has
+  behaviour of its own. A concrete type still has its own file.
 - **No test may depend on the clock, the network or scheduling.** A UI test
   says which pass to run (`Anbu.Testing`'s `TestPass`) rather than waiting
   for one. Use a `TestClock` for time and animation.
