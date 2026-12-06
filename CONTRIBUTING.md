@@ -49,11 +49,9 @@ sable test --coverage
 
 `--affected origin/master` runs only the tests a change since master can
 reach (`--list` says which and why); a pull request's CI runs the same, and
-master's CI runs every test. The three modes every module is run in:
-
-```bash
-sable test --affected origin/master && SABLE_GENERICS=unspecialised sable test --affected origin/master && SABLE_CHECK_SHARED=1 sable test --affected origin/master
-```
+master's CI runs every test. Locally the default mode is enough: CI also
+runs each test unspecialised (`SABLE_GENERICS=unspecialised`) and with the
+shared-reference checks (`SABLE_CHECK_SHARED=1`).
 
 ## Adding a module
 
@@ -134,5 +132,5 @@ times are shown there and not checked.
 
 - `sable fmt --check` and `sable check --deny-warnings` pass, and so do
   `sable test --affected origin/master` and `sable test --doc --affected
-  origin/master`, the tests in the three modes.
+  origin/master`.
 - Anything not run or not verified is said plainly in the description.
