@@ -55,19 +55,28 @@ commands; this file is what to hold to while changing things.
 
 ```bash
 sable check --deny-warnings
-sable test
-sable test --doc
+sable test --affected origin/master
+sable test --doc --affected origin/master
 sable fmt --check
 ```
 
 - Run from the repository root: tests find their data from there.
-- Every module is run in three modes, as CI does: the default,
-  `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything
-  that stores a reference.
+- **Run only the tests your change reaches, never the whole suite.**
+  `sable test --affected origin/master` selects the test modules of the
+  units your branch changed (commits, staged and unstaged edits, new files)
+  and of every unit depending on them; `--list` says which and why. A pull
+  request's CI runs the same selection, and master's CI runs everything after
+  the merge. While developing, a filter (`sable test <TestClass>`) is enough.
+- A change to `package.sb`, `sable.lock` or `sable-toolchain` selects every
+  test. That is the one case where the whole suite runs, and it does so
+  through `--affected` too.
+- A changed file `--affected` lists as unmapped (a data file, a script)
+  reaches no test: declare it in the manifest's `[tests]` inputs or data, or
+  run the tests that read it by name.
+- Run the tests in the default mode only. CI runs the other modes
+  (`SABLE_GENERICS=unspecialised`, `SABLE_CHECK_SHARED=1`).
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
-- Before calling a change done, run the whole suite, not a filter, and every
-  test whose expected text or messages it changed.
 
 ## Tests
 
