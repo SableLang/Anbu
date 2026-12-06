@@ -41,8 +41,16 @@ import Sable.Time
 /// above it. An edit to the buffer the editor did not make — a formatter,
 /// a reload — is taken as a new file.
 ///
-/// **No undo.** See `CodeBuffer`: the buffer's `observe` is the seam an
-/// application's undo hangs on.
+/// **Undo:** each edit it makes is recorded into the undo manager nearest
+/// it (`Element.findUndoManager()`), looked up on every edit, and nothing is
+/// recorded while that manager is undoing or redoing; an editor with no
+/// manager anywhere above it keeps a stack of its own. Typing in a run —
+/// each insertion where the last ended, with nothing selected and no line
+/// broken — is one step; an indent of many lines, or an accepted
+/// completion, is one. An edit to the buffer the editor did not make (a
+/// reload, a formatter, `source` set) is a new file, and what was recorded
+/// before it undoes nothing; an application that edits the buffer itself
+/// records those edits itself (`CodeBuffer.observe`).
 ///
 /// The keys: the arrows move (Alt or Control with Left and Right by word,
 /// Shift extending the selection), Home goes to the line's indent and then
@@ -51,10 +59,12 @@ import Sable.Time
 /// selection or a character (a word with Alt or Control); Enter starts a
 /// line with the indent of the one it left (`autoIndent`); Tab indents the
 /// selected lines or puts in `tabSize` spaces, Shift-Tab takes an indent
-/// back; Control or Command with A selects all, with C, X and V copies,
-/// cuts and pastes through the document's clipboard
-/// (`Document.clipboard`), and Control with Space asks for a
-/// completion. While the completion is up, Up and Down choose in it, Enter
+/// back; the editing verbs are its document's table's
+/// (`Document.editingKeymap`) — Control, or Command on a Mac, with A
+/// selecting all, Z undoing, Shift-Z (or on Windows Y) redoing, and C, X and
+/// V copying, cutting and pasting through the document's clipboard
+/// (`Document.clipboard`), each left unhandled when it has nothing to do;
+/// and Control with Space asks for a completion. While the completion is up, Up and Down choose in it, Enter
 /// or Tab accepts and Escape takes it down. A press puts the caret where
 /// it lands, a drag selects, and a double click selects the run of one
 /// kind of character under it; a press on a gutter arrow folds. A finger
@@ -140,6 +150,18 @@ public final class CodeEditor: Control, TextInputTarget {
     var pressedY: F32 = 0
     var blinkFrom: Duration? = none
     var lit: Bool = true
+
+    // Undo: the stack it keeps while no manager is near, made at its first
+    // edit; the edit being made, which the buffer's changes are written
+    // into; the open run of typing, the manager it is on and where it
+    // ended; and how many times the buffer was changed by something else,
+    // which makes what was recorded before it stale.
+    var ownStack: UndoManager? = none
+    var pending: CodeEdit? = none
+    var run: CodeEdit? = none
+    weak var runOn: UndoManager? = none
+    var runEnd: TextPosition = TextPosition.start
+    var era: Int = 0
 
     /// An empty editor.
     public init(id: String = "", classes: String[:] = []) {
@@ -244,6 +266,8 @@ public final class CodeEditor: Control, TextInputTarget {
 
             store.stopObserving(watching)
             store = newValue
+            era += 1
+            run = none
             watch()
             place = TextPosition.start
             other = TextPosition.start
@@ -701,8 +725,10 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         // Not this editor's edit: nothing says which line moved, so it is a
-        // new file to every state kept.
+        // new file to every state kept, and to what was recorded.
         statesValid = 0
+        era += 1
+        run = none
         place = store.clamp(place)
         other = store.clamp(other)
         refresh()
@@ -1079,16 +1105,23 @@ public final class CodeEditor: Control, TextInputTarget {
     /// Puts text in place of the selection, or at the caret, and the caret
     /// after it; nothing for a read-only editor.
     public fn insert(_ inserted: String) {
+        insert(inserted, typed: false)
+    }
+
+    fn insert(_ inserted: String, typed: Bool) {
         if isReadOnly {
             return
         }
 
+        let typing = typed && !hasSelection && !inserted.contains("\n") && !inserted.contains("\r")
+        let edit = begin()
         editing = true
         let at = deleteSelection()
         invalidate(from: at.line)
-        place = store.insert(inserted, at: at)
+        place = put(inserted, at: at)
         other = place
         editing = false
+        commit(edit, typing: typing)
         refresh()
         moved()
     }
@@ -1167,6 +1200,7 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        let edit = begin()
         if hasSelection {
             editing = true
             place = deleteSelection()
@@ -1175,16 +1209,18 @@ public final class CodeEditor: Control, TextInputTarget {
         } else {
             let to = forward ? store.forward(place) : store.back(place)
             if to == place {
+                commit(edit, typing: false)
                 return
             }
 
             editing = true
             invalidate(from: to.line < place.line ? to.line : place.line)
-            place = store.delete(from: place, to: to)
+            place = take(from: place, to: to)
             other = place
             editing = false
         }
 
+        commit(edit, typing: false)
         refresh()
         moved()
     }
@@ -1195,7 +1231,7 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         invalidate(from: other.line < place.line ? other.line : place.line)
-        let at = store.delete(from: other, to: place)
+        let at = take(from: other, to: place)
         place = at
         other = at
         return at
@@ -1213,6 +1249,203 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         erase(forward: false)
+    }
+
+    // ---- Undo --------------------------------------------------------------------
+
+    /// Undoes the last edit on its undo manager (`findUndoManager()`, or its
+    /// own stack where there is none); whether there was one.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1"
+    /// editor.move(to: editor.buffer.end)
+    /// editor.insert("\nlet y = 2")
+    /// assert(editor.undo() && editor.source == "let x = 1" && editor.caret == TextPosition(line: 0, column: 9))
+    /// assert(editor.redo() && editor.source == "let x = 1\nlet y = 2" && !editor.redo())
+    /// ```
+    @discardable
+    public fn undo() -> Bool {
+        if isReadOnly {
+            return false
+        }
+
+        run = none
+        guard let stack = findUndoManager() ?? ownStack else {
+            return false
+        }
+
+        return stack.undo()
+    }
+
+    /// Redoes the last edit undone; whether there was one.
+    @discardable
+    public fn redo() -> Bool {
+        if isReadOnly {
+            return false
+        }
+
+        run = none
+        guard let stack = findUndoManager() ?? ownStack else {
+            return false
+        }
+
+        return stack.redo()
+    }
+
+    // Starts recording an edit, unless one is being recorded already, which
+    // this one is then part of; what `commit` takes.
+    fn begin() -> CodeEdit? {
+        if pending != none {
+            return none
+        }
+
+        let edit = CodeEdit(store, era, place, other)
+        pending = edit
+        return edit
+    }
+
+    // Records an edit begun, if it changed anything: into the manager found,
+    // or the editor's own stack. Typing where the run of typing ended
+    // extends that run.
+    fn commit(_ begun: CodeEdit?, typing: Bool) {
+        guard let edit = begun else {
+            return
+        }
+
+        pending = none
+        if edit.steps.isEmpty {
+            return
+        }
+
+        edit.placeAfter = place
+        edit.otherAfter = other
+        var found = findUndoManager()
+        if found == none {
+            if ownStack == none {
+                ownStack = UndoManager()
+            }
+
+            found = ownStack
+        }
+
+        let manager = found!
+        if manager.isPerforming {
+            run = none
+            return
+        }
+
+        if typing {
+            if let current = run {
+                if let on = runOn {
+                    if on === manager && edit.placeBefore == runEnd && current.era == era && !manager.canRedo {
+                        for step in edit.steps {
+                            current.steps.append(step)
+                        }
+
+                        current.placeAfter = place
+                        current.otherAfter = other
+                        runEnd = place
+                        return
+                    }
+                }
+            }
+        }
+
+        manager.register(
+            typing ? ControlStrings.undoTyping.text : ControlStrings.undoEditing.text,
+            undo: [weak self] () -> Void => {
+                self?.replay(edit, forward: false)
+            },
+            redo: [weak self] () -> Void => {
+                self?.replay(edit, forward: true)
+            }
+        )
+
+        run = typing ? edit : none
+        runOn = manager
+        runEnd = place
+    }
+
+    // Puts text into the buffer, written into the edit being recorded;
+    // where it ends.
+    fn put(_ text: String, at: TextPosition) -> TextPosition {
+        let start = store.clamp(at)
+        let end = store.insert(text, at: start)
+        if let edit = pending {
+            edit.steps.append(CodeEditStep(start: start, removed: "", inserted: store.slice(from: start, to: end)))
+        }
+
+        return end
+    }
+
+    // Takes text out of the buffer, written into the edit being recorded;
+    // where the hole is.
+    fn take(from start: TextPosition, to finish: TextPosition) -> TextPosition {
+        let removed = pending != none ? store.slice(from: start, to: finish) : ""
+        let at = store.delete(from: start, to: finish)
+        if let edit = pending {
+            if !removed.isEmpty {
+                edit.steps.append(CodeEditStep(start: at, removed: removed, inserted: ""))
+            }
+        }
+
+        return at
+    }
+
+    // Does an edit again, or takes it back: each step's text put in place
+    // of what it replaced, in order, or the other way round in reverse.
+    // Nothing where the buffer has been changed by something else since.
+    fn replay(_ edit: CodeEdit, forward: Bool) {
+        run = none
+        guard let edited = edit.buffer else {
+            return
+        }
+
+        if edit.era != era || edited !== store {
+            return
+        }
+
+        var low = store.lineCount
+        editing = true
+        let count = edit.steps.count
+        var index = 0
+        while index < count {
+            let step = edit.steps[forward ? index : count - 1 - index]
+            let gone = forward ? step.removed : step.inserted
+            let back = forward ? step.inserted : step.removed
+            if step.start.line < low {
+                low = step.start.line
+            }
+
+            if !gone.isEmpty {
+                _ = store.delete(from: step.start, to: CodeEditor.end(of: gone, from: step.start))
+            }
+
+            if !back.isEmpty {
+                _ = store.insert(back, at: step.start)
+            }
+
+            index += 1
+        }
+
+        editing = false
+        invalidate(from: low)
+        place = store.clamp(forward ? edit.placeAfter : edit.placeBefore)
+        other = store.clamp(forward ? edit.otherAfter : edit.otherBefore)
+        refresh()
+        moved()
+    }
+
+    // Where text put in at a place ends, as the buffer counts columns.
+    static fn end(of text: String, from start: TextPosition) -> TextPosition {
+        let parts = CodeBuffer.split(text)
+        let last = parts.count - 1
+        if last == 0 {
+            return TextPosition(line: start.line, column: start.column + parts[0].count)
+        }
+
+        return TextPosition(line: start.line + last, column: parts[last].count)
     }
 
     /// Scrolls the least that shows the caret.
@@ -1312,17 +1545,18 @@ public final class CodeEditor: Control, TextInputTarget {
         let from = other.line < place.line ? other.line : place.line
         let to = other.line < place.line ? place.line : other.line
         let pad = " ".repeated(size)
+        let edit = begin()
         invalidate(from: from)
         editing = true
         var line = from
         while line <= to {
             if forward {
-                _ = store.insert(pad, at: TextPosition(line: line, column: 0))
+                _ = put(pad, at: TextPosition(line: line, column: 0))
             } else {
                 let have = store.indent(of: line)
-                let take = have < size ? have : size
-                if take > 0 {
-                    _ = store.delete(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: take))
+                let cut = have < size ? have : size
+                if cut > 0 {
+                    _ = take(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: cut))
                 }
             }
 
@@ -1332,6 +1566,7 @@ public final class CodeEditor: Control, TextInputTarget {
         editing = false
         other = store.clamp(other)
         place = store.clamp(place)
+        commit(edit, typing: false)
         refresh()
         layersChanged()
         announce()
@@ -1348,7 +1583,7 @@ public final class CodeEditor: Control, TextInputTarget {
         // being composed goes before it goes in, or it would be drawn twice.
         composing = ""
         composingAt = 0
-        insert(event.args.text)
+        insert(event.args.text, typed: true)
         if completing {
             showCompletion()
         }
@@ -1371,9 +1606,11 @@ public final class CodeEditor: Control, TextInputTarget {
         // What is composed takes the place of the selection, as typing does
         // — when it starts, and not on the updates that follow.
         if !isComposing && hasSelection {
+            let edit = begin()
             editing = true
             _ = deleteSelection()
             editing = false
+            commit(edit, typing: false)
             refresh()
         }
 
@@ -1417,6 +1654,7 @@ public final class CodeEditor: Control, TextInputTarget {
         let command = held.contains(.Control) || held.contains(.Meta)
         let byWord = held.contains(.Alt) || held.contains(.Control)
         let key = args.key
+        let verb = (document?.editingKeymap ?? EditingKeymap.current).command(for: key, held) ?? ""
         if key == .Left {
             self.move(to: byWord ? store.wordStart(place) : store.back(place), extending: shift)
         } else if key == .Right {
@@ -1458,19 +1696,28 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             indent(forward: !shift)
-        } else if command && key == .A {
+        } else if verb == UndoCommands.selectAll {
             selectAll()
-        } else if command && key == .C {
+        } else if verb == UndoCommands.copy {
             // Nothing selected: the application's Copy is not taken.
             if !copy() {
                 return
             }
-        } else if command && key == .X {
+        } else if verb == UndoCommands.cut {
             if !cut() {
                 return
             }
-        } else if command && key == .V {
+        } else if verb == UndoCommands.paste {
             if !paste() {
+                return
+            }
+        } else if verb == UndoCommands.undo {
+            // Nothing to undo: the application's Undo is not taken.
+            if !undo() {
+                return
+            }
+        } else if verb == UndoCommands.redo {
+            if !redo() {
                 return
             }
         } else if held.contains(.Control) && key == .Space {
@@ -1713,16 +1960,18 @@ public final class CodeEditor: Control, TextInputTarget {
 
         let item = offered[chosen]
         let typedWord = store.word(before: place)
+        let edit = begin()
         if !typedWord.isEmpty && !isReadOnly {
             editing = true
             invalidate(from: place.line)
-            place = store.delete(from: place.at(column: place.column - typedWord.count), to: place)
+            place = take(from: place.at(column: place.column - typedWord.count), to: place)
             other = place
             editing = false
         }
 
         hideCompletion()
         insert(item.label)
+        commit(edit, typing: false)
         _ = EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
         return true
     }
@@ -1802,4 +2051,34 @@ final class CodeOverlay: Element {
             owner.drawSelection(&recorder)
         }
     }
+}
+
+// One edit of a code editor's, to undo or redo: the steps it made to its
+// buffer, in order, and the caret and the selection either side. A class,
+// since a run of typing is one entry its keystrokes add steps to.
+final class CodeEdit {
+    weak var buffer: CodeBuffer?
+    let era: Int
+    let placeBefore: TextPosition
+    let otherBefore: TextPosition
+    var placeAfter: TextPosition
+    var otherAfter: TextPosition
+    var steps: CodeEditStep[>..] = []
+
+    init(_ buffer: CodeBuffer, _ era: Int, _ place: TextPosition, _ other: TextPosition) {
+        self.buffer = buffer
+        self.era = era
+        placeBefore = place
+        otherBefore = other
+        placeAfter = place
+        otherAfter = other
+    }
+}
+
+// What one step of an edit did: at a place, the text it took out and the
+// text it put in.
+struct CodeEditStep {
+    let start: TextPosition
+    let removed: String
+    let inserted: String
 }

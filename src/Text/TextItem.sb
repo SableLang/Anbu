@@ -4,25 +4,28 @@ import Sable.Drawing
 import Sable.Text
 
 /// A stretch of text a shaper is given at once: one bidi level, so one
-/// direction, and one font of the chain.
+/// direction, one font of the chain and one script.
 ///
-/// Ported from Vixen's `TextItem` and `TextItemizer`. Where Vixen cut on
-/// the script too, here `Sable.Drawing`'s `OpenTypeShaper` does: it finds
-/// each scalar's script and shapes each script's run with the font's
-/// language system for it, punctuation and marks taking the script of what
-/// is before them. So an item of Latin and Cyrillic is one item and two
-/// runs inside the shaper, and cutting it here would only take context
-/// away from the shaper.
+/// Ported from Vixen's `TextItem` and `TextItemizer`, which cut on the
+/// level, the script and the font as HarfBuzz's users do (SkParagraph,
+/// Chromium). The script is UAX #24's, as `String.scriptRuns` finds it in
+/// the paragraph: a space, a digit or punctuation (Common) and a mark
+/// (Inherited) take the script of what is before them, or at the start of
+/// what is after them, and a closing bracket its opening one's. So
+/// "Hello مرحبا" is a Latin item, its space included, and an Arabic one.
 ///
 /// Cut too finely is as wrong as cut in the wrong place: kerning,
 /// ligatures and contextual forms stop at an item's edges. So an item ends
-/// only where the level or the font changes; a space is never an edge.
+/// only where the level, the font or the script's OpenType tag changes
+/// (Hiragana and Katakana are one `kana` item); a space is never an edge.
 ///
 /// ```sable
 /// let fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
 /// let items = TextItem.itemize("car means אוטו!", fonts: fonts)
 /// assert(items.count == 3)
 /// assert(items[0].direction == .LeftToRight && items[1].direction == .RightToLeft)
+/// // The "!" follows the Hebrew: of its script, at the paragraph's level.
+/// assert(items.map { $0.script } == [.Latin, .Hebrew, .Hebrew])
 /// ```
 @derive(Equatable, Debug)
 public struct TextItem: Sendable {
@@ -35,11 +38,16 @@ public struct TextItem: Sendable {
     /// Which font of the chain shapes it: an index into `FontChain.fonts`.
     public var font: Int
 
-    /// The stretch, its level and its font.
-    public init(range: Range<String.Index>, level: Int, font: Int) {
+    /// The script it is shaped with (its `openTypeTag`): Common only for a
+    /// paragraph of nothing but Common, Inherited and Unknown scalars.
+    public var script: Script
+
+    /// The stretch, its level, its font and its script.
+    public init(range: Range<String.Index>, level: Int, font: Int, script: Script) {
         self.range = range
         self.level = level
         self.font = font
+        self.script = script
     }
 
     /// The direction it is read in, from its level.
@@ -48,7 +56,8 @@ public struct TextItem: Sendable {
     /// The text cut into items, in the order it is read: each paragraph's
     /// bidi runs (UAX #9, the paragraph's direction given or found from its
     /// first strong character), each cut where the font that draws it
-    /// changes (`FontChain.cover`).
+    /// changes (`FontChain.cover`) and where the paragraph's script does
+    /// (`String.scriptRuns`, runs of one OpenType tag taken as one).
     ///
     /// ```sable
     /// let sans = try! Font.load("tests/fonts/SableTestSans.ttf")
@@ -56,6 +65,7 @@ public struct TextItem: Sendable {
     /// let text = "Ελλάδα 日本"
     /// let items = TextItem.itemize(text, fonts: FontChain([sans, cjk]))
     /// assert(items.map { $0.font } == [0, 1])
+    /// assert(items.map { $0.script } == [.Greek, .Han])
     /// assert(text[items[1].range].toString() == "日本" && items[1].level == 0)
     /// ```
     public static fn itemize(_ text: String, fonts: FontChain, direction: TextDirection? = none) -> TextItem[>..] {
@@ -69,9 +79,123 @@ public struct TextItem: Sendable {
 
     /// The paragraph's items, appended in the order it is read.
     static fn itemize(_ paragraph: BidiParagraph, fonts: FontChain, into items: inout TextItem[>..]) {
+        let text = paragraph.text
+        var scripts = ScriptCursor(text, paragraph.range)
         for run in paragraph.runs {
-            for span in fonts.cover(paragraph.text, in: run.range) {
-                items.append(TextItem(range: span.range, level: run.level, font: span.font))
+            for span in fonts.cover(text, in: run.range) {
+                var at = span.range.lowerBound.utf8Offset
+                let stop = span.range.upperBound.utf8Offset
+                var from = at
+                while at < stop {
+                    scripts.reach(at)
+                    let end = scripts.end < stop ? scripts.end : stop
+                    if from == at && scripts.start < at && end < stop && TextItem.common(text, at, end) {
+                        // The span starts with the end of a run of the
+                        // span before, but only its spaces, digits and
+                        // punctuation: they go with the script after them
+                        // in the span, as at the start of a text, rather
+                        // than make an item of their own.
+                        at = end
+                        continue
+                    }
+
+                    items.append(TextItem(range: String.Index(utf8Offset: from)..<String.Index(utf8Offset: end), level: run.level, font: span.font, script: scripts.script))
+                    at = end
+                    from = end
+                }
+            }
+        }
+    }
+}
+
+extension TextItem {
+    /// Whether the text's bytes from `start` to `end` are of no script of
+    /// their own: Common, Inherited or Unknown scalars.
+    static fn common(_ text: String, _ start: Int, _ end: Int) -> Bool {
+        var index = String.Index(utf8Offset: start)
+        while index.utf8Offset < end {
+            let script = text[index].script
+            if script != Script.Common && script != Script.Inherited && script != Script.Unknown {
+                return false
+            }
+
+            index = text.index(after: index)
+        }
+
+        return true
+    }
+}
+
+/// A paragraph's runs of one script, read from the first as its items are
+/// cut: the run at an offset, neighbouring runs of one OpenType tag taken
+/// as one, of the first's script.
+///
+/// The runs are found in the paragraph alone, so that a digit at its start
+/// takes the script after it rather than the last paragraph's: the whole
+/// text where it is one paragraph, else a copy of the paragraph's range.
+struct ScriptCursor {
+    // None for a paragraph of ASCII alone, whose one run is found here.
+    var runs: ScriptRunIterator?
+
+    // Where the text the runs are of starts in the whole text, in bytes.
+    let base: Int
+
+    // The current run: its script, and where it starts and ends in the
+    // whole text.
+    var script: Script
+    var start: Int
+    var end: Int
+
+    // The run after it, read to find where it ends.
+    var after: ScriptRun?
+
+    init(_ text: String, _ range: Range<String.Index>) {
+        base = range.lowerBound.utf8Offset
+        let stop = range.upperBound.utf8Offset
+        script = .Common
+        start = base
+        end = base
+        after = none
+        runs = none
+        // ASCII is one run, Latin where it has a letter and else Common, as
+        // `String.scriptRuns` finds it: found without its arrays.
+        let bytes = text.utf8
+        var letter = false
+        var at = base
+        while at < stop && bytes[at] < 0x80 {
+            letter = letter || ((bytes[at] | 0x20) >= 0x61 && (bytes[at] | 0x20) <= 0x7A)
+            at += 1
+        }
+
+        if at == stop {
+            after = ScriptRun(range: String.Index(utf8Offset: 0)..<String.Index(utf8Offset: stop - base), script: letter ? .Latin : .Common)
+            return
+        }
+
+        let whole = base == 0 && stop == text.utf8Count
+        // The runs are of the text read, from its start.
+        var all = (whole ? text : text[range].toString()).scriptRuns.makeIterator()
+        after = all.next()
+        runs = all
+    }
+
+    /// Makes the current run the one the offset is in.
+    mutating fn reach(_ offset: Int) {
+        while end <= offset {
+            guard let first = after else {
+                // Past the last run: only an empty paragraph has none.
+                end = Int.max
+                return
+            }
+
+            script = first.script
+            start = base + first.range.lowerBound.utf8Offset
+            let tag = first.script.openTypeTag
+            end = base + first.range.upperBound.utf8Offset
+            after = runs?.next()
+            while let next = after, next.script.openTypeTag == tag {
+                end = base + next.range.upperBound.utf8Offset
+                after = runs?.next()
             }
         }
     }
