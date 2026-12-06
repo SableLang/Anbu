@@ -48,6 +48,7 @@ public final class ProjectedMap {
     var levels: ProjectedLevel[>..] = []
     var latest: ProjectedLevel? = none
     var nextSlot = 0
+    var hitIndex: ProjectedIndex? = none
 
     /// How many times a zoom level's vertices were worked out.
     public private(set) var simplifyCount = 0
@@ -250,38 +251,282 @@ public final class ProjectedMap {
     }
 
     /// The last feature whose rings hold a point of the plane (even-odd,
-    /// at full detail), or none.
+    /// at full detail, so a hole is not its feature's and each part of a
+    /// multi-polygon is), or none.
+    ///
+    /// Through an index made the first time it is asked (`ProjectedIndex`):
+    /// a grid over the plane of the rings whose boxes reach each cell, and
+    /// each ring's edges in bands of its height, so that a point is tested
+    /// against the few edges at its height of the few rings at its place,
+    /// not every vertex of the map. A query allocates nothing.
     public fn feature(atX x: F64, y: F64) -> Int? {
+        if x.isNaN || y.isNaN {
+            return none
+        }
+
+        if hitIndex == none {
+            hitIndex = ProjectedIndex(self)
+        }
+
+        let index = hitIndex!
+        guard let cell = index.cell(x, y) else {
+            return none
+        }
+
         var found: Int? = none
-        for feature in 0..<featureBounds.count {
-            if !featureBounds[feature].contains(longitude: x, latitude: y) {
+        var current = -1
+        var inside = false
+        for slot in Int(index.cellStart[cell])..<Int(index.cellStart[cell + 1]) {
+            let path = Int(index.cellPaths[slot])
+            let feature = Int(index.pathFeature[path])
+            if feature != current {
+                if inside {
+                    found = current
+                }
+
+                current = feature
+                inside = false
+            }
+
+            // A ring whose box does not hold the point crosses a ray from it
+            // an even number of times: it changes nothing.
+            if !pathBounds[path].contains(longitude: x, latitude: y) {
                 continue
             }
 
-            var inside = false
-            for path in featureStart[feature]..<featureStart[feature + 1] {
-                if !pathClosed[path] || !pathBounds[path].contains(longitude: x, latitude: y) {
-                    continue
+            let first = pathStart[path]
+            let end = pathStart[path + 1]
+            let band = Int(index.pathBand[path]) + index.band(of: path, y, in: self)
+            for at in Int(index.bandStart[band])..<Int(index.bandStart[band + 1]) {
+                let i = Int(index.bandEdges[at])
+                let j = i == first ? end - 1 : i - 1
+                if (ys[i] > y) != (ys[j] > y) && x < (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i]) + xs[i] {
+                    inside = !inside
                 }
-
-                let first = pathStart[path]
-                let end = pathStart[path + 1]
-                var j = end - 1
-                for i in first..<end {
-                    if (ys[i] > y) != (ys[j] > y) && x < (xs[j] - xs[i]) * (y - ys[i]) / (ys[j] - ys[i]) + xs[i] {
-                        inside = !inside
-                    }
-
-                    j = i
-                }
-            }
-
-            if inside {
-                found = feature
             }
         }
 
+        if inside {
+            found = current
+        }
+
         return found
+    }
+
+    /// Whether a feature's lines or rings pass within `distance` of a point
+    /// of the plane, at full detail: what finds a map's line under the
+    /// pointer.
+    public fn isNear(feature: Int, x: F64, y: F64, within distance: F64) -> Bool {
+        let reach = distance * distance
+        for path in featureStart[feature]..<featureStart[feature + 1] {
+            let box = pathBounds[path]
+            if x < box.west - distance || x > box.east + distance || y < box.south - distance || y > box.north + distance {
+                continue
+            }
+
+            let first = pathStart[path]
+            let end = pathStart[path + 1]
+            let from = pathClosed[path] ? first : first + 1
+            for i in from..<end {
+                let j = i == first ? end - 1 : i - 1
+                if ProjectedMap.distanceSquared(x, y, xs[j], ys[j], xs[i], ys[i]) <= reach {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // The square of the distance from a point to a segment.
+    static fn distanceSquared(_ px: F64, _ py: F64, _ ax: F64, _ ay: F64, _ bx: F64, _ by: F64) -> F64 {
+        let dx = bx - ax
+        let dy = by - ay
+        let length = dx * dx + dy * dy
+        var t = length > 0 ? ((px - ax) * dx + (py - ay) * dy) / length : 0
+        t = t < 0 ? 0 : (t > 1 ? 1 : t)
+        let ex = ax + t * dx - px
+        let ey = ay + t * dy - py
+        return ex * ex + ey * ey
+    }
+}
+
+// What finds the rings under a point of a projected map: a grid over the
+// plane, each cell listing the closed paths whose boxes reach it in order
+// (so a feature's paths are together), and each closed path's edges in
+// bands across its height, an edge in every band its height reaches. Made
+// once, the first time a map is hit-tested, in arrays of offsets rather
+// than arrays of arrays.
+final class ProjectedIndex {
+    let west: F64
+    let south: F64
+    let cellWidth: F64
+    let cellHeight: F64
+    let columns: Int
+    let rows: Int
+    var cellStart: I32[>..] = []
+    var cellPaths: I32[>..] = []
+    var pathFeature: I32[>..] = []
+    var pathBand: I32[>..] = []
+    var pathBands: I32[>..] = []
+    var bandStart: I32[>..] = []
+    var bandEdges: I32[>..] = []
+
+    // A path's edges in a band, about: a band is a few edges high.
+    static let edgesPerBand = 8
+
+    init(_ map: ProjectedMap) {
+        let paths = map.pathClosed.count
+        var box = GeoBounds.empty
+        var closed = 0
+        for path in 0..<paths {
+            if map.pathClosed[path] {
+                box.include(map.pathBounds[path])
+                closed += 1
+            }
+        }
+
+        // About a ring a cell, at most 64 cells a side.
+        var side = Int(F64(closed).squareRoot().ceiling())
+        side = side < 1 ? 1 : (side > 64 ? 64 : side)
+        columns = side
+        rows = side
+        west = box.isEmpty ? 0 : box.west
+        south = box.isEmpty ? 0 : box.south
+        cellWidth = box.isEmpty || box.width <= 0 ? 1 : box.width / F64(side)
+        cellHeight = box.isEmpty || box.height <= 0 ? 1 : box.height / F64(side)
+        for feature in 0..<map.featureCount {
+            for _ in map.featureStart[feature]..<map.featureStart[feature + 1] {
+                pathFeature.append(I32(feature))
+            }
+        }
+
+        // The grid: each cell's paths counted, then placed.
+        var counts: I32[>..] = []
+        counts.append(repeating: 0, count: columns * rows + 1)
+        if !box.isEmpty {
+            for pass in 0..<2 {
+                for path in 0..<paths {
+                    if !map.pathClosed[path] {
+                        continue
+                    }
+
+                    let b = map.pathBounds[path]
+                    let c0 = column(b.west)
+                    let c1 = column(b.east)
+                    let r0 = row(b.south)
+                    let r1 = row(b.north)
+                    for r in r0...r1 {
+                        for c in c0...c1 {
+                            let cell = r * columns + c
+                            if pass == 0 {
+                                counts[cell + 1] += 1
+                            } else {
+                                cellPaths[Int(counts[cell])] = I32(path)
+                                counts[cell] += 1
+                            }
+                        }
+                    }
+                }
+
+                if pass == 0 {
+                    for cell in 0..<(columns * rows) {
+                        counts[cell + 1] += counts[cell]
+                    }
+
+                    cellStart = counts
+                    cellPaths.append(repeating: 0, count: Int(counts[columns * rows]))
+                }
+            }
+        } else {
+            cellStart = counts
+        }
+
+        // Each closed path's bands, and its edges in them.
+        var total = 0
+        for path in 0..<paths {
+            pathBand.append(I32(total))
+            let n = map.pathStart[path + 1] - map.pathStart[path]
+            var bands = map.pathClosed[path] ? n / ProjectedIndex.edgesPerBand : 0
+            bands = map.pathClosed[path] && bands < 1 ? 1 : bands
+            pathBands.append(I32(bands))
+            total += bands
+        }
+
+        var marks: I32[>..] = []
+        marks.append(repeating: 0, count: total + 1)
+        for pass in 0..<2 {
+            for path in 0..<paths {
+                if !map.pathClosed[path] {
+                    continue
+                }
+
+                let first = map.pathStart[path]
+                let end = map.pathStart[path + 1]
+                let base = Int(pathBand[path])
+                for i in first..<end {
+                    let j = i == first ? end - 1 : i - 1
+                    let low = map.ys[i] < map.ys[j] ? map.ys[i] : map.ys[j]
+                    let high = map.ys[i] < map.ys[j] ? map.ys[j] : map.ys[i]
+                    let b0 = band(of: path, low, in: map)
+                    let b1 = band(of: path, high, in: map)
+                    for b in b0...b1 {
+                        let at = base + b
+                        if pass == 0 {
+                            marks[at + 1] += 1
+                        } else {
+                            bandEdges[Int(marks[at])] = I32(i)
+                            marks[at] += 1
+                        }
+                    }
+                }
+            }
+
+            if pass == 0 {
+                for at in 0..<total {
+                    marks[at + 1] += marks[at]
+                }
+
+                bandStart = marks
+                bandEdges.append(repeating: 0, count: Int(marks[total]))
+            }
+        }
+    }
+
+    // The column and the row of the grid a coordinate is in, kept to it.
+    fn column(_ x: F64) -> Int {
+        let at = Int(((x - west) / cellWidth).floor())
+        return at < 0 ? 0 : (at >= columns ? columns - 1 : at)
+    }
+
+    fn row(_ y: F64) -> Int {
+        let at = Int(((y - south) / cellHeight).floor())
+        return at < 0 ? 0 : (at >= rows ? rows - 1 : at)
+    }
+
+    // The cell a point is in, or none off the grid.
+    fn cell(_ x: F64, _ y: F64) -> Int? {
+        let c = (x - west) / cellWidth
+        let r = (y - south) / cellHeight
+        if !(c >= 0 && c <= F64(columns) && r >= 0 && r <= F64(rows)) {
+            return none
+        }
+
+        return row(y) * columns + column(x)
+    }
+
+    // Which of a closed path's own bands a height is in, kept to them; its
+    // index in `bandStart` is `pathBand[path]` on.
+    fn band(of path: Int, _ y: F64, in map: ProjectedMap) -> Int {
+        let count = Int(pathBands[path])
+        let box = map.pathBounds[path]
+        let height = box.north - box.south
+        if count <= 1 || height <= 0 {
+            return 0
+        }
+
+        let at = Int(((y - box.south) / height * F64(count)).floor())
+        return at < 0 ? 0 : (at >= count ? count - 1 : at)
     }
 }
 
