@@ -11,6 +11,7 @@
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
+| `generators/` | the source generators a package using Anbu runs (Sable docs/08), and their snapshot cases under `generators/tests/` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
 | `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |

@@ -1,0 +1,852 @@
+module AnbuGenerators
+
+import Sable.Generators
+import Sable.Text
+
+// '@markupCode' on an empty enum: the '@code' of every '.axml' document the
+// package lists for its generators ('generatorInputs'), compiled with the
+// program (Anbu #239).
+//
+// Each document with code becomes a class nested in the enum, named after
+// its path ('ui/app.axml' is 'UiApp'), whose members are what its '@code'
+// blocks say, word for word — as Razor's '@code' is the members of the
+// component's class — and a method that hands each to the scope of a build
+// (`MarkupCodeLink`): a 'let' as a value, a stored 'var' as a signal a
+// 'bind:' writes back to, a computed 'var' as a computed value, and an 'fn'
+// that takes nothing or one value as a handler. The enum gets
+// 'markupCode()', the compiled code of all of them, for
+// `ElementTypes.register(code:)`; a template whose '@code' is word for word
+// one of them takes it in place of the interpreter (`MarkupCompiledCode`).
+//
+// The '@code' bodies are found the way Anbu.Markup's lexer finds them —
+// '@code', a brace, and the Sable up to the brace that closes it, a brace
+// in a string or a comment not counting — because a generator cannot import
+// the lexer (Sable docs/08 §8.5). A body found differently would not be
+// the one the template reads, and the template would interpret it.
+@generator("markupCode")
+fn markupCode(_ pkg: Package, into output: inout Output) {
+    var owners: Declaration[>..] = []
+    for declaration in pkg.declarations {
+        if declaration.packageName.isEmpty {
+            owners.append(declaration)
+        }
+    }
+
+    if owners.isEmpty {
+        return
+    }
+
+    let owner = owners[0]
+    if owners.count > 1 {
+        output.error("'@markupCode' is put on one enum of a package, which holds the code of every document; '\(owners[1].name)' is a second", at: owners[1].location)
+        return
+    }
+
+    if owner.keyword != "enum" || !owner.cases.isEmpty || !owner.typeParameters.isEmpty || !owner.container.isEmpty {
+        output.error("'@markupCode' is put on an empty enum at the top of a file, which the documents' code is written into; '\(owner.name)' is not one", at: owner.location)
+        return
+    }
+
+    var classes = TextBuilder()
+    var entries = TextBuilder()
+    var taken: String[>..] = []
+    for input in pkg.inputs {
+        if !input.path.hasSuffix(".axml") {
+            continue
+        }
+
+        let bodies = MarkupCodeScan.bodies(input.text)
+        if bodies.isEmpty {
+            continue
+        }
+
+        let name = MarkupCodeWriter.className(input.path, taken)
+        taken.append(name)
+        var members: MarkupCodeMember[>..] = []
+        for body in bodies {
+            for member in MarkupCodeScan.members(body) {
+                members.append(member)
+            }
+        }
+
+        MarkupCodeWriter.writeClass(name, input.path, bodies, members, &classes)
+        entries.append("            MarkupCompiledCode([")
+        var first = true
+        for body in bodies {
+            if !first {
+                entries.append(", ")
+            }
+
+            first = false
+            entries.append(MarkupCodeWriter.literal(body))
+        }
+
+        entries.appendLine("]) { link in \(name)().markupDeclare(link) },")
+    }
+
+    var text = TextBuilder()
+    text.appendLine("import Anbu.Markup")
+    text.appendLine("")
+    text.appendLine("extension \(owner.name) {")
+    text.append(classes.build())
+    text.appendLine("    /// The '@code' of each document listed for the generators, compiled:")
+    text.appendLine("    /// what `ElementTypes.register(code:)` takes.")
+    text.appendLine("    static fn markupCode() -> MarkupCompiledCode[>..] {")
+    text.appendLine("        return [")
+    text.append(entries.build())
+    text.appendLine("        ]")
+    text.appendLine("    }")
+    // The compiler ends the file with a line break of its own.
+    text.append("}")
+    output.add(file: "\(owner.name).markup.sb", text.build())
+}
+
+// A declaration at the top of a body, as far as the scope needs to know it.
+struct MarkupCodeMember {
+    // 'let', 'var' (stored), 'computed' or 'fn'.
+    var kind: String
+    var name: String
+
+    // A function's parameters: each one's label ('_' for none) and type.
+    var labels: String[>..] = []
+    var types: String[>..] = []
+
+    // Whether a function gives a value back, which a handler throws away.
+    var returns: Bool = false
+}
+
+// Reading AXML and Sable as bytes: the '@code' bodies of a document, and
+// the declarations at the top of a body.
+struct MarkupCodeScan {
+    let text: String
+    let bytes: U8[>..]
+    var at: Int = 0
+
+    init(_ text: String) {
+        self.text = text
+        self.bytes = text.utf8Bytes()
+    }
+
+    // The bodies of a document's '@code' blocks, in order: the text between
+    // the brace after '@code' and the one that closes it. An empty body, or
+    // one never closed, is none.
+    static fn bodies(_ text: String) -> String[>..] {
+        var scan = MarkupCodeScan(text)
+        var found: String[>..] = []
+        while scan.at < scan.bytes.count {
+            let current = scan.peek()
+            if current == 0x3C && scan.peek(1) == 0x21 && scan.peek(2) == 0x2D && scan.peek(3) == 0x2D {
+                scan.skipMarkupComment()
+            } else if current == 0x3C && scan.isNameStart(scan.peek(1)) {
+                scan.skipTag()
+            } else if current == 0x40 && scan.peek(1) == 0x40 {
+                scan.at += 2
+            } else if current == 0x40 && scan.atWord("code", 1) {
+                scan.at += 5
+                scan.skipWhitespace()
+                if scan.peek() == 0x7B {
+                    scan.at += 1
+                    let start = scan.at
+                    if scan.scanToClose() && scan.at > start {
+                        found.append(scan.slice(start, scan.at))
+                    }
+
+                    scan.at += 1
+                }
+            } else {
+                scan.at += 1
+            }
+        }
+
+        return found
+    }
+
+    // The declarations that start a line at the top of a body: 'let', 'var'
+    // and 'fn', after any modifiers. A static one is the class's and not
+    // the scope's; a generic, throwing or async function is no handler.
+    static fn members(_ body: String) -> MarkupCodeMember[>..] {
+        var scan = MarkupCodeScan(body)
+        var found: MarkupCodeMember[>..] = []
+        var lineStart = true
+        while scan.at < scan.bytes.count {
+            let current = scan.peek()
+            if current == 0x0A || current == 0x3B {
+                lineStart = true
+                scan.at += 1
+                continue
+            }
+
+            if scan.isWhitespace(current) {
+                scan.at += 1
+                continue
+            }
+
+            if !lineStart {
+                if current == 0x7B || current == 0x28 || current == 0x5B {
+                    scan.skipBalanced()
+                } else {
+                    scan.skipSable()
+                }
+
+                continue
+            }
+
+            lineStart = false
+            var isStatic = false
+            while scan.atModifier() {
+                if scan.atWord("static") || scan.atWord("class") {
+                    isStatic = true
+                }
+
+                scan.skipWord()
+                scan.skipWhitespace()
+            }
+
+            if scan.atWord("let") || scan.atWord("var") {
+                let isVar = scan.atWord("var")
+                scan.skipWord()
+                scan.skipWhitespace()
+                let name = scan.word()
+                if name.isEmpty || isStatic {
+                    continue
+                }
+
+                var kind = isVar ? "var" : "let"
+                if isVar && scan.isComputed() {
+                    kind = "computed"
+                }
+
+                found.append(MarkupCodeMember { kind: kind, name: name })
+            } else if scan.atWord("fn") {
+                scan.skipWord()
+                scan.skipWhitespace()
+                let name = scan.word()
+                if name.isEmpty || isStatic || scan.peek() != 0x28 {
+                    continue
+                }
+
+                if let member = scan.function(name) {
+                    found.append(member)
+                }
+            }
+        }
+
+        return found
+    }
+
+    // ---- Declarations ---------------------------------------------------
+
+    fn atModifier() -> Bool {
+        for modifier in ["private", "fileprivate", "internal", "public", "static", "class", "final", "override", "mutating", "nonisolated"] {
+            if atWord(modifier) {
+                // 'class' is a modifier only before another declaration.
+                if modifier == "class" && !atDeclarationAfterWord() {
+                    return false
+                }
+
+                return true
+            }
+        }
+
+        return false
+    }
+
+    fn atDeclarationAfterWord() -> Bool {
+        var ahead = 0
+        while isIdentifierPart(peek(ahead)) {
+            ahead += 1
+        }
+
+        while isWhitespace(peek(ahead)) {
+            ahead += 1
+        }
+
+        return atWord("let", ahead) || atWord("var", ahead) || atWord("fn", ahead)
+    }
+
+    // Whether the 'var' whose name was just read is computed: its type is
+    // followed by '=>' or a brace, not by '=' or the end of the line.
+    mutating fn isComputed() -> Bool {
+        let start = at
+        defer {
+            at = start
+        }
+
+        while at < bytes.count {
+            let current = peek()
+            if current == 0x0A || current == 0x3B {
+                return false
+            }
+
+            if current == 0x3D {
+                return peek(1) == 0x3E
+            }
+
+            if current == 0x7B {
+                return true
+            }
+
+            if current == 0x28 || current == 0x5B {
+                skipBalanced()
+            } else {
+                skipSable()
+            }
+        }
+
+        return false
+    }
+
+    // A function from its parameters on: none for one that is no handler.
+    mutating fn function(_ name: String) -> MarkupCodeMember? {
+        let opened = at
+        if !scanBalanced(0x28, 0x29) {
+            return none
+        }
+
+        var member = MarkupCodeMember { kind: "fn", name: name }
+        for parameter in MarkupCodeScan.split(slice(opened + 1, at - 1)) {
+            guard let colon = MarkupCodeScan.topColon(parameter) else {
+                return none
+            }
+
+            let names = MarkupCodeScan.words(MarkupCodeScan.cut(parameter, 0, colon))
+            var type = MarkupCodeScan.cut(parameter, colon + 1, parameter.utf8Count)
+            if let equals = MarkupCodeScan.topEquals(type) {
+                type = MarkupCodeScan.cut(type, 0, equals)
+            }
+
+            var typeWords: String[>..] = []
+            for word in MarkupCodeScan.words(type) {
+                if !typeWords.isEmpty || (word != "inout" && word != "@escaping" && word != "borrowing" && word != "consuming") {
+                    typeWords.append(word)
+                }
+            }
+
+            if names.isEmpty || typeWords.isEmpty {
+                return none
+            }
+
+            member.labels.append(names[0])
+            member.types.append(MarkupCodeScan.joined(typeWords))
+        }
+
+        if member.labels.count > 1 {
+            return none
+        }
+
+        skipInlineSpace()
+        if atWord("async") || atWord("throws") {
+            return none
+        }
+
+        member.returns = peek() == 0x2D && peek(1) == 0x3E
+        return member
+    }
+
+    // Splits a parameter list at its commas, not those inside brackets.
+    static fn split(_ list: String) -> String[>..] {
+        var scan = MarkupCodeScan(list)
+        var parts: String[>..] = []
+        var start = 0
+        while scan.at < scan.bytes.count {
+            let current = scan.peek()
+            if current == 0x2C {
+                parts.append(scan.slice(start, scan.at))
+                scan.at += 1
+                start = scan.at
+            } else if current == 0x28 || current == 0x5B || current == 0x7B || current == 0x3C {
+                scan.skipBalanced()
+            } else {
+                scan.skipSable()
+            }
+        }
+
+        let last = scan.slice(start, scan.bytes.count)
+        if !MarkupCodeScan.words(last).isEmpty || !parts.isEmpty {
+            parts.append(last)
+        }
+
+        return parts
+    }
+
+    // Where the colon between a parameter's names and its type is.
+    static fn topColon(_ parameter: String) -> Int? {
+        let bytes = parameter.utf8Bytes()
+        for i in 0..<bytes.count {
+            if bytes[i] == 0x3A {
+                return i
+            }
+        }
+
+        return none
+    }
+
+    // Where a parameter's default starts, outside brackets.
+    static fn topEquals(_ type: String) -> Int? {
+        var scan = MarkupCodeScan(type)
+        while scan.at < scan.bytes.count {
+            let current = scan.peek()
+            if current == 0x3D && scan.peek(1) != 0x3E && scan.peek(-1) != 0x2D {
+                return scan.at
+            }
+
+            if current == 0x28 || current == 0x5B || current == 0x7B || current == 0x3C {
+                scan.skipBalanced()
+            } else {
+                scan.skipSable()
+            }
+        }
+
+        return none
+    }
+
+    static fn cut(_ text: String, _ from: Int, _ to: Int) -> String {
+        return MarkupCodeScan(text).slice(from, to)
+    }
+
+    // The words of a text, split at whitespace.
+    static fn words(_ text: String) -> String[>..] {
+        var found: String[>..] = []
+        for word in text.splitWhitespace() {
+            if !word.isEmpty {
+                found.append(word)
+            }
+        }
+
+        return found
+    }
+
+    static fn joined(_ words: String[>..]) -> String {
+        var text = ""
+        for word in words {
+            text += text.isEmpty ? word : " " + word
+        }
+
+        return text
+    }
+
+    // ---- Bytes ------------------------------------------------------------
+
+    fn peek(_ ahead: Int = 0) -> Int {
+        let index = at + ahead
+        return index >= 0 && index < bytes.count ? bytes[index] as Int : -1
+    }
+
+    fn slice(_ from: Int, _ to: Int) -> String {
+        return text[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)].toString()
+    }
+
+    fn isWhitespace(_ byte: Int) -> Bool {
+        return byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C || byte == 0x0B
+    }
+
+    fn isNameStart(_ byte: Int) -> Bool {
+        return (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || byte == 0x5F
+    }
+
+    fn isIdentifierPart(_ byte: Int) -> Bool {
+        return isNameStart(byte) || (byte >= 0x30 && byte <= 0x39) || byte >= 0x80
+    }
+
+    fn atWord(_ word: String, _ ahead: Int = 0) -> Bool {
+        let wanted = word.utf8Bytes()
+        for i in 0..<wanted.count {
+            if peek(ahead + i) != wanted[i] as Int {
+                return false
+            }
+        }
+
+        return !isIdentifierPart(peek(ahead + wanted.count))
+    }
+
+    mutating fn word() -> String {
+        let start = at
+        while isIdentifierPart(peek()) {
+            at += 1
+        }
+
+        return slice(start, at)
+    }
+
+    mutating fn skipWord() {
+        while isIdentifierPart(peek()) {
+            at += 1
+        }
+    }
+
+    mutating fn skipWhitespace() {
+        while isWhitespace(peek()) {
+            at += 1
+        }
+    }
+
+    mutating fn skipInlineSpace() {
+        while peek() == 0x20 || peek() == 0x09 {
+            at += 1
+        }
+    }
+
+    mutating fn skipMarkupComment() {
+        at += 4
+        while at < bytes.count && !(peek() == 0x2D && peek(1) == 0x2D && peek(2) == 0x3E) {
+            at += 1
+        }
+
+        at += 3
+    }
+
+    // A tag, its attribute values quoted: an '@code' in one is no block.
+    mutating fn skipTag() {
+        at += 1
+        while at < bytes.count && peek() != 0x3E {
+            let current = peek()
+            if current == 0x22 || current == 0x27 {
+                at += 1
+                while at < bytes.count && peek() != current {
+                    at += 1
+                }
+            }
+
+            at += 1
+        }
+
+        at += 1
+    }
+
+    // Past a bracketed run, whichever bracket opens it.
+    mutating fn skipBalanced() {
+        let opener = peek()
+        let closer = opener == 0x28 ? 0x29 : opener == 0x5B ? 0x5D : opener == 0x3C ? 0x3E : 0x7D
+        _ = scanBalanced(opener, closer)
+    }
+
+    // As Anbu.Markup's lexer: past a balanced run from its opener.
+    mutating fn scanBalanced(_ opener: Int, _ closer: Int) -> Bool {
+        var depth = 0
+        while at < bytes.count {
+            let current = peek()
+            if current == opener {
+                depth += 1
+                at += 1
+            } else if current == closer {
+                depth -= 1
+                at += 1
+                if depth == 0 {
+                    return true
+                }
+            } else if opener == 0x3C && current == 0x2D && peek(1) == 0x3E {
+                // The arrow of a function type inside generic arguments.
+                at += 2
+            } else {
+                skipSable()
+            }
+        }
+
+        return false
+    }
+
+    // As Anbu.Markup's lexer: up to the brace that closes one already open.
+    mutating fn scanToClose() -> Bool {
+        var depth = 1
+        while at < bytes.count {
+            let current = peek()
+            if current == 0x7B {
+                depth += 1
+                at += 1
+            } else if current == 0x7D {
+                if depth == 1 {
+                    return true
+                }
+
+                depth -= 1
+                at += 1
+            } else {
+                skipSable()
+            }
+        }
+
+        return false
+    }
+
+    // As Anbu.Markup's lexer: past one Sable atom — a comment, a character
+    // literal, a string — or one byte.
+    mutating fn skipSable() {
+        let current = peek()
+        if current == 0x2F && peek(1) == 0x2F {
+            while at < bytes.count && peek() != 0x0A && peek() != 0x0D {
+                at += 1
+            }
+
+            return
+        }
+
+        if current == 0x2F && peek(1) == 0x2A {
+            at += 2
+            var depth = 1
+            while at < bytes.count {
+                if peek() == 0x2F && peek(1) == 0x2A {
+                    depth += 1
+                    at += 2
+                    continue
+                }
+
+                if peek() == 0x2A && peek(1) == 0x2F {
+                    depth -= 1
+                    at += 2
+                    if depth == 0 {
+                        return
+                    }
+
+                    continue
+                }
+
+                at += 1
+            }
+
+            return
+        }
+
+        if current == 0x27 {
+            at += 1
+            while at < bytes.count && peek() != 0x27 {
+                advance(peek() == 0x5C ? 2 : 1)
+            }
+
+            advance(1)
+            return
+        }
+
+        if current == 0x23 {
+            var hashes = 0
+            while peek(hashes) == 0x23 {
+                hashes += 1
+            }
+
+            if peek(hashes) == 0x22 {
+                at += hashes + 1
+                while at < bytes.count {
+                    if peek() == 0x22 && atHashRun(1, hashes) {
+                        at += hashes + 1
+                        return
+                    }
+
+                    at += 1
+                }
+
+                return
+            }
+
+            at += 1
+            return
+        }
+
+        if current == 0x22 {
+            skipString()
+            return
+        }
+
+        at += 1
+    }
+
+    fn atHashRun(_ ahead: Int, _ count: Int) -> Bool {
+        for i in 0..<count {
+            if peek(ahead + i) != 0x23 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    mutating fn skipString() {
+        if peek(1) == 0x22 && peek(2) == 0x22 {
+            at += 3
+            while at < bytes.count {
+                if peek() == 0x22 && peek(1) == 0x22 && peek(2) == 0x22 {
+                    at += 3
+                    return
+                }
+
+                at += 1
+            }
+
+            return
+        }
+
+        at += 1
+        while at < bytes.count {
+            if peek() == 0x22 {
+                at += 1
+                return
+            }
+
+            if peek() == 0x5C {
+                if peek(1) == 0x28 {
+                    at += 1
+                    if !scanBalanced(0x28, 0x29) {
+                        return
+                    }
+
+                    continue
+                }
+
+                advance(2)
+                continue
+            }
+
+            at += 1
+        }
+    }
+
+    mutating fn advance(_ count: Int) {
+        at = at + count <= bytes.count ? at + count : bytes.count
+    }
+}
+
+// Writing the classes and the list of them.
+enum MarkupCodeWriter {
+    // A class name from a document's path: each part of it capitalised,
+    // what is not a letter or a digit left out, 'ui/app.axml' 'UiApp'.
+    static fn className(_ path: String, _ taken: String[>..]) -> String {
+        var name = ""
+        var upper = true
+        for scalar in path.trimmingSuffix(".axml") {
+            if !scalar.isAsciiAlphanumeric {
+                upper = true
+                continue
+            }
+
+            if name.isEmpty && scalar.isAsciiDigit {
+                name += "D"
+            }
+
+            name += upper ? "\(scalar.asciiUppercased())" : "\(scalar)"
+            upper = false
+        }
+
+        if name.isEmpty {
+            name = "Document"
+        }
+
+        var unique = name
+        var n = 2
+        while taken.contains(unique) {
+            unique = "\(name)\(n)"
+            n += 1
+        }
+
+        return unique
+    }
+
+    // A string literal that is the text itself.
+    static fn literal(_ text: String) -> String {
+        var written = TextBuilder()
+        written.append("\"")
+        for scalar in text {
+            if scalar == '\\' {
+                written.append("\\\\")
+            } else if scalar == '"' {
+                written.append("\\\"")
+            } else if scalar == '\n' {
+                written.append("\\n")
+            } else if scalar == '\r' {
+                written.append("\\r")
+            } else if scalar == '\t' {
+                written.append("\\t")
+            } else if scalar.codePoint < 0x20 {
+                let digits: String[>..] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+                let code = scalar.codePoint as Int
+                written.append("\\u{\(digits[code / 16])\(digits[code % 16])}")
+            } else {
+                written.append("\(scalar)")
+            }
+        }
+
+        written.append("\"")
+        return written.build()
+    }
+
+    static fn writeClass(_ name: String, _ path: String, _ bodies: String[>..], _ members: MarkupCodeMember[>..], _ written: inout TextBuilder) {
+        written.appendLine("    /// The '@code' of \(path), compiled.")
+        written.appendLine("    final class \(name) {")
+        for body in bodies {
+            for line in MarkupCodeWriter.indented(body) {
+                written.appendLine(line)
+            }
+
+            written.appendLine("")
+        }
+
+        written.appendLine("        // Gives the scope of a build what the code declares, in order.")
+        written.appendLine("        fn markupDeclare(_ link: MarkupCodeLink) {")
+        for member in members {
+            let named = MarkupCodeWriter.literal(member.name)
+            let reference = "self.\(member.name)"
+            if member.kind == "let" {
+                written.appendLine("            link.value(\(named), \(reference))")
+            } else if member.kind == "var" {
+                written.appendLine("            link.state(\(named), \(reference), get: { \(reference) }, set: { \(reference) = $0 })")
+            } else if member.kind == "computed" {
+                written.appendLine("            link.computed(\(named)) { \(reference) }")
+            } else if member.labels.isEmpty {
+                let call = member.returns ? "_ = \(reference)()" : "\(reference)()"
+                written.appendLine("            link.on(\(named)) { \(call) }")
+            } else {
+                let argument = member.labels[0] == "_" ? "value" : "\(member.labels[0]): value"
+                let call = member.returns ? "_ = \(reference)(\(argument))" : "\(reference)(\(argument))"
+                written.appendLine("            link.on(\(named)) { (value: \(member.types[0])) in \(call) }")
+            }
+        }
+
+        written.appendLine("        }")
+        written.appendLine("    }")
+        written.appendLine("")
+    }
+
+    // A body's lines, moved to the class's indentation as a whole — what is
+    // inside a multi-line string keeps its place against its delimiters —
+    // without the blank lines around it or a second one in a row.
+    static fn indented(_ body: String) -> String[>..] {
+        let lines = body.split(separator: '\n')
+        var margin = -1
+        for line in lines {
+            let lead = MarkupCodeWriter.leading(line)
+            if lead < line.utf8Count && (margin < 0 || lead < margin) {
+                margin = lead
+            }
+        }
+
+        var found: String[>..] = []
+        var blank = false
+        for line in lines {
+            let lead = MarkupCodeWriter.leading(line)
+            if lead >= line.utf8Count {
+                blank = !found.isEmpty
+                continue
+            }
+
+            if blank {
+                found.append("")
+                blank = false
+            }
+
+            found.append("        " + MarkupCodeScan.cut(line.trimmingSuffix("\r"), margin, line.trimmingSuffix("\r").utf8Count))
+        }
+
+        return found
+    }
+
+    // How many spaces and tabs a line starts with.
+    static fn leading(_ line: String) -> Int {
+        var count = 0
+        for byte in line.utf8Bytes() {
+            if byte != 0x20 && byte != 0x09 && byte != 0x0D {
+                return count
+            }
+
+            count += 1
+        }
+
+        return count
+    }
+}
