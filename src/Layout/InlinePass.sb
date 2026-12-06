@@ -641,6 +641,9 @@ struct InlinePass {
         }
 
         var lineNumber = 0
+        // Where the lines `line-clamp` shows end, and their last baseline.
+        var clampedEnd = F32.nan
+        var clampedBaseline = F32.nan
         while cursor < streamEnd {
             if scratch.items[cursor].kind == .Block {
                 let block = placeBlock(
@@ -809,6 +812,17 @@ struct InlinePass {
 
             cursor = resume > 0 ? lineEnd - 1 : lineEnd
             offset = resume
+            if lineBox.cuts {
+                // `line-clamp` and `text-overflow: ellipsis` (#370).
+                if lineBox.clamp > 0 && lineNumber >= lineBox.clamp {
+                    hideLine(lineStart, lineEnd)
+                } else if lineBox.clamp > 0 && lineNumber == lineBox.clamp - 1 && holdsMore(cursor, streamEnd) {
+                    elideLine(lineStart, lineEnd, lineAvailable, lineBox.ellipsis, true, direction, innerWidth)
+                } else if lineBox.elides {
+                    elideLine(lineStart, lineEnd, lineAvailable, lineBox.ellipsis, false, direction, innerWidth)
+                }
+            }
+
             // `text-align`, or for a paragraph's last line and one a forced
             // break ends, `text-align-last` (CSS Text 3 § 7.3).
             let align = lineAlign(index, lineStart, lineEnd, resume, streamEnd)
@@ -869,6 +883,17 @@ struct InlinePass {
 
             firstLine = false
             lineNumber += 1
+            if lineNumber == lineBox.clamp {
+                // The last line the clamp shows: the container ends below
+                // it, and its baseline is the last.
+                clampedEnd = y
+                clampedBaseline = lastBaseline
+            }
+        }
+
+        if !clampedEnd.isNaN {
+            y = clampedEnd
+            lastBaseline = clampedBaseline
         }
 
         if performLayout && !floatsActive && cursor < streamEnd {
@@ -1095,6 +1120,160 @@ struct InlinePass {
 
         scratch.appendCandidate(pen, pen - hang, false)
         return scratch.candidateCount
+    }
+
+    // ── line-clamp and text-overflow (#370) ─────────────────────────────
+
+    // Whether anything is left to go on a line from `cursor`: content, or a
+    // block-level box.
+    private fn holdsMore(_ cursor: Int, _ streamEnd: Int) -> Bool {
+        var i = cursor
+        while i < streamEnd {
+            let kind = scratch.items[i].kind
+            if kind == .Atomic || kind == .Text || kind == .Block {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
+    // A line past the clamp draws none of its text.
+    @inline(never)
+    private fn hideLine(_ lineStart: Int, _ lineEnd: Int) {
+        for i in lineStart..<lineEnd {
+            if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText {
+                scratch.pieces[i].elidedFrom = scratch.pieces[i].start
+            }
+        }
+    }
+
+    // Cuts a line for an ellipsis `ellipsis` wide, as Chrome's line
+    // truncator does: where it overflows `available`, or `always` (the
+    // clamp's last line, more after it). What fits before the ellipsis in
+    // the order the line is read is drawn: whole items, then as many of a
+    // text's grapheme clusters as fit, white space and all; nothing of the
+    // text after. A line whose content and ellipsis fit cuts nothing, the
+    // ellipsis after its last text.
+    //
+    // The ellipsis is drawn by a text: the one cut where any of it is
+    // left, or the text the drawn content ends with; where an atomic box
+    // ends it, the first text cut away, from where it would have started.
+    // An atomic box past the cut is left to the container's `overflow`.
+    @inline(never)
+    private fn elideLine(
+        _ lineStart: Int,
+        _ lineEnd: Int,
+        _ available: F32,
+        _ ellipsis: F32,
+        _ always: Bool,
+        _ direction: WritingDirection,
+        _ innerWidth: F32
+    ) {
+        let extent = lineExtent(lineStart, lineEnd, direction, innerWidth)
+        let tolerance = InlinePass.lineFitTolerance
+        if !always && extent <= available + tolerance {
+            return
+        }
+
+        let room = available - ellipsis
+        let fits = extent <= room + tolerance
+        // The last text drawn, where nothing atomic came after it, and
+        // whether the ellipsis still wants a text to draw it.
+        var last = -1
+        var cut = false
+        var wanting = false
+        var pen: F32 = 0
+        var i = lineStart
+        while i < lineEnd {
+            let item = scratch.items[i]
+            i += 1
+            if item.kind == .Text {
+                let at = i - 1
+                let piece = scratch.pieces[at]
+                if !piece.holdsText {
+                    continue
+                }
+
+                if cut {
+                    scratch.pieces[at].elidedFrom = piece.start
+                    if wanting {
+                        scratch.pieces[at].ellipsis = true
+                        wanting = false
+                    }
+
+                    continue
+                }
+
+                if fits || pen + piece.advance <= room + tolerance {
+                    pen += piece.advance
+                    last = at
+                    continue
+                }
+
+                let left = room - pen
+                let shorter = tree.textPiece(
+                    item.node,
+                    InlineTextRequest(start: piece.start, room: left > 0 ? left : 0, closing: 0, force: false, origin: piece.origin, elides: true)
+                )
+                let end = shorter.end < piece.start ? piece.start : (shorter.end > piece.end ? piece.end : shorter.end)
+                scratch.pieces[at].elidedFrom = end
+                if end > piece.start || last < 0 {
+                    scratch.pieces[at].ellipsis = true
+                } else {
+                    scratch.pieces[last].elidedFrom = scratch.pieces[last].end
+                    scratch.pieces[last].ellipsis = true
+                }
+
+                cut = true
+                continue
+            }
+
+            if cut {
+                continue
+            }
+
+            if item.kind == .Atomic {
+                let width = outerWidth(item.node, innerWidth)
+                if !fits && pen + width > room + tolerance {
+                    cut = true
+                    if last >= 0 {
+                        scratch.pieces[last].elidedFrom = scratch.pieces[last].end
+                        scratch.pieces[last].ellipsis = true
+                    } else {
+                        wanting = true
+                    }
+
+                    continue
+                }
+
+                pen += width
+                last = -1
+            } else if item.kind == .Open {
+                pen += startEdge(item.node, direction, innerWidth)
+            } else if item.kind == .Close {
+                pen += endEdge(item.node, direction, innerWidth)
+            }
+        }
+
+        if fits && last >= 0 {
+            // After the line's content: the white space the line ends with
+            // hangs, past the ellipsis rather than before it.
+            let piece = scratch.pieces[last]
+            var end = piece.end
+            if piece.trimmed {
+                let content = tree.textPiece(
+                    scratch.items[last].node,
+                    InlineTextRequest(start: piece.start, room: piece.advance + tolerance, closing: 0, force: false, origin: piece.origin, elides: true)
+                )
+                end = content.end < piece.start ? piece.start : (content.end > piece.end ? piece.end : content.end)
+            }
+
+            scratch.pieces[last].elidedFrom = end
+            scratch.pieces[last].ellipsis = true
+        }
     }
 
     // The static position of the out-of-flow boxes after the last line —
@@ -2712,6 +2891,8 @@ struct InlinePass {
                     scratch.pendingWidth = width
                     scratch.pendingSpacing = spacing
                     scratch.pendingOrigin = piece.origin
+                    scratch.pendingElided = piece.elidedFrom
+                    scratch.pendingEllipsis = piece.ellipsis
                     scratch.pendingBaseline = lineTop + anchorBaseline(leaf.root, metrics) + leaf.drop
                     x += width
                 }
@@ -2889,7 +3070,9 @@ struct InlinePass {
                         : outerWidth - insetRight - scratch.pendingAt - scratch.pendingWidth) - left,
                     baseline: scratch.pendingBaseline - top,
                     spacing: scratch.pendingSpacing,
-                    origin: scratch.pendingOrigin
+                    origin: scratch.pendingOrigin,
+                    elidedFrom: scratch.pendingElided,
+                    ellipsis: scratch.pendingEllipsis
                 )
                 scratch.pendingSlot = -1
             }
