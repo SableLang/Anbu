@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fetch HarfBuzz's shaping tests and digest the cases Sable.Drawing's
-first two tiers of scripts cover, for ShapingConformanceTests to shape
-through Anbu.Text.
+three tiers of scripts cover, for ShapingConformanceTests to shape through
+Anbu.Text.
 
     python3 -I tools/conformance/shaping/fetch.py
     python3 -I tools/conformance/shaping/fetch.py --out /some/dir
@@ -16,12 +16,16 @@ fonts/ they name. Nothing of HarfBuzz is run or built.
 A line of a .tests file is the font, hb-shape's options, the code points and
 the glyphs HarfBuzz shapes them to. This script reads each as data (the
 options split as a shell would, never run) and decides what to skip exactly
-as Sable's tools/conformance/drawing/shape.py does at v0.7.0 -- the code
+as Sable's tools/conformance/drawing/shape.py does at v0.9.0 -- the code
 below is ported from it -- so that the cases run here are the cases Sable
-runs against OpenTypeShaper: a script of tier 3 (Indic, the USE, Hangul
-jamo, Thai...), a vertical direction, variations, AAT tables, a cluster
-level other than 0, context before or after the text, features over a
-range, CFF glyph names and font collections are skipped, with the reason.
+runs against OpenTypeShaper: a script no tier shapes yet (Hangul jamo...),
+a vertical direction, variations, AAT tables, a cluster level other than 0,
+context before or after the text, the beginning of the text before a mark,
+features over a range, a glyph name of CFF's standard strings, font
+collections and the files a suite's DISABLED list names (which HarfBuzz
+does not run either) are skipped, with the reason. Indic, Khmer, Myanmar,
+Thai, Lao and the Universal Shaping Engine's scripts are kept: Sable 0.9.0
+shapes them (Rikarin/Sable#559).
 A case keeps the direction hb-shape is given, or the one it would guess
 from the first character of a script (Arabic's and Hebrew's right to left).
 
@@ -76,7 +80,7 @@ SUITES = ("in-house", "aots", "text-rendering-tests")
 # A generic client name: never anything about the user or their project.
 USER_AGENT = "anbu-conformance-fetch/1 (python-urllib)"
 
-# ---- From Sable v0.7.0's tools/conformance/drawing/shape.py ---------------
+# ---- From Sable v0.9.0's tools/conformance/drawing/shape.py ---------------
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
@@ -101,7 +105,11 @@ assert len(MAC_NAMES) == 258
 SCRIPTS = {"latn": "latn", "grek": "grek", "cyrl": "cyrl", "hani": "hani", "hira": "kana", "kana": "kana", "zyyy": "DFLT", "zinh": "DFLT",
            "arab": "arab", "hebr": "hebr", "syrc": "syrc", "nkoo": "nko ", "mong": "mong", "phag": "phag", "mand": "mand",
            "mani": "mani", "phlp": "phlp", "rohg": "rohg", "sogd": "sogd", "ougr": "ougr", "chrs": "chrs", "adlm": "adlm",
-           "thaa": "thaa", "samr": "samr"}
+           "thaa": "thaa", "samr": "samr", "thai": "thai", "laoo": "lao ",
+           "khmr": "khmr", "mymr": "mym2", "deva": "dev2", "beng": "bng2", "guru": "gur2", "gujr": "gjr2", "orya": "ory2",
+           "taml": "tml2", "telu": "tel2", "knda": "knd2", "mlym": "mlm2"}
+# The Universal Shaping Engine's, whose OpenType tags are their codes.
+SCRIPTS.update((tag, tag) for tag in """ahom bali batk bhks brah bugi buhd cakm cham cpmn diak dogr dupl egyp elym gara gong gonm gran gukh hano hmng hmnp java kali kawi khar khoj kits krai kthi lana lepc limb mahj maka marc medf modi mtei mult nagm nand newa onao plrd rjng saur shrd sidd sind sinh sogo soyo sund sunu sylo tagb takr tale tavt tfng tglg tibt tirh tnsa todr toto tutg vith wcho yezi zanb""".split())
 
 # The second tier's blocks: Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan,
 # Mandaic, Mongolian, Phags-pa, and those of the other scripts the Arabic
@@ -111,8 +119,25 @@ TIER_TWO = [(0x591, 0x8FF), (0x1800, 0x18AF), (0xA840, 0xA87F), (0xFB1D, 0xFDFF)
             (0x11660, 0x1167F), (0x1E900, 0x1E95F), (0x1EE00, 0x1EEFF)]
 
 
+# The third tier's blocks: the Indic shaper's (Devanagari to Malayalam,
+# Devanagari Extended), Thai and Lao, Myanmar and its extensions, Khmer and
+# its symbols, and the Universal Shaping Engine's scripts' blocks.
+TIER_THREE = [(0x900, 0xD7F), (0xA8E0, 0xA8FF), (0xD80, 0xDFF), (0xE00, 0xEFF), (0xF00, 0xFFF), (0x1000, 0x109F), (0x1700, 0x171F), (0x1720, 0x173F), (0x1740, 0x175F),
+              (0x1760, 0x177F), (0x1780, 0x17FF), (0x1900, 0x194F), (0x1950, 0x197F), (0x19E0, 0x19FF), (0x1A00, 0x1A1F), (0x1A20, 0x1AAF),
+              (0x1B00, 0x1B7F), (0x1B80, 0x1BBF), (0x1BC0, 0x1BFF), (0x1C00, 0x1C4F), (0x1CC0, 0x1CCF), (0x2D30, 0x2D7F), (0xA800, 0xA82F),
+              (0xA880, 0xA8DF), (0xA900, 0xA92F), (0xA930, 0xA95F), (0xA980, 0xA9DF), (0xA9E0, 0xA9FF), (0xAA00, 0xAA5F), (0xAA60, 0xAA7F),
+              (0xAA80, 0xAADF), (0xAAE0, 0xAAFF), (0xABC0, 0xABFF), (0x10570, 0x105BF), (0x105C0, 0x105FF), (0x10A00, 0x10A5F), (0x10D40, 0x10D8F),
+              (0x10E80, 0x10EBF), (0x10F00, 0x10F2F), (0x10FE0, 0x10FFF), (0x11000, 0x1107F), (0x11080, 0x110CF), (0x11100, 0x1114F), (0x11150, 0x1117F),
+              (0x11180, 0x111DF), (0x111E0, 0x111FF), (0x11200, 0x1124F), (0x11280, 0x112AF), (0x112B0, 0x112FF), (0x11300, 0x1137F), (0x11380, 0x113FF),
+              (0x11400, 0x1147F), (0x11480, 0x114DF), (0x11580, 0x115FF), (0x11600, 0x1165F), (0x11680, 0x116CF), (0x11700, 0x1174F), (0x11800, 0x1184F),
+              (0x11900, 0x1195F), (0x119A0, 0x119FF), (0x11A00, 0x11A4F), (0x11A50, 0x11AAF), (0x11BC0, 0x11BFF), (0x11C00, 0x11C6F), (0x11C70, 0x11CBF),
+              (0x11D00, 0x11D5F), (0x11D60, 0x11DAF), (0x11EE0, 0x11EFF), (0x11F00, 0x11F5F), (0x12F90, 0x12FFF), (0x13000, 0x1342F), (0x13430, 0x1345F),
+              (0x13460, 0x143FF), (0x16100, 0x1613F), (0x16A70, 0x16ACF), (0x16B00, 0x16B8F), (0x16D40, 0x16D7F), (0x16E40, 0x16E9F), (0x16F00, 0x16F9F),
+              (0x18B00, 0x18CFF), (0x1BC00, 0x1BC9F), (0x1E100, 0x1E14F), (0x1E290, 0x1E2BF), (0x1E2C0, 0x1E2FF), (0x1E4D0, 0x1E4FF), (0x1E5D0, 0x1E5FF)]
+
+
 class Skip(Exception):
-    """A case tiers 1 and 2 do not cover, and why."""
+    """A case the tiers do not cover, and why."""
 
 
 class Sfnt:
@@ -131,7 +156,7 @@ class Sfnt:
         head = self.table("head")
         self.units = struct.unpack_from(">H", head, 18)[0]
         self.glyph_count = struct.unpack_from(">H", self.table("maxp"), 4)[0]
-        self.names = self.post_names()
+        self.names = self.cff_names() if self.cff else self.post_names()
 
     def table(self, tag):
         offset, length = self.tables[tag]
@@ -164,6 +189,76 @@ class Sfnt:
                 names.append(None)
         return names
 
+    def cff_names(self):
+        """The glyph names of the CFF table's charset: its own strings, and
+        "?" for one of CFF's standard strings, which Sable's runner has not."""
+        cff = self.table("CFF ")
+
+        def index(at):
+            count = struct.unpack_from(">H", cff, at)[0]
+            if count == 0:
+                return [], at + 2
+            size = cff[at + 2]
+            offsets = [int.from_bytes(cff[at + 3 + size * k:at + 3 + size * (k + 1)], "big") for k in range(count + 1)]
+            base = at + 2 + size * (count + 1)
+            return [cff[base + offsets[k]:base + offsets[k + 1]] for k in range(count)], base + offsets[count] - 1 + 1
+
+        _, at = index(cff[2])
+        tops, at = index(at)
+        strings, _ = index(at)
+        top, operands, k = {}, [], 0
+        data = tops[0]
+        while k < len(data):
+            b = data[k]
+            if b <= 21:
+                op = b if b != 12 else 1200 + data[k + 1]
+                k += 1 if b != 12 else 2
+                top[op] = operands
+                operands = []
+            elif b == 28:
+                operands.append(struct.unpack_from(">h", data, k + 1)[0])
+                k += 3
+            elif b == 29:
+                operands.append(struct.unpack_from(">i", data, k + 1)[0])
+                k += 5
+            elif b == 30:
+                k += 1
+                while k < len(data) and (data[k] & 0x0F) != 0x0F and (data[k] >> 4) != 0x0F:
+                    k += 1
+                k += 1
+                operands.append(0)
+            elif b <= 246:
+                operands.append(b - 139)
+                k += 1
+            elif b <= 250:
+                operands.append((b - 247) * 256 + data[k + 1] + 108)
+                k += 2
+            else:
+                operands.append(-(b - 251) * 256 - data[k + 1] - 108)
+                k += 2
+        if 1230 in top:
+            # A CID font's glyphs have no names: hb-shape writes gidN.
+            return []
+        charset = top.get(15, [0])[0]
+        if charset <= 2:
+            # A predefined charset: names the runner has not.
+            return None
+        sids = [0]
+        fmt = cff[charset]
+        at = charset + 1
+        while len(sids) < self.glyph_count:
+            if fmt == 0:
+                sids.append(struct.unpack_from(">H", cff, at)[0])
+                at += 2
+                continue
+            first = struct.unpack_from(">H", cff, at)[0]
+            count = cff[at + 2] if fmt == 1 else struct.unpack_from(">H", cff, at + 2)[0]
+            at += 3 if fmt == 1 else 4
+            sids.extend(range(first, first + count + 1))
+        if any(sid - 391 >= len(strings) for sid in sids[:self.glyph_count]):
+            return None
+        return [".notdef" if sid == 0 else ("?" if sid < 391 else strings[sid - 391].decode("latin-1")) for sid in sids[:self.glyph_count]]
+
     def name(self, glyph):
         if self.names and glyph < len(self.names) and self.names[glyph]:
             return self.names[glyph]
@@ -191,8 +286,7 @@ class Sfnt:
         return bytes(out + body)
 
 
-# The characters of Arabic's blocks of every script (Common in Scripts.txt),
-# as OpenTypeShaper.sb's arabicCommon has them.
+# The characters of Arabic's blocks of every script (Common in Scripts.txt).
 ARABIC_COMMON = {0x605, 0x60C, 0x61B, 0x61F, 0x640, 0x6DD, 0x8E2, 0xFD3E, 0xFD3F, 0xFEFF}
 
 
@@ -217,9 +311,9 @@ def guessed_direction(codes):
     return "ltr"
 
 
-def tiers_one_and_two(code):
-    """Whether the character is of a script tier 1 or 2 shapes, or of none."""
-    if any(low <= code <= high for low, high in TIER_TWO):
+def tiers_one_to_three(code):
+    """Whether the character is of a script tiers 1 to 3 shape, or of none."""
+    if any(low <= code <= high for low, high in TIER_TWO + TIER_THREE):
         return True
     if code < 0x370:
         return True
@@ -306,13 +400,15 @@ def read_case(options, codes):
         elif key == "--cluster-level":
             if value != "0":
                 raise Skip("a cluster level other than 0")
+        elif key == "--bot" and codes and unicodedata.category(chr(codes[0]))[0] == "M":
+            raise Skip("the beginning of the text before a mark (a dotted circle)")
         elif key in ("--remove-default-ignorables", "--bot", "--eot", "--preserve-default-ignorables"):
             if any(unicodedata.category(chr(c)) == "Cf" or 0xFE00 <= c <= 0xFE0F or c == 0xAD for c in codes):
                 raise Skip("default ignorables handled otherwise")
         else:
             raise Skip(f"the option {key}")
     for c in codes:
-        if not tiers_one_and_two(c):
+        if not tiers_one_to_three(c):
             raise Skip("a script of a later tier")
         if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
             raise Skip("Hangul jamo (the Hangul shaper)")
@@ -373,7 +469,8 @@ def expected_ids(font, expected, want):
         return expected
     ids = {}
     for g in range(font.glyph_count):
-        ids.setdefault(font.name(g), g)
+        if font.name(g) != "?":
+            ids.setdefault(font.name(g), g)
     parts = []
     for item in expected.strip()[1:-1].split("|"):
         cut = len(item)
@@ -383,9 +480,29 @@ def expected_ids(font, expected, want):
                 cut = min(cut, k)
         name = item[:cut]
         if name not in ids:
+            if font.cff:
+                raise Skip("a glyph of CFF's standard names")
             raise Skip("a glyph name the font's post table does not give")
         parts.append(f"{ids[name]}{item[cut:]}")
     return "[" + "|".join(parts) + "]"
+
+
+def disabled(files):
+    """The test files a suite's DISABLED file lists, which HarfBuzz does not
+    run either, each with the comment above it (why)."""
+    off = {}
+    for suite in SUITES:
+        listed = files.get(f"{suite}/DISABLED")
+        if listed is None:
+            continue
+        why = "listed"
+        for line in listed.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("#"):
+                why = line.lstrip("# ").lower()
+            elif line:
+                off[(suite, line.rsplit("/", 1)[-1])] = why
+    return off
 
 
 def main(argv):
@@ -400,6 +517,7 @@ def main(argv):
     fonts = {}
     kept = []
     skipped = []
+    off = disabled(files)
     for path in sorted(files):
         suite, _, rest = path.partition("/")
         if not rest.startswith("tests/") or not rest.endswith(".tests"):
@@ -415,6 +533,8 @@ def main(argv):
             font_name, options, unicodes, expected = fields
             name = f"{suite}/{rest[len('tests/'):]}:{number}"
             try:
+                if (suite, rest.rsplit("/", 1)[-1]) in off:
+                    raise Skip(f"disabled in HarfBuzz: {off[(suite, rest.rsplit('/', 1)[-1])]}")
                 if expected.strip() == "*":
                     raise Skip("HarfBuzz expects no glyphs in particular")
                 codes = [int(u.strip()[2:], 16) for u in unicodes.split(",") if u.strip()]
@@ -436,7 +556,7 @@ def main(argv):
                 if "fvar" in font.tables and "--variations" in options:
                     raise Skip("variations")
                 want, features, script, language, direction = read_case(options, codes)
-                if font.cff and want["names"]:
+                if font.cff and want["names"] and font.names is None:
                     raise Skip("CFF glyph names")
                 written = expected_ids(font, expected, want)
                 stem = font_path.replace("/", "_")
