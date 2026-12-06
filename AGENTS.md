@@ -54,7 +54,7 @@ commands; this file is what to hold to while changing things.
 ## Building and testing
 
 ```bash
-sable check
+sable check --deny-warnings
 sable test
 sable test --doc
 sable fmt --check
