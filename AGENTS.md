@@ -30,6 +30,9 @@ commands; this file is what to hold to while changing things.
   a type is a domain boundary and the file is that boundary. A private type
   that exists only to serve the public one in the same file may stay with
   it; the moment it is used elsewhere it gets its own file.
+  `python3 -I tools/check-type-files.py`, run by CI, fails when one is
+  named from another file; a use that never names it (an enum's `.Case`
+  passed to a function of its file) is for the reader to catch.
 - **Each module has an index file,** `src/<Module>/<Module>.sb`
   (`src/lib.sb` for `Anbu` itself), holding the module's own comment — what
   belongs in it, what it was ported from, what it is waiting on — and
@@ -70,7 +73,19 @@ sable fmt --check
 
 - `expect`, `require`, `expectThrows`, cases with `@test(arguments:)`,
   fixtures, `forAll`. One test file per type, named `<Type>Tests.sb` in
-  `tests/`, its module `<Type>Tests`.
+  `tests/`, its module `<Type>Tests`. A type's tests are in that one file,
+  in sections (`// ---- ... ----`) where it has many, never split across
+  `<Type><Topic>Tests.sb` files beside it.
+- Three kinds of suite are allowed beside that rule, each named for what
+  it tests rather than for a type: a **feature** suite, for behaviour no
+  one type owns, `<Feature>Tests.sb` (`AccessibilityTests`,
+  `KeyboardNavigationTests`, `OrderTests`, and inline layout's
+  `Inline<Topic>Tests`); a **conformance** suite, reading an outside
+  suite's data, `<Area>ConformanceTests.sb` (`CascadeConformanceTests`,
+  `ShapingConformanceTests`); and a **protocol**'s, which is tested through
+  the types that conform to it, in their files (`Window` and `WindowHost`
+  in `SurfaceTests`), and has a `<Protocol>Tests.sb` only where it has
+  behaviour of its own. A concrete type still has its own file.
 - **No test may depend on the clock, the network or scheduling.** A UI test
   says which pass to run (`Anbu.Testing`'s `TestPass`) rather than waiting
   for one. Use a `TestClock` for time and animation.

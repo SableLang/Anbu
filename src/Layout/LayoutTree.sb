@@ -38,9 +38,9 @@ public final class LayoutTree {
     var links: LayoutLinks[>..] = []
     var flags: LayoutNodeState[>..] = []
 
-    // Allocated only once something needs one: a tree of ten thousand
-    // rectangles with no text in it pays nothing for the fact that text
-    // exists.
+    // Allocated only once a node is given one (`setMeasureFunction`,
+    // `setBaselineFunction`): a tree of ten thousand rectangles with no
+    // text in it pays nothing for the fact that text exists.
     var measureFunctions: ((MeasureRequest) -> LayoutSize)?[>..] = []
     var baselineFunctions: ((LayoutNodeId, F32, F32) -> F32)?[>..] = []
 
@@ -57,6 +57,23 @@ public final class LayoutTree {
     // plain data (`GridStyle` says why). A workaround for Rikarin/Sable#568, like
     // everything below that reads or writes this table.
     var gridStyles: GridStyle[>..] = []
+
+    // The grid area each out-of-flow child of a grid container was given,
+    // as a physical rectangle inside its container's border box, or NaN
+    // where it has none (`gridArea(of:)`). Allocated only once a grid
+    // gives one: a tree with no grid in it pays nothing for it, where it
+    // was sixteen bytes on every node's result (#194).
+    //
+    // CSS Grid 1 § 9 makes an absolutely positioned child's containing
+    // block its grid AREA rather than its container's padding box, and
+    // the area only exists while the tracks do — by the time the absolute
+    // pass runs, § 12's scratch is gone. So the rectangle is written here
+    // as the grid pass finishes, which is the same bargain
+    // `LayoutResult.blockStaticLeft` makes.
+    var gridAreas: LayoutBox[>..] = []
+
+    // What `gridAreas` holds for a node that was given no area.
+    static let noGridArea = LayoutBox(left: F32.nan, top: F32.nan, width: F32.nan, height: F32.nan)
 
     let children = ChildArena()
 
@@ -305,6 +322,12 @@ public final class LayoutTree {
     // What `pointScaleFactor` reads and writes.
     private var scale: F32 = 1
 
+    // Each node's `writing-mode` (`setWritingMode`), allocated only once a
+    // node is given a vertical one: a tree with no vertical text pays
+    // nothing for orthogonal flows but the emptiness test. Last, so that
+    // no field the passes read moves for it.
+    var writingModes: WritingMode[>..] = []
+
     // ── The tree ────────────────────────────────────────────────────────
 
     /// A new node, with every style property at its initial value and no
@@ -354,8 +377,14 @@ public final class LayoutTree {
         // Clears `ChildOrderStale` along with the rest, which is what
         // lets a queued slot that was freed and handed on be ignored.
         flags[index] = [.Live, .Dirty, .HasNewLayout]
-        measureFunctions[index] = none
-        baselineFunctions[index] = none
+        if !measureFunctions.isEmpty {
+            measureFunctions[index] = none
+        }
+
+        if !baselineFunctions.isEmpty {
+            baselineFunctions[index] = none
+        }
+
         if textFunctionCount > 0 && textFunctions[index] != none {
             textFunctions[index] = none
             textFunctionCount -= 1
@@ -370,12 +399,20 @@ public final class LayoutTree {
             gridStyles[index] = GridStyle()
         }
 
+        if !gridAreas.isEmpty {
+            gridAreas[index] = LayoutTree.noGridArea
+        }
+
         if !struts.isEmpty {
             struts[index] = StrutMetrics.zero
         }
 
         if !verticalAligns.isEmpty {
             verticalAligns[index] = VerticalAlign.Baseline
+        }
+
+        if !writingModes.isEmpty {
+            writingModes[index] = WritingMode.HorizontalTb
         }
 
         if !unicodeBidis.isEmpty {
@@ -506,12 +543,20 @@ public final class LayoutTree {
             gridStyles[index] = GridStyle()
         }
 
+        if !gridAreas.isEmpty {
+            gridAreas[index] = LayoutTree.noGridArea
+        }
+
         if !struts.isEmpty {
             struts[index] = StrutMetrics.zero
         }
 
         if !verticalAligns.isEmpty {
             verticalAligns[index] = VerticalAlign.Baseline
+        }
+
+        if !writingModes.isEmpty {
+            writingModes[index] = WritingMode.HorizontalTb
         }
 
         if !unicodeBidis.isEmpty {
@@ -540,8 +585,14 @@ public final class LayoutTree {
 
         links[index] = LayoutLinks()
         flags[index] = .None
-        measureFunctions[index] = none
-        baselineFunctions[index] = none
+        if !measureFunctions.isEmpty {
+            measureFunctions[index] = none
+        }
+
+        if !baselineFunctions.isEmpty {
+            baselineFunctions[index] = none
+        }
+
         if textFunctionCount > 0 && textFunctions[index] != none {
             textFunctions[index] = none
             textFunctionCount -= 1
@@ -754,6 +805,7 @@ public final class LayoutTree {
         }
 
         styles[index] = style
+        results[index].sizesForContentAlone = style.sizesForContentAlone
         markSubtreeDirty(index)
         // From the PARENT: the subtree walk has already marked this node,
         // and the walk upwards stops at the first node that is dirty
@@ -876,6 +928,75 @@ public final class LayoutTree {
 
     fn verticalAlignAt(_ index: Int) -> VerticalAlign =>
         verticalAligns.isEmpty ? VerticalAlign.Baseline : verticalAligns[index]
+
+    /// Which way a node's lines run (`WritingMode`): `horizontal-tb`
+    /// unless `setWritingMode` said otherwise.
+    public fn writingMode(of node: LayoutNodeId) -> WritingMode => writingModeAt(validated(node))
+
+    /// Says which way a node's lines run: CSS Writing Modes 4 § 3's
+    /// `writing-mode`. Kept beside the style, as `vertical-align` is: every
+    /// pass copies a style, and only an orthogonal item's sizing reads it.
+    ///
+    /// What is honoured so far is a vertical leaf that measures itself —
+    /// vertical text — inside horizontal containers: an orthogonal flow
+    /// (§ 7.3). Its measure callback is asked as any other's, in physical
+    /// terms, and answers with its inline size as a height; a grid offers
+    /// it the height its rows will give it (CSS Grid 1 § 12.1 step 1)
+    /// while its columns are sized. A container given a vertical mode
+    /// still lays its own children out horizontally.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var gridStyle = LayoutStyle()
+    /// gridStyle.display = .Grid
+    /// let grid = tree.createNode()
+    /// tree.setStyle(grid, gridStyle)
+    /// var tracks = GridStyle()
+    /// tracks.templateColumns = GridTrackList.parse("min-content")!
+    /// tracks.templateRows = GridTrackList.parse("40px")!
+    /// tree.setGridStyle(grid, tracks)
+    /// let text = tree.createNode()
+    /// tree.addChild(grid, text)
+    /// // Fourteen ten-point glyphs, down the page, a column of them as
+    /// // tall as the room offered: four columns in forty points.
+    /// tree.setMeasureFunction(text) { request in
+    ///     let offered: F32 = request.heightMode == .Undefined ? 140 : request.availableHeight
+    ///     let tall = offered.min(other: 140).max(other: 10)
+    ///     let columns = (140 / tall).rounded(.Up)
+    ///     return LayoutSize(width: columns * 10, height: tall)
+    /// }
+    /// tree.setWritingMode(text, .VerticalRl)
+    /// assert(tree.writingMode(of: text).isVertical)
+    /// tree.calculateLayout(grid, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: grid).width == 40)
+    /// ```
+    public fn setWritingMode(_ node: LayoutNodeId, _ mode: WritingMode) {
+        let index = validated(node)
+        if writingModes.isEmpty {
+            if mode == WritingMode.HorizontalTb {
+                return
+            }
+
+            writingModes.append(repeating: WritingMode.HorizontalTb, count: capacity)
+        }
+
+        if writingModes[index] == mode {
+            return
+        }
+
+        writingModes[index] = mode
+        markSubtreeDirty(index)
+        markDirtyAndPropagate(links[index].parent)
+    }
+
+    // Whether a node's inline axis is vertical, which inside the
+    // horizontal containers this module lays out makes it an orthogonal
+    // flow. One emptiness test where no node was ever given a mode.
+    @inline(always)
+    fn isOrthogonal(_ index: Int) -> Bool => !writingModes.isEmpty && writingModes[index].isVertical
+
+    fn writingModeAt(_ index: Int) -> WritingMode =>
+        writingModes.isEmpty ? WritingMode.HorizontalTb : writingModes[index]
 
     /// How a box takes part in the bidirectional order of the lines it is
     /// on (`UnicodeBidi`); `normal` unless `setUnicodeBidi` said otherwise.
@@ -1138,6 +1259,12 @@ public final class LayoutTree {
     public fn setTextIndent(_ node: LayoutNodeId, _ indent: F32) {
         let index = validated(node)
         let value = indent.isFinite ? indent : 0
+        // Nothing to say, where no node has said anything: no line box
+        // style is made to be compared.
+        if lineBoxStyles.isEmpty && value == 0 {
+            return
+        }
+
         var line = lineBoxStyleAt(index)
         if line.indent == value {
             return
@@ -1181,12 +1308,131 @@ public final class LayoutTree {
     /// ```
     public fn setTextAlignLast(_ node: LayoutNodeId, _ align: LineAlign?) {
         let index = validated(node)
+        if lineBoxStyles.isEmpty && align == none {
+            return
+        }
+
         var line = lineBoxStyleAt(index)
         if line.alignLast == align {
             return
         }
 
         line.alignLast = align
+        writeLineBoxStyle(index, line)
+    }
+
+    /// Where a block container's line boxes break (`text-wrap-style`);
+    /// `.Auto` unless `setTextWrapStyle` said otherwise.
+    public fn textWrapStyle(of node: LayoutNodeId) -> LineWrapStyle => lineBoxStyleAt(validated(node)).wrapStyle
+
+    /// Says where a block container's line boxes break: `text-wrap-style`
+    /// (CSS Text 4 § 5.3), `.Balance` and `.Pretty` as Chrome's score
+    /// breaker does (`ScoreLineBreaker`) across everything the lines hold,
+    /// with penalties in proportion to `size`, the container's font size.
+    /// The lines are still aligned in the whole width they have. Kept
+    /// beside the style, as `text-indent` is: only the inline pass reads
+    /// it.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var blockStyle = LayoutStyle()
+    /// blockStyle.display = .Block
+    /// blockStyle.setSize(.Width, .points(100))
+    /// let block = tree.createNode()
+    /// tree.setStyle(block, blockStyle)
+    /// var chipStyle = LayoutStyle()
+    /// chipStyle.display = .InlineBlock
+    /// chipStyle.setSize(.Width, .points(30))
+    /// chipStyle.setSize(.Height, .points(10))
+    /// var chips: LayoutNodeId[>..] = []
+    /// for _ in 0..<4 {
+    ///     let chip = tree.createNode()
+    ///     tree.setStyle(chip, chipStyle)
+    ///     tree.addChild(block, chip)
+    ///     chips.append(chip)
+    /// }
+    ///
+    /// // Three chips and one greedily; two and two balanced.
+    /// tree.setTextWrapStyle(block, .Balance)
+    /// tree.calculateLayout(block, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: chips[2]).left == 0 && tree.layout(of: chips[3]).left == 30)
+    /// ```
+    public fn setTextWrapStyle(_ node: LayoutNodeId, _ style: LineWrapStyle, size: F32 = 16) {
+        let index = validated(node)
+        var line = lineBoxStyleAt(index)
+        if line.wrapStyle == style && line.wrapSize == size {
+            return
+        }
+
+        line.wrapStyle = style
+        line.wrapSize = size
+        writeLineBoxStyle(index, line)
+    }
+
+    /// How many line boxes a block container shows (`line-clamp`), 0 for
+    /// all of them; 0 unless `setTextOverflow` said otherwise.
+    public fn lineClamp(of node: LayoutNodeId) -> Int => lineBoxStyleAt(validated(node)).clamp
+
+    /// Whether a block container's line boxes that overflow it end in an
+    /// ellipsis (`text-overflow: ellipsis`); false unless `setTextOverflow`
+    /// said otherwise.
+    public fn elidesLines(of node: LayoutNodeId) -> Bool => lineBoxStyleAt(validated(node)).elides
+
+    /// Says how a block container's line boxes are cut, for the texts that
+    /// share them (`setTextFunction`): `line-clamp` (CSS Overflow 4 § 4.2),
+    /// `clamp` lines and none past them, and `text-overflow: ellipsis`
+    /// (CSS Overflow 4 § 3.1), `elides`. A line either cuts ends in an
+    /// ellipsis `ellipsis` wide, in the container's font: the clamp's last
+    /// line where more follows it, and with `elides` every line that
+    /// overflows its line box. What fits before the ellipsis is drawn —
+    /// whole texts, atomic boxes and edges, then as many of a text's
+    /// grapheme clusters as fit — and none of the text after it
+    /// (`LayoutTextPiece.elidedFrom`), the line's geometry left as it was.
+    /// The lines past a clamp are laid out as Chrome lays them out and
+    /// draw no text, and the container is as tall as the lines it shows.
+    /// Only a line in its own order is cut: one the bidirectional order
+    /// rearranges (`InlineBidi`) is drawn whole. Kept beside the style, as
+    /// `text-indent` is: only the inline pass reads it.
+    ///
+    /// Anbu cuts whatever the container's `overflow`, which CSS asks to be
+    /// other than `visible`; the element tree inherits both properties, as
+    /// CSS does not (`Anbu.Styling`'s `InheritedProperties`).
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var blockStyle = LayoutStyle()
+    /// blockStyle.display = .Block
+    /// blockStyle.setSize(.Width, .points(100))
+    /// let block = tree.createNode()
+    /// tree.setStyle(block, blockStyle)
+    /// var chipStyle = LayoutStyle()
+    /// chipStyle.display = .InlineBlock
+    /// chipStyle.setSize(.Width, .points(60))
+    /// chipStyle.setSize(.Height, .points(10))
+    /// for _ in 0..<3 {
+    ///     let chip = tree.createNode()
+    ///     tree.setStyle(chip, chipStyle)
+    ///     tree.addChild(block, chip)
+    /// }
+    ///
+    /// // Three lines, of which the clamp shows one.
+    /// tree.setTextOverflow(block, clamp: 1, elides: false, ellipsis: 12)
+    /// assert(tree.lineClamp(of: block) == 1 && !tree.elidesLines(of: block))
+    /// tree.calculateLayout(block, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: block).height == 10)
+    /// ```
+    public fn setTextOverflow(_ node: LayoutNodeId, clamp: Int, elides: Bool, ellipsis: F32) {
+        let index = validated(node)
+        var line = lineBoxStyleAt(index)
+        let lines = clamp > 0 ? clamp : 0
+        let width = lines > 0 || elides ? ellipsis : 0
+        if line.clamp == lines && line.elides == elides && line.ellipsis == width {
+            return
+        }
+
+        line.clamp = lines
+        line.elides = elides
+        line.ellipsis = width
         writeLineBoxStyle(index, line)
     }
 
@@ -1545,6 +1791,31 @@ public final class LayoutTree {
     // How many rows and columns the named areas of the container at
     // `index` take up, which § 7.1 makes the least its explicit grid can
     // be. Off the style until Rikarin/Sable#568 (`GridStyle`).
+    // The grid area a node was given (`gridAreas`), or none.
+    fn gridArea(of index: Int) -> LayoutBox? {
+        if gridAreas.isEmpty || gridAreas[index].width.isNaN {
+            return none
+        }
+
+        return gridAreas[index]
+    }
+
+    // Records the grid area a grid container gave its out-of-flow child.
+    fn setGridArea(_ index: Int, _ area: LayoutBox) {
+        if gridAreas.isEmpty {
+            gridAreas.append(repeating: LayoutTree.noGridArea, count: capacity)
+        }
+
+        gridAreas[index] = area
+    }
+
+    // Forgets it, as a box laid out as nothing has none.
+    fn clearGridArea(_ index: Int) {
+        if !gridAreas.isEmpty {
+            gridAreas[index] = LayoutTree.noGridArea
+        }
+    }
+
     fn gridAreaExtentAt(_ index: Int) -> (rows: Int, columns: Int) {
         if gridStyles.isEmpty {
             return (rows: 0, columns: 0)
@@ -1567,7 +1838,14 @@ public final class LayoutTree {
             )
         }
 
-        measureFunctions[index] = measure
+        if measure != none && measureFunctions.isEmpty {
+            measureFunctions.append(repeating: none, count: capacity)
+        }
+
+        if !measureFunctions.isEmpty {
+            measureFunctions[index] = measure
+        }
+
         flags[index] = measure == none
             ? flags[index] & ~LayoutNodeState.HasMeasureFunction
             : flags[index] | LayoutNodeState.HasMeasureFunction
@@ -1579,7 +1857,14 @@ public final class LayoutTree {
     /// first item's, and a leaf's is its bottom edge.
     public fn setBaselineFunction(_ node: LayoutNodeId, _ baseline: ((LayoutNodeId, F32, F32) -> F32)?) {
         let index = validated(node)
-        baselineFunctions[index] = baseline
+        if baseline != none && baselineFunctions.isEmpty {
+            baselineFunctions.append(repeating: none, count: capacity)
+        }
+
+        if !baselineFunctions.isEmpty {
+            baselineFunctions[index] = baseline
+        }
+
         flags[index] = baseline == none
             ? flags[index] & ~LayoutNodeState.HasBaselineFunction
             : flags[index] | LayoutNodeState.HasBaselineFunction
@@ -2135,6 +2420,8 @@ public final class LayoutTree {
 
     // What a node answers when it is asked how big it wants to be.
     fn measure(_ index: Int, _ request: MeasureRequest) -> LayoutSize {
+        // Asked only of a node with `HasMeasureFunction`, which is given
+        // one only with the table allocated.
         if let measureFunction = measureFunctions[index] {
             return measureFunction(request)
         }
@@ -2144,6 +2431,7 @@ public final class LayoutTree {
 
     // Where a node says its baseline is, or nothing where it does not say.
     fn baseline(_ index: Int, _ width: F32, _ height: F32) -> F32 {
+        // Asked only of a node with `HasBaselineFunction`, as above.
         if let baselineFunction = baselineFunctions[index] {
             let value = baselineFunction(LayoutNodeId(index), width, height)
             precondition(
@@ -2543,8 +2831,14 @@ public final class LayoutTree {
         results.append(repeating: LayoutResult(), count: added)
         links.append(repeating: LayoutLinks(), count: added)
         flags.append(repeating: .None, count: added)
-        measureFunctions.append(repeating: none, count: added)
-        baselineFunctions.append(repeating: none, count: added)
+        if !measureFunctions.isEmpty {
+            measureFunctions.append(repeating: none, count: added)
+        }
+
+        if !baselineFunctions.isEmpty {
+            baselineFunctions.append(repeating: none, count: added)
+        }
+
         if !textFunctions.isEmpty {
             textFunctions.append(repeating: none, count: added)
         }
@@ -2558,12 +2852,20 @@ public final class LayoutTree {
             gridStyles.append(repeating: GridStyle(), count: added)
         }
 
+        if !gridAreas.isEmpty {
+            gridAreas.append(repeating: LayoutTree.noGridArea, count: added)
+        }
+
         if !struts.isEmpty {
             struts.append(repeating: StrutMetrics.zero, count: added)
         }
 
         if !verticalAligns.isEmpty {
             verticalAligns.append(repeating: VerticalAlign.Baseline, count: added)
+        }
+
+        if !writingModes.isEmpty {
+            writingModes.append(repeating: WritingMode.HorizontalTb, count: added)
         }
 
         if !unicodeBidis.isEmpty {
