@@ -28,7 +28,7 @@ and no declarations. It never holds two types because they are both short.
 ## The commands
 
 ```bash
-sable check
+sable check --deny-warnings
 ```
 
 ```bash

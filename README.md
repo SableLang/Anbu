@@ -72,7 +72,7 @@ The file extensions are `.axml` for markup and `.acss` for stylesheets.
 The toolchain version is pinned in `sable-toolchain`.
 
 ```bash
-sable check
+sable check --deny-warnings
 ```
 
 ```bash
