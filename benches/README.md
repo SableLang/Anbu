@@ -86,7 +86,7 @@ says when one no longer fails, so that it can be taken off.
 | `charts-static-1m` | a line of 1,000,000 points drawn the first time: its pyramid built, decimated to its pixels (target 30 ms, 4 vertices a pixel column) |
 | `charts-scatter-1m` | a scatter of 1,000,000 points as a density raster: the first draw, and a pan (targets 50 ms and 1 ms) |
 | `charts-zoom` | ten years of minute samples zoomed from all of it to a minute, a frame a step, through the pyramid (target 4 ms a frame) |
-| `charts-geo` | a world map of 250 regions and half a million vertices panned and zoomed, a frame a step, re-recorded from the vertices kept at each zoom (target 2 ms a frame); and projecting it once |
+| `charts-geo` | a world map of 250 regions and half a million vertices panned and zoomed, a frame a step, re-recorded from the vertices kept at each zoom (target 2 ms a frame); projecting it once; and the region under a pointer moving across it, through the map's index of its rings (no allocation a move) |
 | `charts-force` | one step of a force-directed layout over 10,000 nodes and 50,000 links, repulsion by Barnes–Hut (target 16 ms) |
 | `charts-treemap` | a squarified treemap of 100,000 leaves in 400 groups laid out (target 50 ms) |
 | `charts-hover` | the row nearest the pointer in 1,000,000 points (target 10 µs) |
