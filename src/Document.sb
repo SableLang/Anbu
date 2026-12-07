@@ -130,6 +130,18 @@ public final class Document: ContainerBoxes {
     var fontGrid: F32 = 1
     var recorder: DrawRecorder = DrawRecorder()
 
+    // The named images last drawn (`ImageTable.namesChanged`): what tells
+    // `update` to draw again what names one.
+    var imagesSeen: Int = ImageTable.namesChanged
+
+    // What an SVG image is drawn with (`svgRenderOptions`), made when one is
+    // first drawn and forgotten when the fonts change.
+    var svgOptions: SvgRenderOptions? = none
+
+    // The surface the draw pass is recording, as a rectangle: what a
+    // `fixed` background is placed in.
+    var drawnSurface: RectF = RectF.zero
+
     // What each element the draw pass is inside passes down and undoes,
     // where the tree is too deep to recurse over (`recordListed`): a stack
     // kept between passes.
@@ -330,6 +342,7 @@ public final class Document: ContainerBoxes {
         get => fontChain
         set {
             fontChain = newValue
+            svgOptions = none
             if collection != none {
                 // Each family's chain ends in these.
                 forgetFamilies()
@@ -362,6 +375,7 @@ public final class Document: ContainerBoxes {
         get => collection
         set {
             collection = newValue
+            svgOptions = none
             forgetFamilies()
             refont()
         }
@@ -1874,13 +1888,17 @@ public final class Document: ContainerBoxes {
     }
 
     // Says how an element's line boxes break and are cut, where it asks
-    // or asked before: the wrap style with the font size the score
-    // breaker's penalties are in proportion to, and the clamp and the
-    // ellipsis with how wide the ellipsis is in the element's own font, as
-    // Chrome measures it in the block's.
+    // or asked before: whether they wrap beside an atomic box, the wrap
+    // style with the font size the score breaker's penalties are in
+    // proportion to, and the clamp and the ellipsis with how wide the
+    // ellipsis is in the element's own font, as Chrome measures it in the
+    // block's.
     @inline(never)
     fn setLineBreaking(_ element: Element) {
         let paragraph = element.computedParagraph
+        // Stores nothing in a tree where nothing has said `nowrap`.
+        layout.setTextWrapMode(element.layoutId, wraps: paragraph.wrap.breaks)
+
         let wrap = Document.lineWrapStyle(paragraph.wrapStyle)
         let clamp = paragraph.maxLines
         let elides = paragraph.overflow == .Ellipsis
@@ -2043,6 +2061,7 @@ public final class Document: ContainerBoxes {
     /// assert(document.drawing.count == 1 && document.drawing.paint(at: 0) == Paint.Solid(Color.red))
     /// ```
     public fn draw() -> Int {
+        drawnSurface = RectF(x: 0, y: 0, width: width, height: height)
         if deepest >= Document.walkDepth {
             return drawDeep()
         }
@@ -2090,6 +2109,7 @@ public final class Document: ContainerBoxes {
             recorder.images = kept.images
             surface.recorder = none
             recorder.restart()
+            drawnSurface = RectF(x: 0, y: 0, width: surface.width, height: surface.height)
             if listed {
                 recordListed(surface.root, Element.visibilityProperty.defaultValue)
             } else {
@@ -2099,6 +2119,8 @@ public final class Document: ContainerBoxes {
             surface.recorder = recorder
             recorder = kept
         }
+
+        drawnSurface = RectF(x: 0, y: 0, width: width, height: height)
     }
 
     // An element and everything in it, by recursing: for a tree no deeper
@@ -2349,9 +2371,22 @@ public final class Document: ContainerBoxes {
 
     // Its `background-image` layers, the last first so that the first is on
     // top (CSS Backgrounds 3 § 3.1), over its background colour: each in
-    // the boxes its origin and clip name.
+    // the boxes its origin and clip name. An `inline` box's are its
+    // fragments' (`fragmentImages`).
     @inline(never)
     fn backgroundImages(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        if element.paint.isInline {
+            return
+        }
+
+        let radius = element.paint.radius
+        backgroundLayers(element, id, box, CornerRadii(uniform: radius > 0 ? radius : 0))
+    }
+
+    // The layers over a border box: its padding and content boxes inside
+    // it by the element's borders and padding, and only what of them can
+    // be seen drawn.
+    fn backgroundLayers(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ radii: CornerRadii) {
         guard let extras = element.paint.extras else {
             return
         }
@@ -2372,11 +2407,163 @@ public final class Document: ContainerBoxes {
             width: padding.width - padLeft - layout.resolvedPadding(of: id, .Right),
             height: padding.height - padTop - layout.resolvedPadding(of: id, .Bottom)
         )
+        // What can be seen, in the element's coordinates: the clip, where
+        // nothing turns or scales them.
+        var visible = RectF(x: -F32.greatestFiniteMagnitude / 4, y: -F32.greatestFiniteMagnitude / 4, width: F32.greatestFiniteMagnitude / 2, height: F32.greatestFiniteMagnitude / 2)
+        if recorder.currentTransform == Matrix3x2.identity {
+            visible = drawnSurface
+            if let clip = recorder.currentClip {
+                visible = BackgroundLayer.meet(visible, clip)
+            }
+        }
+
         let table = recorder.images
+        let options = svgRenderOptions(table)
+        let scrolled = element.scrollExtent
         var at = extras.backgrounds.count - 1
         while at >= 0 {
-            extras.backgrounds[at].paint(&recorder, table, border: box, padding: padding, content: content, radius: element.paint.radius)
+            extras.backgrounds[at].paint(&recorder, table, border: box, padding: padding, content: content, radii: radii, viewport: drawnSurface, scrolled: scrolled, visible: visible, options: options)
             at -= 1
+        }
+    }
+
+    // An `inline` box's layers over one of its fragments. Sliced (CSS
+    // Fragmentation 3's `box-decoration-break: slice`), the box is painted
+    // as if its fragments stood in one line, end to end, the first at the
+    // start, and each fragment shows its part of that: the background runs
+    // on from one to the next, and only the ends' corners are rounded.
+    // Under `clone` each fragment is a box of its own.
+    @inline(never)
+    fn fragmentImages(_ element: Element, _ id: LayoutNodeId, _ fragment: LayoutFragment, _ rect: RectF) {
+        if !(rect.width > 0) || !(rect.height > 0) {
+            return
+        }
+
+        var before: F32 = 0
+        var total = fragment.width
+        let count = layout.hasFragments ? layout.fragmentCount(of: id) : 0
+        if count > 1 && !(fragment.carriesStart && fragment.carriesEnd) {
+            total = 0
+            var seen = false
+            var k = 0
+            while k < count {
+                let each = layout.fragment(of: id, at: k)
+                if each.left == fragment.left && each.top == fragment.top {
+                    seen = true
+                }
+
+                if !seen {
+                    before += each.width
+                }
+
+                total += each.width
+                k += 1
+            }
+        }
+
+        // Its place along the strip: from the start, which in a right-to-
+        // left line is the strip's right.
+        var offset = before
+        if layout.resolvedDirection(of: id) == .Rtl {
+            offset = total - before - fragment.width
+        }
+
+        let strip = RectF(x: rect.x - offset, y: rect.y, width: total, height: rect.height)
+        let radius = element.paint.radius
+        recorder.pushClip(rect: rect)
+        backgroundLayers(element, id, strip, CornerRadii(uniform: radius > 0 ? radius : 0))
+        recorder.popClip()
+    }
+
+    /// What an SVG image in the document is drawn with
+    /// (`SvgDocument.render(into:viewport:options:)`): its text in the
+    /// faces `fontCollection` has of the families it names, else in the
+    /// first of `fonts`, whose fonts are also the fallback for what a face
+    /// lacks; and the files its `<image href>`s name, from `images`. A
+    /// `Picture` of an SVG and an SVG `background-image` are drawn with it.
+    /// Made once, and again once the fonts change. `table` is the
+    /// document's `images`: a picture, drawing into the recorder that holds
+    /// them, passes the recorder's rather than have the document read it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// document.fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
+    /// let options = document.svgRenderOptions(document.images)
+    /// assert(options.fonts(SvgFontQuery(families: ["nothing-here"])) != none)
+    /// assert(options.resources("missing.png") == none)
+    /// ```
+    @inline(never)
+    public fn svgRenderOptions(_ table: ImageTable) -> SvgRenderOptions {
+        if let made = svgOptions {
+            return made
+        }
+
+        let made = Document.svgOptionsOf(collection, fontChain, table)
+        svgOptions = made
+        return made
+    }
+
+    // The options of those fonts and that table, which they hold rather
+    // than the document, which holds them.
+    static fn svgOptionsOf(_ collection: FontCollection?, _ chain: FontChain?, _ table: ImageTable) -> SvgRenderOptions {
+        var made = SvgRenderOptions()
+        made.fonts = { (query: SvgFontQuery) in
+            if let faces = collection {
+                let traits = FontTraits(weight: query.weight, style: query.italic ? .Italic : .Normal, stretch: query.stretch)
+                for family in query.families {
+                    if let face = faces.match(family, traits) {
+                        return face.font
+                    }
+                }
+            }
+
+            return chain?.fonts.first
+        }
+
+        made.fallbackFont = { (wanted: Char, _: Font[>..]) in
+            guard let fonts = chain?.fonts else {
+                return none
+            }
+
+            for font in fonts {
+                if font.glyph(for: wanted) != none {
+                    return font
+                }
+            }
+
+            return none
+        }
+
+        made.resources = { (address: String) in
+            guard let handle = table.handle(named: address) else {
+                return none
+            }
+
+            return table.encoded(for: handle)
+        }
+
+        return made
+    }
+
+    // A named image was added or taken out: what names one draws again,
+    // and an empty leaf, which may be a picture naming it (whose size it
+    // gives), is measured again.
+    @inline(never)
+    fn renamedImages() {
+        imagesSeen = ImageTable.namesChanged
+        var at = 0
+        while at < bySlot.count {
+            if let element = bySlot[at] {
+                if element.paint.hasBackgroundImage {
+                    element.invalidate(.Draw)
+                }
+
+                if element.childCount == 0 && element.text.isEmpty {
+                    element.invalidate(.Measure)
+                }
+            }
+
+            at += 1
         }
     }
 
@@ -2441,12 +2628,16 @@ public final class Document: ContainerBoxes {
         }
 
         if paint.radius > 0 && (carriesLeft || carriesRight) && rect.width > 0 && rect.height > 0 {
-            paintRoundedFragment(paint, rect, carriesLeft, carriesRight, left, top, right, bottom)
+            paintRoundedFragment(element, id, fragment, rect, carriesLeft, carriesRight, left, top, right, bottom)
             return
         }
 
         if paint.inlineBackground && rect.width > 0 && rect.height > 0 {
             recorder.fill(rect: rect, with: Paint.Solid(paint.background))
+        }
+
+        if paint.hasBackgroundImage {
+            fragmentImages(element, id, fragment, rect)
         }
 
         if paint.hasShadows {
@@ -2494,7 +2685,9 @@ public final class Document: ContainerBoxes {
     // bands of a square box where they do not.
     @inline(never)
     fn paintRoundedFragment(
-        _ paint: PaintStyle,
+        _ element: Element,
+        _ id: LayoutNodeId,
+        _ fragment: LayoutFragment,
         _ rect: RectF,
         _ roundsLeft: Bool,
         _ roundsRight: Bool,
@@ -2503,11 +2696,16 @@ public final class Document: ContainerBoxes {
         _ right: F32,
         _ bottom: F32
     ) {
+        let paint = element.paint
         let radius = paint.radius
         if paint.inlineBackground {
             recorder.beginShape()
             roundedOutline(rect, radius, radius, roundsLeft, roundsRight)
             recorder.fill(recorder.endShape(), with: Paint.Solid(paint.background))
+        }
+
+        if paint.hasBackgroundImage {
+            fragmentImages(element, id, fragment, rect)
         }
 
         if paint.hasShadows {
@@ -2712,40 +2910,43 @@ public final class Document: ContainerBoxes {
         let layers = backgroundsOf(style, context)
         if !layers.isEmpty {
             made.madeExtras().backgrounds = layers
-            // An `inline` box's background is its fragments' (#375 leaves
-            // its images undrawn).
-            made.hasBackgroundImage = !made.isInline
+            // An `inline` box's are painted with its fragments
+            // (`fragmentImages`), not first (`backgroundImages`).
+            made.hasBackgroundImage = true
         }
     }
 
-    // `background-image`'s layers that name an image, each with what the
-    // other background lists give its place (CSS Backgrounds 3 § 2.2: a
-    // list shorter than the images repeats); none where the images are no
-    // list of `url()`s and `none`s. A part of another list that cannot be
-    // read leaves its layer the initial value there.
+    // `background-image`'s layers that name an image or are a gradient,
+    // each with what the other background lists give its place (CSS
+    // Backgrounds 3 § 2.2: a list shorter than the images repeats); none
+    // where the images are no list of `url()`s, gradients and `none`s. A
+    // part of another list that cannot be read leaves its layer the
+    // initial value there.
     @inline(never)
     fn backgroundsOf(_ style: ComputedStyle, _ context: LengthContext) -> BackgroundLayer[>..] {
         guard let id = style.value(of: paintIds.backgroundImage) else {
             return []
         }
 
-        guard let names = BackgroundLayer.images(styles.values.components(of: id)) else {
+        let keywords = styles.parser.keywords
+        let ink = colour(style, paintIds.color) ?? Color.black
+        let stopColour = { (value: StyleValue) in self.stopColour(value, ink) }
+        guard let images = BackgroundLayer.images(styles.values.components(of: id), styles.parser, context, stopColour) else {
             return []
         }
 
-        let keywords = styles.parser.keywords
         let positions = backgroundList(style, paintIds.backgroundPosition)
         let sizes = backgroundList(style, paintIds.backgroundSize)
         let repeats = backgroundList(style, paintIds.backgroundRepeat)
+        let attachments = backgroundList(style, paintIds.backgroundAttachment)
         let origins = backgroundList(style, paintIds.backgroundOrigin)
         let clips = backgroundList(style, paintIds.backgroundClip)
         var made: BackgroundLayer[>..] = []
         var at = 0
-        while at < names.count {
-            if let name = names[at] {
-                var layer = BackgroundLayer(name: name)
+        while at < images.count {
+            if var layer = images[at] {
                 if !positions.isEmpty {
-                    if let position = StylePosition.read(positions[at % positions.count], keywords: keywords, context: context) {
+                    if let position = StylePosition.read(positions[at % positions.count], keywords: keywords, context: context, threeValues: true) {
                         layer.position = position
                     }
                 }
@@ -2764,6 +2965,10 @@ public final class Document: ContainerBoxes {
                     }
                 }
 
+                if !attachments.isEmpty {
+                    layer.attachment = BackgroundLayer.attachmentOf(attachments[at % attachments.count], keywords) ?? layer.attachment
+                }
+
                 if !origins.isEmpty {
                     layer.origin = BackgroundLayer.boxOf(origins[at % origins.count], keywords) ?? layer.origin
                 }
@@ -2779,6 +2984,28 @@ public final class Document: ContainerBoxes {
         }
 
         return made
+    }
+
+    // A gradient stop's colour: one written, `currentcolor` (the element's
+    // `color`) or a system colour; none for any other value.
+    fn stopColour(_ value: StyleValue, _ ink: Color) -> Color? {
+        if let read = value.colour {
+            return read
+        }
+
+        guard let word = value.keyword else {
+            return none
+        }
+
+        if word == paintIds.currentColor {
+            return ink
+        }
+
+        if let system = systemColour(word) {
+            return palette[system]
+        }
+
+        return none
     }
 
     // A background property's layers, or none where it is not set.
@@ -4254,6 +4481,10 @@ public final class Document: ContainerBoxes {
             Document.relabel(root)
         }
 
+        if imagesSeen != ImageTable.namesChanged {
+            renamedImages()
+        }
+
         var wanted = Invalidation.Style
         if last != .Style {
             wanted = wanted | .Measure
@@ -4510,10 +4741,10 @@ public final class Document: ContainerBoxes {
         // `TextLayout`'s, which indents them from the paragraph style.
         layout.setTextIndent(id, element.computedParagraph.indent)
         layout.setTextAlignLast(id, builder.textAlignLast(style))
-        // And `text-wrap-style`, `line-clamp` and `text-overflow`, for the
-        // same line boxes (#370): looked at only where the paragraph style
-        // moved, or for an element that asked for them before, whose font
-        // can move under them.
+        // And `text-wrap-mode`, `text-wrap-style`, `line-clamp` and
+        // `text-overflow`, for the same line boxes (#370): looked at only
+        // where the paragraph style moved, or for an element that asked for
+        // them before, whose font can move under them.
         if paragraphMoved || element.breaksLines {
             setLineBreaking(element)
         }
@@ -5388,6 +5619,7 @@ struct PaintProperties {
     let backgroundPosition: Int
     let backgroundSize: Int
     let backgroundRepeat: Int
+    let backgroundAttachment: Int
     let backgroundOrigin: Int
     let backgroundClip: Int
 
@@ -5417,6 +5649,7 @@ struct PaintProperties {
         backgroundPosition = names.intern("background-position")
         backgroundSize = names.intern("background-size")
         backgroundRepeat = names.intern("background-repeat")
+        backgroundAttachment = names.intern("background-attachment")
         backgroundOrigin = names.intern("background-origin")
         backgroundClip = names.intern("background-clip")
     }
@@ -5441,6 +5674,7 @@ struct PaintProperties {
         support.declare(backgroundPosition, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-position", values, id) })
         support.declare(backgroundSize, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-size", values, id) })
         support.declare(backgroundRepeat, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-repeat", values, id) })
+        support.declare(backgroundAttachment, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-attachment", values, id) })
         support.declare(backgroundOrigin, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-origin", values, id) })
         support.declare(backgroundClip, reads: { (values: ValueTable, id: Int) in BackgroundLayer.supports("background-clip", values, id) })
     }
