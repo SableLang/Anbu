@@ -1,0 +1,1035 @@
+module Anbu
+
+import Anbu.Layout
+import Anbu.Styling
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+
+// A gradient that a layer of `background-image` is (CSS Images 3 § 3,
+// and Level 4's `conic-gradient()` and `in <colorspace>`): `linear-`,
+// `radial-` and `conic-gradient()` and their `repeating-` forms, read once
+// when the element's style is applied (`read`) and made into a paint for
+// each tile it is drawn in (`paint(in:)`), as an image with no natural
+// size is: its tile is the positioning area unless `background-size`
+// says otherwise.
+//
+// The stops' colours are mixed premultiplied, as CSS mixes them: in sRGB
+// by the back end itself, in `srgb-linear`, `oklab` or `oklch` by eight
+// stops between each two (as are a transition hint's curve), which is
+// within a level of the exact curve. The colour spaces read are those
+// four; `in` any other, or a hue method but `shorter`, is not read, and
+// nor is the layer.
+struct BackgroundGradient {
+    var shape: Int
+    var repeating: Bool
+
+    // A linear gradient's direction: an angle in degrees (0 is up, 90 to
+    // the right), or towards a corner, which hangs on the box's shape:
+    // `cornerX` and `cornerY` are -1 or 1 then, 0 otherwise.
+    var angle: F32
+    var cornerX: F32
+    var cornerY: F32
+
+    // A radial gradient's ending shape: a circle or an ellipse, and how big
+    // (`closestSide` … `farthestCorner`, or `explicitSize` and `radiusX`
+    // and `radiusY`, pixels or percentages of the box's width and height).
+    var circle: Bool
+    var extent: Int
+    var radiusX: StyleLength
+    var radiusY: StyleLength
+
+    // Where a radial or conic gradient's centre is, of the box.
+    var center: StylePosition
+
+    // The colour stops and transition hints, in order: a hint has no
+    // colour. A position is pixels or a percentage of the gradient line
+    // (of a turn for a conic gradient), none where it was not given.
+    var stops: GradientPoint[>..]
+
+    // The colour space the stops are mixed in.
+    var space: Int
+
+    static let linearShape = 0
+    static let radialShape = 1
+    static let conicShape = 2
+
+    static let closestSide = 0
+    static let farthestSide = 1
+    static let closestCorner = 2
+    static let farthestCorner = 3
+    static let explicitSize = 4
+
+    static let srgbSpace = 0
+    static let linearSpace = 1
+    static let oklabSpace = 2
+    static let oklchSpace = 3
+
+    // How many stops stand for the curve between two, where the back end's
+    // straight sRGB mix is not the one asked for.
+    static let steps = 8
+
+    // The most stops a repeating conic gradient is unrolled to; past it,
+    // the back end's repeat (whose seam may not be at the start angle).
+    static let mostUnrolled = 1024
+
+    init(shape: Int, repeating: Bool) {
+        self.shape = shape
+        self.repeating = repeating
+        // Down for a linear gradient, from the top for a conic one.
+        angle = shape == BackgroundGradient.linearShape ? 180 : 0
+        cornerX = 0
+        cornerY = 0
+        circle = false
+        extent = BackgroundGradient.farthestCorner
+        radiusX = StyleLength.zero
+        radiusY = StyleLength.zero
+        center = StylePosition.center
+        stops = []
+        space = BackgroundGradient.srgbSpace
+    }
+
+    // ---- Reading ------------------------------------------------------------
+
+    // The gradient a component is, or none where it is no gradient this
+    // reads. `colour` turns a stop's value into its colour (none where it is
+    // none): `currentcolor` and the system colours are the element's.
+    static fn read(_ component: ComponentValueSyntax, _ parser: StyleValueParser, _ context: LengthContext, _ colour: (StyleValue) -> Color?) -> BackgroundGradient? {
+        guard let function = component.asFunctionValue else {
+            return none
+        }
+
+        var name = AcssText.fold(SelectorParser.functionName(function.name.text))
+        var repeating = false
+        if name.hasPrefix("repeating-") {
+            repeating = true
+            name = name.slice(from: 10, to: name.count)
+        }
+
+        var made = match name {
+            case "linear-gradient" => BackgroundGradient(shape: BackgroundGradient.linearShape, repeating: repeating)
+            case "radial-gradient" => BackgroundGradient(shape: BackgroundGradient.radialShape, repeating: repeating)
+            case "conic-gradient"  => BackgroundGradient(shape: BackgroundGradient.conicShape, repeating: repeating)
+            case _                 => return none
+        }
+
+        var inside: ComponentValueSyntax[>..] = []
+        for each in function.values {
+            inside.append(each)
+        }
+
+        let groups = StyleValueParser.splitOnCommas(inside)
+        var first = 0
+        if groups.isEmpty {
+            return none
+        }
+
+        let prelude = parser.parse(groups[0])
+        if prelude.isUnknown {
+            return none
+        }
+
+        if made.point(prelude, context, colour) == none {
+            if !made.readPrelude(prelude, parser.keywords, context) {
+                return none
+            }
+
+            first = 1
+        }
+
+        var colours = 0
+        var hinted = true
+        var at = first
+        while at < groups.count {
+            let value = parser.parse(groups[at])
+            guard let points = made.point(value, context, colour) else {
+                return none
+            }
+
+            // A hint stands between two colour stops, never two hints.
+            let hint = points[0].hint
+            if hint && hinted {
+                return none
+            }
+
+            hinted = hint
+            for each in points {
+                made.stops.append(each)
+            }
+
+            if !hint {
+                colours += points.count
+            }
+
+            at += 1
+        }
+
+        // Two colour stops at least (a stop of two positions is two), and
+        // a hint never last.
+        if colours < 2 || hinted {
+            return none
+        }
+
+        return made
+    }
+
+    // The colour stop or the hint a comma's part is: one point, or two for
+    // a stop of two positions; none where it is neither.
+    fn point(_ value: StyleValue, _ context: LengthContext, _ colour: (StyleValue) -> Color?) -> GradientPoint[>..]? {
+        var parts = value.items
+        if parts.isEmpty {
+            parts = [value]
+        }
+
+        if parts.count == 1 {
+            if let at = position(parts[0], context) {
+                return [GradientPoint(hint: at)]
+            }
+        }
+
+        if parts.count > 3 {
+            return none
+        }
+
+        guard let ink = colour(parts[0]) else {
+            return none
+        }
+
+        if parts.count == 1 {
+            return [GradientPoint(ink, at: none)]
+        }
+
+        var made: GradientPoint[>..] = []
+        var at = 1
+        while at < parts.count {
+            guard let place = position(parts[at], context) else {
+                return none
+            }
+
+            made.append(GradientPoint(ink, at: place))
+            at += 1
+        }
+
+        return made
+    }
+
+    // A stop's or a hint's position: a length or a percentage, or an angle
+    // or a percentage for a conic gradient (as a percentage of a turn).
+    fn position(_ value: StyleValue, _ context: LengthContext) -> StyleLength? {
+        if shape == BackgroundGradient.conicShape {
+            if case .Length(let number, let unit) = value {
+                if unit == .Degrees {
+                    return StyleLength.percent(number / 360 * 100)
+                }
+
+                if unit == .Percent {
+                    return StyleLength.percent(number)
+                }
+
+                return none
+            }
+
+            if case .Number(let number) = value {
+                return number == 0 ? StyleLength.percent(0) : none
+            }
+
+            return none
+        }
+
+        let length = context.length(value)
+        if length.unit == .Point || length.unit == .Percent {
+            return length
+        }
+
+        return none
+    }
+
+    // What comes before the stops: the direction, the shape and size, the
+    // centre, the start angle, and the colour space, as the function takes
+    // them; whether it was one.
+    mutating fn readPrelude(_ prelude: StyleValue, _ keywords: NameTable, _ context: LengthContext) -> Bool {
+        var parts = prelude.items
+        if parts.isEmpty {
+            parts = [prelude]
+        }
+
+        // `in <space> [<hue> hue]?`, before the rest or after it.
+        var rest: StyleValue[>..] = []
+        var at = 0
+        var spaced = false
+        while at < parts.count {
+            if BackgroundLayer.word(parts[at], keywords) != "in" {
+                rest.append(parts[at])
+                at += 1
+                continue
+            }
+
+            if spaced || at + 1 >= parts.count {
+                return false
+            }
+
+            spaced = true
+            match BackgroundLayer.word(parts[at + 1], keywords) {
+                case "srgb"        => { space = BackgroundGradient.srgbSpace }
+                case "srgb-linear" => { space = BackgroundGradient.linearSpace }
+                case "oklab"       => { space = BackgroundGradient.oklabSpace }
+                case "oklch"       => { space = BackgroundGradient.oklchSpace }
+                case _             => return false
+            }
+
+            at += 2
+            if space == BackgroundGradient.oklchSpace && at + 1 < parts.count && BackgroundLayer.word(parts[at + 1], keywords) == "hue" {
+                if BackgroundLayer.word(parts[at], keywords) != "shorter" {
+                    return false
+                }
+
+                at += 2
+            }
+
+            // The space ends the prelude or starts it.
+            if at < parts.count && !rest.isEmpty {
+                return false
+            }
+        }
+
+        if rest.isEmpty {
+            return spaced
+        }
+
+        if shape == BackgroundGradient.linearShape {
+            return readDirection(rest, keywords)
+        }
+
+        if shape == BackgroundGradient.radialShape {
+            return readEndingShape(rest, keywords, context)
+        }
+
+        return readConic(rest, keywords, context)
+    }
+
+    // `<angle>` or `to <side-or-corner>`.
+    mutating fn readDirection(_ parts: StyleValue[:], _ keywords: NameTable) -> Bool {
+        if parts.count == 1 {
+            guard let degrees = BackgroundGradient.angleOf(parts[0]) else {
+                return false
+            }
+
+            angle = degrees
+            return true
+        }
+
+        if BackgroundLayer.word(parts[0], keywords) != "to" || parts.count > 3 {
+            return false
+        }
+
+        var x: F32 = 0
+        var y: F32 = 0
+        var at = 1
+        while at < parts.count {
+            match BackgroundLayer.word(parts[at], keywords) {
+                case "left" => {
+                    if x != 0 { return false }
+                    ;
+                    x = -1
+                }
+                case "right" => {
+                    if x != 0 { return false }
+                    ;
+                    x = 1
+                }
+                case "top" => {
+                    if y != 0 { return false }
+                    ;
+                    y = -1
+                }
+                case "bottom" => {
+                    if y != 0 { return false }
+                    ;
+                    y = 1
+                }
+                case _ => return false
+            }
+
+            at += 1
+        }
+
+        if x != 0 && y != 0 {
+            cornerX = x
+            cornerY = y
+        } else if x != 0 {
+            angle = x > 0 ? 90 : 270
+        } else {
+            angle = y > 0 ? 180 : 0
+        }
+
+        return true
+    }
+
+    // `[<shape> || <size>]? [at <position>]?`.
+    mutating fn readEndingShape(_ parts: StyleValue[:], _ keywords: NameTable, _ context: LengthContext) -> Bool {
+        var at = 0
+        var shaped = false
+        var sized = false
+        var lengths: StyleLength[>..] = []
+        while at < parts.count {
+            let word = BackgroundLayer.word(parts[at], keywords)
+            if word == "at" {
+                break
+            }
+
+            match word {
+                case "circle", "ellipse" => {
+                    if shaped {
+                        return false
+                    }
+
+                    shaped = true
+                    circle = word == "circle"
+                }
+                case "closest-side", "farthest-side", "closest-corner", "farthest-corner" => {
+                    if sized || !lengths.isEmpty {
+                        return false
+                    }
+
+                    sized = true
+                    extent = match word {
+                        case "closest-side"   => BackgroundGradient.closestSide
+                        case "farthest-side"  => BackgroundGradient.farthestSide
+                        case "closest-corner" => BackgroundGradient.closestCorner
+                        case _                => BackgroundGradient.farthestCorner
+                    }
+                }
+                case _ => {
+                    let length = context.length(parts[at])
+                    if sized || (length.unit != .Point && length.unit != .Percent) || length.value < 0 {
+                        return false
+                    }
+
+                    lengths.append(length)
+                }
+            }
+
+            at += 1
+        }
+
+        if !lengths.isEmpty {
+            // One length is a circle's radius, never a percentage; two are
+            // an ellipse's.
+            if lengths.count > 2 {
+                return false
+            }
+
+            if !shaped {
+                circle = lengths.count == 1
+            }
+
+            if circle != (lengths.count == 1) || (circle && lengths[0].unit == .Percent) {
+                return false
+            }
+
+            extent = BackgroundGradient.explicitSize
+            radiusX = lengths[0]
+            radiusY = lengths[lengths.count - 1]
+        }
+
+        return readCentre(parts, at, keywords, context)
+    }
+
+    // `[from <angle>]? [at <position>]?`.
+    mutating fn readConic(_ parts: StyleValue[:], _ keywords: NameTable, _ context: LengthContext) -> Bool {
+        var at = 0
+        if BackgroundLayer.word(parts[0], keywords) == "from" {
+            if parts.count < 2 {
+                return false
+            }
+
+            guard let degrees = BackgroundGradient.angleOf(parts[1]) else {
+                return false
+            }
+
+            angle = degrees
+            at = 2
+        }
+
+        return readCentre(parts, at, keywords, context)
+    }
+
+    // `at <position>` from `at`, or nothing.
+    mutating fn readCentre(_ parts: StyleValue[:], _ at: Int, _ keywords: NameTable, _ context: LengthContext) -> Bool {
+        if at >= parts.count {
+            return true
+        }
+
+        if BackgroundLayer.word(parts[at], keywords) != "at" || at + 1 >= parts.count {
+            return false
+        }
+
+        var rest: StyleValue[>..] = []
+        var k = at + 1
+        while k < parts.count {
+            rest.append(parts[k])
+            k += 1
+        }
+
+        let value: StyleValue = rest.count == 1 ? rest[0] : .List(values: rest, commas: false)
+        guard let read = StylePosition.read(value, keywords: keywords, context: context) else {
+            return false
+        }
+
+        center = read
+        return true
+    }
+
+    // An angle in degrees: a dimension of one, or a bare zero.
+    static fn angleOf(_ value: StyleValue) -> F32? {
+        if case .Length(let number, let unit) = value {
+            return unit == .Degrees ? number : none
+        }
+
+        if case .Number(let number) = value {
+            return number == 0 ? 0 : none
+        }
+
+        return none
+    }
+
+    // ---- Painting -----------------------------------------------------------
+
+    // The paint of the gradient over a tile (CSS Images 3 § 3.1–3.3, Level 4
+    // § 3.3 for the conic one), in the tile's own coordinates.
+    fn paint(in tile: RectF) -> Paint {
+        if shape == BackgroundGradient.linearShape {
+            return linear(tile)
+        }
+
+        if shape == BackgroundGradient.radialShape {
+            return radial(tile)
+        }
+
+        return conic(tile)
+    }
+
+    fn linear(_ tile: RectF) -> Paint {
+        var dx: F32 = 0
+        var dy: F32 = 0
+        if cornerX != 0 {
+            // Towards a corner: the line through the centre at which the
+            // other two corners are the same colour (§ 3.1.1).
+            let length = (tile.width * tile.width + tile.height * tile.height).squareRoot()
+            if length > 0 {
+                dx = cornerX * tile.height / length
+                dy = cornerY * tile.width / length
+            }
+        } else {
+            let radians = angle * F32.pi / 180
+            dx = F32.sin(radians)
+            dy = -F32.cos(radians)
+        }
+
+        let line = (tile.width * dx).abs() + (tile.height * dy).abs()
+        let startX = tile.x + tile.width / 2 - dx * line / 2
+        let startY = tile.y + tile.height / 2 - dy * line / 2
+        let resolved = placed(line)
+        let (from, to, made, spread) = BackgroundGradient.span(resolved, repeating)
+        if let solid = made.only {
+            return .Solid(solid)
+        }
+
+        let start = PointF(x: startX + dx * from, y: startY + dy * from)
+        let end = PointF(x: startX + dx * to, y: startY + dy * to)
+        return .Linear(LinearGradient(from: start, to: end, stops: made.stops, spread: spread))
+    }
+
+    fn radial(_ tile: RectF) -> Paint {
+        let at = center.offset(across: tile.width, down: tile.height)
+        let cx = at.x
+        let cy = at.y
+        let left = cx.abs()
+        let right = (tile.width - cx).abs()
+        let top = cy.abs()
+        let bottom = (tile.height - cy).abs()
+        var rx: F32 = 0
+        var ry: F32 = 0
+        if extent == BackgroundGradient.explicitSize {
+            rx = BackgroundGradient.pixels(radiusX, tile.width)
+            ry = circle ? rx : BackgroundGradient.pixels(radiusY, tile.height)
+        } else {
+            let nearSide = extent == BackgroundGradient.closestSide || extent == BackgroundGradient.closestCorner
+            let sideX = nearSide ? left.minimum(right) : left.maximum(right)
+            let sideY = nearSide ? top.minimum(bottom) : top.maximum(bottom)
+            if extent == BackgroundGradient.closestSide || extent == BackgroundGradient.farthestSide {
+                rx = circle ? sideX.minimum(sideY) : sideX
+                if circle && !nearSide {
+                    rx = sideX.maximum(sideY)
+                }
+
+                ry = circle ? rx : sideY
+            } else {
+                // The corner nearest or farthest; an ellipse through it of
+                // the ratio its sides would give.
+                let cornerX = nearSide ? left.minimum(right) : left.maximum(right)
+                let cornerY = nearSide ? top.minimum(bottom) : top.maximum(bottom)
+                if circle {
+                    rx = (cornerX * cornerX + cornerY * cornerY).squareRoot()
+                    ry = rx
+                } else if sideY > 0 {
+                    let ratio = sideX / sideY
+                    rx = (cornerX * cornerX + cornerY * cornerY * ratio * ratio).squareRoot()
+                    ry = ratio > 0 ? rx / ratio : 0
+                }
+            }
+        }
+
+        // A shape of no size is drawn as one too small to see (§ 3.2.3
+        // degenerates).
+        let least: F32 = 0.001
+        rx = rx.maximum(least)
+        ry = ry.maximum(least)
+        var resolved = placed(rx)
+        if !repeating {
+            resolved = BackgroundGradient.clipped(resolved, from: 0)
+        }
+
+        let (from, to, made, spread) = BackgroundGradient.span(resolved, repeating)
+        if let solid = made.only {
+            return .Solid(solid)
+        }
+
+        // Drawn as a circle round the origin, stretched down to the
+        // ellipse and moved to the centre.
+        let transform = Matrix3x2(1, 0, 0, ry / rx, tile.x + cx, tile.y + cy)
+        let origin = PointF(x: 0, y: 0)
+        return .Radial(RadialGradient(center: origin, radius: to, focus: origin, focalRadius: from, stops: made.stops, spread: spread, transform: transform))
+    }
+
+    fn conic(_ tile: RectF) -> Paint {
+        let at = center.offset(across: tile.width, down: tile.height)
+        let centre = PointF(x: tile.x + at.x, y: tile.y + at.y)
+        // CSS turns from the top, the back end from the x axis.
+        let start = (angle - 90) * F32.pi / 180
+        let resolved = placed(1)
+        if repeating {
+            if let turned = BackgroundGradient.unrolled(resolved) {
+                let made = BackgroundGradient.stopsOf(BackgroundGradient.clipped(BackgroundGradient.clipped(turned, from: 0), to: 1), from: 0, to: 1)
+                if let solid = made.only {
+                    return .Solid(solid)
+                }
+
+                return .Conic(ConicGradient(center: centre, startAngle: start, stops: made.stops))
+            }
+
+            // Too many turns to unroll, or none at all: the back end's own
+            // repeat, or the average.
+            let (from, to, made, _) = BackgroundGradient.span(resolved, true)
+            if let solid = made.only {
+                return .Solid(solid)
+            }
+
+            let turn = 2 * F32.pi
+            return .Conic(ConicGradient(center: centre, startAngle: start + from * turn, endAngle: start + to * turn, stops: made.stops, spread: .Repeat))
+        }
+
+        let made = BackgroundGradient.stopsOf(BackgroundGradient.clipped(BackgroundGradient.clipped(resolved, from: 0), to: 1), from: 0, to: 1)
+        if let solid = made.only {
+            return .Solid(solid)
+        }
+
+        return .Conic(ConicGradient(center: centre, startAngle: start, stops: made.stops))
+    }
+
+    // A length or a percentage of `whole` in pixels.
+    static fn pixels(_ length: StyleLength, _ whole: F32) -> F32 {
+        return length.unit == .Percent ? length.value / 100 * whole : length.value
+    }
+
+    // The stops' positions along a line of `whole` (CSS Images 3 § 3.5.3:
+    // the first at 0 and the last at the end where not given, none before
+    // one ahead of it, the rest spaced evenly between), and each stop's
+    // colour mixed in the gradient's space, hints and all.
+    fn placed(_ whole: F32) -> GradientColour[>..] {
+        var at: F32?[>..] = []
+        var highest: F32 = -F32.infinity
+        var k = 0
+        var last = -1
+        while k < stops.count {
+            if !stops[k].hint {
+                last = k
+            }
+
+            k += 1
+        }
+
+        k = 0
+        while k < stops.count {
+            var place: F32? = none
+            if let given = stops[k].at {
+                place = BackgroundGradient.pixels(given, whole)
+            } else if k == 0 {
+                place = 0
+            } else if k == last {
+                place = whole
+            }
+
+            if let p = place {
+                let kept = p.maximum(highest)
+                highest = kept
+                at.append(kept)
+            } else {
+                at.append(none)
+            }
+
+            k += 1
+        }
+
+        // The colour stops with no position share out the room between
+        // the stops either side that have one.
+        k = 0
+        while k < at.count {
+            if at[k] != none || stops[k].hint {
+                k += 1
+                continue
+            }
+
+            var end = k
+            while at[end] == none {
+                end += 1
+            }
+
+            let before = at[k - 1]!
+            let after = at[end]!
+            var colours = 0
+            var j = k
+            while j < end {
+                if !stops[j].hint {
+                    colours += 1
+                }
+
+                j += 1
+            }
+
+            var n = 0
+            j = k
+            while j < end {
+                n += 1
+                at[j] = before + (after - before) * F32(n) / F32(colours + 1)
+                j += 1
+            }
+
+            k = end
+        }
+
+        var made: GradientColour[>..] = []
+        k = 0
+        while k < stops.count {
+            if stops[k].hint {
+                k += 1
+                continue
+            }
+
+            let here = at[k]!
+            if !made.isEmpty {
+                let previous = made[made.count - 1]
+                var hint: F32 = -1
+                if k > 0 && stops[k - 1].hint {
+                    let between = here - previous.at
+                    hint = between > 0 ? (at[k - 1]! - previous.at) / between : 0.5
+                }
+
+                mix(previous, GradientColour(here, stops[k].color), hint, into: &made)
+            }
+
+            made.append(GradientColour(here, stops[k].color))
+            k += 1
+        }
+
+        return made
+    }
+
+    // The stops between two that stand for the curve from one colour to the
+    // other: none where the back end's straight premultiplied sRGB mix is
+    // it, eight otherwise. `hint` is where between them the colours are
+    // half each, or less than nought for the middle.
+    fn mix(_ from: GradientColour, _ to: GradientColour, _ hint: F32, into made: inout GradientColour[>..]) {
+        let flat = hint < 0 || (hint - 0.5).abs() < 0.0001
+        if (space == BackgroundGradient.srgbSpace && flat) || !(to.at > from.at) {
+            return
+        }
+
+        var step = 1
+        while step < BackgroundGradient.steps {
+            let along = F32(step) / F32(BackgroundGradient.steps)
+            var weight = along
+            if !flat {
+                // CSS Images 4 § 3.5.4: the fraction raised to the power
+                // that makes the hint the middle.
+                if hint <= 0 {
+                    weight = 1
+                } else if hint >= 1 {
+                    weight = 0
+                } else {
+                    weight = F32.pow(along, F32.log(0.5) / F32.log(hint))
+                }
+            }
+
+            made.append(GradientColour(from.at + (to.at - from.at) * along, BackgroundGradient.mixed(from.color, to.color, weight, space)))
+            step += 1
+        }
+    }
+
+    // Two colours mixed premultiplied in a space, `amount` of the way.
+    static fn mixed(_ from: Color, _ to: Color, _ amount: F32, _ space: Int) -> Color {
+        let alpha = from.a + (to.a - from.a) * amount
+        if !(alpha > 0) {
+            return Color(r: 0, g: 0, b: 0, a: 0)
+        }
+
+        if space == BackgroundGradient.srgbSpace {
+            let r = (from.r * from.a + (to.r * to.a - from.r * from.a) * amount) / alpha
+            let g = (from.g * from.a + (to.g * to.a - from.g * from.a) * amount) / alpha
+            let b = (from.b * from.a + (to.b * to.a - from.b * from.a) * amount) / alpha
+            return Color(r: r, g: g, b: b, a: alpha)
+        }
+
+        if space == BackgroundGradient.linearSpace {
+            let (r0, g0, b0) = from.linear
+            let (r1, g1, b1) = to.linear
+            let r = (r0 * from.a + (r1 * to.a - r0 * from.a) * amount) / alpha
+            let g = (g0 * from.a + (g1 * to.a - g0 * from.a) * amount) / alpha
+            let b = (b0 * from.a + (b1 * to.a - b0 * from.a) * amount) / alpha
+            return Color.linear(r, g, b, alpha)
+        }
+
+        let (l0, c0, h0) = from.oklch
+        let (l1, c1, h1) = to.oklch
+        let lightness = (l0 * from.a + (l1 * to.a - l0 * from.a) * amount) / alpha
+        if space == BackgroundGradient.oklchSpace {
+            // The shorter way round; a colour of no chroma takes the
+            // other's hue (CSS Color 4 § 12.4, powerless hues).
+            var a0 = h0
+            var a1 = h1
+            if c0 < 0.0001 {
+                a0 = a1
+            }
+
+            if c1 < 0.0001 {
+                a1 = a0
+            }
+
+            if a1 - a0 > 180 {
+                a0 += 360
+            } else if a0 - a1 > 180 {
+                a1 += 360
+            }
+
+            let chroma = (c0 * from.a + (c1 * to.a - c0 * from.a) * amount) / alpha
+            var hue = a0 + (a1 - a0) * amount
+            if hue >= 360 {
+                hue -= 360
+            }
+
+            return Color.oklch(lightness, chroma, hue, alpha)
+        }
+
+        let r0 = h0 * F32.pi / 180
+        let r1 = h1 * F32.pi / 180
+        let a = (c0 * F32.cos(r0) * from.a + (c1 * F32.cos(r1) * to.a - c0 * F32.cos(r0) * from.a) * amount) / alpha
+        let b = (c0 * F32.sin(r0) * from.a + (c1 * F32.sin(r1) * to.a - c0 * F32.sin(r0) * from.a) * amount) / alpha
+        var hue = F32.atan2(y: b, x: a) * 180 / F32.pi
+        if hue < 0 {
+            hue += 360
+        }
+
+        return Color.oklch(lightness, (a * a + b * b).squareRoot(), hue, alpha)
+    }
+
+    // The stops from the first's position to the last's, as offsets from 0
+    // to 1 of that span, and how the back end spreads past it: the span
+    // starts and ends where the stops do. Where they are all at one place,
+    // a gradient gives the first colour before it and the last after, a
+    // repeating one the stops' average (§ 3.6).
+    static fn span(_ resolved: GradientColour[>..], _ repeating: Bool) -> (F32, F32, GradientStops, Spread) {
+        let from = resolved[0].at
+        var to = resolved[resolved.count - 1].at
+        if !(to - from > 0.0001) {
+            if repeating {
+                var r: F32 = 0
+                var g: F32 = 0
+                var b: F32 = 0
+                var a: F32 = 0
+                for each in resolved {
+                    r += each.color.r * each.color.a
+                    g += each.color.g * each.color.a
+                    b += each.color.b * each.color.a
+                    a += each.color.a
+                }
+
+                let n = F32(resolved.count)
+                let average = a > 0 ? Color(r: r / a, g: g / a, b: b / a, a: a / n) : Color(r: 0, g: 0, b: 0, a: 0)
+                return (from, to, GradientStops(only: average), .Pad)
+            }
+
+            to = from + 0.01
+            let edge = GradientStops(stops: [GradientStop(0, resolved[0].color), GradientStop(1, resolved[resolved.count - 1].color)])
+            return (from, to, edge, .Pad)
+        }
+
+        return (from, to, BackgroundGradient.stopsOf(resolved, from: from, to: to), repeating ? .Repeat : .Pad)
+    }
+
+    static fn stopsOf(_ resolved: GradientColour[>..], from: F32, to: F32) -> GradientStops {
+        if resolved.count == 1 {
+            return GradientStops(only: resolved[0].color)
+        }
+
+        var made: GradientStop[>..] = []
+        let length = to - from
+        for each in resolved {
+            made.append(GradientStop(length > 0 ? (each.at - from) / length : 0, each.color))
+        }
+
+        return GradientStops(stops: made)
+    }
+
+    // The stops cut where the line starts (a radial or conic gradient's
+    // ray has nothing before 0): those before it gone, the colour there
+    // in their place.
+    static fn clipped(_ resolved: GradientColour[>..], from low: F32) -> GradientColour[>..] {
+        if resolved[0].at >= low {
+            return resolved
+        }
+
+        var made: GradientColour[>..] = []
+        var k = 0
+        while k < resolved.count {
+            if resolved[k].at >= low {
+                if made.isEmpty {
+                    made.append(GradientColour(low, BackgroundGradient.colourAt(resolved, low)))
+                }
+
+                made.append(resolved[k])
+            }
+
+            k += 1
+        }
+
+        if made.isEmpty {
+            made.append(GradientColour(low, resolved[resolved.count - 1].color))
+        }
+
+        return made
+    }
+
+    // The stops cut where the line ends: a conic gradient's turn.
+    static fn clipped(_ resolved: GradientColour[>..], to high: F32) -> GradientColour[>..] {
+        var made: GradientColour[>..] = []
+        for each in resolved {
+            if each.at <= high {
+                made.append(each)
+            }
+        }
+
+        if made.count < resolved.count {
+            made.append(GradientColour(high, BackgroundGradient.colourAt(resolved, high)))
+        }
+
+        return made
+    }
+
+    // The colour of stops at a place, straight between the two either side.
+    static fn colourAt(_ resolved: GradientColour[>..], _ place: F32) -> Color {
+        var k = 1
+        while k < resolved.count {
+            if resolved[k].at >= place {
+                let a = resolved[k - 1]
+                let b = resolved[k]
+                let between = b.at - a.at
+                let amount = between > 0 ? (place - a.at) / between : 1
+                return BackgroundGradient.mixed(a.color, b.color, amount.clamped(to: F32(0)...F32(1)), BackgroundGradient.srgbSpace)
+            }
+
+            k += 1
+        }
+
+        return resolved[resolved.count - 1].color
+    }
+
+    // A repeating conic gradient's stops over the whole turn, from the
+    // repeat at or before 0 to the one past 1; none where its stops span
+    // nothing, or where that is more than `mostUnrolled` stops, which the
+    // back end repeats instead.
+    static fn unrolled(_ resolved: GradientColour[>..]) -> GradientColour[>..]? {
+        let first = resolved[0].at
+        let period = resolved[resolved.count - 1].at - first
+        if !(period > 0.0001) {
+            return none
+        }
+
+        let back = (first / period).floor()
+        let start = first - back * period
+        let turns = ((1 - start) / period).ceiling() + 1
+        if turns * F32(resolved.count) > F32(BackgroundGradient.mostUnrolled) {
+            return none
+        }
+
+        var made: GradientColour[>..] = []
+        var turn: F32 = 0
+        while turn < turns {
+            let shift = start - first + (turn - 1) * period
+            for each in resolved {
+                made.append(GradientColour(each.at + shift, each.color))
+            }
+
+            turn += 1
+        }
+
+        return made
+    }
+}
+
+// A colour stop or a transition hint as written: a hint has a position and
+// no colour.
+struct GradientPoint {
+    var color: Color
+    var at: StyleLength?
+    var hint: Bool
+
+    init(_ color: Color, at: StyleLength?) {
+        self.color = color
+        self.at = at
+        hint = false
+    }
+
+    init(hint at: StyleLength) {
+        color = Color(r: 0, g: 0, b: 0, a: 0)
+        self.at = at
+        hint = true
+    }
+}
+
+// A stop placed along the line, in pixels (in turns for a conic gradient).
+struct GradientColour {
+    var at: F32
+    var color: Color
+
+    init(_ at: F32, _ color: Color) {
+        self.at = at
+        self.color = color
+    }
+}
+
+// The stops a paint is made of, or the one colour it is where it is no
+// gradient at all.
+struct GradientStops {
+    var stops: GradientStop[>..]
+    var only: Color?
+
+    init(stops: GradientStop[>..]) {
+        self.stops = stops
+        only = none
+    }
+
+    init(only: Color) {
+        stops = []
+        self.only = only
+    }
+}
