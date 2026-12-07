@@ -3,7 +3,7 @@
 
 Each page beside this script draws the scene of its test: `filters.html`
 FilterEffectsTests' boxes, one for each filter function and three
-backdrops. This script serves the repository's root on a loopback port,
+backdrops; `text-shadows.html` TextShadowTests' shadowed labels. This script serves the repository's root on a loopback port,
 opens each page in headless Chrome at one device pixel to a CSS pixel, in
 sRGB, and writes the screenshots to tests/golden/chrome/<name>.png (or
 `--out`), which the tests compare the software back end with.
@@ -29,6 +29,7 @@ from shadows import Quiet, ROOT, find_chrome, shoot  # noqa: E402
 
 PAGES = [
     ("tools/conformance/painting/filters.html", "filters", 230, 140),
+    ("tools/conformance/painting/text-shadows.html", "text-shadows", 240, 120),
 ]
 
 
