@@ -52,6 +52,12 @@ public struct DrawRecorder {
     var shapeMark: DrawPath?
     var surface: RectF?
 
+    // How far past a shape a command covers: the pixel anti-aliasing
+    // reaches, and inside a filter as far again as every filter open
+    // reaches on the surface; and where each open filter began.
+    var pad: F32
+    var openFilters: OpenFilter[>..]
+
     /// Where what draws pixels through it gets their handles: the images
     /// its list's handles name, unless they were handed out elsewhere. A
     /// document's recorder records into the document's (`Document.images`),
@@ -86,6 +92,8 @@ public struct DrawRecorder {
         pushed = []
         shapeMark = none
         surface = none
+        pad = 1
+        openFilters = []
         recorded.side.append(DrawListSide(table: ImageTable()))
     }
 
@@ -135,6 +143,10 @@ public struct DrawRecorder {
         clips.removeAll(keepingCapacity: true)
         pushed.removeAll(keepingCapacity: true)
         shapeMark = none
+        if !openFilters.isEmpty {
+            openFilters.removeAll(keepingCapacity: true)
+            pad = 1
+        }
     }
 
     // ---- Shapes, built a step at a time -------------------------------------
@@ -594,6 +606,123 @@ public struct DrawRecorder {
         append(.PopMask, covering: RectF.zero)
     }
 
+    /// Draws what follows apart, until `popFilter`, which filters it
+    /// (`DrawFilter`) and composites it onto what is under it: CSS's
+    /// `filter`. While it is open, what is recorded covers as far again as
+    /// the filter reaches, so that a frame that changes it dirties all it
+    /// spreads to; the filter's region (`DrawList.filterRegion(at:)`) is
+    /// all of that, once it is popped.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.pushFilter(DrawFilter([.Blur(sigma: 1)]))
+    /// recorder.fill(rect: RectF(x: 4, y: 4, width: 4, height: 4), with: .Solid(Color.black))
+    /// recorder.popFilter()
+    /// let list = recorder.list
+    /// assert(list.isBalanced && list.command(at: 0) == DrawCommand.PushFilter(filter: 0))
+    /// // The square, the pixel anti-aliasing takes and the 3 the blur does.
+    /// assert(list.bounds(at: 1) == RectF(x: 0, y: 0, width: 12, height: 12))
+    /// var back = SoftwareBackEnd()
+    /// let image = back.render(list, width: 12, height: 12)
+    /// assert(image[3, 6].a > 0 && image[3, 6].a < 128 && image[6, 6].a > 200)
+    /// ```
+    public mutating fn pushFilter(_ filter: DrawFilter) {
+        let index = keep(filter)
+        append(.PushFilter(filter: index), covering: RectF.zero)
+        pushed.append(.PopFilter)
+        openFilters.append(OpenFilter(command: recorded.count - 1, filter: index, pad: pad))
+        pad += filter.reach * DrawRecorder.scale(of: transform)
+    }
+
+    /// Filters what was drawn since the filter last pushed and composites
+    /// it.
+    public mutating fn popFilter() {
+        precondition(!pushed.isEmpty && pushed[pushed.count - 1] == .PopFilter, "popFilter with no filter pushed")
+        _ = pushed.removeLast()
+        let mark = openFilters.removeLast()
+        var extent = RectF.zero
+        for index in (mark.command + 1)..<recorded.count {
+            let covers = recorded.commandBounds[index]
+            if covers.isEmpty {
+                continue
+            }
+
+            extent = extent.isEmpty ? covers : extent.union(covers)
+        }
+
+        recorded.side[0].filterRegions[mark.filter] = extent
+        pad = mark.pad
+        append(.PopFilter, covering: RectF.zero)
+    }
+
+    /// Filters what has been drawn so far inside a shape already in the
+    /// geometry, in the layer drawn into, and draws it back over itself:
+    /// CSS's `backdrop-filter`, which a box draws before anything of its
+    /// own. Only what is inside the shape's bounds is read, its edge
+    /// pixels taken again past them, as Chrome reads a backdrop. A filter
+    /// that changes nothing records nothing.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.fill(rect: RectF(x: 0, y: 0, width: 4, height: 4), with: .Solid(Color.red))
+    /// recorder.drawBackdrop(rect: RectF(x: 0, y: 0, width: 2, height: 4), filter: DrawFilter([.Grayscale(1)]))
+    /// var back = SoftwareBackEnd()
+    /// let image = back.render(recorder.list, width: 4, height: 4)
+    /// assert(image[0, 0] == Rgba8(r: 54, g: 54, b: 54) && image[3, 0] == Rgba8(r: 255, g: 0, b: 0))
+    /// ```
+    public mutating fn drawBackdrop(_ path: DrawPath, filter: DrawFilter) {
+        if filter.isIdentity {
+            return
+        }
+
+        let index = keep(filter)
+        let covers = covered(recorded.shapes.bounds(path))
+        recorded.side[0].filterRegions[index] = covers
+        append(.DrawBackdrop(path: path, filter: index), covering: recorded.shapes.bounds(path))
+    }
+
+    /// Filters what is behind the rectangle.
+    public mutating fn drawBackdrop(rect: RectF, filter: DrawFilter) {
+        if filter.isIdentity {
+            return
+        }
+
+        drawBackdrop(recorded.shapes.append(rect: rect), filter: filter)
+    }
+
+    /// Filters what is behind the rectangle with its corners rounded.
+    public mutating fn drawBackdrop(roundedRect rect: RectF, radiusX: F32, radiusY: F32, filter: DrawFilter) {
+        if filter.isIdentity {
+            return
+        }
+
+        drawBackdrop(recorded.shapes.append(roundedRect: rect, radiusX: radiusX, radiusY: radiusY), filter: filter)
+    }
+
+    /// Filters what is behind a path built elsewhere.
+    public mutating fn drawBackdrop(_ path: Path2D, filter: DrawFilter) {
+        if filter.isIdentity {
+            return
+        }
+
+        drawBackdrop(recorded.shapes.append(path: path), filter: filter)
+    }
+
+    // The filter in the list's filters, its region to be worked out.
+    mutating fn keep(_ filter: DrawFilter) -> Int {
+        if recorded.side.isEmpty {
+            recorded.side.append(DrawListSide())
+        }
+
+        recorded.side[0].filters.append(filter)
+        recorded.side[0].filterRegions.append(RectF.zero)
+        return recorded.side[0].filters.count - 1
+    }
+
+    /// How much a transform grows a length: the square root of how much it
+    /// grows an area.
+    static fn scale(of matrix: Matrix3x2) -> F32 => (matrix.m11 * matrix.m22 - matrix.m12 * matrix.m21).abs().squareRoot()
+
     // ---- Another list -------------------------------------------------------
 
     /// Every command of another list, recorded here as if drawn here: under
@@ -642,6 +771,11 @@ public struct DrawRecorder {
                 case .PushMask(let kind)                => pushMask(kind)
                 case .BeginMaskedContent                => beginMaskedContent()
                 case .PopMask                           => popMask()
+                case .PushFilter(let filter)            => pushFilter(list.filter(at: filter))
+                case .PopFilter                         => popFilter()
+                case .DrawBackdrop(let path, let filter) => {
+                    drawBackdrop(recorded.shapes.append(path, from: list.shapes), filter: list.filter(at: filter))
+                }
             }
         }
     }
@@ -691,13 +825,15 @@ public struct DrawRecorder {
 
     /// The rectangle of the surface a shape of those local coordinates
     /// covers: moved by the transform, grown by the pixel anti-aliasing
-    /// reaches, and cut to the clip.
+    /// reaches, and cut to the clip. Inlined: it is asked for every
+    /// command recorded.
+    @inline(always)
     fn covered(_ local: RectF) -> RectF {
         if local.isEmpty {
             return RectF.zero
         }
 
-        return narrow(clip, to: outset(placed(local), by: 1)) ?? RectF.zero
+        return narrow(clip, to: outset(placed(local), by: pad)) ?? RectF.zero
     }
 
     /// The rectangle of those local coordinates, placed on the surface by
@@ -926,4 +1062,13 @@ extension DrawRecorder: DrawingSink {
 
         drawImage(images.handle(for: image), in: rect, filter: filter)
     }
+}
+
+// A filter pushed and not yet popped: its `PushFilter` command, its index
+// in the list's filters, and how far commands covered past their shapes
+// before it.
+struct OpenFilter {
+    var command: Int
+    var filter: Int
+    var pad: F32
 }
