@@ -2,7 +2,8 @@
 """Screenshot the box-shadow scenes in Chrome, as references for BoxShadowTests (#346).
 
 `shadows.html` beside this script draws each scene of `shadowScene` in
-tests/BoxShadowTests.sb with CSS's `box-shadow`. This script serves the
+tests/BoxShadowTests.sb with CSS's `box-shadow` (and, for the shadows CSS
+has none of, the ones not cut out under their box, a blurred box). This script serves the
 repository's root on a loopback port, opens each scene in headless Chrome at
 200 by 80 and one device pixel to a CSS pixel, in sRGB, and writes the
 screenshot to tests/golden/chrome/<scene>.png (or `--out`), which the tests
@@ -29,7 +30,7 @@ import threading
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 PAGE = "tools/conformance/painting/shadows.html"
-SCENES = ["shadow-blur", "shadow-spread", "shadow-radii", "shadow-inset", "shadow-list"]
+SCENES = ["shadow-blur", "shadow-spread", "shadow-radii", "shadow-inset", "shadow-list", "shadow-uncut"]
 CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",

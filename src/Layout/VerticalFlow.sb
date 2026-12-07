@@ -1,0 +1,413 @@
+module Anbu.Layout
+
+// Vertical flows (CSS Writing Modes 4 § 3, #369): a container given
+// `vertical-rl` or `vertical-lr` lays its children out with its inline
+// axis down the page and its block axis across it, right to left or left
+// to right.
+//
+// None of the passes knows this. Every one of them is written in logical
+// terms already — a flex row is the inline axis, grid columns are, block
+// flow stacks down the block axis, `float: left` is line-left, and
+// `justify-*` and `align-*` name the inline and block axes — and their
+// one physical assumption is that the inline axis is the horizontal one.
+// So a vertical flow is laid out TURNED: for the length of a pass, the
+// style of every box laid out in one has its physical properties moved
+// onto the axes the passes expect (`LayoutStyle.turned`) — its height is
+// its width, its block-start margin (the right one under `vertical-rl`)
+// its top — the passes run as they always do, and what they leave behind
+// is turned back into physical boxes at the end (`finish`). A measure
+// callback is asked in physical terms throughout (`turnCallbacks`).
+//
+// The mode a box's own algorithm runs in is `LayoutTree.frame`. Where a
+// container's writing mode is not the one it is laid out in — a vertical
+// box in a horizontal block, a horizontal one in a vertical flow, or
+// `vertical-rl` inside `vertical-lr` — its parent asks about it in the
+// parent's terms and its children are laid out in its own: `layoutAcross`
+// turns its style and its answers from one to the other around its
+// layout, and `minContentAcross` its min-content size. That is CSS
+// Writing Modes 4 § 7.3's orthogonal flow where the two differ in axis:
+// its inline size is fitted to the room its parent's block axis gives it,
+// or to the initial containing block's where that is indefinite, and in
+// a block container its block size is its content's rather than the
+// line's (§ 7.3). A box whose writing mode is not its parent's
+// establishes an independent formatting context (§ 3.2), which
+// `BlockPass.marginsCollapsibleWithParent` and `opensFloatContext` read.
+//
+// A leaf is never turned around: a measured leaf whose mode differs from
+// its container's is the orthogonal leaf of #174, which the grid sizes
+// from its rows (`GridPass.measureOrthogonalItem`) and flex as any leaf.
+//
+// What a tree with nothing vertical in it pays: an emptiness test at the
+// start and end of a pass, and on a miss of `FlexPass.layoutInternal`'s
+// cache and of `IntrinsicSizes.minContentSize`'s. Everything here is out
+// of line.
+//
+// Not turned, and so physical only in a horizontal flow: a table's
+// `border-spacing` (`TableStyle`), the static position the block pass
+// records for an absolutely positioned box and a grid area, which are
+// read within the pass only, and a text piece's `x` and baseline
+// (`LayoutTextPiece`), which are along its line in any mode.
+struct VerticalFlow {
+    let pass: FlexPass
+    let tree: LayoutTree
+
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        self.tree = pass.tree
+    }
+
+    // Where each of the nine edge slots of a style or a result comes from
+    // when it is turned (`LayoutStyle.turned`): physical into a mode's
+    // turned terms (`inward`) and back (`outward`). `vertical-lr` is a
+    // transposition, its own inverse; `vertical-rl` also reverses the
+    // block axis, so its right edge is the top one turned.
+    static let identity: Int[9] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    static let transposed: Int[9] = [1, 0, 3, 2, 4, 5, 7, 6, 8]
+    static let rightToTop: Int[9] = [1, 2, 3, 0, 4, 5, 7, 6, 8]
+    static let topToRight: Int[9] = [3, 0, 1, 2, 4, 5, 7, 6, 8]
+
+    static fn inward(_ mode: WritingMode) -> Int[9] =>
+        match mode {
+        case .HorizontalTb => VerticalFlow.identity
+        case .VerticalLr   => VerticalFlow.transposed
+        case .VerticalRl   => VerticalFlow.rightToTop
+    }
+
+    static fn outward(_ mode: WritingMode) -> Int[9] =>
+        match mode {
+        case .HorizontalTb => VerticalFlow.identity
+        case .VerticalLr   => VerticalFlow.transposed
+        case .VerticalRl   => VerticalFlow.topToRight
+    }
+
+    // From one mode's terms to another's: out of the first, into the
+    // second.
+    static fn between(_ from: WritingMode, _ to: WritingMode) -> Int[9] {
+        let leaving = VerticalFlow.outward(from)
+        let entering = VerticalFlow.inward(to)
+        var slots = VerticalFlow.identity
+        var slot = 0
+        while slot < 9 {
+            slots[slot] = leaving[entering[slot]]
+            slot += 1
+        }
+
+        return slots
+    }
+
+    // ── The pass ────────────────────────────────────────────────────────
+
+    // Before a pass over a tree with something vertical in it: every box
+    // laid out in a vertical flow is turned into its terms, its style and
+    // what the last pass left of its geometry, which this pass may keep
+    // where it lays nothing out again. The pass root is laid out in the
+    // caller's terms, which are physical.
+    @inline(never)
+    fn prepare(_ root: Int, _ ownerWidth: F32, _ ownerHeight: F32) {
+        tree.frame = WritingMode.HorizontalTb
+        tree.initialWidth = ownerWidth
+        tree.initialHeight = ownerHeight
+        tree.passRoot = root
+        if tree.heldMeasures.count < tree.measureFunctions.count {
+            tree.heldMeasures.append(repeating: none, count: tree.measureFunctions.count - tree.heldMeasures.count)
+        }
+
+        if tree.heldBaselines.count < tree.baselineFunctions.count {
+            tree.heldBaselines.append(repeating: none, count: tree.baselineFunctions.count - tree.heldBaselines.count)
+        }
+
+        walk(root, true)
+    }
+
+    // After it: every box turned before is turned back, its position, size
+    // and edges physical again, before they are put on the pixel grid.
+    @inline(never)
+    fn finish(_ root: Int) {
+        walk(root, false)
+        tree.frame = WritingMode.HorizontalTb
+        tree.passRoot = -1
+    }
+
+    // Turns the subtree's boxes inward or outward, a parent before its
+    // children, each box in its parent's mode. A child's position under
+    // `vertical-rl` is measured from its parent's right edge, so each box
+    // goes on the stack with its physical width: read before it is turned
+    // inward, or after it is turned outward.
+    private fn walk(_ root: Int, _ inward: Bool) {
+        var nodes: Int[>..] = [root]
+        var widths: F32[>..] = [tree.results[root].dimensions[Dimension.Width.slot]]
+        while !nodes.isEmpty {
+            let node = nodes.removeLast()
+            let width = widths.removeLast()
+            let mode = tree.writingModeAt(node)
+            let count = tree.layoutChildCount(node)
+            var i = 0
+            while i < count {
+                let child = tree.layoutChildAt(node, i)
+                i += 1
+                var childWidth = tree.results[child].dimensions[Dimension.Width.slot]
+                if mode.isVertical {
+                    turnBox(child, mode, width, inward)
+                    if !inward {
+                        childWidth = tree.results[child].dimensions[Dimension.Width.slot]
+                    }
+                }
+
+                nodes.append(child)
+                widths.append(childWidth)
+            }
+        }
+    }
+
+    // One box laid out in a vertical flow of `mode`, inside a parent
+    // `parentWidth` wide: into the flow's terms or out of them.
+    private fn turnBox(_ index: Int, _ mode: WritingMode, _ parentWidth: F32, _ inward: Bool) {
+        let slots = inward ? VerticalFlow.inward(mode) : VerticalFlow.outward(mode)
+        tree.styles[index] = tree.styles[index].turned(slots, true)
+        let reversed = mode == WritingMode.VerticalRl
+        var result = tree.results[index]
+        let left = result.position[Edge.Left.slot]
+        let top = result.position[Edge.Top.slot]
+        let width = result.dimensions[Dimension.Width.slot]
+        let height = result.dimensions[Dimension.Height.slot]
+        // Turned, the box's top is how far it is from the parent's
+        // block-start edge, and its left how far down the inline axis.
+        if inward {
+            result.position[Edge.Left.slot] = top
+            result.position[Edge.Top.slot] = reversed ? parentWidth - left - width : left
+        } else {
+            result.position[Edge.Left.slot] = reversed ? parentWidth - top - height : top
+            result.position[Edge.Top.slot] = left
+        }
+
+        result.dimensions = [height, width]
+        result.margin = VerticalFlow.sides(result.margin, slots)
+        result.border = VerticalFlow.sides(result.border, slots)
+        result.padding = VerticalFlow.sides(result.padding, slots)
+        tree.results[index] = result
+        turnCallbacks(index, inward)
+        // The fragments of a box broken across lines, inside the box: the
+        // physical width is the box's own, before it is turned inward and
+        // after it is turned outward.
+        if let arena = tree.fragmentArena {
+            if arena.count(index) > 0 {
+                let ownWidth = inward ? width : tree.results[index].dimensions[Dimension.Width.slot]
+                VerticalFlow.turnFragments(arena, index, ownWidth, reversed, inward)
+            }
+        }
+    }
+
+    // A leaf's measure and baseline callbacks, which are asked and answer
+    // in physical terms: turned ones put in their place for the pass, and
+    // the leaf's own given back after it. Inside a vertical flow a
+    // baseline callback is given the physical width and height and answers
+    // how far the baseline is from the block-start edge.
+    private fn turnCallbacks(_ index: Int, _ inward: Bool) {
+        if index < tree.measureFunctions.count {
+            if inward {
+                if let measure = tree.measureFunctions[index] {
+                    tree.heldMeasures[index] = measure
+                    tree.measureFunctions[index] = { request in
+                        let size = measure(
+                            MeasureRequest(
+                                node: request.node,
+                                availableWidth: request.availableHeight,
+                                widthMode: request.heightMode,
+                                availableHeight: request.availableWidth,
+                                heightMode: request.widthMode
+                            )
+                        )
+                        return LayoutSize(width: size.height, height: size.width)
+                    }
+                }
+            } else if tree.heldMeasures[index] != none {
+                tree.measureFunctions[index] = tree.heldMeasures[index]
+                tree.heldMeasures[index] = none
+            }
+        }
+
+        if index < tree.baselineFunctions.count {
+            if inward {
+                if let baseline = tree.baselineFunctions[index] {
+                    tree.heldBaselines[index] = baseline
+                    tree.baselineFunctions[index] = { node, width, height in baseline(node, height, width) }
+                }
+            } else if tree.heldBaselines[index] != none {
+                tree.baselineFunctions[index] = tree.heldBaselines[index]
+                tree.heldBaselines[index] = none
+            }
+        }
+    }
+
+    private static fn turnFragments(
+        _ arena: FragmentArena,
+        _ index: Int,
+        _ ownWidth: F32,
+        _ reversed: Bool,
+        _ inward: Bool
+    ) {
+        let offset = arena.offsets[index]
+        var i = 0
+        while i < arena.counts[index] {
+            var fragment = arena.raw[offset + i]
+            let left = fragment.left
+            let top = fragment.top
+            let width = fragment.width
+            let height = fragment.height
+            if inward {
+                fragment.left = top
+                fragment.top = reversed ? ownWidth - left - width : left
+            } else {
+                fragment.left = reversed ? ownWidth - top - height : top
+                fragment.top = left
+            }
+
+            fragment.width = height
+            fragment.height = width
+            arena.raw[offset + i] = fragment
+            i += 1
+        }
+    }
+
+    // The four sides of a result's edges, moved as a style's are.
+    private static fn sides(_ edges: F32[4], _ slots: Int[9]) -> F32[4] =>
+        [edges[slots[0]], edges[slots[1]], edges[slots[2]], edges[slots[3]]]
+
+    // ── Across modes ────────────────────────────────────────────────────
+
+    // Lays out a container whose writing mode is not the one its parent
+    // lays it out in (`LayoutTree.crossesFrame`): asked in its parent's
+    // terms, laid out in its own, and answered in its parent's, which is
+    // what its measurement cache keeps. The arguments are
+    // `FlexPass.layoutImpl`'s, from `layoutInternal` on a miss.
+    @inline(never)
+    fn layoutAcross(
+        _ index: Int,
+        _ offeredWidth: F32,
+        _ offeredHeight: F32,
+        _ ownerDirection: WritingDirection,
+        _ offeredWidthMode: SizingMode,
+        _ offeredHeightMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        let outer = tree.frame
+        let own = tree.writingModeAt(index)
+        let turnsAxes = outer.isVertical != own.isVertical
+        turnOwn(index, outer, own, turnsAxes)
+        var width = offeredWidth
+        var height = offeredHeight
+        var widthMode = offeredWidthMode
+        var heightMode = offeredHeightMode
+        var turnedOwnerWidth = ownerWidth
+        var turnedOwnerHeight = ownerHeight
+        if turnsAxes {
+            // An orthogonal flow (§ 7.3). Its inline size is what its
+            // parent's block axis offers, and where that is nothing
+            // definite, it is fitted to its containing block's block size,
+            // or else the initial containing block's; in a
+            // block container its block size is its content's, where the
+            // line would have stretched it.
+            width = offeredHeight
+            widthMode = offeredHeightMode
+            height = offeredWidth
+            heightMode = offeredWidthMode
+            turnedOwnerWidth = ownerHeight
+            turnedOwnerHeight = ownerWidth
+            if width.isNaN {
+                var room = ownerHeight
+                if room.isNaN {
+                    room = own.isVertical ? tree.initialHeight : tree.initialWidth
+                }
+
+                if !room.isNaN {
+                    width = room
+                    widthMode = .FitContent
+                }
+            }
+
+            let parent = tree.layoutParent(index)
+            if heightMode == .StretchFit
+                && index != tree.passRoot
+                && parent >= 0
+                && tree.styles[parent].display.isFlow
+                && tree.styles[index].size(.Height).isAuto {
+                height = F32.nan
+                heightMode = .MaxContent
+            }
+        }
+
+        tree.frame = own
+        pass.layoutImpl(
+            index,
+            width,
+            height,
+            ownerDirection,
+            widthMode,
+            heightMode,
+            turnedOwnerWidth,
+            turnedOwnerHeight,
+            performLayout,
+            currentDepth
+        )
+        tree.frame = outer
+        turnOwn(index, own, outer, turnsAxes)
+        // It establishes a formatting context of its own, so its margins
+        // collapse with nothing inside it: in its parent's flow they are
+        // its own two block margins there.
+        tree.results[index].topCollapsibleMargin = CollapsibleMargin.of(tree.results[index].margin[Edge.Top.slot])
+        tree.results[index].bottomCollapsibleMargin = CollapsibleMargin.of(tree.results[index].margin[Edge.Bottom.slot])
+        tree.results[index].marginsCollapseThrough = false
+    }
+
+    // The min-content size, on one of its parent's axes, of a container
+    // that `layoutAcross` lays out: its size there laid out for its
+    // content, as § 7.3 has an orthogonal flow's contributions be.
+    @inline(never)
+    fn minContentAcross(
+        _ index: Int,
+        _ requestedAxis: FlexDirection,
+        _ ownerDirection: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        _ = pass.layoutInternal(
+            index,
+            F32.nan,
+            F32.nan,
+            ownerDirection,
+            .MaxContent,
+            .MaxContent,
+            ownerWidth,
+            ownerHeight,
+            false,
+            currentDepth
+        )
+        let dimension = requestedAxis.isHorizontal ? Dimension.Width : Dimension.Height
+        return tree.results[index].measuredDimensions[dimension.slot]
+    }
+
+    // A box's own style and the answers its own algorithm writes, from
+    // one mode's terms into another's. Its position is its parent's to
+    // write, and stays in its parent's terms.
+    private fn turnOwn(_ index: Int, _ from: WritingMode, _ to: WritingMode, _ turnsAxes: Bool) {
+        let slots = VerticalFlow.between(from, to)
+        tree.styles[index] = tree.styles[index].turned(slots, turnsAxes)
+        var result = tree.results[index]
+        if turnsAxes {
+            result.dimensions = [result.dimensions[1], result.dimensions[0]]
+            result.measuredDimensions = [result.measuredDimensions[1], result.measuredDimensions[0]]
+            result.unclampedMeasuredDimensions = [
+                result.unclampedMeasuredDimensions[1], result.unclampedMeasuredDimensions[0],
+            ]
+        }
+
+        result.margin = VerticalFlow.sides(result.margin, slots)
+        result.border = VerticalFlow.sides(result.border, slots)
+        result.padding = VerticalFlow.sides(result.padding, slots)
+        tree.results[index] = result
+    }
+}
