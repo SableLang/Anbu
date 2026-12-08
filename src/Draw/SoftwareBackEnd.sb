@@ -39,6 +39,17 @@ import Sable.Math.Geometry
 /// cut to outside the box (inside it, for an inset one; not at all, for an
 /// outer one that is not `cutOut`).
 ///
+/// A filter (`DrawFilter`) is drawn apart: what is drawn between
+/// `PushFilter` and `PopFilter` goes onto a surface of its own, as big as
+/// the filter's region (`DrawList.filterRegion(at:)`) on this one, with no
+/// clip but its own; each function is applied to those pixels in turn
+/// (lengths scaled as the transform scales them), and the result is
+/// composited onto what is under it through the clip there is. A backdrop
+/// (`DrawBackdrop`) is what is drawn so far in the bounds of its shape, in
+/// the surface or layer it is drawn into, filtered as if nothing were past
+/// those bounds but their edge pixels, and drawn back over itself inside
+/// the shape.
+///
 /// ```sable
 /// var recorder = DrawRecorder()
 /// recorder.fill(rect: RectF(x: 1, y: 1, width: 2, height: 2), with: .Solid(Color.red))
@@ -114,6 +125,11 @@ public struct SoftwareBackEnd {
     var runPath = Path2D()
     var played = Path2D()
 
+    /// The filters open, innermost last, each with the surface it was
+    /// pushed over; and the transform the list is played back under.
+    var filtering: FilterFrame[>..] = []
+    var base: Matrix3x2 = Matrix3x2.identity
+
     /// A back end that has drawn nothing yet.
     public init() { }
 
@@ -171,6 +187,7 @@ public struct SoftwareBackEnd {
 
     mutating fn play(_ list: DrawList, _ canvas: inout Canvas, _ damage: DrawDamage?) {
         precondition(list.isBalanced, "a list whose pushes and pops do not pair up cannot be played back")
+        base = canvas.transform
         var cutting = false
         if let cut = damage {
             if cut.isEmpty {
@@ -237,8 +254,117 @@ public struct SoftwareBackEnd {
             case .PushMask(let kind)        => canvas.pushMask(kind)
             case .BeginMaskedContent        => canvas.beginMaskedContent()
             case .PopMask                   => canvas.popMask()
+            case .PushFilter(let filter)    => beginFilter(list.filter(at: filter), list.filterRegion(at: filter), &canvas)
+            case .PopFilter                 => endFilter(&canvas)
+            case .DrawBackdrop(let path, let filter) => {
+                list.geometry.path(path, into: &played)
+                drawBackdrop(played, list.geometry.bounds(path), list.filter(at: filter), &canvas)
+            }
         }
     }
+
+    // ---- Filters ----------------------------------------------------------------
+
+    /// Puts the canvas aside and draws from now on onto one of the
+    /// filter's region, in whole pixels of the surface, no bigger than the
+    /// surface and as far again as the filter reaches past it.
+    mutating fn beginFilter(_ filter: DrawFilter, _ extent: RectF, _ canvas: inout Canvas) {
+        let placing = canvas.transform
+        let scale = DrawRecorder.scale(of: placing)
+        let margin = (filter.reach * scale).ceiling() + 1
+        var x0 = 0
+        var y0 = 0
+        var width = 0
+        var height = 0
+        if !extent.isEmpty {
+            // On the canvas drawn into, which inside another filter is that
+            // one's, its corner where that one's region starts.
+            var reach = base.transform(extent)
+            if let outer = filtering.last {
+                reach = RectF(x: reach.x - F32(outer.originX), y: reach.y - F32(outer.originY), width: reach.width, height: reach.height)
+            }
+
+            let left = SoftwareBackEnd.clampTo(reach.minX.floor(), -margin, F32(canvas.width) + margin)
+            let top = SoftwareBackEnd.clampTo(reach.minY.floor(), -margin, F32(canvas.height) + margin)
+            let right = SoftwareBackEnd.clampTo(reach.maxX.ceiling(), -margin, F32(canvas.width) + margin)
+            let bottom = SoftwareBackEnd.clampTo(reach.maxY.ceiling(), -margin, F32(canvas.height) + margin)
+            x0 = Int(left)
+            y0 = Int(top)
+            width = Int(right - left)
+            height = Int(bottom - top)
+        }
+
+        var apart = Canvas(width: width > 0 ? width : 0, height: height > 0 ? height : 0)
+        apart.tolerance = canvas.tolerance
+        apart.antialias = canvas.antialias
+        apart.transform = placing * Matrix3x2(translation: Vector2(-F32(x0), -F32(y0)))
+        let originX = x0 + (filtering.last?.originX ?? 0)
+        let originY = y0 + (filtering.last?.originY ?? 0)
+        filtering.append(FilterFrame(under: canvas, filter: filter, x: x0, y: y0, originX: originX, originY: originY, scale: scale, linear: SoftwareBackEnd.linear(placing)))
+        canvas = apart
+    }
+
+    /// The pixels drawn since the filter was pushed, filtered, and put down
+    /// on the canvas set aside, through its clip.
+    mutating fn endFilter(_ canvas: inout Canvas) {
+        let frame = filtering.removeLast()
+        var pixels = canvas.premultipliedImage
+        canvas = frame.under
+        if pixels.width == 0 || pixels.height == 0 {
+            return
+        }
+
+        for function in frame.filter.functions {
+            if !function.isIdentity {
+                pixels = function.applied(to: pixels, scale: frame.scale, linear: frame.linear)
+            }
+        }
+
+        SoftwareBackEnd.put(pixels, at: frame.x, frame.y, &canvas)
+    }
+
+    /// What is drawn inside the bounds, filtered, drawn back inside the
+    /// path.
+    fn drawBackdrop(_ path: Path2D, _ bounds: RectF, _ filter: DrawFilter, _ canvas: inout Canvas) {
+        let placing = canvas.transform
+        let reach = placing.transform(bounds)
+        let left = SoftwareBackEnd.clampTo(reach.minX.floor(), 0, F32(canvas.width))
+        let top = SoftwareBackEnd.clampTo(reach.minY.floor(), 0, F32(canvas.height))
+        let right = SoftwareBackEnd.clampTo(reach.maxX.ceiling(), 0, F32(canvas.width))
+        let bottom = SoftwareBackEnd.clampTo(reach.maxY.ceiling(), 0, F32(canvas.height))
+        if !(right > left) || !(bottom > top) {
+            return
+        }
+
+        let x0 = Int(left)
+        let y0 = Int(top)
+        var pixels = canvas.premultipliedImage.cropped(Rect(x: x0, y: y0, width: Int(right - left), height: Int(bottom - top)))
+        let scale = DrawRecorder.scale(of: placing)
+        let linear = SoftwareBackEnd.linear(placing)
+        for function in filter.functions {
+            if !function.isIdentity {
+                pixels = function.applied(to: pixels, scale: scale, linear: linear)
+            }
+        }
+
+        canvas.save()
+        canvas.clip(path)
+        SoftwareBackEnd.put(pixels, at: x0, y0, &canvas)
+        canvas.restore()
+    }
+
+    /// Premultiplied pixels put down with their corner at a pixel of the
+    /// surface, through the clip.
+    static fn put(_ pixels: Image<Rgba8>, at x: Int, _ y: Int, _ canvas: inout Canvas) {
+        canvas.save()
+        canvas.transform = Matrix3x2.identity
+        let paint = Paint.Pattern(ImagePattern(pixels, filter: .Nearest, transform: Matrix3x2(translation: Vector2(F32(x), F32(y)))))
+        canvas.fill(Path2D.rect(RectF(x: F32(x), y: F32(y), width: F32(pixels.width), height: F32(pixels.height))), with: paint)
+        canvas.restore()
+    }
+
+    /// The transform's turn, scale and skew, without its move.
+    static fn linear(_ placing: Matrix3x2) -> Matrix3x2 => Matrix3x2(placing.m11, placing.m12, placing.m21, placing.m22, 0, 0)
 
     /// The run's glyphs' outlines, each scaled to the size and put at its
     /// position, filled as one path, so that where two glyphs overlap the
@@ -321,7 +447,7 @@ public struct SoftwareBackEnd {
 
         let placing = canvas.transform
         // The transform's scale, which a blur in pixels grows by.
-        let scale = (placing.m11 * placing.m22 - placing.m12 * placing.m21).abs().squareRoot()
+        let scale = DrawRecorder.scale(of: placing)
         let sigma = shadow.sigma * scale
         let margin = (3 * sigma).ceiling() + 1
         let reach = placing.transform(shadow.bounds)
@@ -397,4 +523,20 @@ public struct SoftwareBackEnd {
         canvas.fill(Path2D.rect(destination), with: paint)
         canvas.endLayer()
     }
+}
+
+// A filter open: the surface it was pushed over, the filter, where on that
+// surface its own is (and on the first), and how the transform there grows and turns its
+// lengths.
+struct FilterFrame {
+    var under: Canvas
+    var filter: DrawFilter
+    var x: Int
+    var y: Int
+
+    // Where its surface's corner is on the one the list is played onto.
+    var originX: Int
+    var originY: Int
+    var scale: F32
+    var linear: Matrix3x2
 }
