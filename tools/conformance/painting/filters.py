@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Screenshot the filter, text-shadow and background-clip scenes in Chrome, as the references for FilterEffectsTests, TextShadowTests and BackgroundClipTextTests (#394, #387, #390).
+"""Screenshot the filter, text-shadow, background-clip and stroke-width scenes in Chrome, as the references for FilterEffectsTests, TextShadowTests, BackgroundClipTextTests and StrokeWidthTests (#394, #387, #390, #389).
 
 Each page beside this script draws the scene of its test: `filters.html`
 FilterEffectsTests' boxes, one for each filter function and three
 backdrops; `text-shadows.html` TextShadowTests' shadowed labels;
 `background-clip-text.html` BackgroundClipTextTests' backgrounds drawn
-through their text. This script serves the repository's root on a loopback port,
+through their text; `stroke-widths.html` StrokeWidthTests' icons, their
+paths' widths overridden by CSS. This script serves the repository's root on a loopback port,
 opens each page in headless Chrome at one device pixel to a CSS pixel, in
 sRGB, and writes the screenshots to tests/golden/chrome/<name>.png (or
 `--out`), which the tests compare the software back end with.
@@ -33,6 +34,7 @@ PAGES = [
     ("tools/conformance/painting/filters.html", "filters", 230, 140),
     ("tools/conformance/painting/text-shadows.html", "text-shadows", 240, 120),
     ("tools/conformance/painting/background-clip-text.html", "background-clip-text", 240, 100),
+    ("tools/conformance/painting/stroke-widths.html", "stroke-widths", 240, 60),
 ]
 
 
