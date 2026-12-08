@@ -1219,6 +1219,32 @@ WPT_FILES = (
     "css/css-sizing/table-percentage-max-width-beside-float.html",
     "css/css-sizing/table-percentage-min-width-below-float.html",
     "css/css-sizing/table-percentage-min-width-beside-float.html",
+) + tuple(
+    # Every check-layout test of subgrids (CSS Grid 2 § 9) at WPT_REVISION:
+    # the directory's other tests are reftests, crash tests and parsing
+    # tests. `placement-invalidation-001.html` is left out because a script
+    # changes the grid before it checks, and the converter reads the markup
+    # as written; `SubgridTests` restates it.
+    "css/css-grid/subgrid/" + name
+    for name in (
+        "align-self-baseline-with-subgrid-mbp.html",
+        "alignment-in-subgridded-axes-001.html",
+        "subgrid-baseline-005.html",
+        "subgrid-baseline-006.html",
+        "subgrid-baseline-007.html",
+        "subgrid-baseline-008.html",
+        "subgrid-baseline-009.html",
+        "subgrid-baseline-010.html",
+        "subgrid-baseline-011.html",
+        "subgrid-baseline-013.html",
+        "subgrid-baseline-014.html",
+        "subgrid-baseline-015.html",
+        "subgrid-baseline-016.html",
+        "subgrid-baseline-017.html",
+        "subgrid-baseline-018.html",
+        "subgrid-item-aspect-ratio-001.html",
+        "subgridded-axis-content-distribution-001.html",
+    )
 )
 
 # WPT's window, and the body's margin in every UA stylesheet.
@@ -1241,7 +1267,8 @@ WPT_DEFAULTS = {
     "flexShrink": 1.0,
 }
 
-# Properties that paint and do not lay out: read and dropped.
+# Properties that paint and do not lay out: read and dropped. `font-size`
+# lays out only text, and a case with text in it is refused.
 WPT_PAINT_ONLY = {
     "background",
     "background-color",
@@ -1249,6 +1276,17 @@ WPT_PAINT_ONLY = {
     "outline",
     "opacity",
     "cursor",
+    "font-size",
+}
+
+# The grid properties, written as the CSS they are, as Taffy's are
+# (`TAFFY_GRID_STRINGS`).
+WPT_GRID_STRINGS = {
+    "grid-template-columns": "gridTemplateColumns",
+    "grid-template-rows": "gridTemplateRows",
+    "grid-auto-columns": "gridAutoColumns",
+    "grid-auto-rows": "gridAutoRows",
+    "grid-auto-flow": "gridAutoFlow",
 }
 
 # Properties whose value is a keyword written as-is (camel-cased).
@@ -1265,6 +1303,8 @@ WPT_KEYWORDS = {
     "align-items": "alignItems",
     "align-self": "alignSelf",
     "align-content": "alignContent",
+    "justify-items": "justifyItems",
+    "justify-self": "justifySelf",
 }
 
 WPT_SIDES = ("top", "right", "bottom", "left")
@@ -1520,6 +1560,43 @@ def wpt_style(declared):
             styles[name[7:-6]] = value
         elif name.startswith("border-") and name.endswith("-color"):
             continue
+        elif name in WPT_GRID_STRINGS:
+            style[WPT_GRID_STRINGS[name]] = value
+        elif name == "grid-template":
+            # `<rows> / <columns>`; a template with areas in it is not.
+            if '"' in value or "'" in value:
+                raise Unparsed("grid-template: %s" % value)
+            rows, slash, columns = value.partition("/")
+            style["gridTemplateRows"] = rows.strip()
+            if slash:
+                style["gridTemplateColumns"] = columns.strip()
+        elif name in ("grid-column", "grid-row"):
+            key = "gridColumn" if name == "grid-column" else "gridRow"
+            start, slash, end = value.partition("/")
+            style[key] = {"start": start.strip()}
+            if slash:
+                style[key]["end"] = end.strip()
+            elif re.match(r"^-?[A-Za-z_][\w-]*$", start.strip()) and start.strip() != "auto":
+                # A lone name is the end's name too (CSS Grid 1 § 8.4).
+                style[key]["end"] = start.strip()
+        elif name in TAFFY_GRID_LINES:
+            key, side = TAFFY_GRID_LINES[name]
+            style.setdefault(key, {})[side] = value
+        elif name in ("gap", "row-gap", "column-gap", "grid-gap"):
+            if name in ("gap", "grid-gap"):
+                parts = value.split()
+                row = parts[0]
+                column = parts[1] if len(parts) > 1 else row
+            else:
+                row = column = value
+            for side, token in (("row", row), ("column", column)):
+                if (name in ("gap", "grid-gap") or name.startswith(side)) and token != "normal":
+                    style.setdefault("gap", {})[side] = wpt_length(token, name)
+        elif name == "aspect-ratio":
+            numbers = [part.strip() for part in value.split("/")]
+            if len(numbers) > 2 or any(not re.match(r"^\d+(\.\d+)?$", one) for one in numbers):
+                raise Unparsed("aspect-ratio: %s" % value)
+            style["aspectRatio"] = float(numbers[0]) / (float(numbers[1]) if len(numbers) == 2 else 1.0)
         elif name in ("flex-grow", "flex-shrink"):
             style["flexGrow" if name == "flex-grow" else "flexShrink"] = float(value)
         elif name == "flex-basis":
@@ -1570,10 +1647,12 @@ WPT_CHECKED = {
 }
 
 
-def wpt_node(element, rules, parent, features):
+def wpt_node(element, rules, parent, features, offset_base=None):
     """(node json, expected json) of one element and its subtree. `parent` is
     the parent's (style, used border, direction, whether it is positioned, and
-    the body's margins if it is the body, else None)."""
+    the body's margins if it is the body, else None). `offset_base` is where
+    an offset is measured from when the parent is not the offsetParent: the
+    nearest positioned ancestor's used border, or the body's margins."""
     parent_style, parent_border, parent_direction, parent_positioned, body_margins = parent
     if element.tag != "div":
         raise Unparsed("a <%s> element" % element.tag)
@@ -1606,6 +1685,15 @@ def wpt_node(element, rules, parent, features):
                 number -= body_margins[side]
             elif parent_positioned:
                 number += parent_border[side]
+            elif offset_base is not None:
+                # From an ancestor: `offsetLeft` / `offsetTop` are read as
+                # the box's place in the frame of its nearest positioned
+                # ancestor's border box, or of the root, which is the frame
+                # ConformanceTests keeps as it walks down.
+                kind, edges = offset_base
+                number += edges[side] if kind == "box" else -edges[side]
+                expected["offset" + side.capitalize()] = number
+                continue
             else:
                 raise Unparsed("%s is measured from a box that is not its parent" % attribute)
             expected[side] = number
@@ -1632,8 +1720,14 @@ def wpt_node(element, rules, parent, features):
     kids = []
     expected_kids = []
     positioned = style.get("position", "static") != "static"
+    if positioned:
+        child_base = ("box", border)
+    elif body_margins is not None:
+        child_base = ("body", body_margins)
+    else:
+        child_base = offset_base
     for child in element.children:
-        kid, kid_expected = wpt_node(child, rules, (style, border, direction, positioned, None), features)
+        kid, kid_expected = wpt_node(child, rules, (style, border, direction, positioned, None), features, child_base)
         kids.append(kid)
         expected_kids.append(kid_expected)
     if kids:
@@ -1694,7 +1788,7 @@ def convert_wpt_case(path, source):
 
 
 def wpt_has_expectation(expected):
-    if any(key in expected for key in ("left", "top", "width", "height")):
+    if any(key in expected for key in ("left", "top", "width", "height", "offsetLeft", "offsetTop")):
         return True
     return any(wpt_has_expectation(kid) for kid in expected.get("children", []))
 

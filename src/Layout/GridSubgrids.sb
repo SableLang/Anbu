@@ -1,0 +1,852 @@
+module Anbu.Layout
+
+// CSS Grid 2 § 9: subgrids, for the grid pass.
+//
+// A subgrid is a grid item that is itself a grid and takes, on the axes it
+// says `subgrid` for, the tracks it spans in its parent's grid rather than
+// tracks of its own. Two passes meet over it, and this is what each asks:
+//
+// - The PARENT places its items, and for each subgrid among them writes
+//   what the subgrid will take (`GridSubgridFrame`): the tracks it spans,
+//   with the line names it sees, at once; where they sit, once the parent
+//   has sized and placed them. It then walks down into every subgrid that
+//   shares an axis with it, a level at a time, and sizes that axis with
+//   the subgrids' items in place of the subgrids (§ 12.1: "treated as
+//   empty"), each grown by § 9's extra margin — the edges of every subgrid
+//   it is at the edge of, and half the gutter's difference where it is
+//   not — and with § 9's placeholder at each edge of each subgrid.
+//
+// - The SUBGRID, laid out after, takes its tracks on those axes from what
+//   its parent wrote, places its own items with no implicit tracks there,
+//   and sizes only the axes it does not subgrid. Its own `justify-content`
+//   and `align-content` are ignored on a subgridded axis, its size there
+//   is its area's (§ 9: always stretched), and it writes what the subgrids
+//   among its own items take from it in turn.
+//
+// None of this runs for a tree in which no node says `subgrid`
+// (`LayoutTree.hasSubgrids`): the grid pass asks that once per grid.
+//
+// What is left out: a subgrid whose writing mode is orthogonal to its
+// parent's is a grid of its own (§ 9 swaps its axes), one whose direction
+// differs from its parent's is not reversed, and baseline alignment does
+// not cross a subgrid's edge.
+struct GridSubgrids {
+    let grid: GridPass
+    let pass: FlexPass
+    let tree: LayoutTree
+    let scratch: GridScratch
+
+    init(_ grid: GridPass) {
+        self.grid = grid
+        pass = grid.pass
+        tree = grid.tree
+        scratch = grid.scratch
+    }
+
+    // ── What a container's own tracks are ───────────────────────────────
+
+    // A subgrid's gutter on one axis: its own where it states one, and its
+    // parent's where it is `normal` (§ 9). `basis` is its content box's
+    // size on the axis, for a percentage.
+    static fn ownGap(_ style: LayoutStyle, _ inline: Bool, _ basis: F32, _ parentGap: F32) -> F32 {
+        let gutter = inline ? Gutter.Column : Gutter.Row
+        if !style.gap(gutter).isDefined && !style.gap(.All).isDefined {
+            return parentGap
+        }
+
+        return StyleResolution.gapForAxis(style, inline ? .Row : .Column, basis)
+    }
+
+    // A box's margin, border, padding and scrollbar gutter at the start
+    // and the end of one axis, in writing order: what § 9 lays round the
+    // items at a subgrid's edges. `basis` is what a percentage is of.
+    fn edges(_ node: Int, _ inline: Bool, _ direction: WritingDirection, _ basis: F32) -> (start: F32, end: F32) {
+        let style = tree.styles[node]
+        let axis = inline ? FlexDirection.Row : FlexDirection.Column
+        let start = LayoutMath.orZero(StyleResolution.inlineStartMargin(style, axis, direction, basis))
+            + StyleResolution.inlineStartPaddingAndBorder(style, axis, direction, basis)
+            + StyleResolution.scrollbarGutterAtEdge(style, axis, FlexAxis.inlineStartEdge(axis, direction), direction)
+        let end = LayoutMath.orZero(StyleResolution.inlineEndMargin(style, axis, direction, basis))
+            + StyleResolution.inlineEndPaddingAndBorder(style, axis, direction, basis)
+            + StyleResolution.scrollbarGutterAtEdge(style, axis, FlexAxis.inlineEndEdge(axis, direction), direction)
+        return (start: start, end: end)
+    }
+
+    // ── The parent, once it has placed its items ────────────────────────
+
+    // Writes what each subgrid among a container's items takes from it,
+    // and walks down into those that share one of `ownAxes` with it — the
+    // axes the container sizes itself — for the items its track sizing
+    // takes in their place.
+    @inline(never)
+    fn prepare(
+        _ placement: GridPlacementResult,
+        _ columnTemplate: GridTrackList,
+        _ explicitColumns: Int,
+        _ rowTemplate: GridTrackList,
+        _ explicitRows: Int,
+        _ columnGap: F32,
+        _ rowGap: F32,
+        _ ownAxes: Int,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32
+    ) -> GridSubgridPlan {
+        var plan = GridSubgridPlan()
+        let first = scratch.mark().subgridEntries
+        var i = 0
+        while i < placement.itemCount {
+            let slot = placement.itemsAt + i
+            let position = i
+            i += 1
+            let node = scratch.items[slot].node
+            let axes = tree.subgridAxesAt(node)
+            if axes == 0 {
+                continue
+            }
+
+            plan.children += 1
+            tree.reserveSubgridFrames()
+            writeTemplates(
+                node,
+                axes,
+                slot,
+                columnTemplate,
+                placement.columnOffset,
+                explicitColumns,
+                rowTemplate,
+                placement.rowOffset,
+                explicitRows,
+                columnGap,
+                rowGap
+            )
+            let shared = axes & ownAxes
+            if shared == 0 {
+                continue
+            }
+
+            let entry = scratch.allocateSubgridEntry()
+            scratch.subgridEntries[entry].node = node
+            scratch.subgridEntries[entry].parent = -1
+            scratch.subgridEntries[entry].position = position
+            scratch.subgridEntries[entry].sharesColumns = (shared & 1) != 0
+            scratch.subgridEntries[entry].sharesRows = (shared & 2) != 0
+            scratch.subgridEntries[entry].columnStart = scratch.items[slot].columnStart
+            scratch.subgridEntries[entry].columnEnd = scratch.items[slot].columnEnd
+            scratch.subgridEntries[entry].rowStart = scratch.items[slot].rowStart
+            scratch.subgridEntries[entry].rowEnd = scratch.items[slot].rowEnd
+            expand(entry, shared, columnGap, rowGap, direction, ownerWidth)
+        }
+
+        plan.entriesAt = first
+        plan.entryCount = scratch.mark().subgridEntries - first
+        if plan.entryCount > 0 {
+            collectItems(&plan, placement)
+        }
+
+        return plan
+    }
+
+    // Writes the tracks a subgrid takes on each axis it subgrids, as
+    // `auto` tracks carrying its line names: those of its own
+    // `<line-name-list>`, its `repeat(auto-fill, …)` repeated to fit, and
+    // those its parent gives the lines it lies on (§ 9).
+    private fn writeTemplates(
+        _ node: Int,
+        _ axes: Int,
+        _ slot: Int,
+        _ columnTemplate: GridTrackList,
+        _ columnOffset: Int,
+        _ explicitColumns: Int,
+        _ rowTemplate: GridTrackList,
+        _ rowOffset: Int,
+        _ explicitRows: Int,
+        _ columnGap: F32,
+        _ rowGap: F32
+    ) {
+        var changed = false
+        if (axes & 1) != 0 {
+            let columns = GridSubgrids.template(
+                tree.gridStyles[node].templateColumns,
+                scratch.items[slot].columnStart,
+                scratch.items[slot].columnSpan,
+                columnTemplate,
+                columnOffset,
+                explicitColumns
+            )
+            if columns != tree.subgridFrames[node].columns {
+                tree.subgridFrames[node].columns = columns
+                changed = true
+            }
+        }
+
+        if (axes & 2) != 0 {
+            let rows = GridSubgrids.template(
+                tree.gridStyles[node].templateRows,
+                scratch.items[slot].rowStart,
+                scratch.items[slot].rowSpan,
+                rowTemplate,
+                rowOffset,
+                explicitRows
+            )
+            if rows != tree.subgridFrames[node].rows {
+                tree.subgridFrames[node].rows = rows
+                changed = true
+            }
+        }
+
+        if tree.subgridFrames[node].parentColumnGap != columnGap || tree.subgridFrames[node].parentRowGap != rowGap {
+            tree.subgridFrames[node].parentColumnGap = columnGap
+            tree.subgridFrames[node].parentRowGap = rowGap
+            changed = true
+        }
+
+        if changed {
+            tree.forgetMeasurements(node)
+        }
+    }
+
+    // The tracks a subgrid spanning `span` of its parent's from `start`
+    // takes, named. `parent` is the parent's own list, whose explicit grid
+    // starts at `offset` and holds `explicit` tracks: a line outside it
+    // has no name to give.
+    static fn template(
+        _ own: GridTrackList,
+        _ start: Int,
+        _ span: Int,
+        _ parent: GridTrackList,
+        _ offset: Int,
+        _ explicit: Int
+    ) -> GridTrackList {
+        var tracks: GridTrackSize[>..] = []
+        var names: GridLineName[>..] = []
+        let repetitions = own.subgridRepetitions(span: span)
+        var line = 0
+        while line <= span {
+            if line < span {
+                tracks.append(GridTrackSize.auto)
+            }
+
+            for name in own.names(ofLine: line, repetitions: repetitions) {
+                names.append(GridLineName(line: line, name: name, repeated: false, expanded: false))
+            }
+
+            let inParent = start + line - offset
+            if inParent >= 0 && inParent <= explicit {
+                for name in parent.names(ofLine: inParent, explicitTracks: explicit) {
+                    names.append(GridLineName(line: line, name: name, repeated: false, expanded: false))
+                }
+            }
+
+            line += 1
+        }
+
+        return GridTrackList(tracks, automatic: GridAutoRepeat.None, at: -1, count: 0, names: names)
+    }
+
+    // One subgrid sharing `shared` with the grid being sized: its edges and
+    // gutters, its own placement, and the subgrids among its items that
+    // share an axis too. Percentages in its edges are of nothing here, as
+    // they are while a contribution is taken (CSS Sizing 3 § 5.2.1).
+    private fn expand(
+        _ entry: Int,
+        _ shared: Int,
+        _ parentColumnGap: F32,
+        _ parentRowGap: F32,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32
+    ) {
+        let node = scratch.subgridEntries[entry].node
+        let axes = tree.subgridAxesAt(node)
+        let style = tree.styles[node]
+        let columnEdges = edges(node, true, direction, 0)
+        let rowEdges = edges(node, false, direction, 0)
+        let columnGap = GridSubgrids.ownGap(style, true, F32.nan, parentColumnGap)
+        let rowGap = GridSubgrids.ownGap(style, false, F32.nan, parentRowGap)
+        scratch.subgridEntries[entry].columnStartEdge = columnEdges.start
+        scratch.subgridEntries[entry].columnEndEdge = columnEdges.end
+        scratch.subgridEntries[entry].rowStartEdge = rowEdges.start
+        scratch.subgridEntries[entry].rowEndEdge = rowEdges.end
+        scratch.subgridEntries[entry].columnHalfGap = (columnGap - parentColumnGap) / 2
+        scratch.subgridEntries[entry].rowHalfGap = (rowGap - parentRowGap) / 2
+        scratch.subgridEntries[entry].columnGap = columnGap
+        scratch.subgridEntries[entry].rowGap = rowGap
+
+        let tracks = tree.gridTracksAt(node)
+        let areas = tree.gridAreaExtentAt(node)
+        let explicitColumns = (axes & 1) != 0
+            ? tracks.templateColumns.count
+            : grid.explicitTrackCount(tracks.templateColumns, F32.nan, columnGap, node, .Width, direction, ownerWidth, F32.nan, 0)
+            .max(other: areas.columns)
+        let explicitRows = (axes & 2) != 0
+            ? tracks.templateRows.count
+            : grid.explicitTrackCount(tracks.templateRows, F32.nan, rowGap, node, .Height, direction, ownerWidth, F32.nan, 0)
+            .max(other: areas.rows)
+        var placement = GridPlacementPass(tree, scratch)
+            .place(node, tracks.templateColumns, explicitColumns, tracks.templateRows, explicitRows)
+        if (axes & 1) != 0 {
+            GridPlacementPass.clampToSubgrid(scratch, &placement, true, explicitColumns)
+        }
+
+        if (axes & 2) != 0 {
+            GridPlacementPass.clampToSubgrid(scratch, &placement, false, explicitRows)
+        }
+
+        scratch.subgridEntries[entry].itemsAt = placement.itemsAt
+        scratch.subgridEntries[entry].itemCount = placement.itemCount
+
+        var i = 0
+        while i < placement.itemCount {
+            let slot = placement.itemsAt + i
+            let position = i
+            i += 1
+            let child = scratch.items[slot].node
+            let childAxes = tree.subgridAxesAt(child)
+            if childAxes == 0 {
+                continue
+            }
+
+            writeTemplates(
+                child,
+                childAxes,
+                slot,
+                tracks.templateColumns,
+                placement.columnOffset,
+                explicitColumns,
+                tracks.templateRows,
+                placement.rowOffset,
+                explicitRows,
+                columnGap,
+                rowGap
+            )
+            let childShared = childAxes & shared
+            if childShared == 0 {
+                continue
+            }
+
+            let below = scratch.allocateSubgridEntry()
+            scratch.subgridEntries[below].node = child
+            scratch.subgridEntries[below].parent = entry
+            scratch.subgridEntries[below].position = position
+            scratch.subgridEntries[below].sharesColumns = (childShared & 1) != 0
+            scratch.subgridEntries[below].sharesRows = (childShared & 2) != 0
+            // An axis it does not share keeps the span of the subgrid it
+            // is in, which is what the grid being sized knows of where it
+            // is on that axis.
+            let columnStart = scratch.subgridEntries[entry].columnStart
+            let rowStart = scratch.subgridEntries[entry].rowStart
+            if (childShared & 1) != 0 {
+                scratch.subgridEntries[below].columnStart = columnStart + scratch.items[slot].columnStart
+                scratch.subgridEntries[below].columnEnd = columnStart + scratch.items[slot].columnEnd
+            } else {
+                scratch.subgridEntries[below].columnStart = columnStart
+                scratch.subgridEntries[below].columnEnd = scratch.subgridEntries[entry].columnEnd
+            }
+
+            if (childShared & 2) != 0 {
+                scratch.subgridEntries[below].rowStart = rowStart + scratch.items[slot].rowStart
+                scratch.subgridEntries[below].rowEnd = rowStart + scratch.items[slot].rowEnd
+            } else {
+                scratch.subgridEntries[below].rowStart = rowStart
+                scratch.subgridEntries[below].rowEnd = scratch.subgridEntries[entry].rowEnd
+            }
+
+            expand(below, childShared, columnGap, rowGap, direction, ownerWidth)
+        }
+    }
+
+    // The entry a subgrid's item at `position` has of its own, or -1.
+    private fn entryBelow(_ plan: GridSubgridPlan, _ entry: Int, _ position: Int) -> Int {
+        var at = entry + 1
+        while at < plan.entriesAt + plan.entryCount {
+            if scratch.subgridEntries[at].parent == entry && scratch.subgridEntries[at].position == position {
+                return at
+            }
+
+            at += 1
+        }
+
+        return -1
+    }
+
+    // The axes an entry shares, as bits.
+    private fn sharedAxes(_ entry: Int) -> Int =>
+        (scratch.subgridEntries[entry].sharesColumns ? 1 : 0) | (scratch.subgridEntries[entry].sharesRows ? 2 : 0)
+
+    // § 9's extra margin round an item spanning `from` to `to` of the
+    // grid's tracks on one axis, inside the subgrid `entry` and every one
+    // it is inside: at a subgrid's edge, that subgrid's margin, border,
+    // padding and scrollbar gutter; anywhere else, half the difference
+    // between its gutter and its parent's. Every subgrid above one that
+    // shares an axis shares it too, so all of them are in the grid's
+    // tracks.
+    private fn extraMargin(_ entry: Int, _ inline: Bool, _ from: Int, _ to: Int) -> F32 {
+        var extra: F32 = 0
+        var at = entry
+        while at >= 0 {
+            let start = inline ? scratch.subgridEntries[at].columnStart : scratch.subgridEntries[at].rowStart
+            let end = inline ? scratch.subgridEntries[at].columnEnd : scratch.subgridEntries[at].rowEnd
+            let half = inline ? scratch.subgridEntries[at].columnHalfGap : scratch.subgridEntries[at].rowHalfGap
+            extra += from == start
+                ? (inline ? scratch.subgridEntries[at].columnStartEdge : scratch.subgridEntries[at].rowStartEdge)
+                : half
+            extra += to == end
+                ? (inline ? scratch.subgridEntries[at].columnEndEdge : scratch.subgridEntries[at].rowEndEdge)
+                : half
+            at = scratch.subgridEntries[at].parent
+        }
+
+        return extra
+    }
+
+    // The items the grid sizes its tracks with in place of its subgrids:
+    // every item of every entry, on the axes it shares and is not itself
+    // a subgrid with items on, and § 9's placeholders at each edge of each
+    // entry with items. And, for the grid's own items, which axes each
+    // takes no part in.
+    private fn collectItems(_ plan: inout GridSubgridPlan, _ placement: GridPlacementResult) {
+        plan.flagsAt = scratch.allocateSpans(placement.itemCount)
+        plan.virtualAt = scratch.itemsEnd
+        var entry = plan.entriesAt
+        while entry < plan.entriesAt + plan.entryCount {
+            let shared = sharedAxes(entry)
+            let parent = scratch.subgridEntries[entry].parent
+            let empty = scratch.subgridEntries[entry].itemCount == 0
+            if parent < 0 {
+                scratch.spans[plan.flagsAt + scratch.subgridEntries[entry].position] = empty ? shared << 2 : shared
+            }
+
+            var j = 0
+            while j < scratch.subgridEntries[entry].itemCount {
+                let position = j
+                let slot = scratch.subgridEntries[entry].itemsAt + j
+                j += 1
+                var axes = shared
+                var emptyAxes = 0
+                let below = entryBelow(plan, entry, position)
+                if below >= 0 {
+                    if scratch.subgridEntries[below].itemCount > 0 {
+                        axes = axes & ~sharedAxes(below)
+                    } else {
+                        emptyAxes = sharedAxes(below)
+                    }
+                }
+
+                if axes == 0 {
+                    continue
+                }
+
+                let columns = (shared & 1) != 0
+                    ? (start: scratch.subgridEntries[entry].columnStart + scratch.items[slot].columnStart, span: scratch.items[slot].columnSpan)
+                    : (
+                        start: scratch.subgridEntries[entry].columnStart,
+                        span: scratch.subgridEntries[entry].columnEnd - scratch.subgridEntries[entry].columnStart
+                    )
+                let rows = (shared & 2) != 0
+                    ? (start: scratch.subgridEntries[entry].rowStart + scratch.items[slot].rowStart, span: scratch.items[slot].rowSpan)
+                    : (
+                        start: scratch.subgridEntries[entry].rowStart,
+                        span: scratch.subgridEntries[entry].rowEnd - scratch.subgridEntries[entry].rowStart
+                    )
+                let record = scratch.allocateSubgridItem()
+                scratch.subgridItems[record].kind = GridSubgridItem.virtual
+                scratch.subgridItems[record].axes = axes
+                scratch.subgridItems[record].emptyAxes = emptyAxes
+                scratch.subgridItems[record].entry = entry
+                scratch.subgridItems[record].position = position
+                if (axes & 1) != 0 {
+                    scratch.subgridItems[record].columnExtra = extraMargin(entry, true, columns.start, columns.start + columns.span)
+                }
+
+                if (axes & 2) != 0 {
+                    scratch.subgridItems[record].rowExtra = extraMargin(entry, false, rows.start, rows.start + rows.span)
+                }
+
+                addItem(scratch.items[slot].node, columns.start, columns.span, rows.start, rows.span, record)
+            }
+
+            if !empty {
+                addPlaceholders(entry, shared)
+            }
+
+            entry += 1
+        }
+
+        plan.virtualCount = scratch.itemsEnd - plan.virtualAt
+    }
+
+    // § 9's hypothetical items at the two edges of a subgrid with items,
+    // on each axis it shares: as large as its edges, and whatever the
+    // subgrids it is in add at that track, so that a subgrid whose edge
+    // tracks hold no item still has room for its own margin, border and
+    // padding. One where it spans a single track.
+    private fn addPlaceholders(_ entry: Int, _ shared: Int) {
+        let columnStart = scratch.subgridEntries[entry].columnStart
+        let columnEnd = scratch.subgridEntries[entry].columnEnd
+        let rowStart = scratch.subgridEntries[entry].rowStart
+        let rowEnd = scratch.subgridEntries[entry].rowEnd
+        var axis = 1
+        while axis <= 2 {
+            let inline = axis == 1
+            if (shared & axis) != 0 {
+                let start = inline ? columnStart : rowStart
+                let end = inline ? columnEnd : rowEnd
+                var track = start
+                while track < end {
+                    let record = scratch.allocateSubgridItem()
+                    scratch.subgridItems[record].kind = GridSubgridItem.placeholder
+                    scratch.subgridItems[record].axes = axis
+                    scratch.subgridItems[record].entry = entry
+                    let extra = extraMargin(entry, inline, track, track + 1)
+                    if inline {
+                        scratch.subgridItems[record].columnExtra = extra
+                        addItem(scratch.subgridEntries[entry].node, track, 1, rowStart, rowEnd - rowStart, record)
+                    } else {
+                        scratch.subgridItems[record].rowExtra = extra
+                        addItem(scratch.subgridEntries[entry].node, columnStart, columnEnd - columnStart, track, 1, record)
+                    }
+
+                    // The first track and the last, and no other.
+                    track = (track == start && end - 1 > start) ? end - 1 : end
+                }
+            }
+
+            axis += 1
+        }
+    }
+
+    // One more item for the grid's track sizing.
+    private fn addItem(_ node: Int, _ columnStart: Int, _ columnSpan: Int, _ rowStart: Int, _ rowSpan: Int, _ record: Int) {
+        let slot = scratch.allocateItems(1)
+        scratch.subgridItems[record].node = node
+        scratch.items[slot].node = GridSubgridItem.slotOf(record)
+        scratch.items[slot].columnStart = columnStart
+        scratch.items[slot].columnSpan = columnSpan.max(other: 1)
+        scratch.items[slot].rowStart = rowStart
+        scratch.items[slot].rowSpan = rowSpan.max(other: 1)
+    }
+
+    // The items one axis of the grid is sized with: its own, less those
+    // whose items stand in for them there, and the items that stand in.
+    // Copied, after whatever the pass has written on its own items, so
+    // that each list carries what that axis needs of them.
+    fn sizingItems(_ plan: GridSubgridPlan, _ placement: GridPlacementResult, _ inline: Bool) -> (at: Int, count: Int) {
+        let bit = inline ? 1 : 2
+        var count = 0
+        var i = 0
+        while i < placement.itemCount {
+            if (scratch.spans[plan.flagsAt + i] & bit) == 0 {
+                count += 1
+            }
+
+            i += 1
+        }
+
+        i = 0
+        while i < plan.virtualCount {
+            if (scratch.subgridItems[GridSubgridItem.recordOf(scratch.items[plan.virtualAt + i].node)].axes & bit) != 0 {
+                count += 1
+            }
+
+            i += 1
+        }
+
+        let at = scratch.allocateItems(count)
+        var to = at
+        i = 0
+        while i < placement.itemCount {
+            let flags = scratch.spans[plan.flagsAt + i]
+            let from = placement.itemsAt + i
+            i += 1
+            if (flags & bit) != 0 {
+                continue
+            }
+
+            scratch.items[to] = scratch.items[from]
+            if ((flags >> 2) & bit) != 0 {
+                // A subgrid with no items: its own edges.
+                let record = scratch.allocateSubgridItem()
+                scratch.subgridItems[record].axes = 3
+                scratch.subgridItems[record].emptyAxes = (flags >> 2) & 3
+                scratch.subgridItems[record].node = scratch.items[from].node
+                scratch.items[to].node = GridSubgridItem.slotOf(record)
+            }
+
+            to += 1
+        }
+
+        i = 0
+        while i < plan.virtualCount {
+            let from = plan.virtualAt + i
+            i += 1
+            if (scratch.subgridItems[GridSubgridItem.recordOf(scratch.items[from].node)].axes & bit) != 0 {
+                scratch.items[to] = scratch.items[from]
+                to += 1
+            }
+        }
+
+        return (at: at, count: count)
+    }
+
+    // The inline size of each stand-in item's area, which the grid's row
+    // pass measures it at: where its columns are the grid's, its area
+    // there less its extra margin; where they are a subgrid's own, what
+    // that subgrid's columns gave it, which means laying each such subgrid
+    // out at its own width first, parents before their subgrids.
+    @inline(never)
+    fn resolveInlineSizes(
+        _ plan: GridSubgridPlan,
+        _ columnAxis: GridAxis,
+        _ direction: WritingDirection,
+        _ currentDepth: Int
+    ) {
+        var entry = plan.entriesAt
+        while entry < plan.entriesAt + plan.entryCount {
+            let at = entry
+            entry += 1
+            if scratch.subgridEntries[at].sharesColumns
+                || !scratch.subgridEntries[at].sharesRows
+                || scratch.subgridEntries[at].itemCount == 0 {
+                continue
+            }
+
+            let area = entryInlineArea(at, columnAxis)
+            if area.isNaN {
+                continue
+            }
+
+            let node = scratch.subgridEntries[at].node
+            let margins = StyleResolution.marginForAxis(tree.styles[node], .Row, area)
+            let width = grid.itemSizeOn(node, .Width, direction, area, margins, Align.Stretch, false, area, F32.nan)
+            tree.forgetMeasurements(node)
+            _ = pass.layoutInternal(node, width.size, F32.nan, direction, .StretchFit, .MaxContent, area, F32.nan, false, currentDepth)
+        }
+
+        var i = 0
+        while i < plan.virtualCount {
+            let slot = plan.virtualAt + i
+            i += 1
+            let record = GridSubgridItem.recordOf(scratch.items[slot].node)
+            if (scratch.subgridItems[record].axes & 2) == 0 || scratch.subgridItems[record].kind != GridSubgridItem.virtual {
+                continue
+            }
+
+            let owner = scratch.subgridItems[record].entry
+            if scratch.subgridEntries[owner].sharesColumns {
+                scratch.items[slot].resolvedInlineSize = LayoutMath.larger(
+                    0,
+                    grid.areaSize(columnAxis, scratch.items[slot].columnStart, scratch.items[slot].columnSpan)
+                    - scratch.subgridItems[record].columnExtra
+                )
+            } else {
+                scratch.items[slot].resolvedInlineSize = itemInlineSize(
+                    scratch.subgridEntries[owner].node,
+                    scratch.subgridItems[record].position
+                )
+            }
+        }
+    }
+
+    // What a subgrid wrote of one of its items' inline sizes, or NaN.
+    private fn itemInlineSize(_ node: Int, _ position: Int) -> F32 {
+        let sizes = tree.subgridFrames[node].itemInlineSizes
+        return position < sizes.count ? sizes[position] : F32.nan
+    }
+
+    // The inline size of the area a subgrid that does not share the
+    // grid's columns is an item in.
+    private fn entryInlineArea(_ entry: Int, _ columnAxis: GridAxis) -> F32 {
+        let parent = scratch.subgridEntries[entry].parent
+        if parent < 0 {
+            // An item of the grid's own: its span is the grid's.
+            return grid.areaSize(
+                columnAxis,
+                scratch.subgridEntries[entry].columnStart,
+                scratch.subgridEntries[entry].columnEnd - scratch.subgridEntries[entry].columnStart
+            )
+        }
+
+        let slot = scratch.subgridEntries[parent].itemsAt + scratch.subgridEntries[entry].position
+        if scratch.subgridEntries[parent].sharesColumns {
+            let from = scratch.subgridEntries[parent].columnStart + scratch.items[slot].columnStart
+            let to = from + scratch.items[slot].columnSpan
+            return LayoutMath.larger(0, grid.areaSize(columnAxis, from, to - from) - extraMargin(parent, true, from, to))
+        }
+
+        return itemInlineSize(scratch.subgridEntries[parent].node, scratch.subgridEntries[entry].position)
+    }
+
+    // ── Measuring a stand-in ────────────────────────────────────────────
+
+    // What an item that is not simply a child contributes on one axis: a
+    // placeholder its extra margin; an empty subgrid on an axis it
+    // subgrids its own edges, and the gutters between the tracks it spans;
+    // and an item of a subgrid what it contributes as itself, grown by its
+    // extra margin. `item` names its record (`GridSubgridItem.slotOf`).
+    @inline(never)
+    fn measure(
+        _ axis: GridAxis,
+        _ item: GridItem,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> GridContribution {
+        let record = scratch.subgridItems[GridSubgridItem.recordOf(item.node)]
+        let extra = axis.inline ? record.columnExtra : record.rowExtra
+        var contribution = GridContribution()
+        if record.kind == GridSubgridItem.placeholder {
+            contribution.minimum = extra
+            contribution.minContent = extra
+            contribution.maxContent = extra
+            return contribution
+        }
+
+        if (record.emptyAxes & (axis.inline ? 1 : 2)) != 0 {
+            let sides = edges(record.node, axis.inline, direction, 0)
+            let size = sides.start + sides.end + axis.gap * ((item.spanOn(axis.inline) - 1) as F32) + extra
+            contribution.minimum = size
+            contribution.minContent = size
+            contribution.maxContent = size
+            return contribution
+        }
+
+        var plain = item
+        plain.node = record.node
+        contribution = grid.measureGridItem(axis, plain, direction, ownerWidth, ownerHeight, currentDepth)
+        contribution.minimum += extra
+        contribution.minContent += extra
+        contribution.maxContent += extra
+        return contribution
+    }
+
+    // ── The subgrid, laid out ───────────────────────────────────────────
+
+    // Gives a subgrid's tracks on an axis it subgrids the sizes and places
+    // its parent wrote, and answers how far they reach: its content size
+    // on that axis. A track the parent has not yet sized is empty.
+    fn adoptTracks(_ index: Int, _ axis: GridAxis) -> F32 {
+        let placed = axis.inline ? tree.subgridFrames[index].columnTracks : tree.subgridFrames[index].rowTracks
+        var extent: F32 = 0
+        var at = 0
+        while at < axis.trackCount {
+            let slot = axis.trackAt(at)
+            let size = 2 * at + 1 < placed.count ? placed[2 * at + 1] : 0
+            let offset = 2 * at < placed.count ? placed[2 * at] : extent
+            at += 1
+            scratch.tracks[slot].baseSize = size
+            scratch.tracks[slot].growthLimit = size
+            scratch.tracks[slot].offset = offset
+            extent = LayoutMath.larger(extent, offset + size)
+        }
+
+        return extent
+    }
+
+    // Writes where the tracks each subgrid among a container's items spans
+    // on one axis sit, from that subgrid's content box: the container's
+    // tracks, the first from the subgrid's content edge and the last to
+    // its far one, and each side of a gutter moved by half the difference
+    // between the subgrid's gutter and the container's (§ 9). `axis`
+    // holds the container's placed tracks; `columns` its columns, whose
+    // area is what a percentage in a subgrid's edges is of.
+    @inline(never)
+    fn writeTracks(
+        _ placement: GridPlacementResult,
+        _ axis: GridAxis,
+        _ columns: GridAxis,
+        _ direction: WritingDirection
+    ) {
+        let bit = axis.inline ? 1 : 2
+        var i = 0
+        while i < placement.itemCount {
+            let item = scratch.items[placement.itemsAt + i]
+            i += 1
+            if (tree.subgridAxesAt(item.node) & bit) == 0 {
+                continue
+            }
+
+            let start = item.startOn(axis.inline)
+            let span = item.spanOn(axis.inline)
+            let basis = grid.areaSize(columns, item.columnStart, item.columnSpan)
+            let sides = edges(item.node, axis.inline, direction, basis)
+            let contentStart = grid.gridLinePosition(axis, start, false) + sides.start
+            let contentEnd = grid.gridLinePosition(axis, start + span, true) - sides.end
+            let gap = GridSubgrids.ownGap(
+                tree.styles[item.node],
+                axis.inline,
+                LayoutMath.larger(0, contentEnd - contentStart),
+                axis.gap
+            )
+            let half = (gap - axis.gap) / 2
+            var placed: F32[>..] = []
+            var k = 0
+            while k < span {
+                let track = scratch.tracks[axis.trackAt(start + k)]
+                var from = track.offset + (k > 0 ? half : 0)
+                var to = track.offset + track.baseSize - (k < span - 1 ? half : 0)
+                if k == 0 {
+                    from = contentStart
+                }
+
+                if k == span - 1 {
+                    to = contentEnd
+                }
+
+                placed.append(from - contentStart)
+                placed.append(LayoutMath.larger(0, to - from))
+                k += 1
+            }
+
+            let same = axis.inline
+                ? GridSubgrids.equal(placed, tree.subgridFrames[item.node].columnTracks)
+                && tree.subgridFrames[item.node].parentColumnGap == axis.gap
+                : GridSubgrids.equal(placed, tree.subgridFrames[item.node].rowTracks)
+                && tree.subgridFrames[item.node].parentRowGap == axis.gap
+            if same {
+                continue
+            }
+
+            if axis.inline {
+                tree.subgridFrames[item.node].columnTracks = placed
+                tree.subgridFrames[item.node].parentColumnGap = axis.gap
+            } else {
+                tree.subgridFrames[item.node].rowTracks = placed
+                tree.subgridFrames[item.node].parentRowGap = axis.gap
+            }
+
+            tree.forgetMeasurements(item.node)
+        }
+    }
+
+    // Whether two runs of numbers are the same.
+    static fn equal(_ lhs: F32[>..], _ rhs: F32[>..]) -> Bool {
+        if lhs.count != rhs.count {
+            return false
+        }
+
+        var i = 0
+        while i < lhs.count {
+            if lhs[i] != rhs[i] {
+                return false
+            }
+
+            i += 1
+        }
+
+        return true
+    }
+
+    // Writes the inline size of each of a subgrid's items' areas, which its
+    // parent's row pass measures them at where the subgrid's rows are its
+    // parent's and its columns its own.
+    fn writeItemInlineSizes(_ index: Int, _ placement: GridPlacementResult) {
+        var sizes: F32[>..] = []
+        var i = 0
+        while i < placement.itemCount {
+            sizes.append(scratch.items[placement.itemsAt + i].resolvedInlineSize)
+            i += 1
+        }
+
+        tree.subgridFrames[index].itemInlineSizes = sizes
+    }
+}

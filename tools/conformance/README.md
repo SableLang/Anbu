@@ -7,7 +7,7 @@ read, never executed.
 
 | Area | Suite | Source |
 |---|---|---|
-| `layout/` | Yoga's and Taffy's fixtures, and WPT's check-layout tests of floats | facebook/yoga, DioxusLabs/taffy, web-platform-tests/wpt |
+| `layout/` | Yoga's and Taffy's fixtures, and WPT's check-layout tests of floats and subgrids | facebook/yoga, DioxusLabs/taffy, web-platform-tests/wpt |
 | `css/` | the parsing tests for each CSS module ACSS targets — Syntax 3, Selectors 4, Cascade 5, Nesting 1, Scoping 1, Containment 3, Conditional 4, Media Queries 4, Values 4, Color 4, `@property` | web-platform-tests/wpt |
 | `text/` | UAX #14 line breaking, and CSS white-space processing, through `Anbu.Text` | unicode.org, web-platform-tests/wpt |
 | `shaping/` | HarfBuzz's shaping cases, through `Anbu.Text` | harfbuzz/harfbuzz |
@@ -33,7 +33,7 @@ green and says which script to run.
 
 | Script | What it does |
 |---|---|
-| `layout/fetch.py` | downloads Yoga and Taffy at pinned revisions and converts their committed generated tests — Yoga's `tests/generated/*.cpp`, Taffy's `tests/xml/**/*.xml` — into one JSON file per case, plus an `index.json` a runner filters on; and converts the thirteen web-platform-tests check-layout tests of floats it names (`WPT_FILES`) into the same shape. Python 3's standard library alone; run it as `python3 -I tools/conformance/layout/fetch.py` |
+| `layout/fetch.py` | downloads Yoga and Taffy at pinned revisions and converts their committed generated tests — Yoga's `tests/generated/*.cpp`, Taffy's `tests/xml/**/*.xml` — into one JSON file per case, plus an `index.json` a runner filters on; and converts the thirty web-platform-tests check-layout tests of floats and of subgrids (`css/css-grid/subgrid`) it names (`WPT_FILES`) into the same shape; a page that sets text in a font, a writing mode or a selector it does not read is kept as unparsed, with why. Python 3's standard library alone; run it as `python3 -I tools/conformance/layout/fetch.py` |
 | `css/fetch.sh` | sparse-clones web-platform-tests at a pinned revision for the CSS modules ACSS targets, and extracts `test_valid_selector` / `test_invalid_selector` / `test_valid_forgiving_selector` into `selectors.tsv`, `test_valid_rule` / `test_invalid_rule` into `rules.tsv`, `test_valid_value` / `test_invalid_value` into `values.tsv`, and, from `css/css-grid`, every `grid-template-areas` case with the serialisation it asserts into `grid-areas.tsv` (read by `GridAreaTemplateTests`, #63). The modules that read its data are `AcssParserTests`, `SelectorParserTests`, `GridAreaTemplateTests`, `StyleResolverTests` (scope evaluation), `ContainerQueryTests`, `ContainerTypeTests`, `StyleSheetLoaderTests` (scope rules), `PropertySyntaxTests` and `SupportsConditionTests`, and the `css` job runs all of them |
 | `styling/collect.sh` | copies every `.vcss` Vixen tracks (as `.acss`: the extension is renamed) and `CombinatorPairs.txt`, the census ExCSS gave Vixen of them; then builds Vixen.Ui from the checkout and runs `VixenCascade.cs` over every sheet alone and three stacks of them (the editor's themes, each sample's sheet over the controls' theme): a document made from each case's selectors, styled by Vixen's `UiDocument`, its tree and every element's resolved style written under `cases/` (`INDEX` lists them). Read by `CascadeConformanceTests`, which builds the same documents in Anbu; the differences in value are rows of `tests/VixenCascadeDifferences.txt` |
 | `markup/collect.sh` | copies every `.vxml` Vixen tracks (as `.axml`: the extension is renamed) and writes `CENSUS`, the count of each header directive of each document, read from the text with grep |
@@ -61,7 +61,7 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 |---|---|---|
 | `layout/` Yoga | `YOGA_REVISION` in `layout/fetch.py` | `3a201ff472877df6558e05a1719edd273c2373e7`, 1,086 cases |
 | `layout/` Taffy | `TAFFY_REVISION` in `layout/fetch.py` | `497de49c200daee81a18ce627bec98d5340ae57a`, 6,696 cases |
-| `layout/` WPT floats | `WPT_REVISION` in `layout/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228`: 13 files, 6 run and pass, 7 skipped with the reason the converter gives |
+| `layout/` WPT floats and subgrids | `WPT_REVISION` in `layout/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228`: 30 files, 9 run (8 pass, 1 a row of `tests/LayoutDivergences.txt`), 21 skipped with the reason the converter gives |
 | `css/` | **nothing**: see below | the tip of `master` the last run saw, written to `data/css/REVISION` |
 | `styling/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/styling/REVISION` |
 | `markup/` | the Vixen checkout it is pointed at | its `HEAD`, written to `data/markup/REVISION` |
@@ -69,7 +69,7 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 | `shaping/` | `RELEASE` and `SHA256` in `shaping/fetch.py` | HarfBuzz 10.1.0, `c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88`: 5,923 cases, 4,875 kept by the three tiers' rules (556 of them right to left; 1,048 skipped, 316 of them because HarfBuzz's `DISABLED` lists them), 3,585 of those in fonts `Font` does not read (skipped at run time, as Sable's runner skips them), 1,290 shaped: 1,270 agree, 20 differ as `tests/ShapingDifferences.txt` enumerates (Sable's one, six that UAX #9 orders otherwise (Arabic punctuation and Arabic-Indic digits), ten AOTS cases a paragraph separator cuts, and three a unit of rounding apart because Anbu.Text shapes in the font's units) |
 | `text/` | `VERSION` and `SHA256` in `text/fetch.py` | Unicode 16.0.0, `910759a611a479f37df4f535d2e64d7589be3c5ac5f7491cf1fb4fa4cdb211e9`: 16,672 cases, all agree |
 | `scales/` | `FILES` in `scales/fetch.py` | d3-array 3.2.4 and d3-scale 4.0.2, each file by its SHA-256 |
-| `tailwind/` | `TAG`, `COMMIT` and `FILES` in `tailwind/fetch.py` | Tailwind CSS v4.3.3, `c2b24dd15fed1c59dd521bd86082f520c9f5ad0d` (2026-12-07): 6366 candidates (2760 with a rule, 3606 refused; 325 skipped as tests of `@utility`, `@custom-variant` or sheets built in code); 4523 agree, 1843 differ (631 on purpose, 1212 gaps) |
+| `tailwind/` | `TAG`, `COMMIT` and `FILES` in `tailwind/fetch.py` | Tailwind CSS v4.3.3, `c2b24dd15fed1c59dd521bd86082f520c9f5ad0d` (2026-12-07): 6366 candidates (2760 with a rule, 3606 refused; 325 skipped as tests of `@utility`, `@custom-variant` or sheets built in code); 5457 agree, 909 differ (820 on purpose, 89 gaps) |
 | `text/` white space | `WPT_REVISION` in `text/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (2026-12-02): 489 files, 145 width cases from 22 of them, all agree; the other 467 enumerated in `tests/WptWhiteSpaceDifferences.txt` |
 | `inline/` | the Chrome that measured it, named in the file's header | Chromium 156.0.8078.100 (the Claude desktop app's browser pane: there was no Chrome on the machine, so `measure.py` itself was not run): 38 fixtures, 152 boxes: 24 agree, 11 differ only in the height of a fragment (#269) and 3 by an empty fragment (#270), as `tests/InlineChromeDifferences.txt` enumerates |
 
