@@ -45,12 +45,26 @@ measures it, to the parent's border edge, where a case records it, and is read
 only where the parent is that `offsetParent` (or the body). A used
 `margin-left` is read as the left edge it puts a block-level box at.
 
-A file the converter cannot read whole — text, an element that is not a `<div>`,
-a selector, property or external stylesheet it does not know, an assertion a box
-does not hold (`data-expected-scroll-height`) — is kept as an `unparsed` case
-whose `note` says why, and `ConformanceTests.wptFixture` skips it with that note.
-At the pinned revision **6 of the 13 run**; the other 7 skip, 3 of them because
-of a `<p>` of prose above a `display: table` (#34).
+Selectors are compounds of a type, ids, classes and `:nth-child(<n>)`, joined by
+descendant and child combinators. The flow-relative properties
+(`margin-block-start`, `padding-inline-end`, `inline-size`…) are read as the
+physical ones they are in a horizontal writing mode, and `rem` as 16 pixels. A
+`<div>` holding one word of text and nothing else is a measured leaf in Ahem:
+`font`, `font-size`, `font-family` and `line-height` are inherited down to it,
+and its `measure` carries the font size as `fontSize`, each glyph a square of
+that size with its baseline 0.8 of it down; text in any other font, or with a
+line height other than 1, is refused.
+
+A file the converter cannot read whole — text beside elements or in a font
+other than Ahem, an element that is not a `<div>` (an inline-level `<span>` or
+`<br>` among them), a selector, property or external stylesheet it does not
+know, a vertical writing mode, an assertion a box does not hold
+(`data-expected-scroll-height`) — is kept as an `unparsed` case whose `note`
+says why, and `ConformanceTests.wptFixture` skips it with that note. At the
+pinned revision **18 of the 30 run**; of the 12 that skip, 4 are because of a
+`<p>` (3 of them prose above a `display: table`, #34), and 5 of the subgrid
+baseline tests because they set `writing-mode: vertical-rl` or lay out
+inline-block `<span>`s across a `<br>` (#402).
 
 ## Running it
 
@@ -206,6 +220,8 @@ The combined document. One element of its `cases` array is exactly what a
 ```
 
 `measure` is present only for a leaf the harness sizes with a measure function.
+A `wpt` case's also carries `fontSize`, the size of its Ahem glyphs; a Taffy
+case's are ten.
 `children` is omitted for a leaf.
 
 ### A style

@@ -1196,9 +1196,11 @@ def convert_taffy(files):
 #
 # Each file becomes one case: the root is the `<body>`, as wide as WPT's
 # 800-pixel window less the body's margins, and its children are the body's
-# elements. A file the converter cannot read whole -- text, an element other
-# than <div>, a selector or property it does not know, an external stylesheet,
-# an assertion it cannot express -- is kept as an "unparsed" case with a note
+# elements. A <div> holding one word of text in Ahem is a measured leaf
+# whose measure carries the font size (`wpt_text_measure`). A file the
+# converter cannot read whole -- other text, an element other than <div>, a
+# selector or property it does not know, an external stylesheet, an
+# assertion it cannot express -- is kept as an "unparsed" case with a note
 # saying why, so the test that reads it skips with that reason.
 
 WPT_OWNER_REPO = "web-platform-tests/wpt"
@@ -1251,6 +1253,27 @@ WPT_FILES = (
 WPT_VIEWPORT_WIDTH = 800.0
 WPT_BODY_MARGIN = 8.0
 
+# The root's font size, which `rem` is of, and the body's font, in every
+# UA stylesheet: 16px, in a family that is not Ahem.
+WPT_ROOT_FONT_SIZE = 16.0
+WPT_DEFAULT_FONT = (16.0, "serif", "normal")
+
+# The font properties, read as what a text leaf is measured in
+# (`wpt_font`) and not as layout of their own.
+WPT_FONT_PROPERTIES = {"font", "font-size", "font-family", "line-height"}
+
+# The flow-relative properties, as the physical ones they are in a
+# horizontal writing mode: the block axis runs top to bottom, and the
+# inline axis's start is the left under `ltr` and the right under `rtl`.
+WPT_LOGICAL_SIZES = {
+    "inline-size": "width",
+    "block-size": "height",
+    "min-inline-size": "min-width",
+    "min-block-size": "min-height",
+    "max-inline-size": "max-width",
+    "max-block-size": "max-height",
+}
+
 WPT_DEFAULTS = {
     "display": "block",
     "position": "static",
@@ -1276,7 +1299,6 @@ WPT_PAINT_ONLY = {
     "outline",
     "opacity",
     "cursor",
-    "font-size",
 }
 
 # The grid properties, written as the CSS they are, as Taffy's are
@@ -1315,7 +1337,8 @@ WPT_BORDER_STYLES = {
     "groove", "ridge", "inset", "outset",
 }
 
-WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)?((?:[.#][A-Za-z_][\w-]*)*)$")
+# One compound selector: a type, then ids, classes and `:nth-child(<n>)`.
+WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*|\*)?((?:[.#][A-Za-z_][\w-]*|:nth-child\(\d+\))*)$")
 WPT_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
 
@@ -1399,8 +1422,46 @@ class WptDocument(html.parser.HTMLParser):
             self.stack[-1].text += data
 
 
+def wpt_compound(text):
+    """(tag, ids, classes, nth) of one compound selector, or Unparsed."""
+    match = WPT_SELECTOR_RE.match(text)
+    if not text or not match:
+        raise Unparsed("the selector %r" % text)
+    tag = match.group(1)
+    tag = None if tag == "*" else tag
+    ids = re.findall(r"#([\w-]+)", match.group(2))
+    classes = re.findall(r"\.([\w-]+)", match.group(2))
+    nth = [int(n) for n in re.findall(r":nth-child\((\d+)\)", match.group(2))]
+    return tag, ids, classes, nth
+
+
+def wpt_selector(text):
+    """[(combinator, compound)] from left to right, the first combinator
+    None: descendant (' ') and child ('>') combinators, and the
+    selector's specificity."""
+    tokens = re.split(r"\s*(>)\s*|\s+", text.strip())
+    parts = []
+    combinator = None
+    for token in tokens:
+        if token is None or token == "":
+            continue
+        if token == ">":
+            if combinator == ">" or not parts:
+                raise Unparsed("the selector %r" % text)
+            combinator = ">"
+            continue
+        parts.append((combinator if parts else None, wpt_compound(token)))
+        combinator = " "
+    if not parts or combinator == ">":
+        raise Unparsed("the selector %r" % text)
+    ids = sum(len(compound[1]) for _, compound in parts)
+    classes = sum(len(compound[2]) + len(compound[3]) for _, compound in parts)
+    tags = sum(1 for _, compound in parts if compound[0])
+    return parts, (ids, classes, tags)
+
+
 def wpt_rules(sheets):
-    """[(specificity, order, compound selectors, declarations)] of the sheets.
+    """[(specificity, order, selector, declarations)] of the sheets.
     Anything this reader does not understand raises Unparsed."""
     rules = []
     order = 0
@@ -1416,15 +1477,8 @@ def wpt_rules(sheets):
             prelude, body = block.split("{", 1)
             declarations = wpt_declarations(body)
             for selector in prelude.split(","):
-                selector = selector.strip()
-                match = WPT_SELECTOR_RE.match(selector)
-                if not selector or not match:
-                    raise Unparsed("the selector %r" % selector)
-                tag = match.group(1)
-                ids = re.findall(r"#([\w-]+)", match.group(2))
-                classes = re.findall(r"\.([\w-]+)", match.group(2))
-                specificity = (len(ids), len(classes), 1 if tag else 0)
-                rules.append((specificity, order, (tag, ids, classes), declarations))
+                parts, specificity = wpt_selector(selector)
+                rules.append((specificity, order, parts, declarations))
                 order += 1
     rules.sort(key=lambda rule: (rule[0], rule[1]))
     return rules
@@ -1439,21 +1493,48 @@ def wpt_declarations(text):
             raise Unparsed("could not read the declaration %r" % part.strip())
         name, value = part.split(":", 1)
         name = name.strip().lower()
-        value = value.strip()
+        value = " ".join(value.split())
         if "!important" in value:
             raise Unparsed("!important")
         out.append((name, value))
     return out
 
 
-def wpt_matches(element, selector):
-    tag, ids, classes = selector
+def wpt_matches_compound(element, compound):
+    tag, ids, classes, nth = compound
     if tag and element.tag != tag:
         return False
     if any(element.attrs.get("id") != one for one in ids):
         return False
     have = element.attrs.get("class", "").split()
-    return all(one in have for one in classes)
+    if not all(one in have for one in classes):
+        return False
+    if nth:
+        siblings = element.parent.children if element.parent is not None else [element]
+        if any(siblings.index(element) + 1 != n for n in nth):
+            return False
+    return True
+
+
+def wpt_matches(element, selector):
+    """Whether a selector's parts match the element, right to left."""
+    return wpt_matches_from(element, selector, len(selector) - 1)
+
+
+def wpt_matches_from(element, parts, at):
+    combinator, compound = parts[at]
+    if not wpt_matches_compound(element, compound):
+        return False
+    if at == 0:
+        return True
+    ancestor = element.parent
+    if combinator == ">":
+        return ancestor is not None and wpt_matches_from(ancestor, parts, at - 1)
+    while ancestor is not None:
+        if wpt_matches_from(ancestor, parts, at - 1):
+            return True
+        ancestor = ancestor.parent
+    return False
 
 
 def wpt_cascade(element, rules):
@@ -1475,11 +1556,66 @@ def wpt_length(text, what):
         return keyword(TAFFY_DIMENSION_KEYWORDS[value])
     if value.endswith("%"):
         return percent(float(value[:-1]))
+    if value.endswith("rem"):
+        return point(float(value[:-3]) * WPT_ROOT_FONT_SIZE)
     if value.endswith("px"):
         return point(float(value[:-2]))
     if value == "0":
         return point(0.0)
     raise Unparsed("%s: %s" % (what, value))
+
+
+def wpt_grid_string(value):
+    """A grid property's CSS, with each `rem` in it made pixels: the
+    root's font size is the UA's, nothing in a fixture sets it."""
+    return re.sub(
+        r"(\d+(?:\.\d+)?)rem\b",
+        lambda match: "%gpx" % (float(match.group(1)) * WPT_ROOT_FONT_SIZE),
+        value,
+    )
+
+
+def wpt_font(declared, inherited):
+    """(size, family, line height) of an element from its declared font
+    properties and its parent's: the font a text leaf is measured in.
+    Pixel sizes only; a line height is kept as written."""
+    size, family, line_height = inherited
+    for name, value in declared.items():
+        if name == "font":
+            match = re.match(r"^(\d+(?:\.\d+)?)px(?:/(\S+))?\s+(.+)$", value)
+            if not match:
+                raise Unparsed("font: %s" % value)
+            size = float(match.group(1))
+            line_height = match.group(2) or "normal"
+            family = match.group(3).strip().strip("'\"")
+        elif name == "font-size":
+            size = wpt_length(value, name)
+            if size["unit"] != UNIT_POINT:
+                raise Unparsed("font-size: %s" % value)
+            size = size["value"]
+        elif name == "font-family":
+            family = value.strip().strip("'\"")
+        elif name == "line-height":
+            line_height = value
+    return size, family, line_height
+
+
+def wpt_text_measure(element, font):
+    """The measure of a <div> holding one word of text and nothing else,
+    in Ahem, whose every glyph is a square of the font size with its
+    baseline 0.8 of it down, and whose line is that square where the
+    line height is 1 (or `normal`, which is 1 in Ahem)."""
+    text = element.text.strip()
+    if element.children:
+        raise Unparsed("text beside elements")
+    if any(character.isspace() for character in text):
+        raise Unparsed("text of more than one word")
+    size, family, line_height = font
+    if family.lower() != "ahem":
+        raise Unparsed("text in a font other than Ahem")
+    if line_height not in ("1", "normal", "%gpx" % size, "100%"):
+        raise Unparsed("line-height: %s" % line_height)
+    return {"kind": "text", "text": text, "writingMode": "horizontal", "fontSize": size}
 
 
 def wpt_box_sides(value):
@@ -1515,14 +1651,33 @@ def wpt_border_width(token):
     return length["value"]
 
 
-def wpt_style(declared):
+def wpt_physical(name, direction):
+    """A flow-relative property's physical name in a horizontal writing
+    mode, or the name itself."""
+    if name in WPT_LOGICAL_SIZES:
+        return WPT_LOGICAL_SIZES[name]
+    match = re.match(r"^(margin|padding)-(block|inline)-(start|end)$", name)
+    if not match:
+        return name
+    box, axis, edge = match.groups()
+    if axis == "block":
+        side = "top" if edge == "start" else "bottom"
+    else:
+        side = "left" if (edge == "start") == (direction == "ltr") else "right"
+    return "%s-%s" % (box, side)
+
+
+def wpt_style(declared, direction="ltr"):
     """The case's style object of one element, and its used border widths."""
     style = dict(WPT_DEFAULTS)
     widths = {side: "medium" for side in WPT_SIDES}
     styles = {side: "none" for side in WPT_SIDES}
     for name, value in declared.items():
-        if name in WPT_PAINT_ONLY or name.startswith("-"):
+        if name in WPT_PAINT_ONLY or name in WPT_FONT_PROPERTIES or name.startswith("-"):
             continue
+        name = wpt_physical(name, direction)
+        if name in ("margin-block", "margin-inline", "padding-block", "padding-inline"):
+            raise Unparsed("the property '%s'" % name)
         if name == "display":
             style["display"] = camel(value)
         elif name in WPT_KEYWORDS:
@@ -1561,12 +1716,12 @@ def wpt_style(declared):
         elif name.startswith("border-") and name.endswith("-color"):
             continue
         elif name in WPT_GRID_STRINGS:
-            style[WPT_GRID_STRINGS[name]] = value
+            style[WPT_GRID_STRINGS[name]] = wpt_grid_string(value)
         elif name == "grid-template":
             # `<rows> / <columns>`; a template with areas in it is not.
             if '"' in value or "'" in value:
                 raise Unparsed("grid-template: %s" % value)
-            rows, slash, columns = value.partition("/")
+            rows, slash, columns = wpt_grid_string(value).partition("/")
             style["gridTemplateRows"] = rows.strip()
             if slash:
                 style["gridTemplateColumns"] = columns.strip()
@@ -1647,7 +1802,7 @@ WPT_CHECKED = {
 }
 
 
-def wpt_node(element, rules, parent, features, offset_base=None):
+def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAULT_FONT):
     """(node json, expected json) of one element and its subtree. `parent` is
     the parent's (style, used border, direction, whether it is positioned, and
     the body's margins if it is the body, else None). `offset_base` is where
@@ -1656,13 +1811,13 @@ def wpt_node(element, rules, parent, features, offset_base=None):
     parent_style, parent_border, parent_direction, parent_positioned, body_margins = parent
     if element.tag != "div":
         raise Unparsed("a <%s> element" % element.tag)
-    if element.text.strip():
-        raise Unparsed("text in a box")
     declared = wpt_cascade(element, rules)
     direction = declared.get("direction", parent_direction)
     if direction not in ("ltr", "rtl"):
         raise Unparsed("direction: %s" % direction)
-    style, border = wpt_style(declared)
+    font = wpt_font(declared, font)
+    measure = wpt_text_measure(element, font) if element.text.strip() else None
+    style, border = wpt_style(declared, direction)
     if direction != parent_direction:
         style["direction"] = direction
     wpt_features(style, features)
@@ -1717,6 +1872,9 @@ def wpt_node(element, rules, parent, features, offset_base=None):
             continue
 
     node = {"style": style}
+    if measure is not None:
+        node["measure"] = measure
+        features.add("text")
     kids = []
     expected_kids = []
     positioned = style.get("position", "static") != "static"
@@ -1727,7 +1885,9 @@ def wpt_node(element, rules, parent, features, offset_base=None):
     else:
         child_base = offset_base
     for child in element.children:
-        kid, kid_expected = wpt_node(child, rules, (style, border, direction, positioned, None), features, child_base)
+        kid, kid_expected = wpt_node(
+            child, rules, (style, border, direction, positioned, None), features, child_base, font
+        )
         kids.append(kid)
         expected_kids.append(kid_expected)
     if kids:
@@ -1751,8 +1911,11 @@ def convert_wpt_case(path, source):
         raise Unparsed("text in the body")
 
     declared = wpt_cascade(body, rules)
+    font = wpt_font(declared, WPT_DEFAULT_FONT)
     margins = {side: WPT_BODY_MARGIN for side in WPT_SIDES}
     for name, value in declared.items():
+        if name in WPT_FONT_PROPERTIES:
+            continue
         if name == "margin":
             margins = {s: wpt_length(t, name)["value"] for s, t in wpt_box_sides(value).items()}
         elif name.startswith("margin-") and name[7:] in WPT_SIDES:
@@ -1769,7 +1932,9 @@ def convert_wpt_case(path, source):
     kids = []
     expected_kids = []
     for child in body.children:
-        kid, kid_expected = wpt_node(child, rules, (root_style, WPT_NO_BORDER, direction, False, margins), features)
+        kid, kid_expected = wpt_node(
+            child, rules, (root_style, WPT_NO_BORDER, direction, False, margins), features, None, font
+        )
         kids.append(kid)
         expected_kids.append(kid_expected)
     if not any(wpt_has_expectation(kid) for kid in expected_kids):
