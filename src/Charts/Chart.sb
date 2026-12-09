@@ -62,6 +62,14 @@ public final class Chart: Element {
     // Every series' data labels, drawn after the series.
     let labelLayer = ChartLabels()
 
+    /// The data labels the last draw placed, every series' together.
+    public var dataLabels: ChartLabels => labelLayer
+
+    /// The lines of text its parts and labels were shaped into, kept from
+    /// one draw to the next (`ChartTextCache`): so a live chart's frame
+    /// shapes only what is new.
+    public var texts: ChartTextCache => labelLayer.lines
+
     // Whether a series is stacked, shares bands or moves its axes.
     var arranged = false
     var axesAreStale = true
@@ -462,6 +470,16 @@ public final class Chart: Element {
     var zoomWindows: (F64, F64)[>..] = []
     var legendModels: LegendModel[>..] = []
     var legendPages: Int[>..] = []
+    var legendScratch: LegendItem[>..] = []
+    var legendSeen: LegendOptions[>..] = []
+    var legendWanted: Int[>..] = []
+    var legendFonts = -1
+    var legendSize: F32 = 0
+    var numberNames: String[>..] = []
+
+    /// How many times its legends were laid out: once a change to what they
+    /// show, never for data arriving (#139).
+    public private(set) var legendLayouts = 0
     var visuals: VisualEncoding[>..] = []
     var tooltipItems: TooltipItem[>..] = []
     var tooltipHost: Element? = none
@@ -934,13 +952,14 @@ public final class Chart: Element {
 
     // ---- Legends ----------------------------------------------------------------------
 
-    fn legendItems() -> LegendItem[>..] {
-        var items: LegendItem[>..] = []
+    // A legend's entries, written into `items`: one to each series, or to
+    // each point of a kind that lists its points.
+    fn legendItems(into items: inout LegendItem[>..]) {
         for series in seriesList {
             let kind = kinds.kind(named: series.options.kind)
             if kind?.legendByPoint ?? false {
                 for row in 0..<series.count {
-                    let label = series.data.name(at: row) ?? "\(row + 1)"
+                    let label = series.data.name(at: row) ?? numbered(row + 1)
                     let colour = series.data.color(at: row) ?? ChartOptions.palette[row % ChartOptions.palette.count]
                     items.append(LegendItem(label: label, color: colour, symbol: .RoundRect, series: series.index, row: row, shown: !series.hiddenRows.contains(row)))
                 }
@@ -952,31 +971,68 @@ public final class Chart: Element {
             let symbol = series.options.kind == "line" || series.options.kind == "scatter" || series.options.kind == "bubble" ? ChartSymbol.Circle : ChartSymbol.RoundRect
             items.append(LegendItem(label: name, color: series.color, symbol: symbol, series: series.index, row: -1, shown: series.isVisible))
         }
-
-        return items
     }
 
+    // The text of a number from 1, written once.
+    fn numbered(_ number: Int) -> String {
+        while numberNames.count < number {
+            numberNames.append("\(numberNames.count + 1)")
+        }
+
+        return numberNames[number - 1]
+    }
+
+    // Its legends laid out again only where what they show changed: their
+    // entries (a name, a colour, what was shown or hidden), their options,
+    // their boxes, their pages or the fonts. Data arriving lays none out.
     fn layLegends(_ metrics: LabelMetrics) {
-        var models: LegendModel[>..] = []
+        legendScratch.removeAll(keepingCapacity: true)
+        if !seriesList.isEmpty {
+            legendItems(into: &legendScratch)
+        }
+
+        var same = legendFonts == labelLayer.lines.epoch && legendSize == metrics.size
         var shown = 0
         for (index, options) in current.legend!.enumerated() {
-            if !options.isShown || seriesList.isEmpty {
+            if !options.isShown || seriesList.isEmpty || shown >= laidOut.legends.count {
                 continue
-            }
-
-            if shown >= laidOut.legends.count {
-                break
             }
 
             while legendPages.count <= index {
                 legendPages.append(0)
             }
 
-            models.append(LegendModel(items: legendItems(), options: options, box: laidOut.legends[shown], metrics: metrics, page: legendPages[index]))
+            if same {
+                same = shown < legendModels.count && shown < legendSeen.count && legendSeen[shown] == options && legendModels[shown].box == laidOut.legends[shown]
+                    && legendWanted[shown] == legendPages[index] && legendModels[shown].lists(legendScratch)
+            }
+
             shown += 1
         }
 
+        if same && shown == legendModels.count {
+            return
+        }
+
+        var models: LegendModel[>..] = []
+        var seen: LegendOptions[>..] = []
+        var wanted: Int[>..] = []
+        for (index, options) in current.legend!.enumerated() {
+            if !options.isShown || seriesList.isEmpty || models.count >= laidOut.legends.count {
+                continue
+            }
+
+            models.append(LegendModel(items: legendScratch, options: options, box: laidOut.legends[models.count], metrics: metrics, page: legendPages[index]))
+            seen.append(options)
+            wanted.append(legendPages[index])
+        }
+
         legendModels = models
+        legendSeen = seen
+        legendWanted = wanted
+        legendFonts = labelLayer.lines.epoch
+        legendSize = metrics.size
+        legendLayouts += 1
     }
 
     /// Its legends as the last draw laid them out.
@@ -1511,6 +1567,93 @@ public final class Chart: Element {
         return path
     }
 
+    // An annotation's shape's outline built in the recorder's own geometry,
+    // as `annotationPath(_:)` builds it, with the box its points span: what
+    // drawing one a frame allocates nothing for.
+    fn traceAnnotation(_ shape: AnnotationShape, into recorder: inout DrawRecorder) -> (DrawPath, RectF)? {
+        // Every point is resolved before the shape is begun, so one that
+        // cannot be leaves nothing half built.
+        match shape {
+            case .Rect(let a, let b) => {
+                if resolve(a) == none || resolve(b) == none {
+                    return none
+                }
+            }
+            case .Measure(let a, let b) => {
+                if resolve(a) == none || resolve(b) == none {
+                    return none
+                }
+            }
+            case .Circle(let c, _) => {
+                if resolve(c) == none {
+                    return none
+                }
+            }
+            case .Line(let points) => {
+                for point in points {
+                    if resolve(point) == none {
+                        return none
+                    }
+                }
+            }
+        }
+
+        var least = PointF(x: F32.infinity, y: F32.infinity)
+        var most = PointF(x: -F32.infinity, y: -F32.infinity)
+        recorder.beginShape()
+        match shape {
+            case .Rect(let a, let b) => {
+                let p = resolve(a)!
+                let q = resolve(b)!
+                let box = RectF(x: p.x < q.x ? p.x : q.x, y: p.y < q.y ? p.y : q.y, width: (p.x - q.x).abs(), height: (p.y - q.y).abs())
+                recorder.moveTo(PointF(x: box.minX, y: box.minY))
+                recorder.lineTo(PointF(x: box.maxX, y: box.minY))
+                recorder.lineTo(PointF(x: box.maxX, y: box.maxY))
+                recorder.lineTo(PointF(x: box.minX, y: box.maxY))
+                recorder.closeShape()
+                least = PointF(x: box.minX, y: box.minY)
+                most = PointF(x: box.maxX, y: box.maxY)
+            }
+            case .Circle(let c, let r) => {
+                // Four cubics clockwise from the right, as Path2D.circle.
+                let p = resolve(c)!
+                let k = r * 0.5522847498
+                recorder.moveTo(PointF(x: p.x + r, y: p.y))
+                recorder.cubicTo(PointF(x: p.x + r, y: p.y + k), PointF(x: p.x + k, y: p.y + r), PointF(x: p.x, y: p.y + r))
+                recorder.cubicTo(PointF(x: p.x - k, y: p.y + r), PointF(x: p.x - r, y: p.y + k), PointF(x: p.x - r, y: p.y))
+                recorder.cubicTo(PointF(x: p.x - r, y: p.y - k), PointF(x: p.x - k, y: p.y - r), PointF(x: p.x, y: p.y - r))
+                recorder.cubicTo(PointF(x: p.x + k, y: p.y - r), PointF(x: p.x + r, y: p.y - k), PointF(x: p.x + r, y: p.y))
+                recorder.closeShape()
+                least = PointF(x: p.x - r, y: p.y - r)
+                most = PointF(x: p.x + r, y: p.y + r)
+            }
+            case .Line(let points) => {
+                for (index, point) in points.enumerated() {
+                    let p = resolve(point)!
+                    if index == 0 {
+                        recorder.moveTo(p)
+                    } else {
+                        recorder.lineTo(p)
+                    }
+
+                    least = PointF(x: p.x < least.x ? p.x : least.x, y: p.y < least.y ? p.y : least.y)
+                    most = PointF(x: p.x > most.x ? p.x : most.x, y: p.y > most.y ? p.y : most.y)
+                }
+            }
+            case .Measure(let a, let b) => {
+                let p = resolve(a)!
+                let q = resolve(b)!
+                recorder.moveTo(p)
+                recorder.lineTo(q)
+                least = PointF(x: p.x < q.x ? p.x : q.x, y: p.y < q.y ? p.y : q.y)
+                most = PointF(x: p.x > q.x ? p.x : q.x, y: p.y > q.y ? p.y : q.y)
+            }
+        }
+
+        let built = recorder.endShape()
+        return (built, RectF(x: least.x, y: least.y, width: most.x - least.x, height: most.y - least.y))
+    }
+
     // How far apart two points of a measure are, in data.
     fn measure(_ a: AnnotationPoint, _ b: AnnotationPoint) -> String {
         match (a, b) {
@@ -1847,6 +1990,7 @@ public final class Chart: Element {
         }
 
         let metrics = labelMetrics
+        labelLayer.lines.begin(metrics)
         if layoutIsStale || bounds != laidOut.bounds {
             // Laid out twice: once with the axes' room estimated, then with
             // the room their labels were measured to take.
@@ -1918,7 +2062,7 @@ public final class Chart: Element {
 
         for grid in grids {
             grid.record(into: &recorder, ink: color, metrics: metrics)
-            MarkRecorder.axes(grid, color, metrics, &recorder)
+            MarkRecorder.axes(grid, color, metrics, labelLayer, &recorder)
         }
 
         for (_, list) in systemsByKind {
@@ -2034,7 +2178,7 @@ public final class Chart: Element {
             ChartDecorations.brushes(self, &recorder)
             ChartDecorations.axisPointer(self, &recorder, metrics)
             ChartDecorations.titles(self, &recorder, metrics)
-            ChartDecorations.legends(self, &recorder, metrics)
+            ChartDecorations.legends(self, &recorder)
             ChartDecorations.visualMaps(self, &recorder, metrics)
             ChartDecorations.sliders(self, &recorder)
             ChartDecorations.keyboardPoint(self, &recorder)
