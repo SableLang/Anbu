@@ -30,6 +30,7 @@ from shadows import Quiet, ROOT, find_chrome, shoot  # noqa: E402
 
 PAGES = [
     ("tools/conformance/painting/transforms.html", "css-transforms", 240, 120),
+    ("tools/conformance/painting/stacking.html", "stacking", 200, 120),
 ]
 
 
