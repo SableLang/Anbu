@@ -1,0 +1,221 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+import Sable.Syntax
+
+// The '@code' of a document, read once when it is bound (`MarkupCodeReader`)
+// and declared into the scope of each build, before anything is built: what
+// the markup's expressions, 'on:', 'bind:' and 'change:' then name.
+//
+// The interpreter runs a part of Sable, the part a document's view logic
+// needs:
+//
+//   - 'let name = value' is a value of the scope; 'var name = value' a
+//     signal, which a binding follows and a 'bind:' writes back to, of the
+//     type its value is or it names; 'var name: Type => value' a computed
+//     value, worked out again when a signal it read changes. An access
+//     modifier before one ('private') is read and set aside.
+//   - 'fn name(_ value: Type) -> Type { … }' a action an 'on:' or a
+//     'change:' names, and a function the rest of the code calls. One that
+//     takes nothing can be called with anything; one that takes a value is
+//     called with the new value of a 'change:'.
+//   - In a function: 'let' and 'var' locals, assignment ('=', '+=', '-=',
+//     '*=', '/=', '%=') to a local 'var', to a 'var' of the code, to a
+//     `Signal` of the scope or to an item of a list one holds, calls, 'if'
+//     and 'else', 'guard … else' (which must leave, `M322`), 'while',
+//     'repeat … while', 'for name in list where condition' (over a list or
+//     a range), 'switch' with its cases ('case 1, 2:', 'case 3..<9:',
+//     'default:'), 'break', 'continue', 'fallthrough' and 'return'. A
+//     'while' or 'repeat' that turns past `MarkupCodeContext.longest` is
+//     stopped (`M409`).
+//   - Expressions: string literals, with holes ('"\(n) left"') and over
+//     lines ('"""'), whole and real literals, 'true' and 'false', list
+//     literals ('[1, 2]'), names and members, calls, indexing ('list[i]'),
+//     '!', '-', '* / %', '+ -' (and '+' of strings and of lists), ranges
+//     ('..<', '...'), comparisons, '&&', '||', '?:' and 'match' with its
+//     arms ('case 1, 2 => value'). A list or a string has 'count' and
+//     'isEmpty', and the methods `MarkupCodeMethods` lists.
+//   - Closures: '(a: Int, b) => value', 'x => { … }', '{ $0 * 2 }' and
+//     '{ a, b in … }', a trailing one after a call; a closure captures a
+//     'let' by value and a 'var' by reference, as Sable does, and is a
+//     handler an 'on:' can name.
+//   - A value is a `String`, an `Int`, an `F64` or a `Bool`, a list of
+//     values, a range of whole numbers, a closure, or whatever the scope
+//     gives; a type a declaration names is one of the four or a grow-only
+//     array of one ('String[>..]').
+//
+// What it does not run — optionals and generics, 'struct', 'class' and
+// 'enum', 'defer', errors — is a diagnostic where it is written (`M310`)
+// and its declaration is left out; what goes wrong while it runs is one
+// where it went wrong (`M4xx`), added to the build's diagnostics.
+//
+// A program compiles its documents' code instead (`MarkupCompiledCode`),
+// all of Sable; this runs a document's code only where it is not word for
+// word what was compiled — what a reload changed, or a document the
+// program did not list for Anbu's generator.
+//
+// Built again into the same scope — a reload (`Anbu.HotReload`) — a 'var'
+// keeps the signal it had and its value where it is still of the same type,
+// and every function is the new one.
+final class MarkupCode {
+    let declarations: MarkupCodeNode[>..]
+
+    init(_ declarations: MarkupCodeNode[>..]) {
+        self.declarations = declarations
+    }
+
+    // Reads a body, reporting what it could not read.
+    static fn read(_ body: SyntaxToken, in tree: SyntaxTree, _ diagnostics: inout Diagnostic[>..]) -> MarkupCode {
+        var reader = MarkupCodeReader(tree: tree, body: body.text, at: body.span.start)
+        let declarations = reader.read()
+        for diagnostic in reader.diagnostics {
+            diagnostics.append(diagnostic)
+        }
+
+        return MarkupCode(declarations)
+    }
+
+    // Gives the scope of a build what the code declares, in order: each
+    // declaration's value is read once, untracked, and may read the ones
+    // before it.
+    fn declare<Target: MarkupTarget>(in scope: MarkupScope, for build: MarkupBuilder<Target>) {
+        let graph = build.scheduler.graph
+        let context = MarkupCodeContext(scope: scope, build: build, graph: graph)
+        for declaration in declarations {
+            if declaration.kind == .Function {
+                scope.set(declaration.text, MarkupCode.action(declaration, context))
+            } else if declaration.kind == .Computed {
+                scope.holdsSignals = true
+                scope.set(declaration.text, MarkupCode.computed(declaration, context))
+            } else {
+                let run = MarkupCodeRun(context, scope)
+                guard let value = graph.untracked({ run.evaluate(declaration.children[0]) }) else {
+                    continue
+                }
+
+                if let wanted = declaration.valueType {
+                    if !MarkupCodeRun.fits(value, wanted) {
+                        context.report(AxmlDiagnostics.wrongValue, declaration.children[0].span, [declaration.children[0].written, type(of: value).name, declaration.text])
+                        continue
+                    }
+                }
+
+                if !declaration.mutable {
+                    scope.set(declaration.text, value)
+                    continue
+                }
+
+                if let had = scope.own(named: declaration.text) as? MarkupSignal {
+                    if had.declared && had.valueType == type(of: value) {
+                        continue
+                    }
+                }
+
+                scope.holdsSignals = true
+                scope.set(declaration.text, MarkupCode.state(value, graph))
+            }
+        }
+    }
+
+    // A function or a closure as a handler: what an event or a change
+    // calls, untracked, with what it gives — or, for one that takes nothing,
+    // with nothing. A closure has what it captured.
+    static fn action(_ function: MarkupCodeNode, _ context: MarkupCodeContext, captured: MarkupCodeCapture? = none) -> MarkupHandler {
+        let payload: Type? = function.parameterTypes.count == 1 ? function.parameterTypes[0] : none
+        let made = MarkupHandler(payload: payload, call: (value: any Any) => {
+            var given: (any Any)[>..] = []
+            if !function.parameters.isEmpty {
+                given.append(value)
+            }
+
+            _ = context.graph.untracked({ MarkupCodeRun.call(function, given, context, at: function.span, captured: captured) })
+        })
+
+        made.function = function
+        made.context = context
+        made.captured = captured
+        return made
+    }
+
+    // A 'var': a signal of its value's type, so that a 'bind:' can write
+    // to it.
+    static fn state(_ value: any Any, _ graph: ReactiveGraph) -> MarkupSignal {
+        if let text = value as? String {
+            return MarkupCode.signal(Signal(text, in: graph))
+        }
+
+        if let whole = value as? Int {
+            return MarkupCode.signal(Signal(whole, in: graph))
+        }
+
+        if let real = value as? F64 {
+            return MarkupCode.signal(Signal(real, in: graph))
+        }
+
+        if let flag = value as? Bool {
+            return MarkupCode.signal(Signal(flag, in: graph))
+        }
+
+        return MarkupCode.signal(Signal<any Any>(value, in: graph, equals: (a: any Any, b: any Any) => false))
+    }
+
+    static fn signal<T>(_ signal: Signal<T>) -> MarkupSignal {
+        let made = MarkupSignal(read: () => signal.value, write: (value: any Any) => {
+            guard let typed = value as? T else {
+                return false
+            }
+
+            signal.value = typed
+            return true
+        }, valueType: T.self)
+
+        made.declared = true
+        return made
+    }
+
+    // A computed 'var', of the type it names: what it works out, or that
+    // type's empty value where working it out went wrong.
+    static fn computed(_ declaration: MarkupCodeNode, _ context: MarkupCodeContext) -> MarkupSignal {
+        let wanted = declaration.valueType!
+        if MarkupCodeRun.element(of: wanted) != none {
+            let empty: (any Any)[>..] = []
+            return MarkupCode.derived(declaration, context, empty)
+        }
+
+        if wanted == Int.self {
+            return MarkupCode.derived(declaration, context, 0)
+        }
+
+        if wanted == F64.self {
+            return MarkupCode.derived(declaration, context, 0.0)
+        }
+
+        if wanted == Bool.self {
+            return MarkupCode.derived(declaration, context, false)
+        }
+
+        return MarkupCode.derived(declaration, context, "")
+    }
+
+    static fn derived<T>(_ declaration: MarkupCodeNode, _ context: MarkupCodeContext, _ empty: T) -> MarkupSignal {
+        let value = Computed<T>(in: context.graph, equals: (a: T, b: T) => BoxedValue.same(a, b)) {
+            guard let scope = context.scope else {
+                return empty
+            }
+
+            let run = MarkupCodeRun(context, scope)
+            guard let found = run.evaluate(declaration.children[0]) else {
+                return empty
+            }
+
+            guard MarkupCodeRun.fits(found, declaration.valueType!), let typed = found as? T else {
+                context.report(AxmlDiagnostics.wrongValue, declaration.children[0].span, [declaration.children[0].written, type(of: found).name, declaration.text])
+                return empty
+            }
+
+            return typed
+        }
+
+        return MarkupSignal(read: () => value.value, write: none, valueType: T.self)
+    }
+}

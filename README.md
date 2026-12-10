@@ -43,7 +43,8 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
 | `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
 | `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
-| `Anbu.Markup` | core | AXML documents, the element-type registry, the interpreter that builds a document into elements, and the source generator that compiles a document's `@code` with the program | `Vixen.Ui.Markup` (+ generators, 26.1k) |
+| `Anbu.Markup.Core` | core | AXML documents, bindings, events, `@code` and the interpreter, built into any target (`MarkupTarget`): what a web page's markup needs without Anbu's element tree | `Vixen.Ui.Markup` (+ generators, 26.1k) |
+| `Anbu.Markup` | core | Anbu's element tree as a target of markup: the element-type registry, components, and the source generator that compiles a document's `@code` with the program | |
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, lists, menus, scroll views | `Vixen.Ui.Controls` (49.9k) |
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor | `Vixen.Ui.Controls.Advanced` (35.1k) |
