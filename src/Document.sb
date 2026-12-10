@@ -22,7 +22,7 @@ import Sable.Time
 ///
 /// ```sable
 /// let document = Document(width: 320, height: 200)
-/// _ = document.load(".row { color: blue } .row:hover { color: red }")
+/// document.load(".row { color: blue } .row:hover { color: red }")
 /// let row = Element("row", classes: ["row"])
 /// document.root.append(row)
 /// assert(document.style() > 0)
@@ -99,13 +99,15 @@ public final class Document: ContainerBoxes {
     var stringsSeen: Int = Strings.changes
     var resolvedLast: Int = 0
     var stylesChanged: Int = 0
-    var lastWasCold: Bool = false
     var appliedLast: Int = 0
     var placedLast: Int = 0
     var resizedLast: Element[>..] = []
     var drawnLast: Int = 0
     var laidOutLast: Bool = false
     var reapplyAll: Bool = false
+
+    // Beside the others, rather than between two words.
+    var lastWasCold: Bool = false
 
     // Whether a text leaf's collapsing edges may have moved since they were
     // last settled: a restyle, a text or a tree changed.
@@ -121,8 +123,27 @@ public final class Document: ContainerBoxes {
     // use, and forgotten where the text is shaped again, its paragraph
     // style moves or it stops sharing.
     var lineBreakers: [Int: InlineParagraph] = [:]
+
+    // Each text leaf whose `text-transform` changed its text, the map
+    // between its text and what was shaped, by its layout node: so that an
+    // offset in its `textLayout` is found in its `text`, which is what is
+    // selected and copied (CSS Text 3 § 2.1).
+    var transforms: [Int: TransformedText] = [:]
+
+    // Whether `transforms` holds any: a flag the text leaves read as they
+    // are shaped, rather than the table.
+    var hasTransforms: Bool = false
+
+    // Whether anything has declared `text-transform` or a font feature
+    // property (`ParagraphStyleBuilder.shaping`), as it was at the start of
+    // the pass: one flag each element's refresh reads (`noteShaping`).
+    var shapingWatched: Bool = false
     var hasContainers: Bool = false
     var fontChain: FontChain? = none
+
+    // The root's line height in pixels, what `rlh` is; NaN until the root
+    // is first applied.
+    var rootLine: F32 = F32.nan
 
     // The device pixel grid the fonts' metrics were rounded to for the
     // struts and the text leaves' lines (`FontLineMetrics`, #362): the
@@ -178,6 +199,10 @@ public final class Document: ContainerBoxes {
     var decorationSaves: Int[>..] = []
     var decorationPath = Path2D()
     let paintIds: PaintProperties
+
+    // What moves its elements off their places, made where any does
+    // (`stackingMade`).
+    var stacking: DocumentStacking? = none
     var focusedElement: Element? = none
     var commandFocused: Element? = none
     var resigning: Element? = none
@@ -255,6 +280,10 @@ public final class Document: ContainerBoxes {
         builder.markPaint(paintIds.scrollbarColor, PaintProperties.controlMark)
         builder.markPaint(paintIds.scrollbarWidth, PaintProperties.controlMark)
         builder.markPaint(paintIds.strokeWidth, PaintProperties.controlMark)
+        builder.markPaint(paintIds.accentColor, PaintProperties.controlMark)
+        builder.markPaint(paintIds.caretColor, PaintProperties.controlMark)
+        builder.markPaint(paintIds.outlineStyle, PaintProperties.outlineMark)
+        StackingProperties(styles.properties).mark(builder, PaintProperties.filterMark)
 
         styles.setMedia(MediaContext(width: width, height: height))
         root.documentLink = self
@@ -276,14 +305,14 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 800, height: 600)
-    /// _ = document.load("@media (max-width: 400px) { .card { color: red } }")
+    /// document.load("@media (max-width: 400px) { .card { color: red } }")
     /// let card = Element("panel", classes: ["card"])
     /// document.root.append(card)
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.styleText(of: card, "color") == none)
     /// document.media.colorScheme = .Dark
     /// document.resize(width: 320, height: 600, resolution: 2)
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.styleText(of: card, "color") == "red")
     /// assert(document.media.colorScheme == .Dark && document.media.resolution == 2)
     /// ```
@@ -308,13 +337,13 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load(".a { color: red } @media (prefers-color-scheme: dark) { .a { color: blue } }")
+    /// document.load(".a { color: red } @media (prefers-color-scheme: dark) { .a { color: blue } }")
     /// let a = Element("a", classes: ["a"])
     /// document.root.append(a)
-    /// _ = document.update()
+    /// document.update()
     /// document.media.colorScheme = .Dark
     /// assert(document.owed.contains(.Style))
-    /// _ = document.update()
+    /// document.update()
     /// assert(a.color == Color.blue)
     /// ```
     public var media: MediaContext {
@@ -424,7 +453,7 @@ public final class Document: ContainerBoxes {
         while at < bySlot.count {
             if let element = bySlot[at] {
                 if element.layoutId.isValid {
-                    layout.setStrut(element.layoutId, strutOf(element.computedFontSize))
+                    layout.setStrut(element.layoutId, strutOf(element.computedFontSize, element.computedParagraph.lineHeight))
                 }
 
                 element.shaped = none
@@ -569,6 +598,7 @@ public final class Document: ContainerBoxes {
 
     /// Loads a stylesheet; its handle, for `replace` and `remove`. The next
     /// style pass is cold: a new rule can reach anything.
+    @discardable
     public fn load(_ sheet: String, origin: StyleOrigin = .Author) -> Int {
         return load(AcssParser.parse(sheet), origin: origin)
     }
@@ -583,6 +613,7 @@ public final class Document: ContainerBoxes {
     /// let second = Document()
     /// assert(first.load(sheet) == second.load(sheet))
     /// ```
+    @discardable
     public fn load(_ sheet: SyntaxTree, origin: StyleOrigin = .Author) -> Int {
         return place(sheet, asksSupport: Document.mentionsSupports(sheet.text.text), origin: origin, over: -1)
     }
@@ -599,15 +630,16 @@ public final class Document: ContainerBoxes {
     /// let sheet = LoadedSheet("panel { color: red; gap: var(--gap) }")
     /// let first = Document()
     /// first.theme = theme
-    /// _ = first.load(sheet)
+    /// first.load(sheet)
     /// let second = Document()
     /// second.theme = theme
     /// assert(second.load(sheet) == 1 && sheet.isKept)
     /// let panel = Element("panel")
     /// second.root.append(panel)
-    /// _ = second.style()
+    /// second.style()
     /// assert(second.styleText(of: panel, "color") == "red" && second.styleText(of: panel, "row-gap") == "8px")
     /// ```
+    @discardable
     public fn load(_ sheet: LoadedSheet) -> Int {
         return place(sheet, asksSupport: Document.mentionsSupports(sheet.syntax.text.text), over: -1)
     }
@@ -620,7 +652,7 @@ public final class Document: ContainerBoxes {
     /// let sheet = document.load("panel { color: red }")
     /// let panel = Element("panel")
     /// document.root.append(panel)
-    /// _ = document.style()
+    /// document.style()
     /// document.replace(sheet, "panel { color: blue }")
     /// assert(document.styles.updater.lastPassResolved == 0)
     /// assert(document.style() == 2 && document.lastStyleWasCold)
@@ -695,6 +727,8 @@ public final class Document: ContainerBoxes {
                 builder.declareSupport(registry)
                 paragraphs.declareSupport(registry)
                 paintIds.declare(registry, styles.properties)
+                FontResolution.declareSupport(registry)
+                StackingProperties(styles.properties).declare(registry)
             }
 
             return registry
@@ -756,12 +790,12 @@ public final class Document: ContainerBoxes {
     /// let field = Element("field")
     /// field.state = [.Checked]
     /// document.root.append(field)
-    /// _ = document.load("field:checked { border-color: var(--accent) }")
+    /// document.load("field:checked { border-color: var(--accent) }")
     /// document.theme = Theme("blue", tokens: [("accent", "blue")])
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.styleText(of: field, "border-top-color") == "blue")
     /// document.theme = Theme("green", tokens: [("accent", "green")])
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.styleText(of: field, "border-top-color") == "green")
     /// assert(field.state.contains(.Checked))
     /// document.theme = none
@@ -826,11 +860,11 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 400, height: 300)
-    /// _ = document.load("card { width: 50vw; height: 10px }")
+    /// document.load("card { width: 50vw; height: 10px }")
     /// let torn = document.createSurface(width: 200, height: 100, resolution: 2)
     /// let card = Element("card")
     /// torn.root.append(card)
-    /// _ = document.update()
+    /// document.update()
     /// assert(card.bounds.width == 100 && card.bounds.x == 0)
     /// assert(document.hitTest(x: 10, y: 5, on: torn)! === card)
     /// assert(document.hitTest(x: 10, y: 5)! === document.root)
@@ -850,7 +884,7 @@ public final class Document: ContainerBoxes {
             slot = styles.addSurface(context)
         } else {
             slot = freeSlots.removeLast()
-            _ = styles.setMedia(context, on: slot, resolving: false)
+            styles.setMedia(context, on: slot, resolving: false)
         }
 
         let made = Surface(id: nextSurface, root: Element("surface"), slot: slot, document: self)
@@ -1160,13 +1194,13 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document()
-    /// _ = document.load("panel { color: CanvasText; background-color: AccentColor }")
+    /// document.load("panel { color: CanvasText; background-color: AccentColor }")
     /// let panel = Element("panel")
     /// document.root.append(panel)
-    /// _ = document.update()
+    /// document.update()
     /// assert(panel.color == Color.rgb(hex: 0x000000))
     /// document.media.colorScheme = .Dark
-    /// _ = document.update()
+    /// document.update()
     /// assert(panel.color == Color.rgb(hex: 0xFFFFFF))
     /// document.systemColors.supply(.AccentColor, Color.rgb(hex: 0xFF8800))
     /// document.systemColors.supply(.AccentColorText, Color.rgb(hex: 0x000000))
@@ -1184,9 +1218,9 @@ public final class Document: ContainerBoxes {
 
             palette = next
             if next.suppliesAccent {
-                _ = root.addClass(Document.platformAccentClass)
+                root.addClass(Document.platformAccentClass)
             } else {
-                _ = root.removeClass(Document.platformAccentClass)
+                root.removeClass(Document.platformAccentClass)
             }
 
             repaint()
@@ -1211,13 +1245,13 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document()
-    /// _ = document.load("root { font-size: 14px } label { font-size: 2rem }")
+    /// document.load("root { font-size: 14px } label { font-size: 2rem }")
     /// let label = Element("label")
     /// document.root.append(label)
-    /// _ = document.update()
+    /// document.update()
     /// assert(label.fontSize == 28)
     /// document.textScale = 1.5
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.root.fontSize == 21 && label.fontSize == 42)
     /// assert(document.media.fontSize == 24)
     /// ```
@@ -1250,7 +1284,7 @@ public final class Document: ContainerBoxes {
     /// ```sable
     /// let document = Document()
     /// var asked: CloseRequestReason[>..] = []
-    /// _ = EventRouter.addHandler(CloseRequestEvent.self, on: document.root) { (element: Element, event: RoutedEvent<CloseRequestEvent>) in
+    /// EventRouter.addHandler(CloseRequestEvent.self, on: document.root) { element, event in
     ///     asked.append(event.args.reason)
     /// }
     /// assert(document.requestClose())
@@ -1283,7 +1317,7 @@ public final class Document: ContainerBoxes {
     /// let field = Element("field")
     /// field.focusable = true
     /// document.root.append(field)
-    /// _ = document.focus(field)
+    /// document.focus(field)
     /// assert(document.caretArea == none)
     /// ```
     public var caretArea: RectF? {
@@ -1348,10 +1382,10 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 400, height: 200)
-    /// _ = document.load("root { font-size: 10px } list { --row-height: 1.5rem; --gap: calc(2em + 4px); --half: 50vw; --wide: 50% }")
+    /// document.load("root { font-size: 10px } list { --row-height: 1.5rem; --gap: calc(2em + 4px); --half: 50vw; --wide: 50% }")
     /// let list = Element("list")
     /// document.root.append(list)
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.styleLength(of: list, "--row-height") == 15)
     /// assert(document.styleLength(of: list, "--gap") == 24)
     /// assert(document.styleLength(of: list, "--half") == 200)
@@ -1373,16 +1407,16 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 400, height: 200)
-    /// _ = document.load("root { font-size: 10px } image { object-position: right 1rem top 0 } image.low { object-position: 25% bottom } image.bad { object-position: left right }")
+    /// document.load("root { font-size: 10px } image { object-position: right 1rem top 0 } image.low { object-position: 25% bottom } image.bad { object-position: left right }")
     /// let image = Element("image")
     /// document.root.append(image)
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.stylePosition(of: image, "object-position") == StylePosition(xPercent: 100, xPixels: -10, yPercent: 0))
-    /// _ = image.addClass("low")
-    /// _ = document.update()
+    /// image.addClass("low")
+    /// document.update()
     /// assert(document.stylePosition(of: image, "object-position") == StylePosition(xPercent: 25, yPercent: 100))
-    /// _ = image.addClass("bad")
-    /// _ = document.update()
+    /// image.addClass("bad")
+    /// document.update()
     /// assert(document.stylePosition(of: image, "object-position") == none)
     /// ```
     public fn stylePosition(of element: Element, _ property: String) -> StylePosition? {
@@ -1420,7 +1454,9 @@ public final class Document: ContainerBoxes {
             read = styles.parser.resolve(styles.values.components(of: value), em: em, rem: rem)
         }
 
-        let context = LengthContext(fontSize: em, rootFontSize: rem, viewportWidth: surfaceWidth, viewportHeight: surfaceHeight, containersOf: element.node, in: styles)
+        var context = LengthContext(fontSize: em, rootFontSize: rem, viewportWidth: surfaceWidth, viewportHeight: surfaceHeight, containersOf: element.node, in: styles)
+        context.lineHeight = lineHeight(of: element)
+        context.rootLineHeight = lineHeight(of: root)
         return (read, context)
     }
 
@@ -1453,6 +1489,7 @@ public final class Document: ContainerBoxes {
     /// attribute and state change since the last pass is replayed, one at a
     /// time, each reaching what the invalidator says it can. Run again with
     /// nothing changed, it resolves nothing and changes nothing.
+    @discardable
     public fn style() -> Int {
         var resolved = 0
         styles.updater.tracksResolved = true
@@ -1511,10 +1548,10 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 400, height: 300)
-    /// _ = document.load("root { display: flex } panel { width: 100px; padding: 10px }")
+    /// document.load("root { display: flex } panel { width: 100px; padding: 10px }")
     /// let panel = Element("panel")
     /// document.root.append(panel)
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.measure())
     /// assert(!document.measure())
     /// _ = document.arrange()
@@ -1523,6 +1560,7 @@ public final class Document: ContainerBoxes {
     public fn measure() -> Bool {
         followFontGrid()
         placeLayout()
+        noteShaping()
         if reapplyAll {
             reapplyAll = false
             _ = apply(force: true)
@@ -1678,7 +1716,7 @@ public final class Document: ContainerBoxes {
     @inline(never)
     fn forgetLines(_ element: Element) {
         if element.layoutId.isValid {
-            _ = lineBreakers.remove(element.layoutId.index)
+            lineBreakers.remove(element.layoutId.index)
         }
     }
 
@@ -2037,7 +2075,7 @@ public final class Document: ContainerBoxes {
     /// let label = Element("label")
     /// label.text = "Hello"
     /// document.root.append(label)
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.drawing.textCount == 1 && document.drawing.text(at: 0) == "Hello")
     /// ```
     public var recordsText: Bool {
@@ -2081,15 +2119,15 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load("panel { width: 50px; height: 20px; background-color: red }")
+    /// document.load("panel { width: 50px; height: 20px; background-color: red }")
     /// document.root.append(Element("panel"))
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.elementsDrawn == 1)
     /// assert(document.drawing.count == 1 && document.drawing.paint(at: 0) == Paint.Solid(Color.red))
     /// ```
     public fn draw() -> Int {
         drawnSurface = RectF(x: 0, y: 0, width: width, height: height)
-        if deepest >= Document.walkDepth {
+        if deepest >= Document.walkDepth && zIndexedCount == 0 {
             return drawDeep()
         }
 
@@ -2099,7 +2137,12 @@ public final class Document: ContainerBoxes {
             resetDecorations()
         }
 
-        record(root, Element.visibilityProperty.defaultValue)
+        if zIndexedCount > 0 {
+            recordOrdered(root, Element.visibilityProperty.defaultValue, 0, context: true)
+        } else {
+            record(root, Element.visibilityProperty.defaultValue)
+        }
+
         if !others.isEmpty {
             drawOthers(listed: false)
         }
@@ -2139,6 +2182,8 @@ public final class Document: ContainerBoxes {
             drawnSurface = RectF(x: 0, y: 0, width: surface.width, height: surface.height)
             if listed {
                 recordListed(surface.root, Element.visibilityProperty.defaultValue)
+            } else if zIndexedCount > 0 {
+                recordOrdered(surface.root, Element.visibilityProperty.defaultValue, 0, context: true)
             } else {
                 record(surface.root, Element.visibilityProperty.defaultValue)
             }
@@ -2229,7 +2274,7 @@ public final class Document: ContainerBoxes {
         }
 
         if composited {
-            closeComposite(element)
+            closeComposite(element, visibility == .Visible && !element.paint.hiddenByStyle)
         }
     }
 
@@ -2246,6 +2291,15 @@ public final class Document: ContainerBoxes {
     fn openComposite(_ element: Element, _ shows: Bool) -> Bool {
         let opacity = element.paint.opacity
         if let extras = element.paint.extras {
+            if extras.stacked {
+                if let placed = placement(of: element) {
+                    if placed.moves {
+                        // Around all of it, the backdrop's shape among it.
+                        recorder.pushTransform(placed.transform!.matrix(in: element.box))
+                    }
+                }
+            }
+
             if shows {
                 if let backdrop = extras.backdrop {
                     let box = element.box
@@ -2277,17 +2331,249 @@ public final class Document: ContainerBoxes {
         return false
     }
 
-    // Closes what `openComposite` opened.
+    // ---- Stacking contexts ----------------------------------------------------
+
+    // The draw pass where some element has a `z-index` other than 0, out of
+    // `record`'s line. Each stacking context (CSS 2 § 9.9.1, Appendix E,
+    // simplified to what Anbu draws): its root's own drawing, then the
+    // elements it stacks below 0 (`gather`), lowest first, then everything
+    // else in it in tree order, then those it stacks above 0, lowest
+    // first; equal ones in tree order. An element whose `z-index` is 0 or
+    // `auto`, positioned or not, stays in tree order. `context` says the
+    // element is a stacking context's root whatever its style: a surface's
+    // root, and one gathered by `z-index`. `depth` is the element's below
+    // the surface's root: a tree deeper than `walkDepth` is climbed from
+    // there (`recordListed`), in tree order, as layout lays out nothing
+    // that deep (`LayoutLimits.maximumLayoutDepth`).
     @inline(never)
-    fn closeComposite(_ element: Element) {
+    fn recordOrdered(_ element: Element, _ inherited: Visibility, _ depth: Int, context: Bool) {
+        if depth >= Document.walkDepth {
+            recordListed(element, inherited)
+            return
+        }
+
+        guard let level = enter(element, inherited) else {
+            return
+        }
+
+        if context || formsContext(element) {
+            let stacked = gather(element, level.visibility, depth)
+            recordStacked(stacked, below: true)
+            recordInOrder(element, level.visibility, depth)
+            recordStacked(stacked, below: false)
+        } else {
+            recordInOrder(element, level.visibility, depth)
+        }
+
+        leave(level, element)
+    }
+
+    // An element's children in tree order, but those a context stacks.
+    fn recordInOrder(_ element: Element, _ visibility: Visibility, _ depth: Int) {
+        var at = 0
+        while at < element.childCount {
+            let child = element.child(at: at)
+            if child.surfaceLink == none && !isStacked(child) {
+                recordOrdered(child, visibility, depth + 1, context: false)
+            }
+
+            at += 1
+        }
+    }
+
+    // The stacked elements below 0, or above it, each inside the clips of
+    // the ancestors it was found under.
+    fn recordStacked(_ stacked: StackedElement[:], below: Bool) {
+        for each in stacked {
+            if below ? each.z > 0 : each.z < 0 {
+                continue
+            }
+
+            for clip in each.clips {
+                recorder.pushClip(rect: clip)
+            }
+
+            recordOrdered(each.element, each.visibility, each.depth, context: true)
+            for _ in each.clips {
+                recorder.popClip()
+            }
+        }
+    }
+
+    // The elements a stacking context's root stacks out of tree order:
+    // those under it, not under another context, whose `z-index` applies
+    // and is not 0, by `z-index` and then in tree order.
+    fn gather(_ top: Element, _ shown: Visibility, _ depth: Int) -> StackedElement[>..] {
+        var found: StackedElement[>..] = []
+        var clips: RectF[>..] = []
+        gather(top, shown, depth + 1, &clips, &found)
+        // In place, keeping tree order among equals: there are few.
+        var at = 1
+        while at < found.count {
+            let held = found[at]
+            var to = at
+            while to > 0 && found[to - 1].z > held.z {
+                found[to] = found[to - 1]
+                to -= 1
+            }
+
+            found[to] = held
+            at += 1
+        }
+
+        return found
+    }
+
+    // `depth` is the children's: none is looked for as deep as layout lays
+    // out nothing (`recordOrdered`).
+    fn gather(_ element: Element, _ shown: Visibility, _ depth: Int, _ clips: inout RectF[>..], _ found: inout StackedElement[>..]) {
+        if depth >= Document.walkDepth {
+            return
+        }
+
+        var at = 0
+        while at < element.childCount {
+            let child = element.child(at: at)
+            at += 1
+            if child.surfaceLink != none || child.paint.skipped || !child.layoutId.isValid {
+                continue
+            }
+
+            let visibility = child.visibility(inheriting: shown)
+            if visibility == .Collapsed {
+                continue
+            }
+
+            if let z = zIndex(of: child) {
+                if z != 0 {
+                    found.append(StackedElement(element: child, z: z, visibility: shown, depth: depth, clips: clips))
+                    continue
+                }
+            }
+
+            if formsContext(child) {
+                continue
+            }
+
+            if child.paint.clips {
+                clips.append(paddingBox(of: child))
+                gather(child, visibility, depth + 1, &clips, &found)
+                _ = clips.removeLast()
+            } else {
+                gather(child, visibility, depth + 1, &clips, &found)
+            }
+        }
+    }
+
+    // Its `z-index` where it applies (CSS 2 § 9.9.1, Flexbox § 4.3, Grid
+    // § 9.4): on a positioned element, or on a flex or grid item; none for
+    // `auto` or where it does not apply.
+    fn zIndex(of element: Element) -> Int? {
+        guard let placed = placement(of: element) else {
+            return none
+        }
+
+        guard let z = placed.zIndex else {
+            return none
+        }
+
+        if placed.positioned {
+            return z
+        }
+
+        guard let owner = element.parentLink else {
+            return none
+        }
+
+        if !owner.layoutId.isValid {
+            return none
+        }
+
+        let display = layout.style(of: owner.layoutId).display
+        if display == .Flex || display == .Grid || display == .InlineFlex || display == .InlineGrid {
+            return z
+        }
+
+        return none
+    }
+
+    // Whether a context stacks it out of tree order.
+    fn isStacked(_ element: Element) -> Bool {
+        if let placed = placement(of: element) {
+            if placed.stacks {
+                return (zIndex(of: element) ?? 0) != 0
+            }
+        }
+
+        return false
+    }
+
+    // Whether it is the root of a stacking context (CSS 2 § 9.9.1,
+    // Compositing 1 § 3.2, Transforms 1 § 6): its `z-index` applies and is
+    // not `auto`, or its `opacity` is below 1, or it has a `filter`, a
+    // `backdrop-filter` or a transform, or `isolation: isolate`.
+    fn formsContext(_ element: Element) -> Bool {
+        if element.paint.opacity < 1 {
+            return true
+        }
+
+        guard let extras = element.paint.extras else {
+            return false
+        }
+
+        if extras.filter != none || extras.backdrop != none {
+            return true
+        }
+
+        if let placed = placement(of: element) {
+            if placed.transform != none || placed.isolates {
+                return true
+            }
+        }
+
+        return zIndex(of: element) != none
+    }
+
+    // Its padding box: what it clips its overflow to.
+    fn paddingBox(of element: Element) -> RectF {
+        let id = element.layoutId
+        let box = element.box
+        let left = layout.resolvedBorder(of: id, .Left)
+        let top = layout.resolvedBorder(of: id, .Top)
+        return RectF(
+            x: box.x + left,
+            y: box.y + top,
+            width: box.width - left - layout.resolvedBorder(of: id, .Right),
+            height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
+        )
+    }
+
+    // Closes what `openComposite` opened, its outline drawn first, where it
+    // shows (`shows`): over it and everything in it, outside its own clip
+    // and inside its filter and its opacity.
+    @inline(never)
+    fn closeComposite(_ element: Element, _ shows: Bool) {
+        var moves = false
         if let extras = element.paint.extras {
+            if shows {
+                if let outline = extras.outline {
+                    drawOutline(element, outline)
+                }
+            }
+
             if extras.filter != none {
                 recorder.popFilter()
             }
+
+            moves = extras.stacked && self.moves(element)
         }
 
         if element.paint.opacity < 1 {
             recorder.popLayer()
+        }
+
+        if moves {
+            recorder.popTransform()
         }
     }
 
@@ -2310,7 +2596,7 @@ public final class Document: ContainerBoxes {
                         continue
                     }
 
-                    leave(level)
+                    leave(level, element)
                 }
             }
 
@@ -2331,7 +2617,7 @@ public final class Document: ContainerBoxes {
                     climbing = false
                 } else {
                     element = owner
-                    leave(drawLevels.removeLast())
+                    leave(drawLevels.removeLast(), element)
                 }
             }
 
@@ -2361,8 +2647,12 @@ public final class Document: ContainerBoxes {
         }
 
         var filtered = false
+        var transformed = false
         if element.paint.composited {
             filtered = openComposite(element, visibility == .Visible && !element.paint.hiddenByStyle)
+            if let extras = element.paint.extras {
+                transformed = extras.stacked && moves(element)
+            }
         }
 
         // Stopping none, it changes nothing.
@@ -2393,7 +2683,14 @@ public final class Document: ContainerBoxes {
             ))
         }
 
-        return DrawLevel(visibility: visibility, clips: clips, layered: element.paint.opacity < 1, filtered: filtered, decorates: decorates)
+        var outlined = false
+        if element.paint.composited && visibility == .Visible && !element.paint.hiddenByStyle {
+            if let extras = element.paint.extras {
+                outlined = extras.outline != none
+            }
+        }
+
+        return DrawLevel(visibility: visibility, clips: clips, layered: element.paint.opacity < 1, filtered: filtered, transformed: transformed, decorates: decorates, outlined: outlined)
     }
 
     // What an element draws of its own: its background, its border, what
@@ -2748,8 +3045,9 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // Closes what `enter` opened, once everything inside is recorded.
-    fn leave(_ level: DrawLevel) {
+    // Closes what `enter` opened for an element, once everything inside is
+    // recorded.
+    fn leave(_ level: DrawLevel, _ element: Element) {
         if level.decorates {
             leaveDecorations()
         }
@@ -2758,12 +3056,24 @@ public final class Document: ContainerBoxes {
             recorder.popClip()
         }
 
+        if level.outlined {
+            if let extras = element.paint.extras {
+                if let outline = extras.outline {
+                    drawOutline(element, outline)
+                }
+            }
+        }
+
         if level.filtered {
             recorder.popFilter()
         }
 
         if level.layered {
             recorder.popLayer()
+        }
+
+        if level.transformed {
+            recorder.popTransform()
         }
     }
 
@@ -3020,6 +3330,26 @@ public final class Document: ContainerBoxes {
         }
     }
 
+    // An element's outline (CSS UI 4 § 3, `StyleOutline`): each band
+    // stroked along its middle, around its border box's corners, or square
+    // where they are. Drawn after everything in the element, so over its
+    // children, and before what follows it, which may cover it: CSS has
+    // every outline of a stacking context drawn after all its content.
+    @inline(never)
+    fn drawOutline(_ element: Element, _ outline: StyleOutline) {
+        for (rect, round, thick, colour) in outline.bands(around: element.box, radius: element.paint.radius) {
+            if rect.width <= 0 || rect.height <= 0 {
+                continue
+            }
+
+            if round > 0 {
+                recorder.stroke(roundedRect: rect, radiusX: round, radiusY: round, Stroke(width: thick), with: Paint.Solid(colour))
+            } else {
+                recorder.stroke(rect: rect, Stroke(width: thick), with: Paint.Solid(colour))
+            }
+        }
+    }
+
     // Its `writing-mode`, beside its layout style: out of line, since only
     // an element whose style holds it asks.
     @inline(never)
@@ -3066,7 +3396,7 @@ public final class Document: ContainerBoxes {
         // rather than looked up one by one; none, for most.
         let marks = builder.builtPaintMarks
         if marks != 0 {
-            rarePaintOf(style, marks, context, ink, into: &made)
+            rarePaintOf(style, marks, context, ink, laid.positionType != .Static, into: &made)
         }
 
         made.stopsDecorations = laid.positionType == .Absolute || laid.float != .None
@@ -3089,7 +3419,7 @@ public final class Document: ContainerBoxes {
     // draw pass, but decorations: shadows, background images and their
     // clip, filters.
     @inline(never)
-    fn rarePaintOf(_ style: ComputedStyle, _ marks: U8, _ context: LengthContext, _ ink: Color, into made: inout PaintStyle) {
+    fn rarePaintOf(_ style: ComputedStyle, _ marks: U16, _ context: LengthContext, _ ink: Color, _ positioned: Bool, into made: inout PaintStyle) {
         if (marks & PaintProperties.boxShadowMark) != 0 {
             let shadows = shadowsOf(style, paintIds.boxShadow, context, ink)
             if !shadows.isEmpty {
@@ -3114,20 +3444,89 @@ public final class Document: ContainerBoxes {
         }
 
         if (marks & PaintProperties.filterMark) != 0 {
-            effectsOf(style, context, ink, into: &made)
+            effectsOf(style, context, ink, positioned, into: &made)
         }
 
         if (marks & PaintProperties.controlMark) != 0 {
             controlPaintOf(style, context, ink, into: &made)
         }
+
+        if (marks & PaintProperties.outlineMark) != 0 {
+            outlineOf(style, context, ink, into: &made)
+        }
+    }
+
+    // `outline-style`, `-width`, `-color` and `-offset` (CSS UI 4 § 3.1 to
+    // § 3.4), where the style is one drawn: `medium` where no width is
+    // given (a focus ring's own width, for `auto`), `currentcolor` where no
+    // colour is (the palette's accent, for a focus ring). Drawn by
+    // `closeComposite`, which an element with one passes through.
+    @inline(never)
+    fn outlineOf(_ style: ComputedStyle, _ context: LengthContext, _ ink: Color, into made: inout PaintStyle) {
+        guard let word = paintKeyword(style, paintIds.outlineStyle) else {
+            return
+        }
+
+        let spelled = styles.properties.nameOf(word)
+        if !StyleOutline.isDrawn(spelled) {
+            return
+        }
+
+        let ring = spelled == "auto"
+        var width = ring ? StyleOutline.ringWidth : StyleOutline.mediumWidth
+        if let value = paintValue(style, paintIds.outlineWidth) {
+            if let keyword = value.keyword {
+                width = match styles.properties.nameOf(keyword) {
+                    case "thin"  => 1
+                    case "thick" => 5
+                    case _       => StyleOutline.mediumWidth
+                }
+            } else {
+                let length = context.length(value)
+                width = length.unit == .Point ? length.value : 0
+            }
+        }
+
+        if width <= 0 {
+            return
+        }
+
+        var offset: F32 = 0
+        if let value = paintValue(style, paintIds.outlineOffset) {
+            let length = context.length(value)
+            if length.unit == .Point {
+                offset = length.value
+            }
+        }
+
+        let tint = colour(style, paintIds.outlineColor) ?? (ring ? palette[SystemColor.AccentColor] : ink)
+        made.madeExtras().outline = StyleOutline(
+            width: width,
+            offset: offset,
+            colour: tint,
+            double: spelled == "double",
+            ring: ring,
+            halo: palette[SystemColor.Canvas]
+        )
+        made.composited = true
     }
 
     // What the controls read of the style and the draw pass does not:
-    // `scrollbar-color` (two colours, `currentcolor` and the system colours
-    // among them, or `auto`), `scrollbar-width` and `stroke-width`; out of
+    // `accent-color` and `caret-color`, `scrollbar-color` (two colours,
+    // `currentcolor` and the system colours among them, or `auto`),
+    // `scrollbar-width` and `stroke-width`; out of
     // line, as a style that holds any is rare.
     @inline(never)
     fn controlPaintOf(_ style: ComputedStyle, _ context: LengthContext, _ ink: Color, into made: inout PaintStyle) {
+        // None for `auto`, which is no colour (CSS UI 4 § 6.1, § 6.2).
+        if let tint = colour(style, paintIds.accentColor) {
+            made.madeExtras().accent = tint
+        }
+
+        if let tint = colour(style, paintIds.caretColor) {
+            made.madeExtras().caret = tint
+        }
+
         if let value = paintValue(style, paintIds.strokeWidth) {
             if let width = PaintProperties.strokeWidth(value, context) {
                 made.madeExtras().strokeWidth = width
@@ -3159,7 +3558,7 @@ public final class Document: ContainerBoxes {
     // only where it changes anything; out of line, as a style that holds
     // either is rare.
     @inline(never)
-    fn effectsOf(_ style: ComputedStyle, _ context: LengthContext, _ ink: Color, into made: inout PaintStyle) {
+    fn effectsOf(_ style: ComputedStyle, _ context: LengthContext, _ ink: Color, _ positioned: Bool, into made: inout PaintStyle) {
         if let filter = filterOf(style, paintIds.filter, context, ink) {
             made.madeExtras().filter = filter
             made.composited = true
@@ -3169,6 +3568,124 @@ public final class Document: ContainerBoxes {
             made.madeExtras().backdrop = backdrop
             made.composited = true
         }
+
+        let state = stackingMade()
+        let ids = state.ids
+        let transform = StyleTransform.read(
+            transform: paintValue(style, ids.transform),
+            translate: paintValue(style, ids.translate),
+            rotate: paintValue(style, ids.rotate),
+            scale: paintValue(style, ids.scale),
+            origin: paintValue(style, ids.transformOrigin),
+            keywords: styles.properties,
+            context: context
+        )
+        var placed: PaintStacking? = none
+        if let moved = transform {
+            let entry = PaintStacking()
+            entry.transform = moved
+            placed = entry
+        }
+
+        if let value = paintValue(style, ids.zIndex) {
+            if let z = StackingProperties.integer(value) {
+                let entry = placed ?? PaintStacking()
+                entry.zIndex = z
+                entry.positioned = positioned
+                placed = entry
+            }
+        }
+
+        if let word = paintKeyword(style, ids.isolation) {
+            if word == ids.isolate {
+                let entry = placed ?? PaintStacking()
+                entry.isolates = true
+                placed = entry
+            }
+        }
+
+        guard let found = placed else {
+            return
+        }
+
+        // Counted until the element is restyled or leaves.
+        if let moved = found.transform {
+            if !moved.isIdentity {
+                found.moves = true
+                made.composited = true
+                state.transformedCount += 1
+            }
+        }
+
+        if let z = found.zIndex {
+            if z != 0 {
+                found.stacks = true
+                state.zIndexedCount += 1
+            }
+        }
+
+        made.madeExtras().stacked = true
+        state.pending = found
+    }
+
+    // How many elements of the tree have a `z-index` other than 0 and
+    // `auto` (`DocumentStacking.zIndexedCount`).
+    var zIndexedCount: Int => stacking == none ? 0 : stacking!.zIndexedCount
+
+    // How many elements of the tree are drawn through a transform that
+    // moves them (`DocumentStacking.transformedCount`).
+    var transformedCount: Int => stacking == none ? 0 : stacking!.transformedCount
+
+    // The document's `DocumentStacking`, made where it has none.
+    fn stackingMade() -> DocumentStacking {
+        if let made = stacking {
+            return made
+        }
+
+        let made = DocumentStacking(styles.properties)
+        stacking = made
+        return made
+    }
+
+    // What moves the element off its place, where its style says anything
+    // of that (`PaintExtras.stacked`).
+    fn placement(of element: Element) -> PaintStacking? {
+        guard let extras = element.paint.extras else {
+            return none
+        }
+
+        if !extras.stacked {
+            return none
+        }
+
+        return stacking!.placed[element.layoutId.index]
+    }
+
+    // Whether the element is drawn through a transform that moves it.
+    fn moves(_ element: Element) -> Bool {
+        if let placed = placement(of: element) {
+            return placed.moves
+        }
+
+        return false
+    }
+
+    // Takes what an element's paint counted off the document's counts, as
+    // its paint is replaced or it leaves the tree.
+    @inline(never)
+    fn uncount(_ element: Element) {
+        let state = stacking!
+        if let placed = state.placed.remove(element.layoutId.index) {
+            if placed.moves {
+                state.transformedCount -= 1
+            }
+
+            if placed.stacks {
+                state.zIndexedCount -= 1
+            }
+        }
+
+        element.paint.extras!.stacked = false
     }
 
     // A `filter` or `backdrop-filter` as Filter Effects 1 § 5 reads it:
@@ -3761,10 +4278,10 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load("div { width: 50px; height: 50px }")
+    /// document.load("div { width: 50px; height: 50px }")
     /// let box = Element("div")
     /// document.root.append(box)
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.hitTest(x: 10, y: 10)! === box)
     /// assert(document.hitTest(x: 100, y: 10)! === document.root)
     /// assert(document.hitTest(x: 300, y: 10) == none)
@@ -3786,7 +4303,15 @@ public final class Document: ContainerBoxes {
     // (`placeChildren`) and which `hit` would walk into.
     fn hit(from top: Element, _ x: F32, _ y: F32) -> Element? {
         let shown = Element.visibilityProperty.value(of: top)
-        if deepest >= Document.walkDepth || unplacedCount > 0 {
+        if unplacedCount > 0 {
+            return hitListed(top, x, y, shown)
+        }
+
+        if transformedCount > 0 || zIndexedCount > 0 {
+            return hitOrdered(top, x, y, shown, 0, context: true)
+        }
+
+        if deepest >= Document.walkDepth {
             return hitListed(top, x, y, shown)
         }
 
@@ -3798,7 +4323,7 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.update()
+    /// document.update()
     /// let result = document.hit(x: 5, y: 5)
     /// assert(result.isHit && document.element(for: result.target!)! === document.root)
     /// assert(!document.hit(x: -5, y: 5).isHit)
@@ -3849,6 +4374,109 @@ public final class Document: ContainerBoxes {
         }
 
         return none
+    }
+
+    // The same where some element is drawn through a transform that moves
+    // it or has a `z-index` other than 0, in the order the draw pass
+    // paints, the other way round (`recordOrdered`): each stacking
+    // context's elements stacked above 0, highest first, then the rest of
+    // it, then those stacked below 0, then its root. The point is taken
+    // into each moved element's own space, through the inverse of its
+    // matrix, before it or anything in it is tested; one whose transform
+    // cannot be inverted (a scale by zero) is flat, and nothing of it is
+    // found. Out of `hit`, which a tree with neither takes. `depth` is the
+    // element's below the walk's top: a tree deeper than `walkDepth` is
+    // climbed from there (`hitListed`), in tree order and through no
+    // transform, as layout lays out nothing that deep
+    // (`LayoutLimits.maximumLayoutDepth`).
+    @inline(never)
+    fn hitOrdered(_ element: Element, _ x: F32, _ y: F32, _ shown: Visibility, _ depth: Int, context: Bool) -> Element? {
+        if element.paint.skipped || shown == .Collapsed {
+            return none
+        }
+
+        if depth >= Document.walkDepth {
+            return hitListed(element, x, y, shown)
+        }
+
+        var local = PointF(x: x, y: y)
+        if let extras = element.paint.extras {
+            if extras.stacked && moves(element) {
+                guard let inverse = placement(of: element)!.transform!.matrix(in: element.box).inverted() else {
+                    return none
+                }
+
+                local = inverse.transform(local)
+            }
+        }
+
+        let inside = Document.inside(element.box, local.x, local.y)
+        if !inside && element.paint.clips {
+            return none
+        }
+
+        if zIndexedCount > 0 && (context || formsContext(element)) {
+            let stacked = gather(element, shown, depth)
+            var at = stacked.count - 1
+            while at >= 0 && stacked[at].z > 0 {
+                if let found = hitStacked(stacked[at], local) {
+                    return found
+                }
+
+                at -= 1
+            }
+
+            if let found = hitInOrder(element, local, shown, depth) {
+                return found
+            }
+
+            while at >= 0 {
+                if stacked[at].z < 0 {
+                    if let found = hitStacked(stacked[at], local) {
+                        return found
+                    }
+                }
+
+                at -= 1
+            }
+        } else if let found = hitInOrder(element, local, shown, depth) {
+            return found
+        }
+
+        if inside && shown == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer {
+            return element
+        }
+
+        return none
+    }
+
+    // An element's children, later first, but those a context stacks.
+    fn hitInOrder(_ element: Element, _ point: PointF, _ shown: Visibility, _ depth: Int) -> Element? {
+        var at = element.childCount - 1
+        while at >= 0 {
+            let child = element.child(at: at)
+            if child.surfaceLink == none && !(zIndexedCount > 0 && isStacked(child)) {
+                if let found = hitOrdered(child, point.x, point.y, child.visibility(inheriting: shown), depth + 1, context: false) {
+                    return found
+                }
+            }
+
+            at -= 1
+        }
+
+        return none
+    }
+
+    // A stacked element, where the point is inside the clips it was found
+    // under.
+    fn hitStacked(_ stacked: StackedElement, _ point: PointF) -> Element? {
+        for clip in stacked.clips {
+            if !Document.inside(clip, point.x, point.y) {
+                return none
+            }
+        }
+
+        return hitOrdered(stacked.element, point.x, point.y, stacked.element.visibility(inheriting: stacked.visibility), stacked.depth, context: true)
     }
 
     // The same, by a walk that climbs by each element's parent and place
@@ -3978,9 +4606,9 @@ public final class Document: ContainerBoxes {
     /// let field = Element("field")
     /// field.focusable = true
     /// document.root.append(field)
-    /// _ = document.focus(field)
+    /// document.focus(field)
     /// assert(document.commandFocus! === field)
-    /// _ = document.focus(none)
+    /// document.focus(none)
     /// assert(document.commandFocus == none)
     /// ```
     public var commandFocus: Element? => commandFocused
@@ -3999,18 +4627,19 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document()
-    /// _ = document.load("field:focus { color: red } form:focus-within { color: blue }")
+    /// document.load("field:focus { color: red } form:focus-within { color: blue }")
     /// let form = Element("form")
     /// let field = Element("field")
     /// field.focusable = true
     /// form.append(field)
     /// document.root.append(form)
     /// assert(document.focus(field))
-    /// _ = document.style()
+    /// document.style()
     /// assert(document.styleText(of: field, "color") == "red")
     /// assert(document.styleText(of: form, "color") == "blue")
     /// assert(!document.focus(form))
     /// ```
+    @discardable
     public fn focus(_ element: Element?, force: Bool = false) -> Bool {
         if let target = element {
             if !target.focusable || !holds(target) {
@@ -4063,7 +4692,7 @@ public final class Document: ContainerBoxes {
 
             restate(previous, element)
             if let gaining = element {
-                _ = EventRouter.raise(FocusEvent(gained: true, previous: previous, next: element), at: gaining)
+                EventRouter.raise(FocusEvent(gained: true, previous: previous, next: element), at: gaining)
             }
 
             return true
@@ -4242,22 +4871,23 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load("button { width: 50px; height: 20px }")
+    /// document.load("button { width: 50px; height: 20px }")
     /// let button = Element("button")
     /// button.focusable = true
     /// document.root.append(button)
-    /// _ = document.update()
+    /// document.update()
     /// var pressed = 0
-    /// _ = EventRouter.addHandler(PointerEvent.self, on: button) { (element: Element, event: RoutedEvent<PointerEvent>) in
+    /// EventRouter.addHandler(PointerEvent.self, on: button) { element, event in
     ///     if event.args.phase == .Down {
     ///         pressed += 1
     ///     }
     /// }
     /// assert(document.dispatch(PointerEvent(phase: .Down, x: 10, y: 10, button: .Primary))! === button)
     /// assert(pressed == 1 && document.focused! === button && button.state.contains(.Active))
-    /// _ = document.dispatch(PointerEvent(phase: .Up, x: 10, y: 10, button: .Primary))
+    /// document.dispatch(PointerEvent(phase: .Up, x: 10, y: 10, button: .Primary))
     /// assert(!button.state.contains(.Active) && button.state.contains(.Hover))
     /// ```
+    @discardable
     public fn dispatch(_ event: PointerEvent, on surface: Surface? = none) -> Element? {
         let under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y, on: surface ?? primary)
         hover(under, event)
@@ -4279,9 +4909,9 @@ public final class Document: ContainerBoxes {
             }
 
             if let taking = reach {
-                _ = focus(taking)
+                focus(taking)
             } else if focusedElement != none {
-                _ = focus(none)
+                focus(none)
             }
         }
 
@@ -4294,7 +4924,7 @@ public final class Document: ContainerBoxes {
         }
 
         if let receiving = target {
-            _ = EventRouter.raise(event, at: receiving)
+            EventRouter.raise(event, at: receiving)
         }
 
         return target
@@ -4315,6 +4945,7 @@ public final class Document: ContainerBoxes {
     /// let routed = document.dispatch(KeyEvent(key: .Tab, phase: .Down))
     /// assert(routed.handled && document.focused! === a && a.state.contains(.FocusVisible))
     /// ```
+    @discardable
     public fn dispatch(_ event: KeyEvent) -> RoutedEvent<KeyEvent> {
         // The last input was a key: a focus moved from now on, by Tab or by
         // a handler of this key, is shown.
@@ -4342,22 +4973,23 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load("list { width: 50px; height: 50px }")
+    /// document.load("list { width: 50px; height: 50px }")
     /// let list = Element("list")
     /// document.root.append(list)
-    /// _ = document.update()
+    /// document.update()
     /// var scrolled: F32 = 0
-    /// _ = EventRouter.addHandler(ScrollEvent.self, on: list) { (element: Element, event: RoutedEvent<ScrollEvent>) in
+    /// EventRouter.addHandler(ScrollEvent.self, on: list) { element, event in
     ///     scrolled += event.args.deltaY
     /// }
     /// assert(document.dispatch(ScrollEvent(x: 10, y: 10, deltaX: 0, deltaY: 30))! === list)
     /// assert(scrolled == 30)
     /// assert(document.dispatch(ScrollEvent(x: 500, y: 10, deltaX: 0, deltaY: 30)) == none)
     /// ```
+    @discardable
     public fn dispatch(_ event: ScrollEvent, on surface: Surface? = none) -> Element? {
         let target = hitTest(x: event.x, y: event.y, on: surface ?? primary)
         if let receiving = target {
-            _ = EventRouter.raise(event, at: receiving)
+            EventRouter.raise(event, at: receiving)
         }
 
         return target
@@ -4372,14 +5004,15 @@ public final class Document: ContainerBoxes {
     /// let field = Element("field")
     /// field.focusable = true
     /// document.root.append(field)
-    /// _ = document.focus(field)
+    /// document.focus(field)
     /// var typed = ""
-    /// _ = EventRouter.addHandler(TextInputEvent.self, on: field) { (element: Element, event: RoutedEvent<TextInputEvent>) in
+    /// EventRouter.addHandler(TextInputEvent.self, on: field) { element, event in
     ///     typed += event.args.text
     /// }
-    /// _ = document.dispatch(TextInputEvent(text: "hé"))
+    /// document.dispatch(TextInputEvent(text: "hé"))
     /// assert(typed == "hé")
     /// ```
+    @discardable
     public fn dispatch(_ event: TextInputEvent) -> RoutedEvent<TextInputEvent> {
         return EventRouter.raise(event, at: keyTarget)
     }
@@ -4390,12 +5023,12 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 200, height: 100)
-    /// _ = document.load("well { width: 50px; height: 50px }")
+    /// document.load("well { width: 50px; height: 50px }")
     /// let well = Element("well")
     /// document.root.append(well)
-    /// _ = document.update()
+    /// document.update()
     /// var opened = 0
-    /// _ = EventRouter.addHandler(DropEvent.self, on: well) { (element: Element, event: RoutedEvent<DropEvent>) in
+    /// EventRouter.addHandler(DropEvent.self, on: well) { element, event in
     ///     opened += event.args.files.count
     /// }
     /// var drop = DropEvent(x: 10, y: 10)
@@ -4403,10 +5036,11 @@ public final class Document: ContainerBoxes {
     /// assert(document.dispatch(drop)! === well && opened == 2)
     /// assert(document.dispatch(DropEvent(x: 500, y: 10)) == none)
     /// ```
+    @discardable
     public fn dispatch(_ event: DropEvent, on surface: Surface? = none) -> Element? {
         let target = hitTest(x: event.x, y: event.y, on: surface ?? primary)
         if let receiving = target {
-            _ = EventRouter.raise(event, at: receiving)
+            EventRouter.raise(event, at: receiving)
         }
 
         return target
@@ -4420,6 +5054,7 @@ public final class Document: ContainerBoxes {
     /// let routed = document.dispatch(TextCompositionEvent(text: "にほ"))
     /// assert(routed.source === document.root && !routed.handled)
     /// ```
+    @discardable
     public fn dispatch(_ event: TextCompositionEvent) -> RoutedEvent<TextCompositionEvent> {
         return EventRouter.raise(event, at: keyTarget)
     }
@@ -4635,7 +5270,7 @@ public final class Document: ContainerBoxes {
     fn forget(_ element: Element) {
         if let now = focusedElement {
             if element.contains(now) {
-                _ = focus(none, force: true)
+                focus(none, force: true)
             }
         }
 
@@ -4696,6 +5331,7 @@ public final class Document: ContainerBoxes {
     /// assert(document.update(through: .Arrange) == [.Measure, .Arrange])
     /// assert(document.update() == .Draw)
     /// ```
+    @discardable
     public fn update(through last: Invalidation = .Draw) -> Invalidation {
         precondition(last == .Style || last == .Measure || last == .Arrange || last == .Draw, "one pass")
         if stringsSeen != Strings.changes {
@@ -4724,7 +5360,7 @@ public final class Document: ContainerBoxes {
         var round = 0
         while round < Document.settleLimit && !(owedPasses & settling).isEmpty {
             if owedPasses.contains(.Style) {
-                _ = style()
+                style()
                 ran = ran | .Style
             }
 
@@ -4772,11 +5408,13 @@ public final class Document: ContainerBoxes {
     }
 
     // Brings up to date the elements the cascade resolved since the last
-    // time (`StyleUpdater.resolved`), and below one whose font size moved
-    // the elements that measure against it; after a cold pass, every
+    // time (`StyleUpdater.resolved`), and below one whose font size or
+    // line height moved the elements that measure against it (`em`, `lh`,
+    // an inherited `line-height`); after a cold pass, every
     // element. How many it rebuilt.
     fn applyResolved() -> Int {
         placeLayout()
+        noteShaping()
         let updater = styles.updater
         if lastWasCold || !updater.resolved.isEmpty {
             stylesChanged += 1
@@ -4792,11 +5430,12 @@ public final class Document: ContainerBoxes {
         while at < updater.resolved.count {
             if let element = element(at: updater.resolved[at]) {
                 let font = element.computedFontSize
+                let line = element.computedLine
                 if refresh(element, force: false) {
                     rebuilt += 1
                 }
 
-                if element.computedFontSize != font {
+                if element.computedFontSize != font || element.computedLine != line {
                     if element === root {
                         // `rem` anywhere may have moved.
                         rebuilt += apply(force: false)
@@ -4842,23 +5481,36 @@ public final class Document: ContainerBoxes {
     fn refresh(_ element: Element, force: Bool) -> Bool {
         let style = styles.updater.style(of: element.node)
         var parentFont = Document.initialFontSize
+        // The parent's line height in pixels, what `lh` is in its
+        // `line-height` and `font-size`. Above the root is the initial
+        // `normal`, and above another element out of the tree the root's.
+        var parentLine = F32.nan
         if let owner = element.parentLink {
             parentFont = owner.computedFontSize
+            parentLine = owner.computedLine
+        } else if element !== root {
+            parentLine = rootLine
+        }
+
+        if parentLine.isNaN {
+            parentLine = usedLineHeight(.Normal, Document.initialFontSize)
         }
 
         let rootFont = element === root ? Document.initialFontSize : root.computedFontSize
+
         var restyled = true
         if let before = element.applied {
             restyled = !(before === style)
         }
 
-        if !force && !restyled && parentFont == element.appliedParentFont && rootFont == element.appliedRootFont {
+        if !force && !restyled && parentFont == element.appliedParentFont && rootFont == element.appliedRootFont && parentLine == element.appliedParentLine {
             return false
         }
 
         element.applied = style
         element.appliedParentFont = parentFont
         element.appliedRootFont = rootFont
+        element.appliedParentLine = parentLine
         // The viewport is the surface it is shown on.
         var viewWidth = surfaceWidth
         var viewHeight = surfaceHeight
@@ -4879,6 +5531,9 @@ public final class Document: ContainerBoxes {
             containersOf: element.node,
             in: styles
         )
+        // In `font-size` and `line-height`, `lh` is the parent's.
+        context.lineHeight = parentLine
+        context.rootLineHeight = element === root || rootLine.isNaN ? parentLine : rootLine
         var fontSize = builder.fontSize(style, parent: parentFont, context)
         if element === root {
             // The platform's text scale, over the application's own size.
@@ -4906,7 +5561,6 @@ public final class Document: ContainerBoxes {
         let fontMoved = fontSize != element.computedFontSize
         element.computedFontSize = fontSize
         context.fontSize = fontSize
-        context.lineHeight = fontSize * 1.2
         // `text-indent`, `letter-spacing` and `word-spacing` inherit their
         // computed values, which the parent's paragraph style holds.
         var inherited = ParagraphStyle()
@@ -4915,6 +5569,26 @@ public final class Document: ContainerBoxes {
         }
 
         let paragraph = paragraphs.paragraph(style, context, inheriting: inherited)
+        // Everywhere else `lh` is its own line height.
+        context.lineHeight = usedLineHeight(paragraph.lineHeight, fontSize)
+        element.computedLine = context.lineHeight
+        if element === root {
+            context.rootLineHeight = context.lineHeight
+            if context.lineHeight != rootLine {
+                // `rlh` anywhere may have moved.
+                reapplyAll = !rootLine.isNaN
+                rootLine = context.lineHeight
+            }
+        }
+
+        // How its text is transformed and shaped, shaped again where that
+        // moved: nothing to read until something declares one of the
+        // properties (`StyleEngine.watch`), and until then every element
+        // keeps the defaults.
+        if shapingWatched {
+            reshape(element, style)
+        }
+
         let paragraphMoved = paragraph != element.computedParagraph
         if paragraphMoved {
             element.computedParagraph = paragraph
@@ -4953,9 +5627,20 @@ public final class Document: ContainerBoxes {
         var scrollbarBefore = ScrollbarWidth.Auto
         if let extras = element.paint.extras {
             scrollbarBefore = extras.scrollbarWidth
+            if extras.stacked {
+                uncount(element)
+            }
         }
 
         element.paint = paintOf(style, built, context)
+        if let state = stacking {
+            if let placed = state.pending {
+                // What `effectsOf` made for it.
+                state.pending = none
+                state.placed[element.layoutId.index] = placed
+            }
+        }
+
         if scrollbarBefore != element.scrollbarWidth {
             element.onScrollbarWidthChanged()
         }
@@ -5008,7 +5693,7 @@ public final class Document: ContainerBoxes {
 
         // The strut its lines start from and its inline boxes are made of
         // (CSS 2.1 § 10.8), from the first font of the chain at its size.
-        layout.setStrut(id, strutOf(fontSize))
+        layout.setStrut(id, strutOf(fontSize, paragraph.lineHeight))
         layout.setVerticalAlign(id, builder.verticalAlign(style, context))
         // `writing-mode` sits beside the style too, read only where the
         // style holds it (`builtWritingMode`) or the element was vertical.
@@ -5066,6 +5751,24 @@ public final class Document: ContainerBoxes {
         return true
     }
 
+    // Keeps the map of an element's transformed text, or forgets it.
+    fn keepTransform(_ element: Element, _ map: TransformedText?) {
+        let key = element.layoutId.index
+        if let kept = map {
+            if !kept.isIdentity {
+                transforms[key] = kept
+                hasTransforms = true
+                return
+            }
+        }
+
+        transforms.remove(key)
+        hasTransforms = !transforms.isEmpty
+    }
+
+    // The map of an element's transformed text, where it has one.
+    fn transformOf(_ element: Element) -> TransformedText? => transforms[element.layoutId.index]
+
     // What the first font of the chain comes to at a size, as CSS 2.1
     // § 10.8's strut: its ascent and descent under `line-height: normal` —
     // the font's line gap split above and below, as `TextLayout` measures a
@@ -5078,7 +5781,11 @@ public final class Document: ContainerBoxes {
     // strut or an inline box of them (Blink's `SimpleFontData`, #362), and
     // as the text leaves' lines are (`InlineParagraph.grid`): a small leaf
     // beside a large one then sits where Chrome puts it.
-    fn strutOf(_ size: F32) -> StrutMetrics {
+    //
+    // Under a `line-height` other than `normal` the leading is that line
+    // height less the content area, split as Chrome splits it
+    // (`LineHeight.extent`).
+    fn strutOf(_ size: F32, _ height: LineHeight) -> StrutMetrics {
         guard let chain = fontChain else {
             return StrutMetrics.zero
         }
@@ -5091,8 +5798,21 @@ public final class Document: ContainerBoxes {
         let scale = metrics.scale(forSize: size)
         let font = FontLineMetrics(metrics, size: size, grid: fontGrid)
         var xHeight = size / 2
-        if let height = metrics.xHeight {
-            xHeight = F32(height) * scale
+        if let given = metrics.xHeight {
+            xHeight = F32(given) * scale
+        }
+
+        if height != .Normal {
+            let extent = height.extent(font, fontSize: size, grid: fontGrid)
+            return StrutMetrics(
+                ascent: extent.above,
+                descent: extent.below,
+                textAscent: font.ascent,
+                textDescent: font.descent,
+                xHeight: xHeight,
+                subOffset: size / 5 + 1,
+                superOffset: size / 3 + 1
+            )
         }
 
         return StrutMetrics.of(
@@ -5103,6 +5823,57 @@ public final class Document: ContainerBoxes {
             subOffset: size / 5 + 1,
             superOffset: size / 3 + 1
         )
+    }
+
+    // Takes up, at the start of a pass, whether a sheet or an inline style
+    // has declared one of the shaping properties since the last. No style
+    // held one before, so no element refreshed before needs reading again.
+    fn noteShaping() {
+        if !shapingWatched {
+            shapingWatched = paragraphs.shapingDeclared
+        }
+    }
+
+    // Reads how an element's text is transformed and the features it is
+    // shaped with, and has it shaped again where they moved. Out of line:
+    // `refresh` runs for every element, and most documents never come here.
+    @inline(never)
+    fn reshape(_ element: Element, _ style: ComputedStyle) {
+        let shaping = paragraphs.shaping(style)
+        if shaping.transform != element.textTransform || shaping.featureSet != Int(element.featureSet) {
+            element.textTransform = shaping.transform
+            element.featureSet = U16(shaping.featureSet)
+            element.shaped = none
+            element.shapedFor = ""
+        }
+    }
+
+    // An element's line height in pixels, what `lh` is in it.
+    fn lineHeight(of element: Element) -> F32 {
+        if element.computedLine.isNaN {
+            return usedLineHeight(element.computedParagraph.lineHeight, element.computedFontSize)
+        }
+
+        return element.computedLine
+    }
+
+    // A line height in pixels at a font size: `normal` is the first font's
+    // ascent, descent and line gap, or 1.2 times the size where there is
+    // no font.
+    fn usedLineHeight(_ height: LineHeight, _ size: F32) -> F32 {
+        if let pixels = height.pixels(fontSize: size) {
+            return pixels
+        }
+
+        guard let chain = fontChain else {
+            return size * 1.2
+        }
+
+        if chain.count == 0 {
+            return size * 1.2
+        }
+
+        return FontLineMetrics(chain[0].metrics, size: size, grid: fontGrid).lineHeight
     }
 
     // Gives a leaf with text a measure callback, or takes it away; whether
@@ -5376,6 +6147,12 @@ public final class Document: ContainerBoxes {
         }
 
         styles.tree.remove(element.node)
+        if stacking != none {
+            // Each placement off the document's table, by its layout node's
+            // index, which another element may have next.
+            uncountAll(subtree)
+        }
+
         var unlisted = false
         for each in subtree {
             if !each.layoutId.isValid {
@@ -5429,6 +6206,18 @@ public final class Document: ContainerBoxes {
         }
 
         restructured()
+    }
+
+    // Takes what the elements' paint counted off the document's counts.
+    @inline(never)
+    fn uncountAll(_ elements: Element[:]) {
+        for each in elements {
+            if let extras = each.paint.extras {
+                if extras.stacked {
+                    uncount(each)
+                }
+            }
+        }
     }
 
     // Takes what this document no longer holds off its owing list.
@@ -5733,17 +6522,17 @@ public final class Document: ContainerBoxes {
     ///
     /// ```sable
     /// let document = Document(width: 100, height: 100)
-    /// _ = document.load("box { opacity: 1; transition: opacity 1s linear } box.gone { opacity: 0 }")
+    /// document.load("box { opacity: 1; transition: opacity 1s linear } box.gone { opacity: 0 }")
     /// let box = Element("box")
     /// document.root.append(box)
-    /// _ = document.update()
-    /// _ = box.addClass("gone")
-    /// _ = document.update()
+    /// document.update()
+    /// box.addClass("gone")
+    /// document.update()
     /// document.advance(to: Duration.milliseconds(500))
     /// assert(document.wantsFrames && document.update().contains(.Draw))
     /// assert(document.styleText(of: box, "opacity") == "0.5")
     /// document.advance(to: Duration.seconds(1))
-    /// _ = document.update()
+    /// document.update()
     /// assert(document.styleText(of: box, "opacity") == "0" && !document.wantsFrames)
     /// ```
     public fn advance(to now: Duration) {
@@ -5753,7 +6542,7 @@ public final class Document: ContainerBoxes {
             // Whatever a change starts in the next style pass starts now.
             styles.updater.now = seconds
         } else {
-            _ = styles.updater.advance(to: seconds)
+            styles.updater.advance(to: seconds)
         }
 
         if framing.isEmpty {
@@ -5808,12 +6597,16 @@ struct DrawLevel {
     var clips: Bool
     var layered: Bool
 
-    // Whether it pushed a filter (`Document.openComposite`).
+    // Whether it pushed a filter, and a transform (`Document.openComposite`).
     var filtered: Bool
+    var transformed: Bool
 
     // Whether it changed the decorations open, which closing it undoes
     // (`Document.leaveDecorations`).
     var decorates: Bool
+
+    // Whether it shows an outline, drawn once everything in it is.
+    var outlined: Bool
 }
 
 // A decoration the draw pass is inside: what the box that set it said,
@@ -5864,20 +6657,30 @@ struct PaintProperties {
     let scrollbarColor: Int
     let scrollbarWidth: Int
     let strokeWidth: Int
+    let outlineStyle: Int
+    let outlineWidth: Int
+    let outlineColor: Int
+    let outlineOffset: Int
+    let accentColor: Int
+    let caretColor: Int
 
     // The marks of the rare ones, which the layout style builder gathers
     // as it walks a style (`LayoutStyleBuilder.markPaint`).
-    static let boxShadowMark: U8 = 1
-    static let textShadowMark: U8 = 2
-    static let backgroundImageMark: U8 = 4
-    static let backgroundClipMark: U8 = 8
-    static let filterMark: U8 = 16
-    static let decorationMark: U8 = 32
+    static let boxShadowMark: U16 = 1
+    static let textShadowMark: U16 = 2
+    static let backgroundImageMark: U16 = 4
+    static let backgroundClipMark: U16 = 8
+    static let filterMark: U16 = 16
+    static let decorationMark: U16 = 32
 
     // What the controls read and the draw pass does not: the scroll bars'
-    // `scrollbar-color` and `scrollbar-width`, and an icon's
-    // `stroke-width`.
-    static let controlMark: U8 = 64
+    // `scrollbar-color` and `scrollbar-width`, an icon's `stroke-width`,
+    // and the toggles' and ranges' `accent-color` and the editors'
+    // `caret-color`.
+    static let controlMark: U16 = 64
+
+    // `outline-style`, which an outline is drawn by.
+    static let outlineMark: U16 = 128
 
     init(_ names: NameTable) {
         color = names.intern("color")
@@ -5913,6 +6716,12 @@ struct PaintProperties {
         scrollbarColor = names.intern("scrollbar-color")
         scrollbarWidth = names.intern("scrollbar-width")
         strokeWidth = names.intern("stroke-width")
+        outlineStyle = names.intern("outline-style")
+        outlineWidth = names.intern("outline-width")
+        outlineColor = names.intern("outline-color")
+        outlineOffset = names.intern("outline-offset")
+        accentColor = names.intern("accent-color")
+        caretColor = names.intern("caret-color")
     }
 
     // What `@supports` answers for what the draw pass reads (#48), as
@@ -5927,6 +6736,13 @@ struct PaintProperties {
         // Read in pixels and nothing else, and one radius for all four
         // corners: the top-left one.
         support.declare(radius, reads: { (values: ValueTable, id: Int) in PaintProperties.isPixels(values.text(of: id)) })
+        // The draw pass draws a band of any style but `none` and `hidden`
+        // (which layout reads) as `solid`, and no other.
+        let solid = [names.intern("solid")] as Int[>..]
+        for property in ["border-left-style", "border-top-style", "border-right-style", "border-bottom-style"] as String[>..] {
+            support.declare(names.intern(property), keywords: solid)
+        }
+
         support.declare(opacity, percentages: true, numbers: true)
         support.declare(visibility, keywords: [names.intern("visible"), names.intern("hidden"), names.intern("collapse")])
         support.declare(pointerEvents, keywords: [names.intern("auto"), names.intern("none")])
@@ -5951,7 +6767,101 @@ struct PaintProperties {
         // A length, a percentage or a number, none of them negative (SVG 2
         // § 13.5.2).
         support.declare(strokeWidth, reads: { (values: ValueTable, id: Int) in PaintProperties.isStrokeWidth(values, id) })
+        // As `decorationOf` reads them.
+        support.declare(decorationLine, keywords: [
+            names.intern("none"), names.intern("underline"), names.intern("overline"), names.intern("line-through")
+        ], keywordLists: true)
+        support.declare(decorationStyle, keywords: [
+            names.intern("solid"), names.intern("double"), names.intern("dotted"), names.intern("dashed"), names.intern("wavy")
+        ])
+        support.declare(decorationColor, keywords: [currentColor], colours: true)
+        support.declare(decorationThickness, keywords: [names.intern("auto"), names.intern("from-font")], lengths: true, percentages: true)
+        support.declare(underlineOffset, keywords: [names.intern("auto")], lengths: true, percentages: true)
+        support.declare(underlinePosition, keywords: [names.intern("auto"), names.intern("from-font"), names.intern("under")])
+        // As `outlineOf` reads them: the styles `StyleOutline` draws.
+        support.declare(outlineStyle, keywords: PaintProperties.words(names, ["none", "solid", "double", "auto"]))
+        support.declare(outlineWidth, keywords: PaintProperties.words(names, ["thin", "medium", "thick"]), lengths: true)
+        support.declare(outlineColor, keywords: [currentColor, names.intern("auto")], colours: true)
+        support.declare(outlineOffset, lengths: true)
+        // As `controlPaintOf` reads them: a colour, or `auto` for what the
+        // control draws without one.
+        support.declare(accentColor, keywords: [currentColor, names.intern("auto")], colours: true)
+        support.declare(caretColor, keywords: [currentColor, names.intern("auto")], colours: true)
+        PaintProperties.declareNamed(support, names)
     }
+
+    // What is read by name through `Document.styleText` and
+    // `Document.stylePosition` rather than by this pass, by what the toolkit
+    // builds on it: each with the keywords of the reader named beside it,
+    // which is in a module this one cannot see.
+    static fn declareNamed(_ support: PropertySupport, _ names: NameTable) {
+        // An icon's paints (`Icon.foreground`): a colour, or `none`.
+        for property in ["fill", "stroke"] as String[>..] {
+            support.declare(names.intern(property), keywords: [names.intern("none"), names.intern("currentcolor")], colours: true)
+        }
+
+        // A picture's (`Picture.fit`), the position read by `StylePosition`.
+        support.declare(names.intern("object-fit"), keywords: PaintProperties.words(names, ["fill", "contain", "cover", "none", "scale-down"]))
+        support.declare(names.intern("object-position"), reads: { (values: ValueTable, id: Int) in PaintProperties.isPosition(values, id) })
+        // A scroll view's (`ScrollSnapAxis`, `ScrollSnapAlign`,
+        // `ScrollBehavior`, `OverscrollBehavior`): the axis by its first
+        // word, the strictness after it taken as it comes.
+        support.declare(names.intern("scroll-snap-type"), keywords: PaintProperties.words(names, [
+            "none", "x", "y", "inline", "block", "both", "mandatory", "proximity"
+        ]), keywordLists: true)
+        support.declare(names.intern("scroll-snap-align"), keywords: PaintProperties.words(names, ["none", "start", "center", "end"]), keywordLists: true)
+        support.declare(names.intern("scroll-behavior"), keywords: PaintProperties.words(names, ["auto", "smooth"]))
+        support.declare(names.intern("overscroll-behavior"), keywords: PaintProperties.words(names, ["auto", "contain", "none"]))
+        // A text field's (`TextField.startsUnselectable`): `none` refuses a
+        // selection that starts on a part; `auto` and `text` are what it
+        // does anyway (CSS UI 4 § 6.1). `all` and `contain` are not read.
+        support.declare(names.intern("user-select"), keywords: PaintProperties.words(names, ["auto", "text", "none"]))
+        // The window host's pointer (Platform's `PlatformCursor`), CSS UI 4
+        // § 5.1's keywords, after any images.
+        support.declare(names.intern("cursor"), reads: { (values: ValueTable, id: Int) in PaintProperties.isCursor(values.text(of: id)) })
+    }
+
+    static fn words(_ names: NameTable, _ spelled: String[:]) -> Int[>..] {
+        var made: Int[>..] = []
+        for word in spelled {
+            made.append(names.intern(word))
+        }
+
+        return made
+    }
+
+    static fn isPosition(_ values: ValueTable, _ id: Int) -> Bool {
+        let keywords = NameTable()
+        let parser = StyleValueParser(values: values, keywords: keywords)
+        let context = LengthContext(fontSize: 16, rootFontSize: 16, viewportWidth: 0, viewportHeight: 0)
+        return StylePosition.read(parser.parse(values.components(of: id)), keywords: keywords, context: context) != none
+    }
+
+    // CSS UI 4 § 5.1: `[<url> [<x> <y>]?,]* <keyword>`.
+    static fn isCursor(_ text: String) -> Bool {
+        let parts = text.split(separator: ',')
+        if parts.isEmpty {
+            return false
+        }
+
+        var at = 0
+        while at + 1 < parts.count {
+            if !parts[at].trimmed().lowercased().hasPrefix("url(") {
+                return false
+            }
+
+            at += 1
+        }
+
+        return PaintProperties.cursors.contains(parts[parts.count - 1].trimmed().lowercased())
+    }
+
+    static let cursors: String[>..] = [
+        "auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text",
+        "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize",
+        "ne-resize", "nw-resize", "s-resize", "se-resize", "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize",
+        "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out",
+    ]
 
     static fn isStrokeWidth(_ values: ValueTable, _ id: Int) -> Bool {
         let parser = StyleValueParser(values: values, keywords: NameTable())
