@@ -1,0 +1,434 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+
+/// What the expressions of a markup document read when it is built, by
+/// name, and where its `ref`s hand back the nodes they name.
+///
+/// Markup is read while the program runs (`MarkupDocument`), and a running
+/// program cannot compile Sable, so an expression the interpreter evaluates
+/// is a **path** — `title`, `quest.title`, `!quest.isDone` — or a literal:
+/// a quoted string, `true`, `false`, a number. Each name of a path is looked
+/// up here: the first in this scope and then its parents, and each one after
+/// a dot in the scope the name before it held. A row of an `@for` is a scope
+/// of its own whose parent is the scope the loop is in, so a row sees its
+/// own names first and everything around it after. A name of a path in a
+/// document may be followed by an indexer, `quests[index].title`: the item
+/// of the list it holds at the index another path, read here, says
+/// (`MarkupDocument`).
+///
+/// ```sable
+/// let scope = MarkupScope()
+/// scope.set("title", "Quests")
+/// let quest = MarkupScope()
+/// quest.set("title", "The lost ring")
+/// scope.set("quests", [quest])
+/// assert((scope.resolve(["title"]) as? String) == "Quests")
+/// let row = MarkupScope(parent: scope)
+/// row.set("quest", quest)
+/// assert((row.resolve(["quest", "title"]) as? String) == "The lost ring")
+/// assert((row.resolve(["title"]) as? String) == "Quests")
+/// assert(row.resolve(["quest", "stage"]) == none)
+/// ```
+///
+/// **A signal or a computed value** (`set(_:signal:)`) is read through:
+/// an expression that reads it is a *binding*, and what it set — a
+/// property, text, a class, an attribute, the arm of an `@if` or the rows of
+/// an `@for` — is set again when it changes (`MarkupDocument`). A path goes
+/// on through a signal holding a scope. **A handler** (`on`) is what an
+/// `on:` attribute calls, and what a `change:` attribute calls with the new
+/// value.
+///
+/// A value is whatever the property it lands in takes — on Anbu's elements
+/// a `Visibility` set as one lands in `visibility` as itself — or a `String`, converted the way
+/// text written in the markup would be. What an `@if` reads is a `Bool`,
+/// what an `@for` reads is a `MarkupScope[>..]` (each row's names) or a
+/// `String[>..]`, and what a `case` is compared with is a `String`, an `Int`
+/// or a `Bool`.
+public final class MarkupScope {
+    /// The scope names not found here are looked for in.
+    public let parent: MarkupScope?
+
+    var names: String[>..] = []
+    var values: (any Any)[>..] = []
+
+    // Whether a signal was set here: only then is a value read through.
+    var holdsSignals: Bool = false
+    var refNames: String[>..] = []
+
+    // Held weakly, each read through a 'MarkupScopeRef' of the nodes it was
+    // given as, so that it is found as any class it is: a component
+    // written with a 'ref' is named here, and holds this scope, its own or
+    // the one its own is inside.
+    var refElements: (() -> (any Any)?)[>..] = []
+
+    /// An empty scope, inside another or at the top.
+    public init(parent: MarkupScope? = none) {
+        self.parent = parent
+    }
+
+    /// Gives a name a value in this scope, in place of what it had here.
+    public fn set(_ name: String, _ value: any Any) {
+        var at = 0
+        while at < names.count {
+            if names[at] == name {
+                values[at] = value
+                return
+            }
+
+            at += 1
+        }
+
+        names.append(name)
+        values.append(value)
+    }
+
+    /// Gives a name a signal or a computed value: what an expression reads
+    /// through it, and a binding follows. A `Signal` can also be written
+    /// back to, by a `bind:` attribute.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let title = Signal("Quests", in: graph)
+    /// let scope = MarkupScope()
+    /// scope.set("title", signal: title)
+    /// assert((scope.resolve(["title"]) as? String) == "Quests")
+    /// let built = MarkupDocument.parse("<label text=\"@title\"/>", types: MarkupTree()).build(scope, on: scheduler)
+    /// title.value = "Journal"
+    /// scheduler.flush()
+    /// assert(built.roots[0].text == "Journal")
+    /// ```
+    public fn set<T, S: ReadOnlySignal<T>>(_ name: String, signal: S) {
+        var write: ((any Any) -> Bool)? = none
+        if let writable = signal as? Signal<T> {
+            write = (value: any Any) => {
+                guard let typed = value as? T else {
+                    return false
+                }
+
+                writable.value = typed
+                return true
+            }
+        }
+
+        holdsSignals = true
+        self.set(name, MarkupSignal(read: () => signal.value, write: write, valueType: T.self))
+    }
+
+    /// Gives a name a handler that takes nothing: what `on:click="@save"`
+    /// calls, whatever the event.
+    ///
+    /// ```sable
+    /// var types = MarkupTree()
+    /// types.register(event: "blur", String.self)
+    /// let scope = MarkupScope()
+    /// var saved = 0
+    /// scope.on("save") { saved += 1 }
+    /// let field = MarkupDocument.parse("<field on:blur=\"@save\"/>", types: types).build(scope).roots[0]
+    /// field.raise("blur", "tab")
+    /// assert(saved == 1)
+    /// ```
+    public fn on(_ name: String, _ action: @escaping () -> Void) {
+        self.set(name, MarkupHandler(payload: none, call: (_: any Any) => action()))
+    }
+
+    /// Gives a name a handler that takes what it is called with: a
+    /// what the target gives an event's handlers (`MarkupTarget.payload(of:)`,
+    /// a `RoutedEvent<E>` on Anbu's elements), the new value for a
+    /// `change:`. One called with anything else is an error where the markup
+    /// names it.
+    ///
+    /// ```sable
+    /// var types = MarkupTree()
+    /// types.register(event: "focus", Bool.self)
+    /// let scope = MarkupScope()
+    /// var gained: Bool[>..] = []
+    /// scope.on("focused", taking: Bool.self) { event in gained.append(event) }
+    /// let field = MarkupDocument.parse("<field on:focus=\"@focused\"/>", types: types).build(scope).roots[0]
+    /// field.raise("focus", true)
+    /// assert(gained == [true])
+    /// ```
+    public fn on<P>(_ name: String, taking type: P.Type, _ action: @escaping (P) -> Void) {
+        self.set(name, MarkupHandler(payload: P.self, call: (given: any Any) => action(given as! P)))
+    }
+
+    // The value of a name here, not in a parent, or none.
+    fn own(named name: String) -> (any Any)? {
+        var at = 0
+        while at < names.count {
+            if names[at] == name {
+                return values[at]
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    /// The value of a name here or in a parent, or none.
+    public fn value(named name: String) -> (any Any)? {
+        var scope: MarkupScope? = self
+        while let current = scope {
+            var at = 0
+            while at < current.names.count {
+                if current.names[at] == name {
+                    return current.values[at]
+                }
+
+                at += 1
+            }
+
+            scope = current.parent
+        }
+
+        return none
+    }
+
+    /// The value at the end of a path: its first name looked up here, each
+    /// after it in the `MarkupScope` the one before held. None where a name
+    /// is missing or a value before the end is not a scope.
+    ///
+    /// A signal on the way (`set(_:signal:)`) is read through, recording a
+    /// dependency of whatever effect is running.
+    public fn resolve(_ path: String[:]) -> (any Any)? {
+        var reads = false
+        var outside = false
+        return resolve(path, [], reads: &reads, outside: &outside)
+    }
+
+    // The same, with the indexers written in the path (`items[index]`),
+    // saying whether it read a signal on the way and whether it stopped at
+    // an index outside its list — which is no mistake in the markup: a row
+    // of an '@rows' is made before the pool says which item it shows.
+    fn resolve(_ path: String[:], _ subscripts: MarkupSubscript[:], reads: inout Bool, outside: inout Bool) -> (any Any)? {
+        if path.isEmpty {
+            return none
+        }
+
+        var signalled = false
+        guard var current = find(path[0], &signalled) else {
+            return none
+        }
+
+        var at = 1
+        var indexer = 0
+        while true {
+            if signalled {
+                if let signal = current as? MarkupSignal {
+                    // Said once, whatever else read one before.
+                    if !reads {
+                        reads = true
+                    }
+
+                    current = signal.read()
+                }
+            }
+
+            while indexer < subscripts.count && subscripts[indexer].after == at - 1 {
+                guard let item = self.item(of: current, subscripts[indexer], &reads, &outside) else {
+                    return none
+                }
+
+                current = item
+                indexer += 1
+                // An item may be a signal as well.
+                if let signal = current as? MarkupSignal {
+                    if !reads {
+                        reads = true
+                    }
+
+                    current = signal.read()
+                }
+            }
+
+            if at == path.count {
+                return current
+            }
+
+            guard let inner = current as? MarkupScope else {
+                return none
+            }
+
+            guard let next = inner.find(path[at], &signalled) else {
+                return none
+            }
+
+            current = next
+            at += 1
+        }
+    }
+
+    // The item of a list an indexer names; none where the value is not a
+    // list, the index is not a whole number, or it is outside the list.
+    fn item(of list: any Any, _ indexer: MarkupSubscript, _ reads: inout Bool, _ outside: inout Bool) -> (any Any)? {
+        var index = 0
+        if let literal = indexer.literal {
+            index = literal
+        } else {
+            guard let value = resolve(indexer.path, [], reads: &reads, outside: &outside) else {
+                return none
+            }
+
+            guard let whole = value as? Int else {
+                return none
+            }
+
+            index = whole
+        }
+
+        if let scopes = list as? MarkupScope[>..] {
+            if index >= 0 && index < scopes.count {
+                return scopes[index]
+            }
+        } else if let texts = list as? String[>..] {
+            if index >= 0 && index < texts.count {
+                return texts[index]
+            }
+        } else if let wholes = list as? Int[>..] {
+            if index >= 0 && index < wholes.count {
+                return wholes[index]
+            }
+        } else if let values = list as? (any Any)[>..] {
+            if index >= 0 && index < values.count {
+                return values[index]
+            }
+        } else {
+            return none
+        }
+
+        outside = true
+        return none
+    }
+
+    // A name's value here or in a parent, saying whether the scope it was
+    // found in holds signals — where it may be one.
+    fn find(_ name: String, _ signalled: inout Bool) -> (any Any)? {
+        var scope: MarkupScope? = self
+        while let current = scope {
+            var at = 0
+            while at < current.names.count {
+                if current.names[at] == name {
+                    if signalled != current.holdsSignals {
+                        signalled = current.holdsSignals
+                    }
+
+                    return current.values[at]
+                }
+
+                at += 1
+            }
+
+            scope = current.parent
+        }
+
+        return none
+    }
+
+    // The signal a name holds, not read: what a `bind:` writes back to. None
+    // where the path does not end at one.
+    // An indexer after the last name ends at an item, not a signal.
+    fn signal(at path: String[:], _ subscripts: MarkupSubscript[:]) -> MarkupSignal? {
+        if path.isEmpty {
+            return none
+        }
+
+        if !subscripts.isEmpty && subscripts[subscripts.count - 1].after == path.count - 1 {
+            return none
+        }
+
+        if path.count == 1 {
+            return value(named: path[0]) as? MarkupSignal
+        }
+
+        var reads = false
+        var outside = false
+        var before: String[>..] = []
+        var at = 0
+        while at + 1 < path.count {
+            before.append(path[at])
+            at += 1
+        }
+
+        guard let inner = resolve(before, subscripts, reads: &reads, outside: &outside) as? MarkupScope else {
+            return none
+        }
+
+        return inner.value(named: path[path.count - 1]) as? MarkupSignal
+    }
+
+    /// The node a `ref="@name"` handed back when the document was built
+    /// in this scope, as a node of this type, or none: none too once
+    /// nothing else holds it, as the scope only names it. Anbu's elements
+    /// read it as `element(named:)`.
+    ///
+    /// ```sable
+    /// let template = MarkupDocument.parse("<panel><label ref=\"@title\"/></panel>", types: MarkupTree())
+    /// let scope = MarkupScope()
+    /// let built = template.build(scope)
+    /// assert(scope.element(named: "title", as: MarkupTreeNode.self)! === built.roots[0].child(at: 0))
+    /// assert(scope.element(named: "body", as: MarkupTreeNode.self) == none)
+    /// ```
+    public fn element<Node: AnyObject>(named name: String, as type: Node.Type) -> Node? {
+        var at = 0
+        while at < refNames.count {
+            if refNames[at] == name {
+                return refElements[at]() as? Node
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    /// The names its `ref`s handed nodes back under, in the order they
+    /// were first given.
+    public var elementNames: String[>..] => refNames
+
+    /// Hands a node back under a name, in place of the one it had: what a
+    /// `ref="@name"` does when the document is built, and what a reload
+    /// does when the node a name held is kept in place of the one the new
+    /// document made. The scope does not keep the node alive.
+    ///
+    /// ```sable
+    /// let scope = MarkupScope()
+    /// let first = MarkupTreeNode("label")
+    /// let second = MarkupTreeNode("label")
+    /// scope.hold("title", first)
+    /// scope.hold("title", second)
+    /// assert(scope.elementNames == ["title"] && scope.element(named: "title", as: MarkupTreeNode.self)! === second)
+    /// ```
+    public fn hold<Node: AnyObject>(_ name: String, _ element: Node) {
+        var at = 0
+        while at < refNames.count {
+            if refNames[at] == name {
+                refElements[at] = MarkupScopeRef<Node>(element: element).reader()
+                return
+            }
+
+            at += 1
+        }
+
+        refNames.append(name)
+        refElements.append(MarkupScopeRef<Node>(element: element).reader())
+    }
+}
+
+// A node a scope names, held weakly.
+struct MarkupScopeRef<Node: AnyObject> {
+    weak var element: Node?
+
+    // What reads it, as any value.
+    fn reader() -> () -> (any Any)? {
+        let held = self
+        return () => {
+            guard let element = held.element else {
+                return none
+            }
+
+            return element
+        }
+    }
+}

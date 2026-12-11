@@ -1,0 +1,1754 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+import Sable.Syntax
+import Sable.Text
+
+// Makes the elements of a bound document, once, and keeps the bindings of
+// what read a signal (`MarkupScope.set(_:signal:)`) for as long as the build
+// lives: every such expression is evaluated now, and an effect owned by the
+// build evaluates it again whenever what it read changes.
+//
+// It is the build it makes, so that a build is one object.
+final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
+    let tree: SyntaxTree
+    let types: Target
+    let scheduler: EffectScheduler
+
+    // What the effects being made belong to: the build's own owner, or the
+    // owner of the piece being built. None until the first.
+    var building: Owner? = none
+
+    // The property watches ('bind:', 'change:') of the build, so that a
+    // binding's own write is not reported back as a change.
+    var watches: MarkupWatch<Target>[>..]? = none
+
+    // Whether the elements made, and their keys, are handed back
+    // (`MarkupTemplate.build(_:recording:on:)`).
+    var recording: Bool = false
+
+    // Whether the build keeps what `redirect(_:to:)` needs: a recording
+    // build, which is what hot reload makes, and only that.
+    var rebindable: Bool = false
+
+    // What it needs: how each bound element was wired, and the pieces.
+    var rebinds: MarkupRebind<Target>[>..]? = none
+    var pieces: MarkupRegion<Target>[>..]? = none
+
+    // The handlers it added to elements that outlive it, in a build that
+    // can be redirected: what `dispose()` takes off again.
+    var handles: MarkupHandle<Target>[>..]? = none
+
+    // How many of the above, the handles and the watches there may be
+    // before those a piece threw away are let go of (`letGo`).
+    var heldPruneAt: Int = 8
+
+    // Whether an element is being wired again on the element kept in its
+    // place (`retarget`): only what reads a signal is written again.
+    var rewiring: Bool = false
+
+    // Whether the next effect made is an element's first, which makes the
+    // element's own owner (`rebindably`), and the owner that one is under.
+    var deferring: Bool = false
+    var deferredParent: Owner? = none
+
+    // The 'context-menu's met while the document is built, attached once
+    // it is — so a menu can be a 'ref' written after the element — and
+    // whether it is: what is built after that is attached at once.
+    var menusOwed: MarkupMenu<Target>[>..]? = none
+    var menusAttached: Bool = false
+
+    // Where the text of a run of text and expressions is written, made the
+    // first time one is shown and used for every one after, while it is
+    // built and each time a signal it reads changes: a number goes into it
+    // with no string made for it, so a run costs one string each time.
+    var runText: TextBuilder? = none
+
+    init(tree: SyntaxTree, types: Target, scheduler: EffectScheduler) {
+        self.tree = tree
+        self.types = types
+        self.scheduler = scheduler
+        super.init()
+    }
+
+    fn report(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ arguments: String[:]) {
+        diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
+    }
+
+    // ---- Effects ----------------------------------------------------------
+
+    // The owner new effects go to: the piece's being built, or the build's.
+    fn currentOwner() -> Owner {
+        if deferring {
+            // The first effect of an element being wired rebindably: its
+            // own owner, under whatever it is built in.
+            deferring = false
+            let parent = currentOwner()
+            let own = parent.makeChild()
+            deferredParent = parent
+            building = own
+            return own
+        }
+
+        if let current = building {
+            return current
+        }
+
+        if let root = owner {
+            building = root
+            return root
+        }
+
+        let root = Owner(in: scheduler.graph)
+        owner = root
+        building = root
+        return root
+    }
+
+    // Runs `action` again whenever what it reads changes, for as long as the
+    // build and the owner being built into live. Its first run is at the next
+    // flush, and finds what it sets already set.
+    fn follow(_ action: @escaping () -> Void) {
+        if disposed {
+            return
+        }
+
+        let runner = currentOwner().run { Effect(on: scheduler) { action() } }
+        keep(runner)
+    }
+
+    // Builds with another owner taking the effects.
+    fn within(_ piece: Owner, _ body: () -> Void) {
+        let previous = building
+        building = piece
+        body()
+        building = previous
+    }
+
+    // ---- Placing ----------------------------------------------------------
+
+    fn place(_ element: Target.Node, in parent: Target.Node?, _ level: inout MarkupLevel<Target>) {
+        if level.inserting {
+            if let container = parent {
+                if let next = level.before {
+                    types.insert(element, before: next)
+                } else {
+                    types.append(element, to: container)
+                }
+            } else {
+                insertRoot(element, before: level.before)
+                if let next = level.before {
+                    types.insert(element, before: next)
+                } else if let mount = level.mount {
+                    types.append(element, to: mount)
+                }
+            }
+        } else if let container = parent {
+            types.append(element, to: container)
+        } else {
+            roots.append(element)
+        }
+
+        if let piece = level.piece {
+            piece.items.append(MarkupRegionItem<Target>(element: element, piece: none))
+        }
+
+        for waiting in level.waiting {
+            waiting.follower = element
+        }
+
+        if !level.waiting.isEmpty {
+            level.waiting = []
+        }
+    }
+
+    // A piece opened where the level is: it follows what is before it and
+    // waits for what comes after.
+    fn opening(in parent: Target.Node?, _ level: inout MarkupLevel<Target>) -> MarkupRegion<Target> {
+        let piece = MarkupRegion<Target>(container: parent, outer: level.piece, parentOwner: currentOwner())
+        if rebindable {
+            if pieces == none {
+                pieces = [piece]
+            } else {
+                pieces!.append(piece)
+            }
+        }
+
+        if let around = level.piece {
+            around.items.append(MarkupRegionItem<Target>(element: none, piece: piece))
+        }
+
+        for waiting in level.waiting {
+            waiting.followerRegion = piece
+        }
+
+        level.waiting = [piece]
+        return piece
+    }
+
+    // Builds a piece's content again in place: out with what it holds, in
+    // with what `fill` builds, before whatever follows it.
+    fn rebuild(_ piece: MarkupRegion<Target>, _ fill: (inout MarkupLevel<Target>) -> Void) {
+        // Where a piece at the top is mounted, found before it is emptied.
+        var mount: Target.Node? = none
+        if piece.container == none {
+            if let first = piece.firstElement() {
+                mount = types.parent(of: first)
+            }
+
+            if mount == none {
+                for root in roots {
+                    if let parent = types.parent(of: root) {
+                        mount = parent
+                        break
+                    }
+                }
+            }
+        }
+
+        piece.clear(from: self)
+        var level = MarkupLevel<Target>()
+        level.piece = piece
+        level.inserting = true
+        level.before = piece.nextElement()
+        level.mount = mount
+        within(piece.owner) {
+            fill(&level)
+        }
+
+        letGo()
+    }
+
+    // How many rebinds, handles, watches and pieces it holds, those a piece
+    // threw away and not yet let go of included.
+    var heldTotal: Int => (rebinds?.count ?? 0) + (handles?.count ?? 0) + (watches?.count ?? 0) + (pieces?.count ?? 0)
+
+    override fn held() -> Int => heldTotal
+
+    // Takes the handlers it added off the elements, which outlive it.
+    override fn unhook() {
+        if let all = handles {
+            for handle in all {
+                types.stopListening(handle.id, on: handle.element)
+            }
+
+            handles = none
+        }
+    }
+
+    // Lets go of what pieces built and threw away since the lists last
+    // doubled: each is made under the owner of the piece it was built in,
+    // which a piece built again disposes (`MarkupRegion.clear`). So however
+    // often a piece builds again, the build holds no more than twice what
+    // is live.
+    fn letGo() {
+        if heldTotal < heldPruneAt {
+            return
+        }
+
+        var live = 0
+        if let all = rebinds {
+            var left: MarkupRebind<Target>[>..] = []
+            for rebind in all {
+                if !rebind.parentOwner.isDisposed {
+                    left.append(rebind)
+                }
+            }
+
+            live += left.count
+            rebinds = left
+        }
+
+        if let all = handles {
+            var left: MarkupHandle<Target>[>..] = []
+            for handle in all {
+                if !MarkupBuilder<Target>.over(handle.owner) {
+                    left.append(handle)
+                }
+            }
+
+            live += left.count
+            handles = left
+        }
+
+        if let all = watches {
+            var left: MarkupWatch<Target>[>..] = []
+            for watch in all {
+                if !MarkupBuilder<Target>.over(watch.owner) {
+                    left.append(watch)
+                }
+            }
+
+            live += left.count
+            watches = left
+        }
+
+        if let all = pieces {
+            var left: MarkupRegion<Target>[>..] = []
+            for piece in all {
+                if !piece.parentOwner.isDisposed {
+                    left.append(piece)
+                }
+            }
+
+            live += left.count
+            pieces = left
+        }
+
+        heldPruneAt = live * 2 + 8
+    }
+
+    // Whether what an owner owns is over; what was made under none — at
+    // the top, before any effect — lasts as long as the build.
+    static fn over(_ owner: Owner?) -> Bool {
+        if let owning = owner {
+            return owning.isDisposed
+        }
+
+        return false
+    }
+
+    // ---- Nodes ------------------------------------------------------------
+
+    fn build(_ nodes: MarkupNode<Target>[:], into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        for node in nodes {
+            match node.kind {
+                case .Element       => element(node, into: parent, scope, &level)
+                case .Text          => text(node.text, into: parent, &level)
+                case .Interpolation => interpolation(node, into: parent, scope, &level)
+                case .If            => branch(node, into: parent, scope, &level)
+                case .For           => loop(node, into: parent, scope, &level)
+                case .Switch        => choice(node, into: parent, scope, &level)
+                // Its element fills its pool ('pool').
+                case .Rows => { }
+            }
+        }
+    }
+
+    fn text(_ content: String, into parent: Target.Node?, _ level: inout MarkupLevel<Target>) {
+        let element = types.makeText(content)
+        record(element, none)
+        place(element, in: parent, &level)
+    }
+
+    fn element(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        guard let element = make(node, scope) else {
+            return
+        }
+
+        place(element, in: parent, &level)
+    }
+
+    // Keeps what a recording build hands back: the element, and its key.
+    fn record(_ element: Target.Node, _ key: (any Any)?) {
+        if recording {
+            elements.append(element)
+            keys.append(key)
+        }
+    }
+
+    // What an element's 'key' attribute says: the value of its one
+    // expression, else its text; none where it has none.
+    fn key(of node: MarkupNode<Target>, _ scope: MarkupScope) -> (any Any)? {
+        guard let written = node.key else {
+            return none
+        }
+
+        var reads = false
+        if let single = written.single {
+            return evaluate(single, scope, &reads)
+        }
+
+        if let joined = text(of: written, scope, &reads) {
+            return joined
+        }
+
+        return none
+    }
+
+    // Makes an element and everything inside it, in no tree.
+    fn make(_ node: MarkupNode<Target>, _ scope: MarkupScope) -> Target.Node? {
+        if node.refused {
+            return none
+        }
+
+        let element = types.make(node)
+
+        if recording {
+            record(element, key(of: node, scope))
+        }
+
+        if rebindable && MarkupBuilder<Target>.mayBind(node) {
+            rebindably(element, { (target: Target.Node) in
+                self.wire(node, on: target, scope)
+            }, keep: {
+                return { (target: Target.Node) in
+                    self.wire(node, on: target, scope)
+                }
+            })
+        } else {
+            wire(node, on: element, scope)
+        }
+
+        if !node.refName.isEmpty {
+            scope.hold(node.refName, element)
+        }
+
+        // A component is built once its tag's parameters are set, so that
+        // what it builds reads them rather than their defaults.
+        if let type = node.type {
+            types.finish(element, of: type)
+        }
+
+        fill(element, node, scope)
+        if let wiring = node.wiring {
+            if let help = wiring.help {
+                describe(help, on: element, scope)
+            }
+
+            if let menu = wiring.menu {
+                if menusAttached {
+                    contextualise(menu, on: element, scope)
+                } else if menusOwed == none {
+                    menusOwed = [MarkupMenu<Target>(element: element, path: menu, scope: scope)]
+                } else {
+                    menusOwed!.append(MarkupMenu<Target>(element: element, path: menu, scope: scope))
+                }
+            }
+
+            if wiring.hasRows {
+                if rebindable {
+                    rebindably(element, { (target: Target.Node) in
+                        self.pools(node, on: target, scope)
+                    }, keep: {
+                        return { (target: Target.Node) in
+                            self.pools(node, on: target, scope)
+                        }
+                    })
+                } else {
+                    pools(node, on: element, scope)
+                }
+            }
+        }
+
+        return element
+    }
+
+    // Whether an element's attributes can bind anything: an expression, a
+    // handler, a watch. One that cannot is wired once, with nothing kept.
+    static fn mayBind(_ node: MarkupNode<Target>) -> Bool {
+        if !node.classValues.isEmpty || node.wiring != none {
+            return true
+        }
+
+        for setting in node.settings {
+            if setting.constant == none {
+                return true
+            }
+        }
+
+        for attribute in node.attributes {
+            if !attribute.value.isConstant {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // What an element's attributes set and bind: its classes, properties
+    // and selector attributes, its handlers and its watches.
+    fn wire(_ node: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        if let wiring = node.wiring {
+            for argument in wiring.arguments {
+                argue(argument, on: element, scope)
+            }
+        }
+
+        for value in node.classValues {
+            classes(value, of: node, on: element, scope)
+        }
+
+        for setting in node.settings {
+            apply(setting, to: element, scope)
+        }
+
+        for attribute in node.attributes {
+            self.attribute(attribute, on: element, scope)
+        }
+
+        if let wiring = node.wiring {
+            for listener in wiring.listeners {
+                listen(listener, on: element, scope)
+            }
+
+            for twoWay in wiring.twoWays {
+                writeBack(twoWay, on: element, scope)
+            }
+
+            for change in wiring.changes {
+                watch(change, on: element, scope)
+            }
+        }
+    }
+
+    // Gives a component a parameter its tag sets, and again whenever what
+    // it says moves.
+    fn argue(_ argument: MarkupArgument, on component: Target.Node, _ scope: MarkupScope) {
+        if let constant = argument.constant {
+            give(argument, constant, to: component)
+            return
+        }
+
+        var reads = false
+        if let value = argumentValue(argument, scope, &reads) {
+            give(argument, value, to: component)
+        }
+
+        if !reads {
+            return
+        }
+
+        follow {
+            var again = false
+            if let value = self.argumentValue(argument, scope, &again) {
+                self.give(argument, value, to: component)
+            }
+        }
+    }
+
+    fn give(_ argument: MarkupArgument, _ value: any Any, to component: Target.Node) {
+        if !types.setParameter(argument.parameter.name, value, on: component) {
+            report(AxmlDiagnostics.wrongValue, argument.span, [argument.value.single?.text ?? argument.value.constantText, type(of: value).name, argument.parameter.name])
+        }
+    }
+
+    // What an argument says now, text converted to the parameter's type;
+    // none with a diagnostic where it cannot be read.
+    fn argumentValue(_ argument: MarkupArgument, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)? {
+        var written: String
+        if let single = argument.value.single {
+            guard let value = evaluate(single, scope, &reads) else {
+                return none
+            }
+
+            guard let text = value as? String else {
+                return value
+            }
+
+            written = text
+        } else {
+            guard let text = text(of: argument.value, scope, &reads) else {
+                return none
+            }
+
+            written = text
+        }
+
+        guard let valueType = argument.parameter.valueType else {
+            return written
+        }
+
+        if valueType == String.self {
+            return written
+        }
+
+        guard let converted = types.convert(written, to: valueType) else {
+            report(AxmlDiagnostics.badValue, argument.span, [written, valueType.name, argument.parameter.name])
+            return none
+        }
+
+        return converted
+    }
+
+    // The '@rows' written in an element, over it.
+    fn pools(_ node: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        for rows in node.children {
+            if rows.kind == .Rows {
+                pool(rows, of: node, on: element, scope)
+            }
+        }
+    }
+
+    // Wires an element under an owner of its own, and keeps how, where the
+    // wiring bound anything: so that `redirect(_:to:)` can end it and wire
+    // the element that is kept in its place instead.
+    fn rebindably(_ element: Target.Node, _ wire: (Target.Node) -> Void, keep: () -> (Target.Node) -> Void) {
+        let previous = building
+        let before = handles?.count ?? 0
+        let watched = watches?.count ?? 0
+        // Wiring can wire another element rebindably — a pool makes its
+        // rows when its '@rows' is set — so the enclosing one's state is
+        // put back after.
+        let outerDeferring = deferring
+        let outerParent = deferredParent
+        // The element's own owner is made by the first effect that needs
+        // one, so an element whose expressions read no signal makes none.
+        deferring = true
+        deferredParent = none
+        wire(element)
+        let made = building
+        let deferred = deferredParent
+        deferring = outerDeferring
+        deferredParent = outerParent
+        building = previous
+        var own: Owner? = none
+        var parentOwner: Owner? = none
+        if let parent = deferred {
+            own = made
+            parentOwner = parent
+        }
+
+        if own == none && (handles?.count ?? 0) == before && (watches?.count ?? 0) == watched {
+            return
+        }
+
+        if own == none {
+            let parent = currentOwner()
+            own = parent.makeChild()
+            parentOwner = parent
+        }
+
+        let rebind = MarkupRebind<Target>(element: element, parentOwner: parentOwner!, owner: own!, wire: keep())
+        if rebinds == none {
+            rebinds = [rebind]
+        } else {
+            rebinds!.append(rebind)
+        }
+    }
+
+    // Keeps a handler the build added, so that disposing the build takes it
+    // off again: in a rebindable build only, whose elements outlive it.
+    fn held(_ id: Int, on element: Target.Node) {
+        if !rebindable {
+            return
+        }
+
+        let handle = MarkupHandle<Target>(element: element, id: id, owner: building ?? owner)
+        if handles == none {
+            handles = [handle]
+        } else {
+            handles!.append(handle)
+        }
+    }
+
+    // Moves everything the build bound to `made` over to `kept`.
+    override fn retarget(_ made: Target.Node, to kept: Target.Node) {
+        if disposed || !rebindable {
+            return
+        }
+
+        if let all = rebinds {
+            for rebind in all {
+                if rebind.element === made {
+                    rebind.owner.dispose()
+                    rebind.owner = rebind.parentOwner.makeChild()
+                    rebind.element = kept
+                    rewiring = true
+                    within(rebind.owner) {
+                        rebind.wire(kept)
+                    }
+                    rewiring = false
+                }
+            }
+        }
+
+        if let all = handles {
+            var left: MarkupHandle<Target>[>..] = []
+            for handle in all {
+                if handle.element === made {
+                    types.stopListening(handle.id, on: made)
+                } else {
+                    left.append(handle)
+                }
+            }
+
+            handles = left
+        }
+
+        if let all = watches {
+            var left: MarkupWatch<Target>[>..] = []
+            for watch in all {
+                if watch.element !== made {
+                    left.append(watch)
+                }
+            }
+
+            watches = left
+        }
+
+        if let all = pieces {
+            for piece in all {
+                piece.retarget(made, to: kept, in: types)
+            }
+        }
+
+        var at = 0
+        while at < roots.count {
+            if roots[at] === made {
+                roots[at] = kept
+            }
+
+            at += 1
+        }
+    }
+
+    // An element's children: into its content host, and those that name a
+    // slot into the part it names — the unnamed first, then each slot's in
+    // the order the slots are first named, each in the order written.
+    fn fill(_ element: Target.Node, _ node: MarkupNode<Target>, _ scope: MarkupScope) {
+        if node.children.isEmpty {
+            return
+        }
+
+        if !node.hasSlotted {
+            var level = MarkupLevel<Target>()
+            build(node.children, into: types.contentHost(of: element), scope, &level)
+            return
+        }
+
+        var unnamed: MarkupNode<Target>[>..] = []
+        var slots: String[>..] = []
+        for child in node.children {
+            if child.slot.isEmpty {
+                unnamed.append(child)
+            } else if !slots.contains(child.slot) {
+                slots.append(child.slot)
+            }
+        }
+
+        if !unnamed.isEmpty {
+            var level = MarkupLevel<Target>()
+            build(unnamed, into: types.contentHost(of: element), scope, &level)
+        }
+
+        for slot in slots {
+            var group: MarkupNode<Target>[>..] = []
+            for child in node.children {
+                if child.slot == slot {
+                    group.append(child)
+                }
+            }
+
+            guard let host = slot == "default" ? types.contentHost(of: element) : types.namedHost(slot, of: element) else {
+                report(AxmlDiagnostics.noSuchSlot, group[0].wired().slotSpan, [node.tag, slot])
+                continue
+            }
+
+            var level = MarkupLevel<Target>()
+            build(group, into: host, scope, &level)
+        }
+    }
+
+    // ---- Attributes -------------------------------------------------------
+
+    // Classes an expression gives: added now, and changed when it changes.
+    // A class the markup also wrote as text stays whatever the expression
+    // says.
+    fn classes(_ value: MarkupValue, of node: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        var reads = false
+        let read = text(of: value, scope, &reads)
+        if rewiring && !reads {
+            return
+        }
+
+        if !reads {
+            if let words = read {
+                for word in words.splitWhitespace() {
+                    _ = types.addClass(word, to: element)
+                }
+            }
+
+            return
+        }
+
+        var added: String[>..] = []
+        if let words = read {
+            for word in words.splitWhitespace() {
+                // Moved to a kept element, the classes are the binding's own
+                // already, and stay its to take away.
+                if types.addClass(word, to: element) || (rewiring && !node.classes.contains(word)) {
+                    added.append(word)
+                }
+            }
+        }
+
+        followClasses(value, of: node, on: element, scope, added)
+    }
+
+    // Kept apart from `classes` so that what the binding remembers is made
+    // only for a binding.
+    fn followClasses(_ value: MarkupValue, of node: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope, _ first: String[>..]) {
+        var added = first
+        follow {
+            var again = false
+            guard let words = self.text(of: value, scope, &again) else {
+                return
+            }
+
+            var now: String[>..] = []
+            for word in words.splitWhitespace() {
+                now.append(word)
+            }
+
+            for old in added {
+                if !now.contains(old) && !node.classes.contains(old) {
+                    self.types.removeClass(old, from: element)
+                }
+            }
+
+            var kept: String[>..] = []
+            for word in now {
+                if self.types.addClass(word, to: element) || added.contains(word) {
+                    kept.append(word)
+                }
+            }
+
+            added = kept
+        }
+    }
+
+    fn attribute(_ attribute: MarkupAttribute, on element: Target.Node, _ scope: MarkupScope) {
+        var reads = false
+        let read = self.text(of: attribute.value, scope, &reads)
+        if rewiring && !reads {
+            return
+        }
+
+        if let text = read {
+            types.setAttribute(attribute.name, text, on: element)
+        }
+
+        if !reads {
+            return
+        }
+
+        follow {
+            var again = false
+            if let text = self.text(of: attribute.value, scope, &again) {
+                self.types.setAttribute(attribute.name, text, on: element)
+            }
+        }
+    }
+
+    fn apply(_ setting: MarkupSetting<Target>, to element: Target.Node, _ scope: MarkupScope) {
+        if rewiring {
+            // Moved to a kept element: what reads no signal was written
+            // there already, and what the program wrote since stays.
+            var probe = false
+            if setting.constant != none || settingValue(setting, scope, &probe) == none || !probe {
+                return
+            }
+        }
+
+        if let constant = setting.constant {
+            if !types.set(setting.key, constant, on: element) {
+                report(AxmlDiagnostics.wrongValue, setting.span, [setting.value.constantText, type(of: constant).name, setting.name])
+            }
+
+            return
+        }
+
+        var written: (any Any)? = none
+        if assign(setting, to: element, scope, &written) {
+            followSetting(setting, to: element, scope, written)
+        }
+    }
+
+    // Kept apart from `apply` so that what the binding remembers is made
+    // only for a binding.
+    fn followSetting(_ setting: MarkupSetting<Target>, to element: Target.Node, _ scope: MarkupScope, _ first: (any Any)?) {
+        var last = first
+        follow {
+            _ = self.assign(setting, to: element, scope, &last)
+        }
+    }
+
+    // Works a setting's value out and writes it, unless it is what the
+    // binding wrote last — so a value the element was changed to since (a
+    // control the user moved) stays until the model moves. Whether it read
+    // a signal.
+    fn assign(_ setting: MarkupSetting<Target>, to element: Target.Node, _ scope: MarkupScope, _ last: inout (any Any)?) -> Bool {
+        var reads = false
+        guard let value = settingValue(setting, scope, &reads) else {
+            return reads
+        }
+
+        if let previous = last {
+            if types.same(setting.key, previous, value) {
+                return reads
+            }
+        }
+
+        if write(setting.key, setting.name, value, on: element) {
+            last = value
+        } else if let single = setting.value.single {
+            report(AxmlDiagnostics.wrongValue, single.span, [single.text, type(of: value).name, setting.name])
+        }
+
+        return reads
+    }
+
+    // What a setting that is not literal text says now, as a value of the
+    // property's type where it is text; none with a diagnostic where it
+    // cannot be read.
+    fn settingValue(_ setting: MarkupSetting<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)? {
+        var written: String
+        if let single = setting.value.single {
+            guard let value = evaluate(single, scope, &reads) else {
+                return none
+            }
+
+            guard let text = value as? String else {
+                return value
+            }
+
+            if setting.valueType == String.self {
+                return text
+            }
+
+            written = text
+        } else {
+            guard let text = text(of: setting.value, scope, &reads) else {
+                return none
+            }
+
+            written = text
+        }
+
+        guard let converted = types.convert(written, to: setting.valueType) else {
+            report(AxmlDiagnostics.badValue, setting.span, [written, setting.valueType.name, setting.name])
+            return none
+        }
+
+        return converted
+    }
+
+    // Writes a property as a binding does, telling the watches of it that
+    // the value is the binding's and not the element's own change.
+    fn write(_ key: Target.Property, _ name: String, _ value: any Any, on element: Target.Node) -> Bool {
+        if !types.set(key, value, on: element) {
+            return false
+        }
+
+        if let all = watches {
+            for watch in all {
+                if watch.element === element && watch.name == name {
+                    watch.seen = types.value(of: key, on: element)
+                }
+            }
+        }
+
+        return true
+    }
+
+    // ---- What 'help' and 'context-menu' attach ------------------------------
+
+    // Describes an element with the text, which follows what it reads.
+    fn describe(_ value: MarkupValue, on element: Target.Node, _ scope: MarkupScope) {
+        guard let description = types.describe(element) else {
+            return
+        }
+
+        var reads = false
+        if let words = text(of: value, scope, &reads) {
+            types.setText(words, on: description)
+        }
+
+        if !reads {
+            return
+        }
+
+        follow {
+            var again = false
+            if let words = self.text(of: value, scope, &again) {
+                self.types.setText(words, on: description)
+            }
+        }
+    }
+
+    // Attaches what the document owes: called once it is built.
+    fn attachMenus() {
+        menusAttached = true
+        guard let owed = menusOwed else {
+            return
+        }
+
+        menusOwed = none
+        for each in owed {
+            contextualise(each.path, on: each.element, each.scope)
+        }
+    }
+
+    // Attaches the menu a path names — a 'ref', else a value of the scope —
+    // to an element.
+    fn contextualise(_ path: MarkupExpression, on element: Target.Node, _ scope: MarkupScope) {
+        if !types.attachesMenus {
+            return
+        }
+
+        var found: (any Any)? = none
+        if path.path.count == 1 {
+            if let held = scope.element(named: path.path[0], as: Target.Node.self) {
+                found = held
+            }
+        }
+
+        if found == none {
+            var reads = false
+            found = evaluate(path, scope, &reads)
+        }
+
+        guard let value = found else {
+            return
+        }
+
+        guard let menu = value as? Target.Node else {
+            report(AxmlDiagnostics.wrongValue, path.span, [path.text, type(of: value).name, "context-menu"])
+            return
+        }
+
+        if !types.attachMenu(menu, to: element) {
+            report(AxmlDiagnostics.wrongValue, path.span, [path.text, types.tag(of: menu), "context-menu"])
+        }
+    }
+
+    // ---- Events and the way back -------------------------------------------
+
+    // The handler a path names, checked against what it will be given.
+    fn lookUp(_ expression: MarkupExpression, for written: String, given payload: Type, _ scope: MarkupScope) -> MarkupHandler? {
+        var reads = false
+        guard let value = evaluate(expression, scope, &reads) else {
+            return none
+        }
+
+        guard let action = value as? MarkupHandler else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, written])
+            return none
+        }
+
+        if let function = action.function {
+            if function.parameters.count > 1 {
+                report(AxmlDiagnostics.wrongArguments, expression.span, [expression.text, MarkupCodeRun.count(function.parameters.count), MarkupCodeRun.count(1)])
+                return none
+            }
+        }
+
+        if !action.takes(payload) {
+            report(AxmlDiagnostics.wrongHandler, expression.span, [expression.text, action.payload!.name, written, payload.name])
+            return none
+        }
+
+        return action
+    }
+
+    fn listen(_ listener: MarkupListener<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        guard let action = lookUp(listener.action, for: listener.written, given: listener.payload, scope) else {
+            return
+        }
+
+        var target = element
+        if !listener.slot.isEmpty {
+            guard let part = types.namedHost(listener.slot, of: element) else {
+                report(AxmlDiagnostics.noSuchSlot, listener.span, [types.tag(of: element), listener.slot])
+                return
+            }
+
+            target = part
+        }
+
+        var spent = false
+        // The element hearing it is given, not captured: the element keeps
+        // its handlers, and a handler that held the element would keep it
+        // alive after its region threw it away (#341).
+        types.listen(to: listener.event, on: target, capture: listener.capture, handledToo: listener.handledToo, { (event: any Any, source: Target.Node, hearing: Target.Node) in
+            if spent || (listener.onlySelf && source !== hearing) {
+                return false
+            }
+
+            spent = listener.once
+            action.call(event)
+            return listener.stop
+        }) { (id: Int) in
+            self.held(id, on: target)
+        }
+    }
+
+    // A property watched for changes the element makes itself: a control
+    // the user moved. What a binding writes is not one.
+    fn watching(_ key: Target.Property, _ name: String, on element: Target.Node, _ react: @escaping (any Any) -> Void) {
+        let watch = MarkupWatch<Target>(element: element, name: name, seen: types.value(of: key, on: element), owner: currentOwner())
+        if watches == none {
+            watches = [watch]
+        } else {
+            watches!.append(watch)
+        }
+
+        let graph = scheduler.graph
+        follow {
+            let now = self.types.observedValue(of: key, on: element, in: graph)
+            if self.types.same(key, now, watch.seen) {
+                return
+            }
+
+            watch.seen = now
+            react(now)
+        }
+    }
+
+    fn writeBack(_ twoWay: MarkupTwoWay<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        guard let signal = scope.signal(at: twoWay.source.path, twoWay.source.subscripts) else {
+            var reads = false
+            if let value = evaluate(twoWay.source, scope, &reads) {
+                report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, type(of: value).name, twoWay.written])
+            }
+
+            return
+        }
+
+        guard let write = signal.write else {
+            report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, "computed value", twoWay.written])
+            return
+        }
+
+        if signal.valueType != twoWay.valueType {
+            report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, signal.valueType.name, twoWay.written])
+            return
+        }
+
+        let key = twoWay.key
+        if twoWay.commits.isEmpty {
+            watching(key, twoWay.name, on: element) { (now: any Any) in
+                write(now)
+            }
+
+            return
+        }
+
+        for commit in twoWay.commits {
+            // The element hearing it is given, not captured (#341).
+            let types = self.types
+            types.listen(to: commit, on: element, capture: false, handledToo: false, { (_: any Any, _: Target.Node, hearing: Target.Node) in
+                write(types.value(of: key, on: hearing))
+                return false
+            }) { (id: Int) in
+                self.held(id, on: element)
+            }
+        }
+    }
+
+    fn watch(_ change: MarkupChange<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        guard let action = lookUp(change.action, for: change.written, given: change.valueType, scope) else {
+            return
+        }
+
+        watching(change.key, change.name, on: element) { (now: any Any) in
+            action.call(now)
+        }
+    }
+
+    // ---- Content ----------------------------------------------------------
+
+    fn interpolation(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        if let run = node.run {
+            self.run(run, into: parent, scope, &level)
+            return
+        }
+
+        guard let expression = node.expression else {
+            return
+        }
+
+        var reads = false
+        let shown = shownText(expression, scope, &reads)
+        // What reads nothing now but follows a signal — a row's item before
+        // the pool says which — is there, empty, for when it does.
+        if shown == none && !reads {
+            return
+        }
+
+        let element = types.makeText(shown ?? "")
+        record(element, none)
+        place(element, in: parent, &level)
+        if !reads {
+            return
+        }
+
+        if rebindable {
+            rebindably(element, { (target: Target.Node) in
+                self.followText(expression, on: target, scope)
+            }, keep: {
+                return { (target: Target.Node) in
+                    self.followText(expression, on: target, scope)
+                }
+            })
+        } else {
+            followText(expression, on: element, scope)
+        }
+    }
+
+    fn followText(_ expression: MarkupExpression, on element: Target.Node, _ scope: MarkupScope) {
+        follow {
+            var again = false
+            if let now = self.shownText(expression, scope, &again) {
+                self.types.setText(now, on: element)
+            }
+        }
+    }
+
+    // A run of text and expressions written one after another: one text
+    // element, whose text follows the signals the run reads.
+    fn run(_ run: MarkupValue, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        var reads = false
+        let element = types.makeText(shownText(of: run, scope, &reads))
+        record(element, none)
+        place(element, in: parent, &level)
+        if !reads {
+            return
+        }
+
+        let live = liveParts(of: run, scope)
+        if rebindable {
+            rebindably(element, { (target: Target.Node) in
+                self.followText(live, on: target, scope)
+            }, keep: {
+                return { (target: Target.Node) in
+                    self.followText(live, on: target, scope)
+                }
+            })
+        } else {
+            followText(live, on: element, scope)
+        }
+    }
+
+    fn followText(_ run: MarkupValue, on element: Target.Node, _ scope: MarkupScope) {
+        follow {
+            var again = false
+            self.types.setText(self.shownText(of: run, scope, &again), on: element)
+        }
+    }
+
+    // The run a binding follows: each expression that read no signal
+    // written in as the text it showed, joined to the text beside it, so
+    // that a change evaluates only what can change. What evaluating them
+    // again reports was reported when the run was first shown.
+    fn liveParts(of run: MarkupValue, _ scope: MarkupScope) -> MarkupValue {
+        let reported = diagnostics.count
+        var live = MarkupValue()
+        live.span = run.span
+        let text = textOfRuns()
+        text.clear()
+        for part in run.parts {
+            guard let expression = part.expression else {
+                text.append(part.text)
+                continue
+            }
+
+            var reads = false
+            let value = evaluate(expression, scope, &reads)
+            if reads {
+                if !text.isEmpty {
+                    live.parts.append(MarkupPart(text: text.build(), expression: none))
+                    text.clear()
+                }
+
+                live.parts.append(part)
+            } else if let found = value {
+                _ = write(found, into: text)
+            }
+        }
+
+        if !text.isEmpty {
+            live.parts.append(MarkupPart(text: text.build(), expression: none))
+        }
+
+        while diagnostics.count > reported {
+            _ = diagnostics.removeLast()
+        }
+
+        return live
+    }
+
+    // What a run shows. An expression of it that cannot be read shows
+    // nothing and the rest of the run is still shown, as it was when each
+    // piece was an element of its own.
+    fn shownText(of run: MarkupValue, _ scope: MarkupScope, _ reads: inout Bool) -> String {
+        let text = textOfRuns()
+        text.clear()
+        for part in run.parts {
+            guard let expression = part.expression else {
+                text.append(part.text)
+                continue
+            }
+
+            guard let value = evaluate(expression, scope, &reads) else {
+                continue
+            }
+
+            if !write(value, into: text) {
+                report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "text"])
+            }
+        }
+
+        return text.build()
+    }
+
+    // Where the text of a run is written (`runText`).
+    fn textOfRuns() -> TextBuilder {
+        if let made = runText {
+            return made
+        }
+
+        let made = TextBuilder()
+        runText = made
+        return made
+    }
+
+    fn shownText(_ expression: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> String? {
+        guard let value = evaluate(expression, scope, &reads) else {
+            return none
+        }
+
+        guard let written = MarkupValue.format(value) else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "text"])
+            return none
+        }
+
+        return written
+    }
+
+    // ---- Structure --------------------------------------------------------
+
+    // Which arm of an '@if' holds: 0 its body, 1 its 'else', -1 neither
+    // (the condition could not be read).
+    fn arm(of node: MarkupNode<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> Int {
+        guard let condition = node.expression else {
+            return -1
+        }
+
+        guard let value = evaluate(condition, scope, &reads) else {
+            return -1
+        }
+
+        guard let holds = value as? Bool else {
+            report(AxmlDiagnostics.wrongValue, condition.span, [condition.text, type(of: value).name, "@if"])
+            return -1
+        }
+
+        return holds ? 0 : 1
+    }
+
+    fn branch(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        var reads = false
+        let chosen = arm(of: node, scope, &reads)
+        if !reads {
+            if chosen >= 0 {
+                build(chosen == 0 ? node.children : node.otherwise, into: parent, scope, &level)
+            }
+
+            return
+        }
+
+        let piece = opening(in: parent, &level)
+        piece.arm = chosen
+        if chosen >= 0 {
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                build(chosen == 0 ? node.children : node.otherwise, into: parent, scope, &inner)
+            }
+        }
+
+        follow {
+            var again = false
+            let now = self.arm(of: node, scope, &again)
+            if now == piece.arm {
+                return
+            }
+
+            piece.arm = now
+            self.rebuild(piece) { (inner: inout MarkupLevel<Target>) in
+                if now >= 0 {
+                    self.build(now == 0 ? node.children : node.otherwise, into: piece.container, scope, &inner)
+                }
+            }
+        }
+    }
+
+    // What an '@for' reads, as its rows: none where it could not be read.
+    fn items(of node: MarkupNode<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)[>..]? {
+        guard let sequence = node.expression else {
+            return none
+        }
+
+        guard let value = evaluate(sequence, scope, &reads) else {
+            return none
+        }
+
+        var items: (any Any)[>..] = []
+        if let rows = value as? MarkupScope[>..] {
+            for row in rows {
+                items.append(row)
+            }
+        } else if let words = value as? String[>..] {
+            for word in words {
+                items.append(word)
+            }
+        } else if let made = value as? (any Any)[>..] {
+            // A list an '@code' made.
+            items = made
+        } else {
+            report(AxmlDiagnostics.wrongValue, sequence.span, [sequence.text, type(of: value).name, "@for"])
+            return none
+        }
+
+        return items
+    }
+
+    fn rowsOf(_ node: MarkupNode<Target>, _ items: (any Any)[:], into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        if items.isEmpty {
+            build(node.otherwise, into: parent, scope, &level)
+            return
+        }
+
+        var at = 0
+        while at < items.count {
+            let row = MarkupScope(parent: scope)
+            row.set(node.item, items[at])
+            if !node.index.isEmpty {
+                row.set(node.index, at)
+            }
+
+            build(node.children, into: parent, row, &level)
+            at += 1
+        }
+    }
+
+    // Whether two '@for' reads are the same rows: the same scopes, or the
+    // same text, in the same order.
+    static fn sameRows(_ a: (any Any)[:], _ b: (any Any)[:]) -> Bool {
+        if a.count != b.count {
+            return false
+        }
+
+        var at = 0
+        while at < a.count {
+            if let x = a[at] as? MarkupScope {
+                guard let y = b[at] as? MarkupScope else {
+                    return false
+                }
+
+                if x !== y {
+                    return false
+                }
+            } else if !BoxedValue.same(a[at], b[at]) {
+                return false
+            }
+
+            at += 1
+        }
+
+        return true
+    }
+
+    fn loop(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        var reads = false
+        let read = items(of: node, scope, &reads)
+        if !reads {
+            if let items = read {
+                rowsOf(node, items, into: parent, scope, &level)
+            }
+
+            return
+        }
+
+        let piece = opening(in: parent, &level)
+        if let items = read {
+            piece.rows = items
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                rowsOf(node, items, into: parent, scope, &inner)
+            }
+        }
+
+        follow {
+            var again = false
+            guard let now = self.items(of: node, scope, &again) else {
+                return
+            }
+
+            if MarkupBuilder<Target>.sameRows(now, piece.rows) {
+                return
+            }
+
+            piece.rows = now
+            self.rebuild(piece) { (inner: inout MarkupLevel<Target>) in
+                self.rowsOf(node, now, into: piece.container, scope, &inner)
+            }
+        }
+    }
+
+    // Which section of an '@switch' matches: its index, or -1 for none.
+    fn section(of node: MarkupNode<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> Int {
+        guard let subject = node.expression else {
+            return -1
+        }
+
+        guard let value = evaluate(subject, scope, &reads) else {
+            return -1
+        }
+
+        var at = 0
+        while at < node.sections.count {
+            guard let pattern = node.sections[at].pattern else {
+                return at
+            }
+
+            if let wanted = evaluate(pattern, scope, &reads) {
+                if BoxedValue.same(value, wanted) {
+                    return at
+                }
+            }
+
+            at += 1
+        }
+
+        return -1
+    }
+
+    fn choice(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        var reads = false
+        let chosen = section(of: node, scope, &reads)
+        if !reads {
+            if chosen >= 0 {
+                build(node.sections[chosen].nodes, into: parent, scope, &level)
+            }
+
+            return
+        }
+
+        let piece = opening(in: parent, &level)
+        piece.arm = chosen
+        if chosen >= 0 {
+            var inner = level.nested(in: piece)
+            within(piece.owner) {
+                build(node.sections[chosen].nodes, into: parent, scope, &inner)
+            }
+        }
+
+        follow {
+            var again = false
+            let now = self.section(of: node, scope, &again)
+            if now == piece.arm {
+                return
+            }
+
+            piece.arm = now
+            self.rebuild(piece) { (inner: inout MarkupLevel<Target>) in
+                if now >= 0 {
+                    self.build(node.sections[now].nodes, into: piece.container, scope, &inner)
+                }
+            }
+        }
+    }
+
+    // An '@rows' over the element it is written in: the pool makes a row
+    // when it needs one, each row built once with its index a signal the
+    // pool writes when the row shows another item.
+    fn pool(_ node: MarkupNode<Target>, of host: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        guard let count = node.expression else {
+            return
+        }
+
+        let row = node.children[0]
+        let graph = scheduler.graph
+        let rowsOwner = currentOwner()
+        var slots: Target.Node[>..] = []
+        var showing: Signal<Int>[>..] = []
+        let makeRow: () -> Target.Node = () => {
+            let index = Signal(-1, in: graph)
+            let rowScope = MarkupScope(parent: scope)
+            if !node.index.isEmpty {
+                rowScope.set(node.index, signal: index)
+            }
+
+            var built: Target.Node? = none
+            // A row is made whole, even where the pool makes it while its
+            // '@rows' is being wired again on a kept pool.
+            let rewiring = self.rewiring
+            self.rewiring = false
+            self.within(rowsOwner.makeChild()) {
+                built = self.make(row, rowScope)
+            }
+            self.rewiring = rewiring
+            // A row binding refused is a bare element, so the pool still has
+            // a row to place.
+            let slot = built ?? self.types.make(MarkupNode<Target>(bare: row))
+            slots.append(slot)
+            showing.append(index)
+            return slot
+        }
+
+        let bindRow: (Target.Node, Int) -> Void = (slot: Target.Node, item: Int) => {
+            var at = 0
+            while at < slots.count {
+                if slots[at] === slot {
+                    showing[at].value = item
+                    return
+                }
+
+                at += 1
+            }
+        }
+
+        if !types.pool(element, makeRow: makeRow, bindRow: bindRow) {
+            report(AxmlDiagnostics.notARowPool, node.span, [host.tag])
+            return
+        }
+
+        var reads = false
+        if let n = rowCount(count, scope, &reads) {
+            types.setRowCount(n, on: element)
+        }
+
+        if !reads {
+            return
+        }
+
+        follow {
+            var again = false
+            if let n = self.rowCount(count, scope, &again) {
+                self.types.setRowCount(n, on: element)
+            }
+        }
+    }
+
+    fn rowCount(_ count: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> Int? {
+        guard let value = evaluate(count, scope, &reads) else {
+            return none
+        }
+
+        guard let n = value as? Int else {
+            report(AxmlDiagnostics.wrongValue, count.span, [count.text, type(of: value).name, "@rows"])
+            return none
+        }
+
+        return n
+    }
+
+    // ---- Values -----------------------------------------------------------
+
+    // What an expression reads, or none with a diagnostic; `reads` is set
+    // where it read a signal.
+    fn evaluate(_ expression: MarkupExpression, _ scope: MarkupScope, _ reads: inout Bool) -> (any Any)? {
+        var value: any Any
+        if let literal = expression.literal {
+            value = literal
+        } else {
+            var outside = false
+            guard let found = scope.resolve(expression.path, expression.subscripts, reads: &reads, outside: &outside) else {
+                // An index outside its list sets nothing, and says nothing:
+                // it is a row not yet shown, or a list that has shrunk.
+                if !outside {
+                    report(AxmlDiagnostics.notInScope, expression.span, [expression.text])
+                }
+
+                return none
+            }
+
+            value = found
+        }
+
+        if !expression.negated {
+            return value
+        }
+
+        guard let holds = value as? Bool else {
+            report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: value).name, "!"])
+            return none
+        }
+
+        return !holds
+    }
+
+    // Writes a value as `format` gives it into a run's text, a whole number
+    // with no string made for it; false where it is not text.
+    fn write(_ value: any Any, into text: TextBuilder) -> Bool {
+        if let whole = value as? Int {
+            text.append(whole)
+            return true
+        }
+
+        guard let written = MarkupValue.format(value) else {
+            return false
+        }
+
+        text.append(written)
+        return true
+    }
+
+    // An attribute's value as text, its expressions evaluated; none where one
+    // could not be.
+    fn text(of value: MarkupValue, _ scope: MarkupScope, _ reads: inout Bool) -> String? {
+        var text = ""
+        for part in value.parts {
+            guard let expression = part.expression else {
+                text += part.text
+                continue
+            }
+
+            guard let found = evaluate(expression, scope, &reads) else {
+                return none
+            }
+
+            guard let written = MarkupValue.format(found) else {
+                report(AxmlDiagnostics.wrongValue, expression.span, [expression.text, type(of: found).name, "text"])
+                return none
+            }
+
+            text += written
+        }
+
+        return text
+    }
+}
+
+// A property a 'bind:' or 'change:' watches on an element, the value it last
+// saw or a binding last wrote, and the owner of what watches it: when that
+// is disposed — the piece it was built in built again — it is let go of.
+final class MarkupWatch<Target: MarkupTarget> {
+    let element: Target.Node
+    let name: String
+    var seen: any Any
+    let owner: Owner?
+
+    init(element: Target.Node, name: String, seen: any Any, owner: Owner?) {
+        self.element = element
+        self.name = name
+        self.seen = seen
+        self.owner = owner
+    }
+}
+
+// How an element a rebindable build made was wired, so that the wiring can be
+// ended and done again on the element kept in its place.
+final class MarkupRebind<Target: MarkupTarget> {
+    var element: Target.Node
+    let parentOwner: Owner
+    var owner: Owner
+    let wire: (Target.Node) -> Void
+
+    init(element: Target.Node, parentOwner: Owner, owner: Owner, wire: @escaping (Target.Node) -> Void) {
+        self.element = element
+        self.parentOwner = parentOwner
+        self.owner = owner
+        self.wire = wire
+    }
+}
+
+// A 'context-menu' waiting for the document to be built: the element, the
+// path of its menu and the scope it is read in.
+struct MarkupMenu<Target: MarkupTarget> {
+    var element: Target.Node
+    var path: MarkupExpression
+    var scope: MarkupScope
+}
