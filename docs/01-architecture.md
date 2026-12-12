@@ -70,6 +70,17 @@ import `Anbu.Charts.Geo`.
   generator (`@markupCode`, `generatorInputs`) and never interpreted, so a
   document whose code was not compiled is an error (M323), and a change to
   `@code` needs the program built again (#436).
+  A document that says `@component Card` is compiled in by the same
+  generator, its text and its code, and the program registers every one at
+  once (`types.register(components: Views.markupComponents())`), each the
+  element type its `@component` names: a component is found because it
+  exists, and no program parses a component or names it to register it
+  (#444). A document without `@component` is a page or a view, which the
+  program builds or mounts. A component's name is capitalised, as a type's
+  is (M327), is declared by one document of a package, and is not one a
+  control has (M332); components use one another, and themselves, in any
+  order. `HotReloadHost.register(components:)` registers the same list,
+  and reloads a component's file when it changes.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
