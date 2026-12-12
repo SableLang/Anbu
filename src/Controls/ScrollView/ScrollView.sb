@@ -1,0 +1,805 @@
+module Anbu.Controls
+
+import Anbu
+import Anbu.Input
+import Sable.Drawing
+import Sable.Time
+
+/// A window onto content larger than itself, moved by the wheel, the keys,
+/// its bars and code: tag `scroll-view`, with a `scroll-content` part that
+/// holds what is put in it, and two `ScrollBar`s.
+///
+/// Ported from Vixen's `ScrollView`. A child appended to the view goes into
+/// its content (`content`), so `<ScrollView><Panel/></ScrollView>` means
+/// what it looks like. The content is moved by minus the scroll
+/// (`Element.offset`), which costs an arrange and not a measure, and the
+/// view clips it (the theme's `overflow: hidden`). The scroll is kept
+/// within what there is to scroll (`maximumTop`, `maximumLeft`) whenever
+/// either the view or its content changes size.
+///
+/// The wheel scrolls what it is over and, at either end, is left for a view
+/// outside this one; Page Up, Page Down, Home and End scroll a page or to an
+/// end when nothing inside took them; the focus moving to something inside
+/// scrolls it into view. Every move raises `ScrollChangedEvent`.
+///
+/// **Physics,** on the document's frames (`Document.advance(to:)`): a touch
+/// dragged past a few pixels pans the view and takes the pointer, and let
+/// go moving it carries on — a fling — slowing by `deceleration` until it
+/// stops or reaches an end. Dragged past an end it stretches, less the
+/// further it goes, and springs back when let go (`overscrollTop`,
+/// `overscrollLeft`); `overscroll-behavior: none` holds it at the end
+/// instead. A view that snaps snaps when a fling or a drag ends, and when
+/// its wheel has been still for `snapIdle` — a wheel has no end of its own.
+///
+/// **Its bars follow its `scrollbar-width`** (CSS Scrollbars Styling 1
+/// § 3): `thin` gives them the class `thin`, which the theme draws
+/// thinner, and `none` collapses them, so that nothing of them is drawn
+/// or hit; the view still scrolls. They are drawn over the content, so no
+/// value takes room from it. A control made of a view (a virtualising
+/// list or grid, the advanced controls built on them) passes its own
+/// `scrollbar-width` down to it in the theme, so that a class written on
+/// the control reaches its bars.
+///
+/// ```sable
+/// let document = Document(width: 200, height: 100)
+/// ControlTheme.install(in: document)
+/// document.load("scroll-view { width: 100px; height: 50px } tall { width: 80px; height: 400px }")
+/// let view = ScrollView()
+/// document.root.append(view)
+/// let tall = Element("tall")
+/// view.append(tall)
+/// document.update()
+/// assert(tall.parent! === view.content && view.maximumTop == 350)
+/// view.scrollTop = 1000
+/// document.update()
+/// assert(view.scrollTop == 350 && tall.bounds.y == view.bounds.y - 350)
+/// ```
+public final class ScrollView: Control {
+    /// Its look (`ScrollView.acss`): the rules a document loads with the first
+    /// scroll view in it (`TypeStyles`).
+    public static let styles: TypeStyles = TypeStyles("scroll-view", #embed("ScrollView.acss"))
+
+    public override var typeStyles: TypeStyles? => ScrollView.styles
+
+    /// What it holds: where its children go.
+    @sideways
+    public let content: Element
+
+    /// The bar down its right side.
+    @sideways
+    public let verticalBar: ScrollBar
+
+    /// The bar along its bottom.
+    @sideways
+    public let horizontalBar: ScrollBar
+
+    var top: F32 = 0
+    var left: F32 = 0
+    var stated: SizeF? = none
+
+    // A smooth scroll under way: where to, and when it was last moved.
+    var wantedTop: F32 = 0
+    var wantedLeft: F32 = 0
+    var easing: Bool = false
+    var lastTick: Duration? = none
+
+    // A touch on it: which, where it was last, whether it has moved far
+    // enough to pan, and how fast it was moving (pixels a second).
+    var touch: PointerId? = none
+    var touchX: F32 = 0
+    var touchY: F32 = 0
+    var touchAt: Duration = Duration.zero
+    var panning: Bool = false
+    var speedX: F32 = 0
+    var speedY: F32 = 0
+    var flinging: Bool = false
+
+    // How far it has been pulled past an end, before the stretch: negative
+    // past the start.
+    var pullTop: F32 = 0
+    var pullLeft: F32 = 0
+
+    // When the wheel last moved a view that snaps, until it snaps.
+    var wheeledAt: Duration? = none
+
+    /// An empty view.
+    public init(id: String = "", classes: String[:] = []) {
+        content = ScrollContent()
+        verticalBar = ScrollBar(orientation: .Vertical)
+        horizontalBar = ScrollBar(orientation: .Horizontal)
+        super.init("scroll-view", id: id, classes: classes)
+        append(content)
+        append(verticalBar)
+        append(horizontalBar)
+        EventRouter.addHandler(ScrollEvent.self, on: self) { element, event in
+            (element as! ScrollView).wheeled(event)
+        }
+
+        EventRouter.addHandler(KeyEvent.self, on: self) { element, event in
+            (element as! ScrollView).keyed(event)
+        }
+
+        EventRouter.addHandler(FocusEvent.self, on: self) { element, event in
+            let view = element as! ScrollView
+            if event.args.gained && !(event.source === view) && view.content.contains(event.source) {
+                view.scrollIntoView(event.source)
+            }
+        }
+
+        EventRouter.addHandler(PointerEvent.self, on: self, strategy: .Tunnel) { element, event in
+            (element as! ScrollView).touched(event)
+        }
+
+        EventRouter.addHandler(ValueChangedEvent<F32>.self, on: self) { element, event in
+            let view = element as! ScrollView
+            if event.source === view.verticalBar {
+                view.place(top: event.args.value, left: view.left)
+                event.handled = true
+            } else if event.source === view.horizontalBar {
+                view.place(top: view.top, left: event.args.value)
+                event.handled = true
+            }
+        }
+    }
+
+    /// How far down its content the view starts, from zero to `maximumTop`.
+    public var scrollTop: F32 {
+        get => top
+        set => place(top: newValue, left: left)
+    }
+
+    /// How far along its content the view starts, from zero to
+    /// `maximumLeft`.
+    public var scrollLeft: F32 {
+        get => left
+        set => place(top: top, left: newValue)
+    }
+
+    /// The size its content stands for, where that is not the size the
+    /// content was laid out at: a virtualising list, whose content holds
+    /// only the rows in view, says how tall all of them would be. None, the
+    /// default, is the content's own size.
+    public var extent: SizeF? {
+        get => stated
+        set {
+            if let now = stated {
+                if let next = newValue {
+                    if now.width == next.width && now.height == next.height {
+                        return
+                    }
+                }
+            } else if newValue == none {
+                return
+            }
+
+            stated = newValue
+            refresh()
+        }
+    }
+
+    /// How tall its content is, or stands for (`extent`).
+    public var contentHeight: F32 {
+        get {
+            if let size = stated {
+                return size.height
+            }
+
+            return content.bounds.height
+        }
+    }
+
+    /// How wide its content is, or stands for (`extent`).
+    public var contentWidth: F32 {
+        get {
+            if let size = stated {
+                return size.width
+            }
+
+            return content.bounds.width
+        }
+    }
+
+    /// How far down the view can start: what of the content does not fit.
+    public var maximumTop: F32 {
+        get {
+            let rest = contentHeight - bounds.height
+            return rest > 0 ? rest : 0
+        }
+    }
+
+    /// How far along the view can start.
+    public var maximumLeft: F32 {
+        get {
+            let rest = contentWidth - bounds.width
+            return rest > 0 ? rest : 0
+        }
+    }
+
+    /// The wheel and the keys reach it through what is inside it; it is
+    /// not itself a stop.
+    public override var acceptsFocus: Bool => false
+
+    /// How far it is scrolled, and how much there is to scroll: a `local`
+    /// background on it moves with its content.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// ControlTheme.install(in: document)
+    /// document.load("scroll-view { width: 100px; height: 50px } tall { width: 80px; height: 400px }")
+    /// let view = ScrollView()
+    /// document.root.append(view)
+    /// view.append(Element("tall"))
+    /// document.update()
+    /// view.scrollTop = 30
+    /// document.update()
+    /// assert(view.scrollExtent! == RectF(x: 0, y: -30, width: 0, height: 350))
+    /// ```
+    public override var scrollExtent: RectF? => RectF(x: -left, y: -top, width: maximumLeft, height: maximumTop)
+
+    /// Its range is a fact about its size.
+    public override var observesSize: Bool => true
+
+    public override fn onResized() {
+        refresh()
+    }
+
+    /// Its bars thinner or gone, as its `scrollbar-width` says.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// ControlTheme.install(in: document)
+    /// document.load("scroll-view { width: 100px; height: 50px } .bare { scrollbar-width: none } .slim { scrollbar-width: thin }")
+    /// let view = ScrollView(classes: ["slim"])
+    /// document.root.append(view)
+    /// document.update()
+    /// assert(view.verticalBar.hasClass("thin") && view.verticalBar.bounds.width == 6)
+    /// view.removeClass("slim")
+    /// view.addClass("bare")
+    /// document.update()
+    /// assert(!view.verticalBar.hasClass("thin") && view.verticalBar.visibility == Visibility.Collapsed)
+    /// ```
+    public override fn onScrollbarWidthChanged() {
+        let width = scrollbarWidth
+        for bar in [verticalBar, horizontalBar] {
+            if width == .Thin {
+                bar.addClass("thin")
+            } else {
+                bar.removeClass("thin")
+            }
+
+            bar.visibility = width == .None ? .Collapsed : .Visible
+        }
+    }
+
+    /// Where markup puts what is written in it: its content.
+    public override var contentHost: Element => content
+
+    /// What code puts in it goes into its content too.
+    public override fn onChildAdded(_ child: Element) {
+        if child === content || child === verticalBar || child === horizontalBar {
+            return
+        }
+
+        content.append(child)
+    }
+
+    /// Moves the view to start at a place in its content, kept within
+    /// what there is to scroll; raises `ScrollChangedEvent` if it moved.
+    /// Scrolls to a place as the view's style says: to the nearest snap
+    /// position of a child (`scroll-snap-type` on the view,
+    /// `scroll-snap-align` on its children), at once or eased there
+    /// (`scroll-behavior: smooth`, moved on by the document's frames). What
+    /// the keys and `scrollIntoView` scroll by. Setting `scrollTop` or
+    /// `scrollLeft` is at once and exact.
+    public fn scrollTo(top wantedTop: F32, left wantedLeft: F32) {
+        var nextTop = clampTop(wantedTop)
+        var nextLeft = clampLeft(wantedLeft)
+        let axis = ScrollSnapAxis.parse(styleOf("scroll-snap-type"))
+        if axis != .None {
+            let (snappedTop, snappedLeft) = snap(nextTop, nextLeft, axis)
+            nextTop = clampTop(snappedTop)
+            nextLeft = clampLeft(snappedLeft)
+        }
+
+        if scrollBehavior == .Smooth {
+            self.wantedTop = nextTop
+            self.wantedLeft = nextLeft
+            let wasEasing = easing
+            easing = nextTop != top || nextLeft != left
+            if easing && !wasEasing {
+                lastTick = none
+                if let document = self.document {
+                    document.requestFrames(for: self)
+                }
+            }
+
+            return
+        }
+
+        easing = false
+        place(top: nextTop, left: nextLeft)
+    }
+
+    /// How it scrolls to where it is told: its `scroll-behavior`.
+    public var scrollBehavior: ScrollBehavior => ScrollBehavior.parse(styleOf("scroll-behavior"))
+
+    /// What it does with a scroll it cannot use: its `overscroll-behavior`.
+    public var overscrollBehavior: OverscrollBehavior => OverscrollBehavior.parse(styleOf("overscroll-behavior"))
+
+    /// Whether a smooth scroll, a fling or a spring back is under way.
+    public var isScrolling: Bool => easing || flinging || isOverscrolled
+
+    /// Whether a fling is under way.
+    public var isFlinging: Bool => flinging
+
+    /// How far past the top (negative) or the bottom it is stretched now.
+    public var overscrollTop: F32 => ScrollView.stretch(pullTop, bounds.height)
+
+    /// How far past the left (negative) or the right it is stretched now.
+    public var overscrollLeft: F32 => ScrollView.stretch(pullLeft, bounds.width)
+
+    /// Whether it is stretched past an end.
+    public var isOverscrolled: Bool => pullTop != 0 || pullLeft != 0
+
+    /// How far a touch moves before it pans rather than presses, in pixels.
+    public static let panSlop: F32 = 6
+
+    /// The time, in seconds, a fling takes to lose all but 1/e of its speed.
+    public static let deceleration: F64 = 0.325
+
+    /// The slowest a touch can be let go at and fling, in pixels a second.
+    public static let flingMinimum: F32 = 50
+
+    /// The time, in seconds, a stretch takes to spring back all but 1/e.
+    public static let springBack: F64 = 0.1
+
+    /// How long a wheel is still before a view that snaps snaps.
+    public static let snapIdle: Duration = Duration.milliseconds(125)
+
+    /// How far a pull past an end shows, for a view of a size: all of it at
+    /// first and less the further it goes, never past half the view
+    /// (iOS's rubber band, `(1 - 1 / (x * 0.55 / d + 1)) * d`).
+    ///
+    /// ```sable
+    /// assert(ScrollView.stretch(0, 100) == 0 && ScrollView.stretch(-40, 100) == -ScrollView.stretch(40, 100))
+    /// assert(ScrollView.stretch(40, 100) < 40 && ScrollView.stretch(10000, 100) < 100)
+    /// ```
+    public static fn stretch(_ pull: F32, _ size: F32) -> F32 {
+        if pull == 0 || size <= 0 {
+            return 0
+        }
+
+        let far = pull.abs()
+        let shown = (1 - 1 / (far * 0.55 / size + 1)) * size
+        return pull < 0 ? -shown : shown
+    }
+
+    /// How quickly a smooth scroll closes the distance: the time, in
+    /// seconds, it takes to close all but 1/e of it.
+    public static let smoothing: F64 = 0.075
+
+    /// A frame of a smooth scroll, a fling, a spring back or a wheel
+    /// waiting to snap, which ask for frames (`Document.requestFrames(for:)`)
+    /// until they are done: the first one marks the time, and each after
+    /// moves them on by the time since the last. A smooth scroll closes a
+    /// share of the way that grows with the time, until it is within half a
+    /// pixel.
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if let wheeled = wheeledAt {
+            if now - wheeled >= ScrollView.snapIdle && !panning && !flinging {
+                wheeledAt = none
+                scrollTo(top: top, left: left)
+            }
+        }
+
+        guard let before = lastTick else {
+            lastTick = now
+            return moving
+        }
+
+        lastTick = now
+        let elapsed = (now - before).inSeconds
+        if elapsed > 0 {
+            if flinging {
+                coast(elapsed)
+            }
+
+            if !panning && isOverscrolled {
+                springBack(elapsed)
+            }
+
+            if easing {
+                ease(elapsed)
+            }
+        }
+
+        if !moving {
+            lastTick = none
+        }
+
+        return moving
+    }
+
+    // Whether anything needs frames.
+    var moving: Bool => easing || flinging || (!panning && isOverscrolled) || wheeledAt != none
+
+    fn ease(_ elapsed: F64) {
+        let share = 1 - F32.exp(-F32(elapsed / ScrollView.smoothing))
+        var nextTop = top + (wantedTop - top) * share
+        var nextLeft = left + (wantedLeft - left) * share
+        if (wantedTop - nextTop).abs() < 0.5 && (wantedLeft - nextLeft).abs() < 0.5 {
+            nextTop = wantedTop
+            nextLeft = wantedLeft
+            easing = false
+        }
+
+        place(top: nextTop, left: nextLeft)
+    }
+
+    // A fling's frame: it goes as far as its speed takes it while it slows,
+    // and stops when it is slow or at an end; one that snaps then snaps.
+    fn coast(_ elapsed: F64) {
+        let decay = F32.exp(-F32(elapsed / ScrollView.deceleration))
+        let reach = F32(ScrollView.deceleration) * (1 - decay)
+        let wantedTop = top + speedY * reach
+        let wantedLeft = left + speedX * reach
+        speedX = speedX * decay
+        speedY = speedY * decay
+        place(top: wantedTop, left: wantedLeft)
+        // An end stops the axis that reached it.
+        if top != wantedTop {
+            speedY = 0
+        }
+
+        if left != wantedLeft {
+            speedX = 0
+        }
+
+        if speedX.abs() < 10 && speedY.abs() < 10 {
+            flinging = false
+            speedX = 0
+            speedY = 0
+            snapIfSnapping()
+        }
+    }
+
+    // A spring back's frame: the pull shrinks with the time, and goes once
+    // it shows less than half a pixel.
+    fn springBack(_ elapsed: F64) {
+        let decay = F32.exp(-F32(elapsed / ScrollView.springBack))
+        pullTop = pullTop * decay
+        pullLeft = pullLeft * decay
+        if overscrollTop.abs() < 0.5 {
+            pullTop = 0
+        }
+
+        if overscrollLeft.abs() < 0.5 {
+            pullLeft = 0
+        }
+
+        show()
+    }
+
+    fn snapIfSnapping() {
+        if ScrollSnapAxis.parse(styleOf("scroll-snap-type")) != .None {
+            scrollTo(top: top, left: left)
+        }
+    }
+
+    fn askFrames() {
+        if let document = self.document {
+            document.requestFrames(for: self)
+        }
+    }
+
+    /// Stops a smooth scroll or a fling where it is.
+    public fn settle() {
+        easing = false
+        flinging = false
+        speedX = 0
+        speedY = 0
+        wantedTop = top
+        wantedLeft = left
+    }
+
+    // At once and exact: what setting `scrollTop` does.
+    fn place(top wantedTop: F32, left wantedLeft: F32) {
+        let nextTop = clampTop(wantedTop)
+        let nextLeft = clampLeft(wantedLeft)
+        if nextTop == top && nextLeft == left {
+            return
+        }
+
+        top = nextTop
+        left = nextLeft
+        show()
+        verticalBar.value = top
+        horizontalBar.value = left
+        EventRouter.raise(ScrollChangedEvent(top: top, left: left), at: self)
+    }
+
+    // The content moved by minus the scroll and the stretch.
+    fn show() {
+        content.offset = PointF(x: -(left + overscrollLeft), y: -(top + overscrollTop))
+    }
+
+    fn clampTop(_ wanted: F32) -> F32 {
+        let most = maximumTop
+        return wanted < 0 ? 0 : (wanted > most ? most : wanted)
+    }
+
+    fn clampLeft(_ wanted: F32) -> F32 {
+        let most = maximumLeft
+        return wanted < 0 ? 0 : (wanted > most ? most : wanted)
+    }
+
+    fn styleOf(_ property: String) -> String? {
+        guard let document = self.document else {
+            return none
+        }
+
+        return document.styleText(of: self, property)
+    }
+
+    // The snap position nearest a place, on each axis that snaps: a child's
+    // start, centre or end lined up with the view's.
+    fn snap(_ wantedTop: F32, _ wantedLeft: F32, _ axis: ScrollSnapAxis) -> (F32, F32) {
+        guard let document = self.document else {
+            return (wantedTop, wantedLeft)
+        }
+
+        let view = bounds
+        let origin = content.bounds
+        var bestTop = wantedTop
+        var bestLeft = wantedLeft
+        var nearestTop = F32.infinity
+        var nearestLeft = F32.infinity
+        for child in content.children {
+            let align = ScrollSnapAlign.parse(document.styleText(of: child, "scroll-snap-align"))
+            if align == .None {
+                continue
+            }
+
+            let box = child.bounds
+            // Where it is in the content, whatever the scroll now or when
+            // it was last laid out.
+            let y = box.y - origin.y
+            let x = box.x - origin.x
+            var atTop = y
+            var atLeft = x
+            if align == .Center {
+                atTop = y + box.height / 2 - view.height / 2
+                atLeft = x + box.width / 2 - view.width / 2
+            } else if align == .End {
+                atTop = y + box.height - view.height
+                atLeft = x + box.width - view.width
+            }
+
+            if axis == .Y || axis == .Both {
+                let gap = (atTop - wantedTop).abs()
+                if gap < nearestTop {
+                    nearestTop = gap
+                    bestTop = atTop
+                }
+            }
+
+            if axis == .X || axis == .Both {
+                let gap = (atLeft - wantedLeft).abs()
+                if gap < nearestLeft {
+                    nearestLeft = gap
+                    bestLeft = atLeft
+                }
+            }
+        }
+
+        return (bestTop, bestLeft)
+    }
+
+    public fn scrollIntoView(_ element: Element) {
+        let target = element.bounds
+        let view = bounds
+        if target.width <= 0 && target.height <= 0 {
+            return
+        }
+
+        var wantedTop = top
+        var wantedLeft = left
+        if target.y < view.y {
+            wantedTop -= view.y - target.y
+        } else if target.y + target.height > view.y + view.height {
+            wantedTop += target.y + target.height - (view.y + view.height)
+        }
+
+        if target.x < view.x {
+            wantedLeft -= view.x - target.x
+        } else if target.x + target.width > view.x + view.width {
+            wantedLeft += target.x + target.width - (view.x + view.width)
+        }
+
+        scrollTo(top: wantedTop, left: wantedLeft)
+    }
+
+    // The bars follow the view's and the content's sizes, and the scroll is
+    // kept within the range they now give.
+    fn refresh() {
+        verticalBar.viewportSize = bounds.height
+        verticalBar.contentSize = contentHeight
+        horizontalBar.viewportSize = bounds.width
+        horizontalBar.contentSize = contentWidth
+        place(top: top, left: left)
+        verticalBar.value = top
+        horizontalBar.value = left
+    }
+
+    fn wheeled(_ event: RoutedEvent<ScrollEvent>) {
+        let args = event.args
+        var step: F32 = 1
+        if args.unit == .Line {
+            step = ScrollView.lineHeight
+        } else if args.unit == .Page {
+            step = bounds.height
+        }
+
+        let beforeTop = top
+        let beforeLeft = left
+        settle()
+        place(top: top + args.deltaY * step, left: left + args.deltaX * step)
+        if ScrollSnapAxis.parse(styleOf("scroll-snap-type")) != .None {
+            if let document = self.document {
+                wheeledAt = document.time
+                askFrames()
+            }
+        }
+
+        // At an end nothing moved, and a view outside this one may take it,
+        // unless this one keeps what it cannot use (`overscroll-behavior`).
+        if top != beforeTop || left != beforeLeft || overscrollBehavior != .Auto {
+            event.handled = true
+        }
+    }
+
+    // A touch: pressed, it is followed; moved past the slop, it pans and
+    // takes the pointer; let go, it flings, springs back or snaps.
+    fn touched(_ event: RoutedEvent<PointerEvent>) {
+        let args = event.args
+        if args.device != .Touch {
+            return
+        }
+
+        if args.phase == .Down {
+            if touch == none {
+                settle()
+                touch = args.pointer
+                touchX = args.x
+                touchY = args.y
+                touchAt = args.timestamp
+                panning = false
+            }
+
+            return
+        }
+
+        guard let held = touch else {
+            return
+        }
+
+        if args.pointer != held {
+            return
+        }
+
+        if args.phase == .Move {
+            let dx = touchX - args.x
+            let dy = touchY - args.y
+            if !panning {
+                if dx.abs() < ScrollView.panSlop && dy.abs() < ScrollView.panSlop {
+                    return
+                }
+
+                panning = true
+                if let document = self.document {
+                    document.capturePointer(self)
+                }
+            }
+
+            let elapsed = F32((args.timestamp - touchAt).inSeconds)
+            if elapsed > 0 {
+                // Smoothed, so one late sample does not decide a fling.
+                speedX = 0.8 * dx / elapsed + 0.2 * speedX
+                speedY = 0.8 * dy / elapsed + 0.2 * speedY
+            }
+
+            touchX = args.x
+            touchY = args.y
+            touchAt = args.timestamp
+            pan(dx, dy)
+            event.handled = true
+            return
+        }
+
+        if args.phase == .Up || args.phase == .Cancel {
+            touch = none
+            if !panning {
+                return
+            }
+
+            panning = false
+            if let document = self.document {
+                if document.captured === self {
+                    document.releasePointer()
+                }
+            }
+
+            if args.phase == .Up && !isOverscrolled && (speedX.abs() >= ScrollView.flingMinimum || speedY.abs() >= ScrollView.flingMinimum) {
+                flinging = true
+            } else {
+                speedX = 0
+                speedY = 0
+                if !isOverscrolled {
+                    snapIfSnapping()
+                }
+            }
+
+            lastTick = none
+            askFrames()
+            event.handled = true
+        }
+    }
+
+    // A drag's move: the scroll follows the finger, and past an end the
+    // pull grows, unless `overscroll-behavior: none` holds it there.
+    fn pan(_ dx: F32, _ dy: F32) {
+        let elastic = overscrollBehavior != .None
+        let wantedTop = top + pullTop + dy
+        let wantedLeft = left + pullLeft + dx
+        let nextTop = clampTop(wantedTop)
+        let nextLeft = clampLeft(wantedLeft)
+        pullTop = elastic ? wantedTop - nextTop : 0
+        pullLeft = elastic ? wantedLeft - nextLeft : 0
+        if nextTop == top && nextLeft == left {
+            show()
+        } else {
+            place(top: nextTop, left: nextLeft)
+        }
+    }
+
+    fn keyed(_ event: RoutedEvent<KeyEvent>) {
+        let args = event.args
+        if args.phase != .Down || !args.has(.None) {
+            return
+        }
+
+        let page = bounds.height - 24 > 1 ? bounds.height - 24 : 1
+        if args.key == .PageDown {
+            scrollTo(top: top + page, left: left)
+        } else if args.key == .PageUp {
+            scrollTo(top: top - page, left: left)
+        } else if args.key == .Home {
+            scrollTo(top: 0, left: left)
+        } else if args.key == .End {
+            scrollTo(top: maximumTop, left: left)
+        } else {
+            return
+        }
+
+        event.handled = true
+    }
+
+    /// How far a wheel's notch scrolls, in pixels.
+    public static let lineHeight: F32 = 40
+}
+
+// The content: tells its view when it changes size, which is when the
+// range does.
+final class ScrollContent: Element {
+    init() {
+        super.init("scroll-content")
+    }
+
+    override var observesSize: Bool => true
+
+    override fn onResized() {
+        if let view = parent as? ScrollView {
+            view.refresh()
+        }
+    }
+}

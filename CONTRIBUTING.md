@@ -10,6 +10,7 @@
 | `src/<Type>.sb` | one file per type of `Anbu` itself |
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
+| `src/<Module>/<Control>/` | a control's directory: its `<Control>.sb`, the types only it uses, and its look, `<Control>.acss` (`TypeStyles`) |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `generators/` | the source generators a package using Anbu runs (Sable docs/08), and their snapshot cases under `generators/tests/` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
