@@ -10,7 +10,9 @@ Programs built on the toolkit.
 
 - [`markup-code`](markup-code): a program whose documents' `@code` is
   compiled with it by Anbu's generator (`@markupCode`, #239), the only way
-  `@code` runs (#436), and names what the program declares. CI runs it.
+  `@code` runs (#436), and names what the program declares; a component's
+  code assigns its parameter, which its tag binds both ways (#438). CI
+  runs it.
 
 The first application to write, once there is something to mount, is the one
 #359's last "Done when" item asks for: an application on Anbu and the
