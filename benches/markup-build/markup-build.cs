@@ -6,8 +6,8 @@
 //
 //   - bindingADocument: Vixen.Ui.Markup's own parser and binder over the text,
 //     which is what Vixen's source generator runs at build time and what the
-//     interpreter here runs at run time.
-//   - buildingADocumentIntoATree: Vixen has no interpreter, so this is the
+//     markup reader here runs at run time.
+//   - buildingADocumentIntoATree: Vixen reads no markup at run time, so this is the
 //     elements the generator's 'Build' makes, made by the calls it reaches
 //     (UiDocument.Create, and a 'text' element per run of text, as
 //     BuildContext.Text makes one). The generated body goes through

@@ -69,7 +69,7 @@ key is made. `ElementPropertyKey.find(_:on:)` is called when markup is bound
 
 | Spelling | Why not |
 |---|---|
-| A source generator, as Vixen's `UiPropertyGenerator` (`@elementProperty var level: F32 = 0`) | Possible since Sable 0.7.0, and not written yet: what a library's source generator writes is in its compiled interface (Rikarin/Sable#471, Sable docs/05 §5.4), where on 0.6.0 it made every program that uses Anbu compile it from source on every warm build. Markup is interpreted for its own reasons (#115). |
+| A source generator, as Vixen's `UiPropertyGenerator` (`@elementProperty var level: F32 = 0`) | Possible since Sable 0.7.0, and not written yet: what a library's source generator writes is in its compiled interface (Rikarin/Sable#471, Sable docs/05 §5.4), where on 0.6.0 it made every program that uses Anbu compile it from source on every warm build. Markup is read at run time for its own reasons (#115), and its `@code` compiled by the application's generator (#239, #436). |
 | An attribute of Anbu's own that something reads at run time | In docs/05 §5.4's list: "an attribute of its own" still makes the library fall back to source. |
 | `willSet`/`didSet` on a stored property | An observed property is in the same list, still. It would also put a field on every element for every property its type declares, which the sparse values exist to avoid (#117: an element is already ~4× Vixen's bytes). |
 | A stored property with `field` accessors | Same per-element cost, and no inheritance through the tree, no lookup by name. |

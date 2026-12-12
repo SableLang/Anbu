@@ -8,7 +8,7 @@
 //   - reloadingAChangedSheet: HotReloadHost.ReloadStyles with one colour
 //     changed, then the frame (Update, Draw). ReloadStyles itself drives a
 //     frame before and after the load to tell what the save introduced.
-//   - reloadingAChangedDocument: Vixen has no interpreter, so a changed
+//   - reloadingAChangedDocument: Vixen reads no markup at run time, so a changed
 //     .vxml reaches it as a recompiled Build; this is the reload that
 //     follows, HotReloadHost.ReloadComponents, re-running the Build of a
 //     component that makes the same 662 elements with every quest title's
