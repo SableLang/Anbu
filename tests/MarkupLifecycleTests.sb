@@ -1,0 +1,383 @@
+module MarkupLifecycleTests
+
+// The lifecycle of a document's compiled '@code' (#440): what appears with a
+// build and goes with it (`MarkupCodeLink.onAppear`, `onDisappear`), in what
+// order with the components inside it, what an '@if', '@switch', '@for' or
+// '@rows' calls as it builds and takes out, and what a reload keeps. The
+// code is written as Anbu's generator writes it for 'fn appeared(_ link:
+// MarkupCodeLink)', with a cleanup registered there, and 'fn disappeared()'.
+
+import Sable.IO
+import Sable.Testing
+import Anbu
+import Anbu.HotReload
+import Anbu.Markup
+import Anbu.Markup.Core
+import Anbu.Reactive
+
+// What the hooks of every instance said, in order.
+final class Log {
+    var lines: String[>..] = []
+    var made: Int = 0
+}
+
+// The code of a document whose '@code' is word for word `name`: each
+// instance appears as "name N appeared" — N counting the instances made —
+// and goes as "name N disappeared", then "name N cleanup", the end of what
+// it started as it appeared.
+fn hooks(_ name: String, _ log: Log) -> MarkupCompiledCode {
+    return MarkupCompiledCode([name]) { link in
+        log.made += 1
+        let instance = "\(name) \(log.made)"
+        link.onAppear { view in
+            log.lines.append("\(instance) appeared")
+            view.onDisappear { log.lines.append("\(instance) cleanup") }
+        }
+
+        link.onDisappear { log.lines.append("\(instance) disappeared") }
+    }
+}
+
+// A graph, a scheduler and a scope with a signal 'shown' and a list 'items'.
+final class Live {
+    let graph = ReactiveGraph()
+    let scheduler: EffectScheduler
+    let scope = MarkupScope()
+    let shown: Signal<Bool>
+    let items: Signal<Int[>..]>
+    let log = Log()
+    var types = ElementTypes()
+
+    init() {
+        scheduler = EffectScheduler(in: graph)
+        shown = Signal(true, in: graph)
+        items = Signal([1, 2], in: graph, equals: (a: Int[>..], b: Int[>..]) => a == b)
+        scope.set("shown", signal: shown)
+        scope.set("items", signal: items)
+        types.register(code: [hooks("page", log), hooks("child", log), hooks("leaf", log)])
+        component("Leaf", "<leaf/>\n@code {leaf}")
+        component("Child", "<child><Leaf/></child>\n@code {child}")
+    }
+
+    fn component(_ name: String, _ text: String) {
+        let template = MarkupTemplate.parse(text, types: types)
+        expect(template.diagnostics.isEmpty, "\(name): \(template.diagnostics.count) diagnostics")
+        types.register(ElementType(name, template: template, on: scheduler))
+    }
+
+    fn build(_ text: String) -> MarkupBuild {
+        let template = MarkupTemplate.parse(text, types: types)
+        expect(template.diagnostics.isEmpty, "\(template.diagnostics.count) diagnostics")
+        return template.build(scope, on: scheduler)
+    }
+
+    fn flush() {
+        scheduler.flush()
+    }
+
+    // What the hooks said since the last time.
+    fn said() -> String[>..] {
+        let lines = log.lines
+        log.lines = []
+        return lines
+    }
+}
+
+// ---- One build ------------------------------------------------------------
+
+@test
+fn theViewAppearsOnceBuiltAndGoesWhenDisposedOnce() {
+    let live = Live()
+    let built = live.build("<p/>\n@code {page}")
+    expect(live.said() == ["page 1 appeared"])
+    built.dispose()
+    expect(live.said() == ["page 1 disappeared", "page 1 cleanup"])
+    built.dispose()
+    expect(live.said().isEmpty)
+}
+
+@test
+fn theAppearHookSeesItsRefsAndBindingsSet() {
+    let live = Live()
+    let title = Signal("Fuel", in: live.graph)
+    live.scope.set("title", signal: title)
+    var seen = ""
+    live.types.register(code: [MarkupCompiledCode(["reads"]) { link in
+        link.onAppear { _ in
+            if let label = live.scope.element(named: "label") {
+                seen = label.text
+            }
+        }
+    }])
+
+    _ = live.build("<label ref=@label text=\"@title\"/>\n@code {reads}")
+    expect(seen == "Fuel")
+}
+
+@test
+fn whatTheAppearHookChangesIsShown() {
+    let live = Live()
+    var count = 0
+    live.types.register(code: [MarkupCompiledCode(["starts"]) { link in
+        link.state("count", count, get: { count }, set: { count = $0 })
+        link.onAppear { _ in count = 5 }
+    }])
+
+    let built = live.build("<p>@count</p>\n@code {starts}")
+    live.flush()
+    expect(built.roots[0].child(at: 0).text == "5")
+}
+
+@test
+fn theHooksRunUntrackedInsideAnEffect() {
+    // A component an '@if' builds appears inside the '@if''s effect: what
+    // its hook reads is no dependency of that effect.
+    let live = Live()
+    let other = Signal(0, in: live.graph)
+    var reads = 0
+    live.types.register(code: [MarkupCompiledCode(["reader"]) { link in
+        link.onAppear { _ in
+            reads += 1
+            _ = other.value
+        }
+    }])
+
+    live.component("Reader", "<r/>\n@code {reader}")
+    _ = live.build("@if (shown) {<Reader/>}")
+    live.shown.value = false
+    live.flush()
+    live.shown.value = true
+    live.flush()
+    expect(reads == 2)
+    other.value = 1
+    live.flush()
+    expect(reads == 2, "the '@if' did not build again")
+}
+
+// ---- Nesting --------------------------------------------------------------
+
+@test
+fn childrenAppearBeforeTheirParentAndGoAfterIt() {
+    let live = Live()
+    let built = live.build("<p><Child/></p>\n@code {page}")
+    // Each code's instance is made as its build starts: the page's first.
+    expect(live.said() == ["leaf 3 appeared", "child 2 appeared", "page 1 appeared"])
+    built.dispose()
+    expect(live.said() == [
+        "page 1 disappeared", "page 1 cleanup",
+        "child 2 disappeared", "child 2 cleanup",
+        "leaf 3 disappeared", "leaf 3 cleanup",
+    ])
+}
+
+@test
+fn siblingsGoInTheOrderTheyWereMade() {
+    let live = Live()
+    let built = live.build("<p><Leaf/><Leaf/></p>")
+    expect(live.said() == ["leaf 1 appeared", "leaf 2 appeared"])
+    built.dispose()
+    expect(live.said() == ["leaf 1 disappeared", "leaf 1 cleanup", "leaf 2 disappeared", "leaf 2 cleanup"])
+}
+
+@test
+fn aDocumentWithNoCodeStillEndsTheComponentsInIt() {
+    let live = Live()
+    live.component("Plain", "<plain><Leaf/></plain>")
+    let built = live.build("<p><Plain/></p>")
+    expect(live.said() == ["leaf 1 appeared"])
+    built.dispose()
+    expect(live.said() == ["leaf 1 disappeared", "leaf 1 cleanup"])
+}
+
+// ---- Rebuilds -------------------------------------------------------------
+
+@test(arguments: [
+    "@if (shown) {<Leaf/>}",
+    "@if (shown) {<Leaf/>} else {<none/>}",
+    "@switch (shown) { case true: <Leaf/> case false: <none/>}",
+])
+fn whatAPieceTakesOutGoesAndWhatItBuildsAppears(_ text: String) {
+    let live = Live()
+    let built = live.build("<p>\(text)<Leaf/></p>\n@code {page}")
+    expect(live.said() == ["leaf 2 appeared", "leaf 3 appeared", "page 1 appeared"])
+    live.shown.value = false
+    live.flush()
+    // Only what the piece built goes: not the page, nor the leaf after it.
+    expect(live.said() == ["leaf 2 disappeared", "leaf 2 cleanup"])
+    live.shown.value = true
+    live.flush()
+    expect(live.said() == ["leaf 4 appeared"])
+    built.dispose()
+    expect(live.said() == [
+        "page 1 disappeared", "page 1 cleanup",
+        "leaf 3 disappeared", "leaf 3 cleanup",
+        "leaf 4 disappeared", "leaf 4 cleanup",
+    ])
+}
+
+@test
+fn anIfInsideAComponentEndsWhatItBuiltWithThePiece() {
+    let live = Live()
+    // The holder reads 'shown' from the same scope as the page.
+    let scope = live.scope
+    live.types.register(ElementType("Holder", template: MarkupTemplate.parse("<holder>@if (shown) {<Child/>}</holder>", types: live.types), on: live.scheduler, scope: { scope }))
+    let built = live.build("<p>@if (shown) {<Holder/>}</p>")
+    expect(live.said() == ["leaf 2 appeared", "child 1 appeared"])
+    // The outer piece takes the holder out, and with it what its own piece
+    // built, whichever of the two '@if's runs first.
+    live.shown.value = false
+    live.flush()
+    expect(live.said() == ["child 1 disappeared", "child 1 cleanup", "leaf 2 disappeared", "leaf 2 cleanup"])
+    built.dispose()
+    expect(live.said().isEmpty)
+}
+
+@test
+fn aForBuildsItsRowsAgainEndingTheOldOnes() {
+    let live = Live()
+    let built = live.build("<p>@for (var n in items) {<Leaf/>}</p>")
+    expect(live.said() == ["leaf 1 appeared", "leaf 2 appeared"])
+    // There is no reconciler: the rows are built again, each anew.
+    live.items.value = [1]
+    live.flush()
+    expect(live.said() == ["leaf 1 disappeared", "leaf 1 cleanup", "leaf 2 disappeared", "leaf 2 cleanup", "leaf 3 appeared"])
+    live.items.value = [1]
+    live.flush()
+    expect(live.said().isEmpty)
+    built.dispose()
+    expect(live.said() == ["leaf 3 disappeared", "leaf 3 cleanup"])
+}
+
+final class Strip: Element, RowPool {
+    var makeRow: (() -> Element)? = none
+    var bindRow: ((Element, Int) -> Void)? = none
+    var rowCount: Int = 0
+
+    init() {
+        super.init("strip")
+    }
+
+    fn show(from first: Int, count: Int) {
+        while childCount < count {
+            append(makeRow!())
+        }
+
+        var at = 0
+        while at < count {
+            bindRow!(child(at: at), first + at)
+            at += 1
+        }
+    }
+}
+
+@test
+fn aPoolsRowsAppearAsMadeAndAreKeptAsTheyShowOtherItems() {
+    let live = Live()
+    live.types.register(ElementType("Strip") { Strip() })
+    live.scope.set("count", 100)
+    let built = live.build("<Strip>@rows (var index in count) {<Leaf/>}</Strip>")
+    let strip = built.roots[0] as! Strip
+    expect(live.said().isEmpty, "no row is made until the pool asks")
+    strip.show(from: 0, count: 2)
+    live.flush()
+    expect(live.said() == ["leaf 1 appeared", "leaf 2 appeared"])
+    strip.show(from: 50, count: 2)
+    live.flush()
+    expect(live.said().isEmpty, "a row shown another item is kept")
+    built.dispose()
+    expect(live.said() == ["leaf 1 disappeared", "leaf 1 cleanup", "leaf 2 disappeared", "leaf 2 cleanup"])
+}
+
+// ---- After the end ----------------------------------------------------------
+
+@test
+fn nothingRunsAfterTheBuildIsDisposed() {
+    let live = Live()
+    var link: MarkupCodeLink? = none
+    live.types.register(code: [MarkupCompiledCode(["kept"]) { made in
+        link = made
+        made.onDisappear { live.log.lines.append("gone") }
+    }])
+
+    let built = live.build("<p>@if (shown) {<Leaf/>}</p>\n@code {kept}")
+    _ = live.said()
+    built.dispose()
+    expect(live.said() == ["gone", "leaf 1 disappeared", "leaf 1 cleanup"])
+    live.shown.value = false
+    live.flush()
+    live.shown.value = true
+    live.flush()
+    expect(live.said().isEmpty, "the '@if' builds nothing again")
+    // An appear hook given now never runs; a cleanup runs at once.
+    let code = require(link)
+    code.onAppear { _ in live.log.lines.append("late appear") }
+    code.onDisappear { live.log.lines.append("late cleanup") }
+    expect(live.said() == ["late cleanup"])
+}
+
+@test
+fn aBuildIntoTheScopeOfAViewThatWentMakesANewInstance() {
+    let live = Live()
+    live.build("<p/>\n@code {page}").dispose()
+    _ = live.said()
+    let again = live.build("<p/>\n@code {page}")
+    expect(live.said() == ["page 2 appeared"])
+    again.dispose()
+}
+
+@test
+fn codeWithNoHooksKeepsItsInstanceAcrossBuilds() {
+    let live = Live()
+    var made = 0
+    live.types.register(code: [MarkupCompiledCode(["plain"]) { _ in made += 1 }])
+    live.build("<p/>\n@code {plain}").dispose()
+    _ = live.build("<p/>\n@code {plain}")
+    expect(made == 1)
+}
+
+@test
+fn aBuildIntoTheSameScopeTakesTheViewOverWithoutItGoing() {
+    // What a reload does: the new build is made before the old one ends.
+    let live = Live()
+    let first = live.build("<p/>\n@code {page}")
+    let second = live.build("<q/>\n@code {page}")
+    expect(live.said() == ["page 1 appeared"])
+    first.dispose()
+    expect(live.said().isEmpty)
+    second.dispose()
+    expect(live.said() == ["page 1 disappeared", "page 1 cleanup"])
+}
+
+// ---- Hot reload -------------------------------------------------------------
+
+@test
+fn aReloadKeepsTheInstancesItKeepsWithoutTheirHooks() {
+    let log = Log()
+    var types = ElementTypes()
+    types.register(code: [hooks("page", log), hooks("leaf", log)])
+    let scheduler = EffectScheduler(in: ReactiveGraph())
+    let document = Document(width: 200, height: 100)
+    let host = HotReloadHost(document: document, types: types, scheduler: scheduler)
+    let leaf = FilePath("ui/Leaf.axml")
+    let page = FilePath("ui/page.axml")
+    _ = host.register(leaf, "<leaf/>\n@code {leaf}", as: "Leaf")
+    let built = host.mount(page, "<p><Leaf/></p>\n@code {page}", in: document.root)
+    expect(log.lines == ["leaf 2 appeared", "page 1 appeared"])
+    log.lines = []
+
+    // The page's markup changes; its code instance and the leaf are kept.
+    // The leaf the new version made in the kept one's place is thrown away,
+    // after its own hooks.
+    expect(require(host.reload(page, "<p class=\"wide\"><Leaf/></p>\n@code {page}")).applied)
+    expect(log.lines == ["leaf 3 appeared", "leaf 3 disappeared", "leaf 3 cleanup"])
+    log.lines = []
+
+    // The leaf's markup changes: its instance is kept, and nothing is called
+    // — nor is the leaf thrown away built again.
+    expect(require(host.reload(leaf, "<leaf class=\"wide\"/>\n@code {leaf}")).applied)
+    expect(log.lines.isEmpty)
+
+    // The kept instances go with the mount, the page first.
+    expect(host.unmount(built))
+    expect(log.lines == ["page 1 disappeared", "page 1 cleanup", "leaf 2 disappeared", "leaf 2 cleanup"])
+}
