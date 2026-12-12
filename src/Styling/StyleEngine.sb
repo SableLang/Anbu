@@ -64,8 +64,17 @@ public final class StyleEngine {
     /// Where a resolved style is interned.
     public let interning: ComputedStyleCache
 
-    /// The rules. Replaced wholesale by a reload.
-    public var rules: StyleRuleSet
+    /// The rules. Replaced wholesale by a reload. Where sheets wait
+    /// (`deferring`), reading them settles those first.
+    public var rules: StyleRuleSet {
+        get {
+            settle()
+            return made
+        }
+    }
+
+    // The rules as last made.
+    var made: StyleRuleSet
 
     /// What loaded them, and what refused what.
     public var loader: StyleSheetLoader
@@ -113,8 +122,16 @@ public final class StyleEngine {
     var containerTypes: [Int: ContainerType] = [:]
     var enteredGeneration: Int = 0
     var containerNames: [Int: String[>..]] = [:]
-    var origins: StyleOrigin[>..] = []
-    var removed: Bool[>..] = []
+
+    // Each sheet's origin, and whether it was removed: one array, so that
+    // an engine allocates one for both.
+    var slots: (StyleOrigin, Bool)[>..] = []
+
+    // The sheets' handles in the cascade's source order, where one was
+    // loaded after another rather than last (`load(_:after:)`); empty while
+    // that order is the handles' own, so an engine that never places a
+    // sheet allocates nothing for it.
+    var sequence: Int[>..] = []
 
     // The loaded sheet each sheet was given as, where it was (#223): as
     // far as the last one given so, so that an engine given none allocates
@@ -126,6 +143,105 @@ public final class StyleEngine {
     // was kept after what the one before made (#223). None where any was
     // not.
     var holding: SheetLoad? = none
+
+    // Whether sheets loaded since the rules were last made wait for
+    // `settle()` (`deferring`); the position of the first, in the cascade's
+    // order; and whether one was placed before a sheet already there, so
+    // that the rules must be made again from the first.
+    var unsettled = false
+    var waitingFrom = 0
+    var reordered = false
+
+    /// Whether a sheet loaded, or placed (`load(_:after:)`), only takes its
+    /// place and waits for `settle()`, which makes the rules of every sheet
+    /// waiting at once: what a host does while it is still being given
+    /// sheets, before its first pass, so that a sheet placed before those it
+    /// was given costs no more than one loaded last, and none is compiled
+    /// twice (#451). Reading `rules` settles them first.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// engine.deferring = true
+    /// let own = engine.load("panel { color: green }")
+    /// let first = engine.load(LoadedSheet("panel { color: red }"), after: -1)
+    /// assert(engine.order == [first, own])
+    /// engine.settle()
+    /// let panel = engine.tree.createElement("panel")
+    /// engine.updater.resolveAll()
+    /// assert(engine.rules.count == 2 && engine.text(of: panel, "color") == "green")
+    /// ```
+    public var deferring: Bool = false
+
+    /// Makes the rules of the sheets waiting since `deferring` was set,
+    /// resolving nothing: as their loads would have one by one where each
+    /// went last, in one reload where any was placed before another.
+    public fn settle() {
+        if !unsettled {
+            return
+        }
+
+        if reordered {
+            reload(resolving: false)
+            return
+        }
+
+        unsettled = false
+        var position = waitingFrom
+        while position < sheets.count {
+            let at = handle(at: position)
+            if !slots[at].1 && make(at) {
+                // Made again from the first, the rest with them.
+                return
+            }
+
+            position += 1
+        }
+
+        hand()
+        made.conditions.refresh(parser: parser)
+    }
+
+    // Adds a sheet's rules to those made, as loading it last does; whether
+    // that made the rules again from the first (a reload), which makes the
+    // ones after it too.
+    fn make(_ sheet: Int) -> Bool {
+        guard let loaded = givenAs(sheet) else {
+            holding = none
+            loader.load(sheets[sheet], origin: slots[sheet].0)
+            return false
+        }
+
+        if firstLive() == sheet {
+            // The rules are made anew from it, as a reload makes them.
+            reload(resolving: false)
+            return true
+        }
+
+        if let current = holding {
+            if let taken = loaded.kept(after: current) {
+                if taken.agrees(names: names, properties: properties, values: values) {
+                    // Taken with what came before, as a reload takes them.
+                    reload(resolving: false)
+                    return true
+                }
+            }
+        }
+
+        loader.load(loaded.syntax, origin: loaded.origin)
+        holding = keep(loaded, after: holding)
+        return false
+    }
+
+    // A sheet added waits for `settle()`.
+    fn wait() {
+        if !unsettled {
+            unsettled = true
+            waitingFrom = sheets.count - 1
+            if !sequence.isEmpty {
+                waitingFrom = position(of: sheets.count - 1)
+            }
+        }
+    }
 
     /// An engine with nothing loaded and an empty store.
     public convenience init() {
@@ -141,7 +257,8 @@ public final class StyleEngine {
         tree = StyleTree(names: names)
         inlineStyles = InlineStyleStore()
         interning = ComputedStyleCache()
-        rules = StyleRuleSet(names: names, properties: properties, values: values)
+        let rules = StyleRuleSet(names: names, properties: properties, values: values)
+        self.made = rules
         loader = StyleSheetLoader(rules: rules)
         parser = StyleValueParser(values: values, keywords: properties)
         resolver = StyleResolver(rules: rules, inlineStyles: inlineStyles, interning: interning)
@@ -468,12 +585,19 @@ public final class StyleEngine {
     @discardable
     public fn load(_ sheet: SyntaxTree, origin: StyleOrigin = .Author) -> Int {
         sheets.append(sheet)
-        origins.append(origin)
-        removed.append(false)
-        holding = none
-        loader.load(sheet, origin: origin)
+        slots.append((origin, false))
+        if !sequence.isEmpty {
+            sequence.append(sheets.count - 1)
+        }
+
+        if deferring {
+            wait()
+            return sheets.count - 1
+        }
+
+        _ = make(sheets.count - 1)
         hand()
-        rules.conditions.refresh(parser: parser)
+        made.conditions.refresh(parser: parser)
         return sheets.count - 1
     }
 
@@ -511,32 +635,118 @@ public final class StyleEngine {
     /// ```
     @discardable
     public fn load(_ sheet: LoadedSheet) -> Int {
-        let first = firstLive() < 0
-        sheets.append(sheet.syntax)
-        origins.append(sheet.origin)
-        removed.append(false)
-        give(sheets.count - 1, sheet)
-        if first {
-            // The rules are made anew from it, as a reload makes them, and
-            // nothing is resolved.
-            reload(resolving: false)
-            return sheets.count - 1
+        let handle = append(sheet)
+        if deferring {
+            wait()
+            return handle
         }
 
-        if let current = holding {
-            if let made = sheet.kept(after: current) {
-                if made.agrees(names: names, properties: properties, values: values) {
-                    // Taken with what came before, as a reload takes them.
-                    reload(resolving: false)
-                    return sheets.count - 1
-                }
+        if !make(handle) {
+            hand()
+            made.conditions.refresh(parser: parser)
+        }
+
+        return handle
+    }
+
+    /// Loads a sheet whose loading is shared between engines in the
+    /// cascade's source order right after the sheet `after` names (-1:
+    /// before every sheet) rather than after the last sheet loaded; its
+    /// handle. What a document does with a sheet that must come before the
+    /// ones it loaded since: a control's (`TypeStyles`), which follows the
+    /// theme and precedes the application's own sheets, whenever the
+    /// control first appears.
+    ///
+    /// Where it goes last it is `load(_:)`. Anywhere else the rules are
+    /// made again from every sheet, as `reload` makes them, taking what
+    /// loading the sheets from the first made where it is kept, and
+    /// resolving nothing; where several are placed at once, `deferring`
+    /// makes them again once for all of them.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// let first = engine.load(LoadedSheet("panel { color: red }"))
+    /// let own = engine.load("panel { color: green }")
+    /// let placed = engine.load(LoadedSheet("panel { color: blue }"), after: first)
+    /// assert(placed == 2 && engine.order == [first, placed, own])
+    /// let panel = engine.tree.createElement("panel")
+    /// engine.updater.resolveAll()
+    /// // The sheet loaded last, though not placed last, is not the one that wins.
+    /// assert(engine.text(of: panel, "color") == "green")
+    /// ```
+    @discardable
+    public fn load(_ sheet: LoadedSheet, after: Int) -> Int {
+        precondition(after >= -1 && after < sheets.count, "a sheet this engine loaded, or -1")
+        let at = after < 0 ? 0 : position(of: after) + 1
+        if at == sheets.count {
+            return load(sheet)
+        }
+
+        if sequence.isEmpty {
+            // Room for the sheets placed with this one (a screen's
+            // controls'), grown once at most.
+            sequence.reserveCapacity(sheets.count + 32)
+            var handle = 0
+            while handle < sheets.count {
+                sequence.append(handle)
+                handle += 1
             }
         }
 
-        loader.load(sheet.syntax, origin: sheet.origin)
-        holding = keep(sheet, after: holding)
-        hand()
-        rules.conditions.refresh(parser: parser)
+        let handle = append(sheet)
+        _ = sequence.removeLast()
+        sequence.insert(handle, at: at)
+        if deferring {
+            if !unsettled || at < waitingFrom {
+                reordered = true
+            }
+
+            wait()
+            return handle
+        }
+
+        reload(resolving: false)
+        return handle
+    }
+
+    /// The live sheets' handles in the cascade's source order: the order
+    /// they were loaded in, but for those loaded after another
+    /// (`load(_:after:)`).
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// let first = engine.load("panel { color: red }")
+    /// let second = engine.load("panel { color: blue }")
+    /// assert(engine.order == [first, second])
+    /// engine.remove(first)
+    /// assert(engine.order == [second])
+    /// ```
+    public var order: Int[>..] {
+        get {
+            var live: Int[>..] = []
+            var position = 0
+            while position < sheets.count {
+                let at = handle(at: position)
+                if !slots[at].1 {
+                    live.append(at)
+                }
+
+                position += 1
+            }
+
+            return live
+        }
+    }
+
+    // A loaded sheet added last, as given, with nothing made of it yet.
+    fn append(_ sheet: LoadedSheet) -> Int {
+        sheets.append(sheet.syntax)
+        slots.append((sheet.origin, false))
+        if !sequence.isEmpty {
+            sequence.append(sheets.count - 1)
+        }
+
+        give(sheets.count - 1, sheet)
         return sheets.count - 1
     }
 
@@ -569,7 +779,7 @@ public final class StyleEngine {
     public fn replace(_ sheet: Int, _ tree: SyntaxTree, resolving: Bool = true) {
         precondition(sheet >= 0 && sheet < sheets.count, "a sheet this engine loaded")
         sheets[sheet] = tree
-        removed[sheet] = false
+        slots[sheet].1 = false
         give(sheet, none)
         reload(resolving: resolving)
     }
@@ -580,8 +790,7 @@ public final class StyleEngine {
     public fn replace(_ sheet: Int, _ loaded: LoadedSheet, resolving: Bool = true) {
         precondition(sheet >= 0 && sheet < sheets.count, "a sheet this engine loaded")
         sheets[sheet] = loaded.syntax
-        origins[sheet] = loaded.origin
-        removed[sheet] = false
+        slots[sheet] = (loaded.origin, false)
         give(sheet, loaded)
         reload(resolving: resolving)
     }
@@ -590,7 +799,7 @@ public final class StyleEngine {
     /// `reload`.
     public fn remove(_ sheet: Int, resolving: Bool = true) {
         precondition(sheet >= 0 && sheet < sheets.count, "a sheet this engine loaded")
-        removed[sheet] = true
+        slots[sheet].1 = true
         reload(resolving: resolving)
     }
 
@@ -610,6 +819,8 @@ public final class StyleEngine {
     /// the same element, which is what lets a host reload a sheet without
     /// rebuilding its tree.
     public fn reload(resolving: Bool = true) {
+        unsettled = false
+        reordered = false
         // The surfaces outlive the rules: their contexts are answered again
         // against the groups the sheets declare this time.
         let surfaces = rules.conditions.contexts
@@ -621,6 +832,7 @@ public final class StyleEngine {
         // The tables only grow, so the deepest load that agrees is the one.
         var depth = chainDepth()
         var base: SheetLoad? = none
+        // The position, in the cascade's order, of the last sheet taken.
         var taken = -1
         while depth > 0 && base == none {
             let (made, last) = chained(depth)
@@ -636,10 +848,10 @@ public final class StyleEngine {
             names.extend(to: made.names)
             properties.extend(to: made.properties)
             values.extend(to: made.values)
-            rules = StyleRuleSet(copying: made.rules, names: names, properties: properties, values: values)
+            self.made = StyleRuleSet(copying: made.rules, names: names, properties: properties, values: values)
             loader = StyleSheetLoader(copying: made.loader, rules: rules)
         } else {
-            rules = StyleRuleSet(names: names, properties: properties, values: values)
+            self.made = StyleRuleSet(names: names, properties: properties, values: values)
             loader = StyleSheetLoader(rules: rules)
         }
 
@@ -669,10 +881,11 @@ public final class StyleEngine {
         // loaded after what the ones before made keeps what it made.
         var current = base
         var chain = true
-        var at = taken + 1
-        while at < sheets.count {
-            if !removed[at] {
-                loader.load(sheets[at], origin: origins[at])
+        var position = taken + 1
+        while position < sheets.count {
+            let at = handle(at: position)
+            if !slots[at].1 {
+                loader.load(sheets[at], origin: slots[at].0)
                 if chain {
                     let previous = current
                     current = none
@@ -684,13 +897,13 @@ public final class StyleEngine {
                 }
             }
 
-            at += 1
+            position += 1
         }
 
         holding = chain ? current : none
 
         hand()
-        at = 0
+        var at = 0
         while at < surfaces.count {
             _ = rules.conditions.evaluate(in: surfaces[at], on: at, parser: parser)
             at += 1
@@ -726,9 +939,10 @@ public final class StyleEngine {
     fn chainDepth() -> Int {
         var depth = 0
         var previous: SheetLoad? = none
-        var at = 0
-        while at < sheets.count {
-            if !removed[at] {
+        var position = 0
+        while position < sheets.count {
+            let at = handle(at: position)
+            if !slots[at].1 {
                 guard let sheet = givenAs(at) else {
                     return depth
                 }
@@ -741,28 +955,30 @@ public final class StyleEngine {
                 depth += 1
             }
 
-            at += 1
+            position += 1
         }
 
         return depth
     }
 
     // What loading the first 'depth' live sheets made, and the last one's
-    // index: as far as 'chainDepth' found them kept.
+    // position in the cascade's order: as far as 'chainDepth' found them
+    // kept.
     fn chained(_ depth: Int) -> (SheetLoad, Int) {
         var previous: SheetLoad? = none
         var count = 0
-        var at = 0
-        while at < sheets.count {
-            if !removed[at] {
+        var position = 0
+        while position < sheets.count {
+            let at = handle(at: position)
+            if !slots[at].1 {
                 previous = givenAs(at)!.kept(after: previous)
                 count += 1
                 if count == depth {
-                    return (previous!, at)
+                    return (previous!, position)
                 }
             }
 
-            at += 1
+            position += 1
         }
 
         preconditionFailure("as deep as chainDepth found")
@@ -785,6 +1001,7 @@ public final class StyleEngine {
     /// ```
     public var sharedSheetCount: Int {
         get {
+            settle()
             var count = 0
             var load = holding
             while let made = load {
@@ -796,18 +1013,36 @@ public final class StyleEngine {
         }
     }
 
-    // The first sheet not removed, or -1.
+    // The first sheet not removed, in the cascade's order, or -1.
     fn firstLive() -> Int {
-        var at = 0
-        while at < removed.count {
-            if !removed[at] {
+        var position = 0
+        while position < slots.count {
+            let at = handle(at: position)
+            if !slots[at].1 {
                 return at
             }
 
-            at += 1
+            position += 1
         }
 
         return -1
+    }
+
+    // The handle of the sheet at a position in the cascade's order.
+    fn handle(at position: Int) -> Int => sequence.isEmpty ? position : sequence[position]
+
+    // The position in the cascade's order of the sheet a handle names.
+    fn position(of handle: Int) -> Int {
+        if sequence.isEmpty {
+            return handle
+        }
+
+        var position = 0
+        while sequence[position] != handle {
+            position += 1
+        }
+
+        return position
     }
 
     /// The text a property resolved to on an element, or none.
