@@ -66,6 +66,10 @@ import `Anbu.Charts.Geo`.
   program runs, not generated into code: a `MarkupTemplate` binds a
   document's names against an `ElementTypes` registry once and builds it
   into elements as often as wanted, which is also what hot reload needs.
+  Its `@code` is the exception: compiled with the program by Anbu's
+  generator (`@markupCode`, `generatorInputs`) and never interpreted, so a
+  document whose code was not compiled is an error (M323), and a change to
+  `@code` needs the program built again (#436).
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
