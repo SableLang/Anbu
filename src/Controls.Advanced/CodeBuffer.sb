@@ -1,5 +1,6 @@
 module Anbu.Controls.Advanced
 
+import Anbu
 import Sable.Text
 
 /// The text a `CodeEditor` edits: a list of lines, and the edits made to
@@ -13,6 +14,14 @@ import Sable.Text
 /// (UAX #29), so a caret never lands inside `e` and its accent, a flag or
 /// an emoji joined with U+200D; and where a column is drawn is its cell
 /// (`cells(of:to:tabSize:)`).
+///
+/// **Every edit is reported, and what is anchored to the text moves with
+/// it.** Each insertion, deletion or new text is a `CodeChange` — the range
+/// replaced, the text put in, and the buffer's `version` after it — which
+/// every observer hears (`observe`); and before they hear it, the buffer
+/// moves each range tracked in it (`track`), so a diagnostic, a fold, a
+/// caret of another view on the same buffer, are where their text went.
+/// With nothing tracked, an edit moves nothing.
 ///
 /// **No undo of its own.** Undo belongs to the application, which has to
 /// interleave it with everything else it does (a rename across three files,
@@ -30,12 +39,24 @@ import Sable.Text
 /// assert(buffer.lines == ["let x = 1", "let y = 2"] && end == TextPosition(line: 1, column: 9))
 /// assert(buffer.slice(from: TextPosition(line: 0, column: 4), to: TextPosition(line: 1, column: 5)) == "x = 1\nlet y")
 /// assert(buffer.wordStart(TextPosition(line: 0, column: 9)) == TextPosition(line: 0, column: 8))
+/// assert(buffer.version == 1)
 /// ```
 public final class CodeBuffer {
     var rows: String[>..] = [""]
     var plain: Bool = true
-    var watchers: (Int, (CodeBuffer) -> Void)[>..] = []
+    var watchers: (Int, (CodeChange) -> Void)[>..] = []
     var lastWatcher: Int = 0
+    var marks: TrackedRange[>..] = []
+
+    /// How many edits it has had: one more with each change its observers
+    /// hear, and the `version` of that change.
+    public private(set) var version: Int = 0
+
+    // The undo manager the edit being made is recorded into, while a
+    // `CodeEditor` makes one: another editor on the buffer that records
+    // into the same manager keeps what it recorded, since the manager
+    // undoes the two in the order they were made.
+    weak var recordingInto: UndoManager? = none
 
     /// An empty buffer: one empty line.
     public init() { }
@@ -64,9 +85,16 @@ public final class CodeBuffer {
     public var text: String {
         get => rows.joined(separator: "\n")
         set {
+            let was = end
             rows = CodeBuffer.split(newValue)
             plain = CodeBuffer.isPlain(newValue)
-            changed()
+            version += 1
+            for mark in marks {
+                mark.clamp(in: self)
+            }
+
+            let put = newValue.contains("\r") ? rows.joined(separator: "\n") : newValue
+            report(CodeChange(range: TextRange(start: TextPosition.start, end: was), text: put, end: end, version: version))
         }
     }
 
@@ -103,6 +131,10 @@ public final class CodeBuffer {
     @discardable
     public fn insert(_ text: String, at place: TextPosition) -> TextPosition {
         let at = clamp(place)
+        if text.isEmpty {
+            return at
+        }
+
         if plain && !CodeBuffer.isPlain(text) {
             plain = false
         }
@@ -114,8 +146,9 @@ public final class CodeBuffer {
         let parts = CodeBuffer.split(text)
         if parts.count == 1 {
             rows[at.line] = before + parts[0] + after
-            changed()
-            return TextPosition(line: at.line, column: at.column + parts[0].count)
+            let end = TextPosition(line: at.line, column: at.column + parts[0].count)
+            changed(TextRange(at: at), parts[0], end)
+            return end
         }
 
         let last = parts.count - 1
@@ -130,8 +163,9 @@ public final class CodeBuffer {
 
         made.append(parts[last] + after)
         splice(at.line, removing: 1, inserting: made)
-        changed()
-        return TextPosition(line: at.line + last, column: parts[last].count)
+        let end = TextPosition(line: at.line + last, column: parts[last].count)
+        changed(TextRange(at: at), text.contains("\r") ? parts.joined(separator: "\n") : text, end)
+        return end
     }
 
     /// Takes out the text between two places, given either way round.
@@ -146,7 +180,7 @@ public final class CodeBuffer {
         let head = rows[from.line].slice(from: 0, to: from.column)
         let tail = rows[to.line]
         splice(from.line, removing: to.line - from.line + 1, inserting: [head + tail.slice(from: to.column, to: tail.count)])
-        changed()
+        changed(TextRange(start: from, end: to), "", from)
         return from
     }
 
@@ -294,10 +328,11 @@ public final class CodeBuffer {
     /// ```
     public fn cells(of line: Int, to column: Int, tabSize: Int) -> Int => CodeBuffer.cells(rows[CodeBuffer.within(line, 0, rows.count - 1)], to: column, tabSize: tabSize)
 
-    /// Hears every edit from now on, made by the editor or by anyone else;
-    /// a token to stop with.
+    /// Hears every edit from now on, made by an editor or by anyone else,
+    /// as what it replaced and with what (`CodeChange`), after the ranges
+    /// tracked in it have moved; a token to stop with.
     @discardable
-    public fn observe(_ listener: @escaping (CodeBuffer) -> Void) -> Int {
+    public fn observe(_ listener: @escaping (CodeChange) -> Void) -> Int {
         lastWatcher += 1
         watchers.append((lastWatcher, listener))
         return lastWatcher
@@ -305,7 +340,7 @@ public final class CodeBuffer {
 
     /// Stops hearing edits through what `observe` gave.
     public fn stopObserving(_ token: Int) {
-        var kept: (Int, (CodeBuffer) -> Void)[>..] = []
+        var kept: (Int, (CodeChange) -> Void)[>..] = []
         for watcher in watchers {
             if watcher.0 != token {
                 kept.append(watcher)
@@ -315,10 +350,59 @@ public final class CodeBuffer {
         watchers = kept
     }
 
-    fn changed() {
+    /// Starts moving a range with every edit, from now until `untrack`;
+    /// how its edges take text put in at them is its `stickiness`. A range given
+    /// past the text is kept to it.
+    ///
+    /// ```sable
+    /// let buffer = CodeBuffer("let x = 1")
+    /// let name = buffer.track(TextRange(start: TextPosition(line: 0, column: 4), end: TextPosition(line: 0, column: 5)))
+    /// buffer.insert("var ", at: TextPosition.start)
+    /// assert(name.range == TextRange(start: TextPosition(line: 0, column: 8), end: TextPosition(line: 0, column: 9)))
+    /// ```
+    public fn track(_ range: TextRange, stickiness: TrackedRangeStickiness = .NeverGrows) -> TrackedRange {
+        let made = TrackedRange(TextRange(start: clamp(range.start), end: clamp(range.end)), stickiness)
+        made.slot = marks.count
+        marks.append(made)
+        return made
+    }
+
+    /// Stops moving a range; nothing for one it no longer tracks.
+    public fn untrack(_ tracked: TrackedRange) {
+        let slot = tracked.slot
+        if slot < 0 || slot >= marks.count || marks[slot] !== tracked {
+            return
+        }
+
+        // The last one takes its slot, so taking one out moves no other.
+        let last = marks.removeLast()
+        if last !== tracked {
+            marks[slot] = last
+            last.slot = slot
+        }
+
+        tracked.slot = -1
+    }
+
+    /// The ranges it moves with every edit, in no order.
+    public var trackedRanges: TrackedRange[>..] => marks
+
+    // An insertion or a deletion made: the ranges tracked are moved through
+    // it and the observers told.
+    fn changed(_ range: TextRange, _ text: String, _ end: TextPosition) {
+        version += 1
+        let change = CodeChange(range: range, text: text, end: end, version: version)
+        for mark in marks {
+            mark.accept(change)
+        }
+
+        report(change)
+    }
+
+    fn report(_ change: CodeChange) {
         for watcher in watchers {
             let listener = watcher.1
-            listener(self)
+            listener(change)
         }
     }
 
