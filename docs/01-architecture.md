@@ -93,6 +93,21 @@ import `Anbu.Charts.Geo`.
   Text converts only to a type the registry converts it to, or to an enum
   that derives `CaseIterable`, by a case's name (M333 otherwise), and a
   value of another type is reported where it is given (M415).
+  A component's events are declared beside its parameters (`@event
+  closed`, `@event picked: Quest`, what each gives typed as a parameter
+  is) and raised from its code through a function of each one's name the
+  generator writes (`picked(quest)`); the parent hears one with `on:` on
+  the component's tag, as it hears a routed event (`on:picked="@choose"`,
+  `once`, `stop` and `handled` applying), its handler given what the event
+  gives (#445). An event is raised at the component alone
+  (`MarkupComponentEvent`, `EventRouter.direct`) and does not bubble, as
+  Angular's outputs do not: it is part of the component's interface, of a
+  type its document declares, and an ancestor's `on:` of the same name
+  would hear another component's event, of another type. A component that
+  wants its own parent told raises an event of its own. An `on:` of an
+  event the component does not declare is M335, a handler that does not
+  take what it gives M405, and code that raises an event its document does
+  not declare, or with what it does not give, M416 and M417 on the build.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
