@@ -171,6 +171,32 @@ import `Anbu.Charts.Geo`.
   select's, a date picker's), has the control as its ambient parent from
   the start, so the options a template makes for it read what is provided
   above the control, open or not.
+  A behaviour any element can be given is a **directive**, `use:name` or
+  `use:name="@expr"` (#449): Svelte's actions, Angular's attribute
+  directives. A target holds them by name (`MarkupTarget.directive(named:)`;
+  `ElementTypes.register(directive:)`, `MarkupTree`'s the same), and a
+  directive (`MarkupDirective`) is the shape of a Svelte action, not of an
+  Angular class: set up with its element and its argument, it returns what
+  to do when the argument changes and when it ends (`MarkupAction`'s
+  `update` and `destroy`). Its argument is of one type: literal text is
+  converted to it when the document is bound, as a property's is (an
+  attribute with no value is `"true"`), and an expression is evaluated when
+  it is set up and again when what it reads changes, a `ref` of the
+  document being the element it names. It is set up once the document is
+  built — with `@code`'s `onAppear`, so an argument can be a `ref` written
+  after it — or at once on an element built after that, and ends with the
+  build, or with the `@if`, `@switch` or `@for` piece its element is in,
+  held by the build's lifetime as a component's build is (#440), so an
+  element with no directive costs nothing. Several on one element are set
+  up in the order written, and an element's after those inside it. A row
+  of an `@rows` sets its directives up once, when it is first given an
+  item, and updates them as it is given others. A directive is code, so it
+  is registered from Sable, not declared in markup. Anbu's elements start
+  with `autofocus` (`Element.whenAttached`), and the controls add `help`
+  (a `Tooltip`) and `context-menu` (a `ContextMenu`), which were
+  attributes of their own the binder knew; an unknown directive is M344,
+  literal text that is not of its type M345, and a value that is not M418
+  when built.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
