@@ -129,6 +129,48 @@ import `Anbu.Charts.Geo`.
   takes is M338, a `let:` its context does not give M340; at the top of a
   document, a template is the build's, by name, for a program to give a
   control.
+  A component reads a value provided above it with `@inject theme: Theme`
+  (SwiftUI's `@Environment`, Angular's `inject()`), written as a `@param`
+  is and typed the same way: the markup reads `@theme`, and the generator
+  writes a read-only member of its type for its code (#442). The key is
+  the **type**, not a key object: markup names types and nothing else, so
+  a document can say what it reads without the program declaring an object
+  for it to import, and the reader and the provider match by what both
+  already say. Underneath it is `Resource` — the one ambient mechanism,
+  Vixen's `Ambient`, which the undo manager was already found by — whose
+  type's own resource (`Resource<Theme>(of: Theme.self)`) markup reads; a
+  program that wants two values of one type side by side declares named
+  resources, which markup does not see. A value is provided by the program
+  on an element (`provide(_:on:)`, the document's root for everything), by
+  markup on an element (`provide:Theme="@theme"`, a binding when it reads
+  a signal), or by a component's code on the component
+  (`link.provide(theme)`); the document itself provides its `theme` and
+  its `undoManager` past its root, so `findUndoManager()` is one lookup of
+  `UndoManager`'s resource. The nearest provider up the tree wins, the
+  element itself first. **A missing value is a declared default, none**,
+  not an error: a component is built — its markup bound to values, its
+  code's computed values read — before the program or its parent places it
+  under anything, so every injected value is missing for a moment, and an
+  error or a trap would fire on every component built off the tree. So an
+  injected value is always optional (`T?` in the code, written without the
+  `?`, M343), shows as nothing in the markup, and is followed until a
+  provider appears.
+  An injected value follows its provider (`Resource.follow`): the reader is
+  told when a value is provided or withdrawn above it, or it moves, and
+  its signal changes, so its bindings run again; a value that changes
+  inside is a model of signals. **Where a node reads from is where it is**:
+  content put in a component's slot reads from the slot, inside the
+  component; a node moved reads from its new place; an instance of a
+  `<template>` (#448) reads from where it is made — inside the component
+  or control that made it, not where the template was written — as slotted
+  content does. The one exception is an overlay
+  shown over everything from the document's root: it reads from what it is
+  shown at, or the element it was written in (`Element.ambientParent`), so
+  a popup's menu reads what its button's panel provides, not the root's;
+  a control's own popup, in no tree until it opens (a combo box's list, a
+  select's, a date picker's), has the control as its ambient parent from
+  the start, so the options a template makes for it read what is provided
+  above the control, open or not.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
