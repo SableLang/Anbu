@@ -108,6 +108,27 @@ import `Anbu.Charts.Geo`.
   event the component does not declare is M335, a handler that does not
   take what it gives M405, and code that raises an event its document does
   not declare, or with what it does not give, M416 and M417 on the build.
+  A `<template>` written directly inside an element is passed to it, not
+  built there (#448): Angular's `ng-template`, Vue's scoped slot, XAML's
+  `DataTemplate`. `<template slot="item" let:quest let:index>` is given to
+  the element's slot `item`, and its content reads `quest` and `index` of
+  each instance's context — `let:title="heading"` reads `heading` as
+  `title` — and, after those, the scope it was written in, never the
+  element's: the scoped slot's rule. A component makes the template it was
+  given where its `<slot name="item" quest="@q" index="@i"/>` is, the
+  slot's other attributes its context, following them, and in place of the
+  slot's own content, which is the default; a context value that is one of
+  the component's typed `@param`s, alone, is typed as it is. A control
+  written in Sable takes one through `TemplateHost` and makes an instance
+  per item (`MarkupSlotTemplate.make`), and a pooled one gives an instance
+  its next item by writing its context (`MarkupTemplateInstance.set`),
+  never building it again: `VirtualizingPanel`'s rows, `ComboBox`'s
+  options for its `items`, and `DataGrid`'s cells, by column heading or
+  `DataGridColumn.template`. Each instance is a build of its own, ending
+  with what made it, its components' code with it. A template nothing
+  takes is M338, a `let:` its context does not give M340; at the top of a
+  document, a template is the build's, by name, for a program to give a
+  control.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
