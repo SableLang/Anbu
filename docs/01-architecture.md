@@ -81,6 +81,18 @@ import `Anbu.Charts.Geo`.
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
   and reloads a component's file when it changes.
+  A component's parameters are of any Sable type (`@param model: Quest`,
+  `Quest[>..]`, an enum, `(Int) -> Void`), optional with a `?`, with a
+  default after `=` (#446). The generator writes each as a typed member of
+  the component's code and lists the types the component names with it
+  (`MarkupParameterType`), so the markup, read while the program runs,
+  finds the program's types by the names it writes, and a reload does too.
+  A parameter the tag does not give holds its default, else none if it is
+  optional, else its type's zero (`""`, `0`, `false`, an empty list), and
+  is required where its type has none (M334: the element is not made).
+  Text converts only to a type the registry converts it to, or to an enum
+  that derives `CaseIterable`, by a case's name (M333 otherwise), and a
+  value of another type is reported where it is given (M415).
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
