@@ -197,6 +197,37 @@ import `Anbu.Charts.Geo`.
   attributes of their own the binder knew; an unknown directive is M344,
   literal text that is not of its type M345, and a value that is not M418
   when built.
+  Work a view starts is a **resource** of its `@code` (#441): Angular's
+  `resource()`, SwiftUI's `.task(id:)`. A function of the code that takes
+  an `AsyncLoad` last is one, not a handler: `fn total(_ load:
+  AsyncLoad<Int>)` runs once, and `fn users(_ query: String, _ load:
+  AsyncLoad<String[>..]>)` is asked for the member its first parameter is
+  named after (`self.query`; a `var`, a `@param` or an `@inject`), and runs
+  again when that changes — read after each refresh and as the signals it
+  reads change, and compared by `BoxedValue.same`, so a refresh that left
+  it as it was starts nothing. It hands its work off (a `Task`) and
+  answers through the load, from any thread; one that throws fails the
+  run. Underneath it is `AsyncComputed`, Anbu.Reactive's asynchronous
+  derivation, on the build's scheduler (`MarkupCodeLink.resource`): a new
+  request cancels the run in flight and reads only the run it holds, so a
+  stale answer is dropped whether or not its work stopped; an answer
+  crosses as Sendable data and is applied on the owning thread as a flush
+  begins (`PostBox`, `EffectScheduler.onPosted`), so the bindings that
+  read it run in that flush; and when the view goes (`onDisappear`) the
+  run in flight is cancelled and nothing it answers is applied. A reload
+  into the same scope keeps the code's instance, and with it the run.
+  The markup reads a resource's state, an `AsyncValue`, by the members
+  Sable reads it by — `@if (users.isLoading)`, `@for (var user in
+  users.value)`, `@if (users.isFailure) { @users.failure }`, `hasValue`,
+  and `status` as a case's name for an `@switch` — one spelling for the
+  code and the markup (`MarkupMembers`); a value not there yet is no text
+  and no rows. The program gives a scope one the same way, as a signal
+  (`scope.set("users", signal: users)`). A task with nothing to show is a
+  resource whose value nothing reads: there is no second spelling. Code
+  with no resource pays nothing for them. A deferred block (Angular's
+  `@defer`) is not here, by decision: an `@if` of a resource's state
+  builds its content when the value comes, and building on idle needs an
+  idle the core, which has no clock, does not have.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):

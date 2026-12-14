@@ -39,7 +39,10 @@ public final class MarkupCodeLink {
 
     let code: MarkupCompiledCode
     weak var scope: MarkupScope?
-    let graph: ReactiveGraph
+
+    // Where the build queues its bindings: where a resource's work is
+    // started and its answer applied.
+    let scheduler: EffectScheduler
 
     // Moved on by each refresh: what a computed value reads, so that it is
     // worked out again when the code may have changed what it reads.
@@ -72,12 +75,15 @@ public final class MarkupCodeLink {
     var events: MarkupDeclaredEvent[>..] = []
     var report: ((DiagnosticDescriptor, String[>..]) -> Void)? = none
 
-    init(_ code: MarkupCompiledCode, _ scope: MarkupScope, _ graph: ReactiveGraph) {
+    init(_ code: MarkupCompiledCode, _ scope: MarkupScope, _ scheduler: EffectScheduler) {
         self.code = code
         self.scope = scope
-        self.graph = graph
-        self.revision = Signal(0, in: graph)
+        self.scheduler = scheduler
+        self.revision = Signal(0, in: scheduler.graph)
     }
+
+    // The graph the code's signals are of.
+    var graph: ReactiveGraph => scheduler.graph
 
     /// A `let`: a value of the scope. One that is a closure taking nothing
     /// is a handler as well.
@@ -125,6 +131,116 @@ public final class MarkupCodeLink {
         }
 
         give(name, MarkupSignal(read: () => value.value, write: none, valueType: T.self))
+    }
+
+    /// A resource: work the view starts, off the owning thread or not, whose
+    /// state the markup reads by its members (`AsyncValue`) —
+    /// `@if (users.isLoading)`, `@for (var user in users.value)`,
+    /// `@if (users.isFailure) { @users.failure }` — and which ends with
+    /// the view. Angular's `resource()`, SwiftUI's `.task(id:)`; the
+    /// derivation underneath is an `AsyncComputed` of the build's
+    /// scheduler.
+    ///
+    /// `request` says what the work is asked for, and is read again when
+    /// a signal it reads changes and after each refresh — so a `var` of
+    /// the code, a parameter or an injected value it names is followed —
+    /// and a request that is not the same as the last (`BoxedValue.same`)
+    /// starts the work again: the run in flight is cancelled, and its
+    /// answer, should it come, is dropped, so a stale result never
+    /// overwrites a newer one. `load` is given the request and an
+    /// `AsyncLoad` to answer through, from any thread; it runs untracked,
+    /// on the owning thread, and hands the work off. One that throws ends
+    /// the run in failure.
+    ///
+    /// The answer is applied on the owning thread, as the scheduler's next
+    /// flush begins (`EffectScheduler.postBox`), and the bindings that
+    /// read the resource run in that flush. The first run starts at the
+    /// flush after the build, and the state is loading until it answers;
+    /// a run after it keeps the last value while it loads. When the view
+    /// goes (`onDisappear`) the run in flight is cancelled and nothing it
+    /// answers is applied.
+    ///
+    /// Anbu's generator calls it for a function of a document's `@code`
+    /// that takes an `AsyncLoad` last: `fn users(_ load: AsyncLoad<T>)`,
+    /// asked for nothing and run once, or `fn users(_ query: String,
+    /// _ load: AsyncLoad<T>)`, asked for the member its first parameter is
+    /// named after — `self.query` — and run again as it changes. The
+    /// function is no handler.
+    ///
+    /// ```sable
+    /// // What the generator writes for 'var query = "a"' and
+    /// // 'fn users(_ query: String, _ load: AsyncLoad<String[>..]>)', as
+    /// // locals; the test keeps each load and answers it itself.
+    /// var query = "a"
+    /// var loads: AsyncLoad<String[>..]>[>..] = []
+    /// var types = MarkupTree()
+    /// types.register(code: [MarkupCompiledCode(["users"]) { link in
+    ///     link.state("query", query, get: { query }, set: { query = $0 })
+    ///     link.resource("users", request: { query }) {
+    ///         (asked: String, load: AsyncLoad<String[>..]>) in loads.append(load)
+    ///     }
+    /// }])
+    ///
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// let text = "<list>@if (users.isLoading) {<p>Loading</p>}@for (var user in users.value) {<p>@user</p>}</list>\n@code {users}"
+    /// let built = MarkupDocument.parse(text, types: types).build(on: scheduler)
+    /// let list = built.roots[0]
+    /// scheduler.flush()
+    /// assert(loads.count == 1 && list.children.count == 1)
+    ///
+    /// let found: String[>..] = ["Ada", "Grace"]
+    /// _ = loads[0].succeed(found)
+    /// scheduler.flush()
+    /// assert(list.children.count == 2 && list.child(at: 0).child(at: 0).text == "Ada")
+    ///
+    /// // The view goes: the run in flight is cancelled.
+    /// built.dispose()
+    /// assert(loads[0].hasAnswered)
+    /// ```
+    public fn resource<TRequest, T: Sendable>(
+        _ name: String,
+        request: @escaping () -> TRequest,
+        _ load: @escaping (TRequest, AsyncLoad<T>) throws -> Void
+    ) {
+        // Read again after each refresh, as a computed 'var' is, and cut
+        // off by sameness: a refresh that left the request as it was
+        // starts nothing.
+        let revision = self.revision
+        let asked = Computed<TRequest>(in: graph, equals: (a, b) => BoxedValue.same(a, b)) {
+            _ = revision.value
+            return request()
+        }
+
+        start(name, AsyncComputed(on: scheduler, equals: (a, b) => BoxedValue.same(a, b), request: { asked.value }, load))
+    }
+
+    /// A resource asked for nothing: work the view starts once, whose
+    /// state the markup reads by its members, and which ends with the
+    /// view. What the generator calls for `fn users(_ load: AsyncLoad<T>)`.
+    ///
+    /// ```sable
+    /// var types = MarkupTree()
+    /// types.register(code: [MarkupCompiledCode(["count"]) { link in
+    ///     link.resource("count") { (load: AsyncLoad<Int>) in _ = load.succeed(3) }
+    /// }])
+    ///
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// let built = MarkupDocument.parse("<p>@count.value</p>@code {count}", types: types).build(on: scheduler)
+    /// scheduler.flush()       // the load runs, and answers
+    /// scheduler.flush()       // the answer is applied
+    /// assert(built.roots[0].child(at: 0).text == "3")
+    /// built.dispose()
+    /// ```
+    public fn resource<T: Sendable>(_ name: String, _ load: @escaping (AsyncLoad<T>) throws -> Void) {
+        start(name, AsyncComputed<Int, T>(on: scheduler, equals: (a, b) => BoxedValue.same(a, b), request: { 0 }) { _, handed in
+            try load(handed)
+        })
+    }
+
+    // Gives the scope a resource's state, and ends it with the view.
+    fn start<TRequest, T: Sendable>(_ name: String, _ made: AsyncComputed<TRequest, T>) {
+        onDisappear { made.dispose() }
+        give(name, MarkupSignal(read: () => made.value, write: none, valueType: AsyncValue<T>.self))
     }
 
     /// A function that takes nothing: a handler any event or change can
