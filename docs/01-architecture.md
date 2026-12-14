@@ -251,8 +251,27 @@ import `Anbu.Charts.Geo`.
   leaves builds anew, the new node entering beside the one leaving,
   rather than bringing it back: its bindings are gone. Less motion
   (`MediaContext.motion`, which sets `Animator.reduceMotion`) enters and
-  leaves at once. A kept row of a keyed `@for` that moved does not yet
-  glide from where it was (FLIP).
+  leaves at once. An element shown again after `display: none` is styled
+  for the first time too, as CSS Transitions 2 says, and enters from its
+  `@starting-style` or from nothing; `transition-behavior:
+  allow-discrete` on `display` keeps one going to `none` shown until its
+  transition ends, and one turned back mid-way comes back from where it
+  got. A kept row of a keyed `@for` that moved — or that what came or went
+  before it pushed along — glides from where it was (FLIP, #439's rows):
+  the `@for` notes where each row it keeps is shown before it changes
+  anything (`MarkupTarget.glide`, `Element.glide()`), the arrange pass
+  says where each went, and one that moved is given the state `:moving`,
+  whose `transition` of `translate` takes it from there to its place
+  (`Animator.glide`) — a `translate` layout never reads, so nothing else
+  moves with it, while hit tests follow it. One moved again mid-way starts
+  from where it has got. The opt-in is a state, as `:leaving` is, rather
+  than Svelte's `animate:flip` in the markup or Vue's `-move` class added
+  for a frame: the sheet says which rows glide and for how long, and a
+  sheet with no `:moving` rule pays nothing, not even the noting. A row
+  still in the flow while it leaves pushes nothing until it goes, so the
+  rest glide as it leaves only where its `:leaving` rule takes it out of
+  the flow (`position: absolute`); what moves when it goes at last does
+  not glide.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
@@ -270,6 +289,6 @@ import `Anbu.Charts.Geo`.
   | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `oklch()`, `lab()`; Level 5 (WD) for `color-mix()` and relative colours |
   | css-properties-values-api | 1 | WD | `@property` |
-  | css-transitions | 2 | WD | `@starting-style` |
+  | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
 
 Both are data, which is why hot reload of them needs no hot reload of code.
