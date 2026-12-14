@@ -92,4 +92,5 @@ says when one no longer fails, so that it can be taken off.
 | `charts-hover` | the row nearest the pointer in 1,000,000 points (target 10 µs) |
 | `data-grid` | a hundred thousand rows of fifty columns in an 800 by 600 view, built and shown, and the frames after it scrolls down a page and across a page: only the rows and the cells in view are built, both ways |
 | `code-editor` | a C# file of ten thousand lines in an 800 by 600 view, coloured, built and shown, and a key typed and taken back halfway down it, a frame after each: only the lines in view are built, and an edit works the rows out again over the whole file |
+| `enter-leave` | an `@if` of a hundred cards flipped out and back in, each leaving as its `:leaving` rule says and entering from its `@starting-style`, and a keyed `@for` of two hundred rows reversed and back, each gliding from where it was (`:moving`, FLIP): each change run to the end of what it started, a whole cycle an iteration |
 
