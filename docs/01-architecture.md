@@ -228,6 +228,31 @@ import `Anbu.Charts.Geo`.
   `@defer`) is not here, by decision: an `@if` of a resource's state
   builds its content when the value comes, and building on idle needs an
   idle the core, which has no clock, does not have.
+  **Entering and leaving** (#443) are the stylesheet's, not the markup's,
+  as Anbu is CSS-driven: what an `@if`, `@switch` or `@for` builds — a
+  component appearing included — enters from what its `@starting-style`
+  rules say (CSS Transitions 2, CSS's own spelling, cascaded only for an
+  element styled for the first time), and what it takes out is let leave
+  (`MarkupTarget.leave`): an element is kept where it is with the state
+  `:leaving` (`Element.leave()`), so its `:leaving` rules start ordinary
+  transitions and animations, and goes once nothing of it or in it is
+  moving (`Animator.isMoving`) — in the same style pass where nothing
+  started, so no frame shows it; one playing for ever is not waited for.
+  CSS has no leave at all, removal being no change of style, so the
+  state is Anbu's, as `:open` is; a markup syntax (Angular's
+  `animate.enter`/`animate.leave`, SwiftUI's `.transition`) or an enter
+  class added for a frame would have been a second spelling of what
+  `@starting-style` says. A sheet with no `:leaving` rule costs nothing:
+  the element goes at once, as before. While it leaves it is inert: the
+  focus moves off it as on a removal, and no hit test, tab order, event
+  or accessible tree finds it. Its bindings end and its components' code
+  goes (`disappeared`, a `use:` directive's end, a resource's cancel) as
+  the leave starts, not as it goes. A choice that flips back while a node
+  leaves builds anew, the new node entering beside the one leaving,
+  rather than bringing it back: its bindings are gone. Less motion
+  (`MediaContext.motion`, which sets `Animator.reduceMotion`) enters and
+  leaves at once. A kept row of a keyed `@for` that moved does not yet
+  glide from where it was (FLIP).
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
@@ -245,5 +270,6 @@ import `Anbu.Charts.Geo`.
   | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `oklch()`, `lab()`; Level 5 (WD) for `color-mix()` and relative colours |
   | css-properties-values-api | 1 | WD | `@property` |
+  | css-transitions | 2 | WD | `@starting-style` |
 
 Both are data, which is why hot reload of them needs no hot reload of code.
