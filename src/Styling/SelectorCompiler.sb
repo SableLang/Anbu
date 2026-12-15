@@ -32,6 +32,17 @@ import Sable.Syntax
 /// `StyleDiagnostic` naming it, and a refusal takes the whole rule with it,
 /// which is what Selectors 4 § 3.3 says an invalid selector in a list does.
 ///
+/// **A component's rule is its own** (#447). Compiled for a component's
+/// scoped `<style>` (`componentScope`), a selector's subject is given a test
+/// that the component's document built it (`SimpleSelectorKind.Component`),
+/// written nowhere and so counting nothing: the specificity is what was
+/// written. A subject that is `:host`, `::slotted()` or a `&` of a rule
+/// that was already scoped is not given one, and `X::part(name)` gives it
+/// to `X`. `:host` and `::slotted()` mean something in a component's
+/// `<style>` alone, and match nothing anywhere else or inside another
+/// pseudo-class's argument; `::part()` is the way in from outside, from any
+/// sheet.
+///
 /// ```sable
 /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
 /// let plain = compiler.compile(".card .row:hover")
@@ -80,6 +91,30 @@ public final class SelectorCompiler {
     /// assert(compiler.mentionsMoving)
     /// ```
     public var mentionsMoving: Bool = false
+
+    /// The component whose scoped `<style>` is being compiled, by the
+    /// number it is loaded under (`LoadedSheet.componentScope`), or 0 for
+    /// a sheet of no component: what `StyleSheetLoader` sets while it loads
+    /// one (#447).
+    ///
+    /// ```sable
+    /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
+    /// compiler.componentScope = 2
+    /// let own = compiler.compile(".title")
+    /// let host = compiler.compile(":host(.wide)")
+    /// compiler.componentScope = 0
+    /// // Scoped at no specificity: what was written is what counts.
+    /// assert(own[0].specificity == Specificity(ids: 0, classes: 1, types: 0))
+    /// assert(compiler.table.simple(compiler.table.compound(own[0].start).start + 1).kind == .Component)
+    /// assert(host[0].specificity == Specificity(ids: 0, classes: 2, types: 0))
+    /// assert(compiler.table.simple(compiler.table.compound(host[0].start).start).kind == .Host)
+    /// ```
+    public var componentScope: Int = 0
+
+    // How many selector-taking pseudo-classes' arguments deep the selector
+    // being compiled is: inside one, ':host' and '::slotted()' match
+    // nothing and '::part()' is refused.
+    var argumentDepth: Int = 0
 
     // Whether any compiler has compiled ':moving', in this process.
     static var movingSeen: Bool = false
@@ -282,14 +317,18 @@ public final class SelectorCompiler {
         }
 
         var pseudo: PseudoElement = .None
-        guard let first = compound(selector.first, parent: parent, combinator: firstCombinator, pseudo: &pseudo) else {
+        var part = NameTable.missing
+        guard let first = compound(selector.first, parent: parent, combinator: firstCombinator, pseudo: &pseudo, part: &part) else {
             return none
         }
 
         pendings.append(first)
+        if part != NameTable.missing {
+            pendings.append(partCompound(part))
+        }
 
         for step in selector.steps {
-            if pseudo != .None {
+            if pseudo != .None || part != NameTable.missing {
                 refuse(source, "names a pseudo-element before its end, and a generated box has no descendants here")
                 return none
             }
@@ -299,11 +338,14 @@ public final class SelectorCompiler {
                 return none
             }
 
-            guard let next = compound(step.selector, parent: parent, combinator: joint, pseudo: &pseudo) else {
+            guard let next = compound(step.selector, parent: parent, combinator: joint, pseudo: &pseudo, part: &part) else {
                 return none
             }
 
             pendings.append(next)
+            if part != NameTable.missing {
+                pendings.append(partCompound(part))
+            }
         }
 
         // An empty rightmost compound is what ' > ' and a trailing combinator
@@ -313,6 +355,10 @@ public final class SelectorCompiler {
                 refuse(source, "has a compound selector that tests nothing")
                 return none
             }
+        }
+
+        if componentScope != 0 && !argument && !relative {
+            scopeSubject(&pendings)
         }
 
         // Each '&' is charged the parent's specificity wherever it is
@@ -361,7 +407,8 @@ public final class SelectorCompiler {
         _ selector: CompoundSelectorSyntax,
         parent: CompiledSelector[:],
         combinator: Combinator?,
-        pseudo: inout PseudoElement
+        pseudo: inout PseudoElement,
+        part named: inout Int
     ) -> PendingCompound? {
         var simples: SimpleSelector[>..] = []
         var namesBox = false
@@ -388,6 +435,26 @@ public final class SelectorCompiler {
             simples.append(simple)
         }
 
+        // '::part(name)' (#447), said by 'functional' as a 'Never' with a
+        // name: the name, and no test of this element. Looked for here,
+        // over what was compiled, rather than in the loop over the syntax,
+        // which costs every compound a retain or two for each test added.
+        var at = 0
+        while at < simples.count {
+            if simples[at].kind == .Never && simples[at].nameId != NameTable.missing {
+                if at + 1 != simples.count || pseudo != .None {
+                    refuse(selector.node.text, "has something after '::part()', and this engine tests nothing of a part but its name")
+                    return none
+                }
+
+                named = simples[at].nameId
+                simples.removeLast()
+                namesBox = true
+            }
+
+            at += 1
+        }
+
         if simples.isEmpty && namesBox {
             // Selectors 4 § 3.1: a compound that is only a pseudo-element has
             // an implied universal selector, so '::before' is '*::before'.
@@ -395,6 +462,109 @@ public final class SelectorCompiler {
         }
 
         return PendingCompound(combinator: combinator, simples: simples)
+    }
+
+    // The name '::part(name)' asks for, interned, or 'NameTable.missing'
+    // where this engine refuses it, having said why.
+    fn partName(_ part: SimpleSelectorSyntax, _ written: ValueArgumentSyntax?) -> Int {
+        if argumentDepth > 0 {
+            refuse(part.node.text, "is a pseudo-element, and the argument of a pseudo-class tests an element")
+            return NameTable.missing
+        }
+
+        guard let values = written else {
+            refuse(part.node.text, "takes the name of a part as its argument, and names none")
+            return NameTable.missing
+        }
+
+        // One name: a part has a name, and Anbu matches no list of them.
+        var name = ""
+        for value in values.values {
+            if let token = value.asPreservedToken {
+                if AcssKind.of(token.token.kind) == .IdentToken && name.isEmpty {
+                    name = AcssText.unescape(token.token.text)
+                    continue
+                }
+            }
+
+            name = ""
+            break
+        }
+
+        if name.isEmpty {
+            refuse(part.node.text, "names no part, or more than one")
+            return NameTable.missing
+        }
+
+        return names.intern(name)
+    }
+
+    // The element '::part(name)' styles: one whose 'part' attribute holds
+    // the name, reached from its component's host (`Combinator.Part`).
+    fn partCompound(_ name: Int) -> PendingCompound {
+        var simples: SimpleSelector[>..] = []
+        simples.append(SimpleSelector(kind: .Attribute, nameId: names.intern("part"), valueId: name, op: .Includes))
+        return PendingCompound(combinator: .Part, simples: simples)
+    }
+
+    // A component's rule (#447): the compound its scope belongs on — the
+    // subject, or the host of a '::part()' — given the test that the
+    // component built it, unless it is ':host', '::slotted()' or a '&' of
+    // a rule that was scoped already — an 'Is' over selectors whose own
+    // subjects say whose they are, which no argument written in the sheet
+    // is. Out of line, and given nothing of the syntax: what every
+    // selector compiled pays for the call is the test before it.
+    @inline(never)
+    fn scopeSubject(_ pendings: inout PendingCompound[>..]) {
+        var at = pendings.count - 1
+        if pendings[at].combinator == .Part {
+            at -= 1
+        }
+
+        for simple in pendings[at].simples {
+            if simple.kind == .Host || simple.kind == .Slotted {
+                return
+            }
+
+            if simple.kind == .Is && simple.nestedCount > 0 && scoped(simple) {
+                return
+            }
+        }
+
+        pendings[at].simples.append(SimpleSelector(kind: .Component, nameId: componentScope))
+    }
+
+    // Whether each selector an 'Is' holds has a subject that says whose it
+    // is: a component's '&', compiled from its parent's rules.
+    fn scoped(_ simple: SimpleSelector) -> Bool {
+        var at = 0
+        while at < simple.nestedCount {
+            let nested = table.nested(simple.nestedStart + at)
+            if nested.count == 0 {
+                return false
+            }
+
+            // A part's is its host's, which was scoped in its place.
+            let subject = table.compound(nested.start + nested.count - 1)
+            var said = subject.combinator == .Part
+            var inner = 0
+            while inner < subject.count {
+                let kind = table.simple(subject.start + inner).kind
+                if kind == .Component || kind == .Host || kind == .Slotted {
+                    said = true
+                }
+
+                inner += 1
+            }
+
+            if !said {
+                return false
+            }
+
+            at += 1
+        }
+
+        return true
     }
 
     fn combinator(_ tokens: SyntaxTokenList) -> Combinator? {
@@ -595,6 +765,10 @@ public final class SelectorCompiler {
             return SimpleSelector(kind: .Scope)
         }
 
+        if name == "host" && componentScope != 0 && argumentDepth == 0 {
+            return SimpleSelector(kind: .Host, nameId: componentScope)
+        }
+
         // A well-formed name with no reading here matches nothing. See the
         // type's own remarks: the parser's decision, carried through.
         return SimpleSelector(kind: .Never)
@@ -616,6 +790,53 @@ public final class SelectorCompiler {
         }
 
         let name = AcssText.fold(SelectorParser.functionName(functional.name.text))
+        if name == "part" && functional.colons.count == 2 {
+            // '::part(name)' (#447): what the compound is for, and no test
+            // of this element. Said as a 'Never' with a name, which no other
+            // simple selector is, and which 'compound' takes off before
+            // anything is kept: no field of the compiler read for every
+            // part, which is a retain each.
+            let named = partName(part, written?.asValueArgument)
+            return named == NameTable.missing ? none : SimpleSelector(kind: .Never, nameId: named)
+        }
+
+        if name == "host" || name == "slotted" {
+            // A component's own (#447), and nothing anywhere else: the host
+            // or what its slots hold, and the argument, a compound.
+            let slotted = name == "slotted"
+            if slotted != (functional.colons.count == 2) || componentScope == 0 || argumentDepth > 0 {
+                return SimpleSelector(kind: .Never)
+            }
+
+            guard let selectors = written?.asSelectorArgument else {
+                refuse(part.node.text, "takes a compound selector, and its argument is not one")
+                return none
+            }
+
+            for each in selectors.selectors.selectors {
+                if !each.steps.isEmpty || !each.leading.isEmpty {
+                    refuse(part.node.text, "takes a compound selector, and its argument has a combinator")
+                    return none
+                }
+            }
+
+            guard let nested = arguments(selectors.selectors, parent: parent, relative: false) else {
+                return none
+            }
+
+            if nested.1 == 0 {
+                return SimpleSelector(kind: .Never)
+            }
+
+            return SimpleSelector(
+                kind: slotted ? .Slotted : .Host,
+                nameId: componentScope,
+                valueId: slotted ? names.intern("slot") : NameTable.missing,
+                nestedStart: nested.0,
+                nestedCount: nested.1
+            )
+        }
+
         let takesSelectors = name == "is" || name == "where" || name == "matches" || name == "-webkit-any"
             || name == "-moz-any"
         if takesSelectors || name == "not" || name == "has" {
@@ -709,13 +930,17 @@ public final class SelectorCompiler {
     // first, because compiling one may itself add nested selectors.
     fn arguments(_ list: SelectorListSyntax, parent: CompiledSelector[:], relative: Bool) -> (Int, Int)? {
         var compiled: CompiledSelector[>..] = []
+        argumentDepth += 1
         for selector in list.selectors {
             guard let one = complex(selector, parent: parent, relative: relative, argument: true) else {
+                argumentDepth -= 1
                 return none
             }
 
             compiled.append(one)
         }
+
+        argumentDepth -= 1
 
         let start = table.nestedCount
         for one in compiled {

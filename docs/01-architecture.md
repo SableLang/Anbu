@@ -287,6 +287,48 @@ import `Anbu.Charts.Geo`.
   rest glide as it leaves only where its `:leaving` rule takes it out of
   the flow (`position: absolute`); what moves when it goes at last does
   not glide.
+  **A component's `<style>`** (#447) is its type's styles
+  (`ElementType.styles`, a `TypeStyles` as a control's look is), loaded by
+  a document with the first element of the type it shows, once for the
+  type and with or without hot reload, at the `Author` origin after the
+  controls' looks and before the document's own sheets. Its rules style
+  what the component's own document built and nothing else: not the page,
+  not another component, not what the page wrote into its slots. The
+  mechanism is a number per component type with a `<style>` or a part
+  (`TypeStyles.newComponentScope()`): its builds mark what they make with
+  it (`MarkupTarget.mark`, `Element.componentScope`), a `<template>` the
+  page passes in marked as the page's, and its sheet is compiled with a
+  test of that mark added to each selector's subject
+  (`SimpleSelectorKind.Component`, `SelectorCompiler.componentScope`).
+  That is Angular's emulated encapsulation, with two differences: the test
+  is written nowhere, so it counts nothing and a rule's specificity is
+  what was written, where Angular's attribute adds one; and it is on the
+  subject alone, as Vue's is, so `.dark .title` in a component still sees
+  the page's `.dark` above it. A cascade scope at the component element
+  (`@scope`, which `Anbu.Styling` has) was the other way, and was not
+  taken: `@scope`'s proximity outranks order, so a scoped rule would beat
+  a page's rule it ties with on specificity, and every rule would pay a
+  climb to its root; the mark is one compare on the rules that have it,
+  and a document with no component's `<style>` marks nothing and loads
+  nothing. Crossing the boundary is CSS's: `:host` and `:host(.wide)`
+  style the component's element, `::slotted(label)` what its slots hold
+  of the page, and `::part(title)` an element its document wrote with
+  `part="title"`, from the page's sheets or another component's
+  (`Combinator.Part`): the element is reached from the nearest element
+  above it that hosts the component that built it. Parts are elements, as
+  a control's parts are (`Dialog.titlePart`, a `dialog-title` the theme
+  selects by tag); what is new is the way across a boundary only a
+  component's own rules have, since a page's sheet reaches into a
+  component as it always did. `<style global>` opts out: its rules are
+  loaded unscoped, as an application's sheet. A reload of the component's
+  file swaps the type's styles in the document
+  (`Document.replace(_:with:)`), its number kept, so the elements it keeps
+  stay its own; a component given its first `<style>` or part by a reload
+  marks what it builds from then on. `:host(x)` and `::slotted(x)` are
+  indexed by what `x` names, as the element's own compound would be; a
+  `::part()` is reached by an attribute, which names nothing the
+  invalidator narrows by, so a class that changes before it restyles the
+  whole subtree, as `.dense [data-x]` does.
 - `.acss` — stylesheets. Tokenized and parsed by hand, with a selector
   parser on top; values are parsed per property. The target is the current
   level of each CSS module (the CSS Snapshot 2026):
@@ -297,7 +339,8 @@ import `Anbu.Charts.Geo`.
   | selectors | 4 | WD | `:is()`, `:where()`, `:has()`, `nth-child(… of …)`; Level 5 (FPWD) tracked |
   | css-cascade | 5 | CR | `@layer`; Level 6 (WD) for the scoped cascade |
   | css-nesting | 1 | WD | nested rules and `&` |
-  | css-scoping | 1 | FPWD | `@scope` |
+  | css-scoping | 1 | FPWD | `@scope`; `:host`, `:host()` and `::slotted()` in a component's `<style>` |
+  | css-shadow-parts | 1 | WD | `::part()` into a component |
   | css-contain | 3 | WD | container queries, `@container` |
   | css-conditional | 4 | CR | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
