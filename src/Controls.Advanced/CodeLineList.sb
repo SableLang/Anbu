@@ -1,0 +1,541 @@
+module Anbu.Controls.Advanced
+
+// What a file keeps a thing of for each of its lines — the lines' text in
+// a `CodeBuffer`, the state each starts in (`CodeLineStates`), the cells
+// each is wide and the rows it is wrapped onto (`CodeRowMap`) — kept in
+// chunks of at most `most` of them, so that a line put in or taken out
+// moves the rest of its chunk, not the rest of the file (#431).
+//
+// A chunk is found from an index by a Fenwick tree of the chunks' counts,
+// in steps of the logarithm of how many chunks there are; the one found
+// last is kept, so that reading lines in order, as everything that reads
+// lines does, looks nothing up. A list that weighs its elements — the
+// rows a line takes — keeps a second tree of the chunks' weights, and in
+// each chunk the weights before each element, worked out the first time
+// they are asked for after the chunk changed: so an index is found from a
+// weight (a row) as fast as a chunk is from an index.
+//
+// A chunk split, merged or dropped builds the trees again, in the chunks'
+// count: once in every `most / 2` lines put in, at worst.
+final class CodeLineList<Element> {
+    var chunks: Element[>..][>..] = []
+
+    // The Fenwick trees, 1-based in 0-based arrays: `counts[i - 1]` is the
+    // sum of the chunks' counts from `i - (i & -i)` up to `i`.
+    var counts: Int[>..] = []
+    var weights: Int[>..] = []
+
+    // Each chunk's weight, from which its tree is built again; and, where
+    // asked for, the weights before each of its elements.
+    var chunkWeights: Int[>..] = []
+    var before: Int[>..][>..] = []
+    var beforeKnown: Bool[>..] = []
+    let weigh: ((Element) -> Int)?
+
+    // Whether there is `weigh`: read where an element is set, as loading
+    // the closure costs a retain of it.
+    let weighs: Bool
+    var total: Int = 0
+    var totalWeight: Int = 0
+
+    // The chunk found last, where its elements start and where they end.
+    var hit: Int = 0
+    var hitStart: Int = 0
+    var hitEnd: Int = 0
+
+    init(weighing weigh: ((Element) -> Int)? = none) {
+        self.weigh = weigh
+        weighs = weigh != none
+    }
+
+    // Chunks made already, each of at most `lineChunkMost` elements, taken
+    // as they are.
+    init(chunks made: consuming Element[>..][>..], weighing weigh: ((Element) -> Int)? = none) {
+        self.weigh = weigh
+        weighs = weigh != none
+        reset(chunks: made)
+    }
+
+    // Its elements replaced by chunks made already, as `init(chunks:)`
+    // takes them: so that what holds a list holds it in a `let`, which
+    // reads it with no retain.
+    fn reset(chunks made: consuming Element[>..][>..]) {
+        chunks = made
+        total = 0
+        for chunk in chunks {
+            total += chunk.count
+        }
+
+        rebuild()
+    }
+
+    // Its elements replaced by so many of one, made straight into chunks
+    // of `lineChunkFilled`, with no array of them all first.
+    fn reset(repeating element: Element, count: Int) {
+        var made: Element[>..][>..] = []
+        var left = count
+        while left > 0 {
+            let size = left < lineChunkFilled ? left : lineChunkFilled
+            var chunk: Element[>..] = []
+            chunk.append(repeating: element, count: size)
+            made.append(chunk)
+            left -= size
+        }
+
+        reset(chunks: made)
+    }
+
+    var count: Int => total
+
+    // The weights of every element.
+    var weight: Int => weigh == none ? total : totalWeight
+
+    // Read in line: a call costs a retain of the element more (#431). The
+    // chunk found first and then read, which is read in place as a flat
+    // array's element is; a read that may call to find it in one branch
+    // and not in the other retains the element (and a list held in a
+    // `var` rather than a `let` field retains it again).
+    subscript(index: Int) -> Element {
+        @inline(always)
+        get {
+            if index < hitStart || index >= hitEnd {
+                find(index)
+            }
+
+            return chunks[hit][index - hitStart]
+        }
+        set {
+            if index < hitStart || index >= hitEnd {
+                find(index)
+            }
+
+            if weighs {
+                reweigh(hit, index - hitStart, newValue)
+            }
+
+            chunks[hit][index - hitStart] = newValue
+        }
+    }
+
+    // The chunk an index is in, and the index its first element has: for
+    // reading many in order, each from the chunk held rather than looked
+    // up. The chunk is shared, so it is let go of before the list changes.
+    @inline(always)
+    fn chunk(at index: Int) -> (Element[>..], Int) {
+        if index < hitStart || index >= hitEnd {
+            find(index)
+        }
+
+        return (chunks[hit], hitStart)
+    }
+
+    // Every element, in a growable array of their own.
+    fn toArray() -> Element[>..] {
+        var all: Element[>..] = []
+        all.reserveCapacity(total)
+        for chunk in chunks {
+            all.append(contentsOf: chunk[0..<chunk.count])
+        }
+
+        return all
+    }
+
+    // The elements from `index`, `removing` of them, replaced with others,
+    // the elements after them moved up or down: in the chunk they are in
+    // where it holds them, across chunks where they reach past it.
+    fn replace(_ index: Int, removing: Int, with items: Element[>..]) {
+        if removing == 0 && items.isEmpty {
+            return
+        }
+
+        if total == 0 {
+            insertAll(items)
+            return
+        }
+
+        // In the chunk the first is in, or at the end of the last where the
+        // elements go after every other.
+        if index >= total {
+            find(total - 1)
+        } else if index < hitStart || index >= hitEnd {
+            find(index)
+        }
+
+        let offset = index - hitStart
+        let size = chunks[hit].count
+        if offset + removing <= size && size - removing + items.count <= lineChunkMost {
+            replaceIn(hit, offset, removing, items)
+            return
+        }
+
+        replaceAcross(index, removing, items)
+    }
+
+    // The weights of the elements before `index`.
+    fn weight(before index: Int) -> Int {
+        guard let measure = weigh else {
+            return index
+        }
+
+        if index <= 0 {
+            return 0
+        }
+
+        if index >= total {
+            return totalWeight
+        }
+
+        if index < hitStart || index >= hitEnd {
+            find(index)
+        }
+
+        return fenwickPrefix(weights, hit) + inside(hit, measure)[index - hitStart]
+    }
+
+    // The element a weight falls in — the one whose weights start at or
+    // before it and end after it — and how far into its weight it falls.
+    // A weight past them all falls in the last.
+    fn index(atWeight wanted: Int) -> (Int, Int) {
+        guard let measure = weigh else {
+            return (wanted, 0)
+        }
+
+        if total == 0 {
+            return (0, 0)
+        }
+
+        let target = wanted < 0 ? 0 : (wanted >= totalWeight ? totalWeight - 1 : wanted)
+        let (chunk, rest) = fenwickSearch(weights, target)
+        let start = fenwickPrefix(counts, chunk)
+        hit = chunk
+        hitStart = start
+        hitEnd = start + chunks[chunk].count
+        let known = inside(chunk, measure)
+        // The last element whose weights before it are at most the rest.
+        var low = 0
+        var high = known.count - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if known[middle] <= rest {
+                low = middle
+            } else {
+                high = middle - 1
+            }
+        }
+
+        return (start + low, rest - known[low])
+    }
+
+    // ---- Chunks ----------------------------------------------------------------
+
+    // Finds the chunk an index is in, which is then the one found last.
+    fn find(_ index: Int) {
+        let (chunk, offset) = fenwickSearch(counts, index)
+        hit = chunk
+        hitStart = index - offset
+        hitEnd = hitStart + chunks[chunk].count
+    }
+
+    // The weights before each of a chunk's elements, worked out again
+    // where the chunk changed since.
+    fn inside(_ chunk: Int, _ measure: (Element) -> Int) -> Int[>..] {
+        if !beforeKnown[chunk] {
+            before[chunk].removeAll(keepingCapacity: true)
+            var sum = 0
+            for each in chunks[chunk] {
+                before[chunk].append(sum)
+                sum += measure(each)
+            }
+
+            beforeKnown[chunk] = true
+        }
+
+        return before[chunk]
+    }
+
+    // An element of a chunk about to be set to another: the chunk's
+    // weight changed by the difference.
+    fn reweigh(_ chunk: Int, _ offset: Int, _ element: Element) {
+        let measure = weigh!
+        let change = measure(element) - measure(chunks[chunk][offset])
+        if change != 0 {
+            reweigh(chunk, change)
+        }
+    }
+
+    // A chunk's weight changed by so much.
+    fn reweigh(_ chunk: Int, _ change: Int) {
+        chunkWeights[chunk] += change
+        totalWeight += change
+        beforeKnown[chunk] = false
+        fenwickAdd(&weights, chunk, change)
+    }
+
+    // A splice inside one chunk, which holds what it is left with: the
+    // elements kept are moved where they are, so it allocates nothing
+    // where the chunk has room.
+    fn replaceIn(_ chunk: Int, _ offset: Int, _ removing: Int, _ items: Element[>..]) {
+        var change = 0
+        if let measure = weigh {
+            var at = 0
+            while at < removing {
+                change -= measure(chunks[chunk][offset + at])
+                at += 1
+            }
+
+            for each in items {
+                change += measure(each)
+            }
+        }
+
+        let common = removing < items.count ? removing : items.count
+        var at = 0
+        while at < common {
+            chunks[chunk][offset + at] = items[at]
+            at += 1
+        }
+
+        let size = chunks[chunk].count
+        if items.count > removing {
+            // The rest at the end, and turned round to their place.
+            chunks[chunk].append(contentsOf: items[common..<items.count])
+            chunks[chunk].rotate(from: offset + common, to: size + items.count - removing, left: size - offset - common)
+        } else if removing > items.count {
+            // Those left over turned round to the end, and taken off it.
+            let gone = removing - items.count
+            chunks[chunk].rotate(from: offset + common, to: size, left: gone)
+            chunks[chunk].removeLast(gone)
+        }
+
+        let grown = items.count - removing
+        total += grown
+        hitEnd += grown
+        if grown != 0 {
+            fenwickAdd(&counts, chunk, grown)
+        }
+
+        if weigh != none {
+            beforeKnown[chunk] = false
+            if change != 0 {
+                chunkWeights[chunk] += change
+                totalWeight += change
+                fenwickAdd(&weights, chunk, change)
+            }
+        }
+
+        if chunks[chunk].isEmpty || (chunks[chunk].count < lineChunkFewest && chunks.count > 1) {
+            mergeSmall(chunk)
+        }
+    }
+
+    // A splice across chunks, or one that overfills its chunk: the chunks
+    // it reaches are made again, of the elements before it in the first,
+    // the new ones and those after it in the last, in chunks of `filled`;
+    // the others are left as they are.
+    fn replaceAcross(_ index: Int, _ removing: Int, _ items: Element[>..]) {
+        let firstChunk = index < total ? chunkOf(index) : chunks.count - 1
+        let firstStart = fenwickPrefix(counts, firstChunk)
+        let end = index + removing
+        let lastChunk = end < total ? chunkOf(end > index ? end - 1 : end) : chunks.count - 1
+        let lastStart = fenwickPrefix(counts, lastChunk)
+        var made: Element[>..] = []
+        made.reserveCapacity(index - firstStart + items.count + lastStart + chunks[lastChunk].count - end)
+        made.append(contentsOf: chunks[firstChunk][0..<(index - firstStart)])
+        made.append(contentsOf: items[0..<items.count])
+        let after = end - lastStart
+        let lastCount = chunks[lastChunk].count
+        if after < lastCount {
+            made.append(contentsOf: chunks[lastChunk][after..<lastCount])
+        }
+
+        var pieces: Element[>..][>..] = []
+        var at = 0
+        while at < made.count {
+            let upTo = at + lineChunkFilled < made.count ? at + lineChunkFilled : made.count
+            pieces.append(made[at..<upTo].toArray())
+            at = upTo
+        }
+
+        var rebuilt: Element[>..][>..] = []
+        rebuilt.reserveCapacity(chunks.count - (lastChunk - firstChunk + 1) + pieces.count)
+        var chunk = 0
+        while chunk < firstChunk {
+            rebuilt.append(chunks[chunk])
+            chunk += 1
+        }
+
+        for piece in pieces {
+            rebuilt.append(piece)
+        }
+
+        chunk = lastChunk + 1
+        while chunk < chunks.count {
+            rebuilt.append(chunks[chunk])
+            chunk += 1
+        }
+
+        chunks = rebuilt
+        total += items.count - removing
+        rebuild()
+    }
+
+    // The chunk an index is in.
+    fn chunkOf(_ index: Int) -> Int {
+        let (chunk, _) = fenwickSearch(counts, index)
+        return chunk
+    }
+
+    // Everything put in an empty list.
+    fn insertAll(_ items: Element[>..]) {
+        var at = 0
+        while at < items.count {
+            let end = at + lineChunkFilled < items.count ? at + lineChunkFilled : items.count
+            chunks.append(items[at..<end].toArray())
+            at = end
+        }
+
+        total = items.count
+        rebuild()
+    }
+
+    // A chunk left empty or small: taken out, or made one with the chunk
+    // after it (or before it, the last) where the two fit in one.
+    fn mergeSmall(_ chunk: Int) {
+        if chunks[chunk].isEmpty {
+            chunks.remove(at: chunk)
+            rebuild()
+            return
+        }
+
+        let other = chunk + 1 < chunks.count ? chunk + 1 : chunk - 1
+        if chunks[chunk].count + chunks[other].count > lineChunkFilled {
+            return
+        }
+
+        let low = chunk < other ? chunk : other
+        let moved = chunks[low + 1]
+        chunks[low].append(contentsOf: moved[0..<moved.count])
+        chunks.remove(at: low + 1)
+        rebuild()
+    }
+
+    // The trees built again from the chunks: after a chunk split, merged
+    // or dropped.
+    fn rebuild() {
+        counts.removeAll(keepingCapacity: true)
+        for chunk in chunks {
+            counts.append(chunk.count)
+        }
+
+        fenwickBuild(&counts)
+        if let measure = weigh {
+            chunkWeights.removeAll(keepingCapacity: true)
+            weights.removeAll(keepingCapacity: true)
+            totalWeight = 0
+            for chunk in chunks {
+                var sum = 0
+                for each in chunk {
+                    sum += measure(each)
+                }
+
+                chunkWeights.append(sum)
+                weights.append(sum)
+                totalWeight += sum
+            }
+
+            fenwickBuild(&weights)
+            while before.count < chunks.count {
+                before.append([])
+            }
+
+            while before.count > chunks.count {
+                before.removeLast()
+            }
+
+            beforeKnown.removeAll(keepingCapacity: true)
+            beforeKnown.append(repeating: false, count: chunks.count)
+        }
+
+        // Nothing is found yet: an empty range, which every index is
+        // outside.
+        hit = 0
+        hitStart = 0
+        hitEnd = 0
+    }
+}
+
+// The most a chunk holds; a list built at once fills them to
+// `lineChunkFilled`, so that lines put in split none at first.
+const lineChunkMost = 512
+const lineChunkFilled = 384
+
+// A chunk under this is made one with a neighbour where the two fit.
+const lineChunkFewest = 64
+
+// ---- Fenwick trees -------------------------------------------------------------
+
+// A tree made of the values it holds, in place.
+fn fenwickBuild(_ tree: inout Int[>..]) {
+    let size = tree.count
+    var at = 1
+    while at <= size {
+        let up = at + (at & -at)
+        if up <= size {
+            tree[up - 1] += tree[at - 1]
+        }
+
+        at += 1
+    }
+}
+
+// A value changed by so much.
+fn fenwickAdd(_ tree: inout Int[>..], _ index: Int, _ change: Int) {
+    var at = index + 1
+    while at <= tree.count {
+        tree[at - 1] += change
+        at += at & -at
+    }
+}
+
+// The sum of the values before an index.
+fn fenwickPrefix(_ tree: Int[>..], _ index: Int) -> Int {
+    var sum = 0
+    var at = index
+    while at > 0 {
+        sum += tree[at - 1]
+        at -= at & -at
+    }
+
+    return sum
+}
+
+// The index whose values a sum falls in, all of them more than none,
+// and how far into it: the last index whose sum before it is at most
+// the sum. Past them all, the last, and how far past its start.
+fn fenwickSearch(_ tree: Int[>..], _ wanted: Int) -> (Int, Int) {
+    let size = tree.count
+    var step = 1
+    while step * 2 <= size {
+        step *= 2
+    }
+
+    var at = 0
+    var rest = wanted
+    while step > 0 {
+        let next = at + step
+        if next <= size && tree[next - 1] <= rest {
+            at = next
+            rest -= tree[next - 1]
+        }
+
+        step /= 2
+    }
+
+    if at >= size {
+        // Past the end: in the last, counted from its start.
+        let last = size - 1
+        return (last, wanted - fenwickPrefix(tree, last))
+    }
+
+    return (at, rest)
+}
