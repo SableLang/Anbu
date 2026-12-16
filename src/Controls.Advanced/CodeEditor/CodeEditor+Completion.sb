@@ -1,0 +1,1047 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Sable.Drawing
+
+// A `CodeEditor`'s completion (#423), as Monaco's suggest widget: the items
+// its language services give (`CodeLanguageServices.completion`), asked
+// for by Control-Space or a trigger character, filtered and ordered by a
+// `FuzzyMatcher` as the word is typed, shown in a `CodeCompletionWidget`
+// and accepted at every caret; and the snippets an item, or
+// `insertSnippet(_:)`, puts in, whose stops Tab and Shift-Tab move between
+// (`CodeSnippetSession`).
+//
+// All of it is kept in one `CodeCompletionState`, made the first time it is
+// wanted; an editor tests two flags on a key, a typed character and a move
+// of its caret — whether a list is shown or awaited, and whether a
+// snippet's stops are being moved between — and does nothing else.
+extension CodeEditor {
+    // ---- What is shown -----------------------------------------------------------------
+
+    /// Its completion list: none until a completion is first shown, and
+    /// kept, closed, once it is taken down.
+    public var completionWidget: CodeCompletionWidget? => suggest?.widget
+
+    /// The items the list shows now, best first; empty while it is not
+    /// shown.
+    public var completions: CompletionItem[>..] {
+        get {
+            var made: CompletionItem[>..] = []
+            if let state = suggest {
+                if state.isOpen {
+                    for index in state.shown {
+                        made.append(state.items[index])
+                    }
+                }
+            }
+
+            return made
+        }
+    }
+
+    /// Which of `completions` is chosen: Up and Down move it, and setting
+    /// it chooses another (held to the list). 0 while nothing is shown.
+    public var completionIndex: Int {
+        get => isCompleting ? suggest!.chosen : 0
+        set {
+            if let state = suggest {
+                if state.isOpen {
+                    chooseCompletion(state, newValue)
+                }
+            }
+        }
+    }
+
+    /// Whether the list is shown.
+    public var isCompleting: Bool => suggest?.isOpen ?? false
+
+    /// Whether the services have been asked for a completion and have not
+    /// answered yet.
+    public var isAwaitingCompletion: Bool => suggest?.waiting ?? false
+
+    // ---- Asking ----------------------------------------------------------------------
+
+    /// Asks its language services what fits at the caret
+    /// (`CodeLanguageServices.completion`), and shows it below the start of
+    /// the word before the caret as they answer; Control-Space. Typing
+    /// filters the list as it goes, asking again only where the list said
+    /// it is incomplete; an answer for a text since edited, or that comes
+    /// once the caret has left the word, is dropped. Takes the completion
+    /// down where there are no services for it.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.completion = { buffer, query, reply in
+    ///     reply.answer(CompletionList([CompletionItem("length", kind: .Property), CompletionItem("lowercased", kind: .Method)]))
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.languageServices = services
+    /// editor.insert("name.len")
+    /// editor.showCompletion()
+    /// scheduler.flush()   // asked
+    /// scheduler.flush()   // answered
+    /// assert(editor.isCompleting && editor.completions.count == 1 && editor.completions[0].label == "length")
+    /// assert(editor.acceptCompletion() && editor.source == "name.length")
+    /// ```
+    public fn showCompletion() {
+        askCompletion("")
+    }
+
+    // Asks for a completion at the caret, for a character typed or none.
+    fn askCompletion(_ trigger: String) {
+        guard let held = serving else {
+            hideCompletion()
+            return
+        }
+
+        if held.services.completion == none {
+            hideCompletion()
+            return
+        }
+
+        let state = suggestState
+        let word = store.word(before: place)
+        if state.isOpen {
+            hideCompletion()
+        }
+
+        state.start = place.at(column: place.column - word.count)
+        state.choosing = false
+        completing = true
+        askAgain(state, held, trigger)
+    }
+
+    fn askAgain(_ state: CodeCompletionState, _ held: CodeServiceState, _ trigger: String) {
+        state.waiting = true
+        state.askedVersion = store.version
+        completionChannel(held).ask(CodeQuery(version: store.version, position: place, text: trigger))
+    }
+
+    // The services answered: the list is shown, filtered by what has been
+    // typed since, where the caret is still in the word asked about.
+    fn completionAnswered(_ answer: CodeAnswer<CompletionList>) {
+        guard let state = suggest else {
+            return
+        }
+
+        if !state.waiting {
+            return
+        }
+
+        state.waiting = false
+        if completionPrefix(state) == none {
+            hideCompletion()
+            return
+        }
+
+        state.items = answer.value.items
+        state.incomplete = answer.value.isIncomplete
+        state.choosing = false
+        loadItems(state)
+        filterCompletion(state)
+    }
+
+    // What is known of each item, kept beside the items: what it is
+    // matched by, and its place in the order of what it is sorted by.
+    fn loadItems(_ state: CodeCompletionState) {
+        let count = state.items.count
+        var keys: String[>..] = []
+        var sorts: String[>..] = []
+        var order: Int[>..] = []
+        for item in state.items {
+            keys.append(item.filterKey)
+            sorts.append(item.sortKey)
+            order.append(order.count)
+        }
+
+        order.sort(by: { a, b in sorts[a] != sorts[b] ? sorts[a] < sorts[b] : a < b })
+        var ranks: Int[>..] = []
+        var resolved: Bool[>..] = []
+        for _ in order {
+            ranks.append(0)
+            resolved.append(false)
+        }
+
+        var at = 0
+        while at < count {
+            ranks[order[at]] = at
+            at += 1
+        }
+
+        state.filterKeys = keys
+        state.ranks = ranks
+        state.resolved = resolved
+        state.scores = ranks
+        state.resolving = -1
+        state.hasFiltered = false
+    }
+
+    // ---- Filtering -------------------------------------------------------------------
+
+    // What has been typed of the word being completed, from where it starts
+    // to the caret; none where the caret has left it — to another line,
+    // before its start, or past a character no word has (any character,
+    // in a placeholder's choices).
+    fn completionPrefix(_ state: CodeCompletionState) -> String? {
+        let start = state.start
+        let at = place
+        if at.line != start.line || at.column < start.column || at.column > store.length(of: at.line) {
+            return none
+        }
+
+        let typed = store.line(at.line).slice(from: start.column, to: at.column)
+        if !state.choosing {
+            for character in typed {
+                if !CodeBuffer.isWord(character) {
+                    return none
+                }
+            }
+        }
+
+        return typed
+    }
+
+    // Filters the list by what has been typed of the word, and shows it;
+    // takes it down where the caret has left the word or nothing matches.
+    fn filterCompletion(_ state: CodeCompletionState) {
+        guard let typed = completionPrefix(state) else {
+            hideCompletion()
+            return
+        }
+
+        if state.hasFiltered && typed == state.filtered {
+            return
+        }
+
+        state.hasFiltered = true
+        state.filtered = typed
+        refilter(state, typed)
+    }
+
+    // Matches every item against a pattern, the best first, and among
+    // those that match as well, in the order of their sort keys.
+    fn refilter(_ state: CodeCompletionState, _ pattern: String) {
+        let matcher = state.matcher
+        matcher.pattern = pattern
+        state.shown.removeAll(keepingCapacity: true)
+        let keys = state.filterKeys
+        let count = keys.count
+        var index = 0
+        while index < count {
+            if let value = matcher.score(keys[index]) {
+                state.scores[index] = value
+                state.shown.append(index)
+            }
+
+            index += 1
+        }
+
+        if state.shown.isEmpty {
+            hideCompletion()
+            return
+        }
+
+        let scores = state.scores
+        let ranks = state.ranks
+        state.shown.sort(by: { a, b in scores[a] != scores[b] ? scores[a] > scores[b] : ranks[a] < ranks[b] })
+        state.chosen = 0
+        presentCompletion(state)
+    }
+
+    // Shows the list as it is filtered now, the first chosen.
+    fn presentCompletion(_ state: CodeCompletionState) {
+        let widget = completionWidgetOf(state)
+        let opening = !state.isOpen
+        state.isOpen = true
+        completing = true
+        // Opened first, so that the list is in the document and reads its
+        // row height as it is fitted to its rows.
+        if opening {
+            placeCompletion(state)
+        }
+
+        widget.fit(state.shown.count)
+        widget.list.scrollIntoView(state.chosen)
+        widget.list.realise()
+
+        chosenChanged(state)
+    }
+
+    // The caret moved, or the text under it changed, while the list is
+    // shown or awaited: filtered again, asked again where the list is
+    // incomplete or not yet come, or taken down where the caret has left
+    // the word.
+    fn completionMoved(_ state: CodeCompletionState) {
+        if completionPrefix(state) == none {
+            hideCompletion()
+            return
+        }
+
+        if (state.waiting || (state.incomplete && !state.choosing)) && store.version != state.askedVersion {
+            if let held = serving {
+                askAgain(state, held, "")
+            }
+        }
+
+        if state.isOpen {
+            filterCompletion(state)
+        }
+    }
+
+    // Text is about to be typed while the list is shown: one of the chosen
+    // item's commit characters accepts it first.
+    @inline(never)
+    fn completionTyped(_ text: String) {
+        guard let state = suggest else {
+            return
+        }
+
+        if !state.isOpen || state.chosen >= state.shown.count || text.count != 1 {
+            return
+        }
+
+        let commits = state.items[state.shown[state.chosen]].commitCharacters
+        if commits.isEmpty {
+            return
+        }
+
+        if let typed = text.first {
+            if commits.contains(typed) {
+                acceptCompletion()
+            }
+        }
+    }
+
+    // ---- Choosing --------------------------------------------------------------------
+
+    fn chooseCompletion(_ state: CodeCompletionState, _ index: Int) {
+        let count = state.shown.count
+        if count == 0 {
+            return
+        }
+
+        state.chosen = index < 0 ? 0 : (index >= count ? count - 1 : index)
+        if let widget = state.widget {
+            widget.list.scrollIntoView(state.chosen)
+            widget.list.realise()
+        }
+
+        chosenChanged(state)
+    }
+
+    // The item chosen is described beside the list, and filled in by the
+    // services where they can.
+    fn chosenChanged(_ state: CodeCompletionState) {
+        if let widget = state.widget {
+            widget.describe(state.chosen < state.shown.count ? state.items[state.shown[state.chosen]] : none)
+        }
+
+        // Said as "label, i of n" to a screen reader (#432).
+        if listened && state.isOpen && state.chosen < state.shown.count {
+            completionSpoken(state)
+        }
+
+        if let held = serving {
+            if held.services.resolveCompletion != none && !state.choosing && state.chosen < state.shown.count {
+                let index = state.shown[state.chosen]
+                if !state.resolved[index] && state.resolving != index {
+                    state.resolving = index
+                    resolveChannel(held).ask(CodeQuery(version: store.version, position: place, item: state.items[index]))
+                }
+            }
+        }
+    }
+
+    // The services filled an item in: it takes the place of the one asked
+    // about, if that is still in the list.
+    fn completionResolved(_ answer: CodeAnswer<CompletionItem>) {
+        guard let state = suggest else {
+            return
+        }
+
+        let index = state.resolving
+        state.resolving = -1
+        if !state.isOpen || index < 0 || index >= state.items.count {
+            return
+        }
+
+        if let asked = answer.query.item {
+            if asked != state.items[index] {
+                return
+            }
+        }
+
+        state.items[index] = answer.value
+        state.resolved[index] = true
+        if let widget = state.widget {
+            widget.list.realise()
+        }
+
+        chosenChanged(state)
+    }
+
+    // Fills a row of the list in for the item shown there.
+    fn bindCompletionRow(_ row: Element, _ item: Int) {
+        guard let state = suggest else {
+            return
+        }
+
+        if item >= state.shown.count || row.childCount < 3 {
+            return
+        }
+
+        let entry = state.items[state.shown[item]]
+        let icon = row.child(at: 0) as! Icon
+        let kind = entry.kind.className
+        if !icon.hasClass(kind) {
+            for worn in icon.classes {
+                if worn.hasPrefix("kind-") {
+                    icon.removeClass(worn)
+                }
+            }
+
+            icon.addClass(kind)
+        }
+
+        icon.name = entry.kind.iconName
+        let label = row.child(at: 1) as! MatchedText
+        label.show(entry.label, matches: state.matcher.matches(in: entry.label))
+        row.child(at: 2).text = entry.detail
+        if item == state.chosen {
+            row.addClass("selected")
+        } else {
+            row.removeClass("selected")
+        }
+    }
+
+    // ---- Showing and hiding ----------------------------------------------------------
+
+    /// Takes the completion down, and stops awaiting one. A snippet's stops
+    /// are still moved between.
+    public fn hideCompletion() {
+        completing = false
+        guard let state = suggest else {
+            return
+        }
+
+        state.isOpen = false
+        state.waiting = false
+        state.choosing = false
+        state.chosen = 0
+        state.resolving = -1
+        state.hasFiltered = false
+        if let widget = state.widget {
+            if widget.isOpen {
+                widget.close()
+            }
+        }
+    }
+
+    // The list was closed by a press elsewhere.
+    fn completionDismissed() {
+        if completing {
+            hideCompletion()
+        }
+    }
+
+    // Puts the list below the start of the word, or above it where it
+    // fits there and not below: beside a cell of the lines at that place.
+    fn placeCompletion(_ state: CodeCompletionState) {
+        guard let widget = state.widget else {
+            return
+        }
+
+        let row = rowAt(state.start)
+        if row < 0 {
+            return
+        }
+
+        let anchor = completionAnchorOf(state)
+        anchor.offset = PointF(x: F32(cellsAcross(row, state.start.line, state.start.column)) * characterWidth, y: F32(row) * rowHeight)
+        widget.show(at: anchor)
+    }
+
+    // The lines scrolled under the list: it goes with them.
+    @inline(never)
+    fn completionScrolled() {
+        if let state = suggest {
+            if let widget = state.widget {
+                if state.isOpen {
+                    widget.reposition()
+                }
+            }
+        }
+    }
+
+    // ---- Accepting -------------------------------------------------------------------
+
+    /// Puts the chosen item in, at every caret, as one step of undo with
+    /// its additional edits; whether there was one to. As usual over the
+    /// item's `insertRange` — what was typed of the word — or, `replacing`,
+    /// its `replaceRange`, the rest of the word after the caret too;
+    /// unless given, as `completionReplaces` says. Enter and Tab accept,
+    /// Shift-Enter and Shift-Tab the other way. A snippet's stops are then
+    /// moved between with Tab (`insertSnippet(_:)`). Raises a
+    /// `CompletionAcceptedEvent`.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.completion = { buffer, query, reply in
+    ///     reply.answer(CompletionList([CompletionItem("count", kind: .Variable)]))
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.languageServices = services
+    /// editor.source = "cotal"
+    /// editor.move(to: TextPosition(line: 0, column: 2))
+    /// editor.showCompletion()
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.acceptCompletion(replacing: true) && editor.source == "count")
+    /// ```
+    @discardable
+    public fn acceptCompletion(replacing: Bool? = none) -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        if !state.isOpen || state.chosen >= state.shown.count || isReadOnly {
+            return false
+        }
+
+        let item = state.items[state.shown[state.chosen]]
+        let wide = replacing ?? completionReplaces
+        let span = selection
+        var range = TextRange(start: state.start, end: span.end)
+        if state.choosing {
+            // A placeholder's choice takes the placeholder's place.
+            if let session = state.session {
+                range = session.placeholder(at: place) ?? range
+            }
+        } else if wide {
+            range = item.replaceRange ?? item.insertRange ?? TextRange(start: state.start, end: wordEnd(after: span.end))
+        } else if let given = item.insertRange {
+            range = given
+        }
+
+        // How far it reaches either side of the selection: as far around
+        // each caret.
+        let before = range.start.line == span.start.line && range.start.column < span.start.column ? span.start.column - range.start.column : 0
+        let after = range.end.line == span.end.line && range.end.column > span.end.column ? range.end.column - span.end.column : 0
+        hideCompletion()
+        let edit = begin()
+        if !item.additionalEdits.isEmpty {
+            applyEdits(item.additionalEdits)
+        }
+
+        putAtCarets(item.text, snippet: item.isSnippet, before: before, after: after)
+        commit(edit, typing: false)
+        refresh()
+        moved()
+        EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
+        return true
+    }
+
+    // Where the word at a place ends.
+    fn wordEnd(after at: TextPosition) -> TextPosition {
+        var column = 0
+        var end = at.column
+        for character in store.line(at.line) {
+            if column >= at.column {
+                if !CodeBuffer.isWord(character) {
+                    break
+                }
+
+                end = column + 1
+            }
+
+            column += 1
+        }
+
+        return at.at(column: end)
+    }
+
+    // ---- Snippets --------------------------------------------------------------------
+
+    /// Puts a snippet in (`CodeSnippet`) in place of every caret's
+    /// selection, as one step of undo: each line after its first indented
+    /// as the caret's line is, and each tab an indent of the editor's
+    /// (`insertSpaces`). Its first stop is then selected — every mirror of
+    /// it, a caret each — and Tab and Shift-Tab go to the next and the
+    /// previous, a choice's options offered in the completion list, until
+    /// Tab comes to its last stop (`$0`, or its end), Escape is pressed or
+    /// the caret leaves the stop (`isInSnippet`). Its stops move with every
+    /// edit.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.insertSnippet("for ${1:i} in ${2:items} {\n\t$0\n}")
+    /// assert(editor.source == "for i in items {\n    \n}" && editor.selectedText == "i" && editor.isInSnippet)
+    /// editor.insert("index")
+    /// assert(editor.nextPlaceholder() && editor.selectedText == "items")
+    /// assert(editor.nextPlaceholder() && editor.caret == TextPosition(line: 1, column: 4) && !editor.isInSnippet)
+    /// ```
+    public fn insertSnippet(_ source: String) {
+        if isReadOnly {
+            return
+        }
+
+        if completing {
+            hideCompletion()
+        }
+
+        let edit = begin()
+        putAtCarets(source, snippet: true, before: 0, after: 0)
+        commit(edit, typing: false)
+        refresh()
+        moved()
+    }
+
+    /// Whether Tab moves between the stops of a snippet put in.
+    public var isInSnippet: Bool => snippeting
+
+    /// Goes to the next stop of the snippet put in, selecting it at every
+    /// mirror; the last ends the snippet. Whether there was one: Tab.
+    @discardable
+    public fn nextPlaceholder() -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        guard let session = state.session else {
+            return false
+        }
+
+        if session.at + 1 >= session.order.count {
+            endSnippet()
+            return false
+        }
+
+        visitStop(state, session, session.at + 1)
+        return true
+    }
+
+    /// Goes back to the stop before; whether there was one: Shift-Tab.
+    @discardable
+    public fn previousPlaceholder() -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        guard let session = state.session else {
+            return false
+        }
+
+        if session.at <= 0 {
+            return false
+        }
+
+        visitStop(state, session, session.at - 1)
+        return true
+    }
+
+    /// Stops moving between a snippet's stops, leaving the carets where
+    /// they are: Escape.
+    public fn endSnippet() {
+        snippeting = false
+        guard let state = suggest else {
+            return
+        }
+
+        if let session = state.session {
+            state.session = none
+            session.end()
+        }
+    }
+
+    // A text in place of every caret's selection and as much either side
+    // as given, each caret after it; a snippet's stops tracked, at every
+    // caret, and its first visited. Part of the edit begun by the caller.
+    fn putAtCarets(_ text: String, snippet isSnippet: Bool, before: Int, after: Int) {
+        let state = suggestState
+        state.steering = true
+        var parsed: CodeSnippet? = none
+        var session: CodeSnippetSession? = none
+        if isSnippet {
+            endSnippet()
+            let made = CodeSnippet(text, variables: { name in self.snippetVariable(name) })
+            parsed = made
+            if !made.stops.isEmpty {
+                session = CodeSnippetSession(store)
+            }
+        }
+
+        editing = true
+        let order = caretOrder()
+        var index = order.count - 1
+        while index >= 0 {
+            let id = order[index]
+            index -= 1
+            let caret = placeOf(id)
+            let anchor = otherOf(id)
+            let first = caret < anchor ? caret : anchor
+            let last = caret < anchor ? anchor : caret
+            let from = first.at(column: first.column - before > 0 ? first.column - before : 0)
+            let reach = last.column + after
+            let length = store.length(of: last.line)
+            let to = last.at(column: reach < length ? reach : length)
+            let hole = from != to ? take(from: from, to: to) : from
+            var end = hole
+            if let snippet = parsed {
+                let (shaped, offsets) = shape(snippet, on: hole.line)
+                end = shaped.isEmpty ? hole : put(shaped, at: hole)
+                if let held = session {
+                    var hasLast = false
+                    for stop in snippet.stops {
+                        let start = CodeEditor.position(in: shaped, offsets[stop.start], from: hole)
+                        let finish = CodeEditor.position(in: shaped, offsets[stop.end], from: hole)
+                        held.add(stop.index, TextRange(start: start, end: finish), choices: stop.choices)
+                        hasLast = hasLast || stop.index == 0
+                    }
+
+                    if !hasLast {
+                        held.add(0, TextRange(at: end), choices: [])
+                    }
+                }
+            } else if !text.isEmpty {
+                end = put(text, at: hole)
+            }
+
+            setCaret(id, end, anchor: end)
+        }
+
+        editing = false
+        mergeCarets()
+        if let held = session {
+            held.ordered()
+            state.session = held
+            snippeting = true
+            if let shownIn = document {
+                shownIn.use(CodeCompletionWidget.styles)
+            }
+
+            held.decorations = createDecorations()
+            visitStop(state, held, 0)
+        }
+
+        state.steering = false
+    }
+
+    // Tab comes to a stop: every placeholder of it selected, a caret each,
+    // and its choices offered; the last stop ends the snippet there.
+    fn visitStop(_ state: CodeCompletionState, _ session: CodeSnippetSession, _ step: Int) {
+        let steering = state.steering
+        state.steering = true
+        if completing {
+            hideCompletion()
+        }
+
+        session.visit(step)
+        let ranges = session.ranges(of: session.current)
+        var chosen: CodeSelection[>..] = []
+        let last = session.isAtLast
+        for range in ranges {
+            chosen.append(last ? CodeSelection(at: range.end) : CodeSelection(anchor: range.start, caret: range.end))
+        }
+
+        if !chosen.isEmpty {
+            selections = chosen
+        }
+
+        if last {
+            endSnippet()
+        } else {
+            if let shown = session.decorations {
+                shown.set(session.marked())
+            }
+
+            if let offered = session.choices[session.current] {
+                if !ranges.isEmpty {
+                    offerChoices(state, offered, ranges[0])
+                }
+            }
+        }
+
+        state.steering = steering
+    }
+
+    // A placeholder's choices, in the completion list, all of them shown
+    // until something is typed.
+    fn offerChoices(_ state: CodeCompletionState, _ offered: String[>..], _ range: TextRange) {
+        // In the order written.
+        var items: CompletionItem[>..] = []
+        for each in offered {
+            items.append(CompletionItem(each, kind: .Value, sortText: "\(100000 + items.count)"))
+        }
+
+        state.items = items
+        state.incomplete = false
+        state.waiting = false
+        state.start = range.start
+        state.choosing = true
+        loadItems(state)
+        state.hasFiltered = true
+        state.filtered = completionPrefix(state) ?? ""
+        refilter(state, "")
+    }
+
+    // The caret moved while a snippet's stops are moved between: one that
+    // left the stop ends the snippet; else its placeholders are shown
+    // where they are now.
+    fn snippetMoved(_ state: CodeCompletionState) {
+        guard let session = state.session else {
+            snippeting = false
+            return
+        }
+
+        if session.placeholder(at: place) == none {
+            endSnippet()
+            return
+        }
+
+        if let shown = session.decorations {
+            shown.set(session.marked())
+        }
+    }
+
+    // A snippet's text as it goes in on a line: each line after its first
+    // indented as that line is, each tab an indent of the editor's; and
+    // where each character of the snippet's text went in it.
+    fn shape(_ snippet: CodeSnippet, on line: Int) -> (String, Int[>..]) {
+        let indent = store.line(line).slice(from: 0, to: store.indent(of: line))
+        var unit = "\t"
+        if insertSpaces {
+            unit = ""
+            var count = 0
+            while count < tabSize {
+                unit += " "
+                count += 1
+            }
+        }
+
+        var made = ""
+        var offsets: Int[>..] = []
+        var length = 0
+        for character in snippet.text {
+            offsets.append(length)
+            if character == '\n' {
+                made += "\n" + indent
+                length += 1 + indent.count
+            } else if character == '\t' {
+                made += unit
+                length += unit.count
+            } else {
+                made += "\(character)"
+                length += 1
+            }
+        }
+
+        offsets.append(length)
+        return (made, offsets)
+    }
+
+    // Where a character of a text put in at a place is.
+    static fn position(in text: String, _ offset: Int, from start: TextPosition) -> TextPosition {
+        var line = start.line
+        var column = start.column
+        var index = 0
+        for character in text {
+            if index == offset {
+                break
+            }
+
+            if character == '\n' {
+                line += 1
+                column = 0
+            } else {
+                column += 1
+            }
+
+            index += 1
+        }
+
+        return TextPosition(line: line, column: column)
+    }
+
+    // What a snippet's variable is here: Monaco's of the selection, the
+    // caret's line and word, and the line's index and number.
+    fn snippetVariable(_ name: String) -> String? {
+        if name == "TM_SELECTED_TEXT" {
+            return selectedText
+        }
+
+        if name == "TM_CURRENT_LINE" {
+            return store.line(place.line)
+        }
+
+        if name == "TM_CURRENT_WORD" {
+            if let word = wordRange(at: place) {
+                return store.slice(from: word.start, to: word.end)
+            }
+
+            return ""
+        }
+
+        if name == "TM_LINE_INDEX" {
+            return "\(place.line)"
+        }
+
+        if name == "TM_LINE_NUMBER" {
+            return "\(place.line + 1)"
+        }
+
+        return none
+    }
+
+    // ---- Keys and moves --------------------------------------------------------------
+
+    // A key while the list is shown or awaited, or a snippet's stops are
+    // moved between: whether it was theirs.
+    @inline(never)
+    fn suggestKey(_ key: KeyCode, _ held: KeyModifiers) -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        let plain = held == .None
+        if state.isOpen {
+            let count = state.shown.count
+            let page = CodeCompletionWidget.visibleRows - 1
+            if plain && key == .Down {
+                chooseCompletion(state, (state.chosen + 1) % count)
+                return true
+            }
+
+            if plain && key == .Up {
+                chooseCompletion(state, (state.chosen + count - 1) % count)
+                return true
+            }
+
+            if plain && key == .PageDown {
+                chooseCompletion(state, state.chosen + page)
+                return true
+            }
+
+            if plain && key == .PageUp {
+                chooseCompletion(state, state.chosen - page)
+                return true
+            }
+
+            if (plain || held == .Shift) && (key == .Enter || key == .KeypadEnter || key == .Tab) {
+                return acceptCompletion(replacing: plain ? completionReplaces : !completionReplaces)
+            }
+
+            if plain && key == .Escape {
+                hideCompletion()
+                return true
+            }
+        } else if state.waiting && plain && key == .Escape {
+            hideCompletion()
+            return true
+        }
+
+        if snippeting {
+            if key == .Tab && plain {
+                nextPlaceholder()
+                return true
+            }
+
+            if key == .Tab && held == .Shift {
+                previousPlaceholder()
+                return true
+            }
+
+            if key == .Escape && plain {
+                endSnippet()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The caret moved, or the text at it changed, while the list is shown
+    // or awaited or a snippet's stops are moved between.
+    @inline(never)
+    fn suggestMoved() {
+        guard let state = suggest else {
+            return
+        }
+
+        if state.steering {
+            return
+        }
+
+        if snippeting {
+            snippetMoved(state)
+        }
+
+        if completing {
+            completionMoved(state)
+        }
+    }
+
+    // ---- Inside ----------------------------------------------------------------------
+
+    var suggestState: CodeCompletionState {
+        get {
+            if let made = suggest {
+                return made
+            }
+
+            let made = CodeCompletionState()
+            suggest = made
+            return made
+        }
+    }
+
+    fn completionWidgetOf(_ state: CodeCompletionState) -> CodeCompletionWidget {
+        if let made = state.widget {
+            return made
+        }
+
+        let made = CodeCompletionWidget()
+        made.editor = self
+        // In no tree until it opens, it reads what is provided where the
+        // editor is (`Overlay`).
+        made.ambientParent = self
+        state.widget = made
+        return made
+    }
+
+    fn completionAnchorOf(_ state: CodeCompletionState) -> Element {
+        if let made = state.anchor {
+            return made
+        }
+
+        let made = Element("code-completion-anchor")
+        scroller.content.append(made)
+        state.anchor = made
+        return made
+    }
+
+    fn completionChannel(_ held: CodeServiceState) -> CodeServiceChannel<CompletionList> {
+        if let made = held.completion {
+            return made
+        }
+
+        let made = channel(held, { services in services.completion }, { editor, answer in editor.completionAnswered(answer) })
+        held.completion = made
+        return made
+    }
+
+    fn resolveChannel(_ held: CodeServiceState) -> CodeServiceChannel<CompletionItem> {
+        if let made = held.resolving {
+            return made
+        }
+
+        let made = channel(held, { services in services.resolveCompletion }, { editor, answer in editor.completionResolved(answer) })
+        held.resolving = made
+        return made
+    }
+}

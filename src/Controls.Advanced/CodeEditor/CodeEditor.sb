@@ -150,6 +150,14 @@ import Sable.Time
 /// it is typed and wraps a selection in it, and indents after an opening
 /// bracket; plain text, its own until it is given another, does none of it.
 ///
+/// **Completion, as Monaco's suggest widget** (`CodeEditor+Completion.sb`):
+/// its language services' items (`CodeLanguageServices.completion`), asked
+/// for by Control-Space or a trigger character, filtered fuzzily as the
+/// word is typed (`FuzzyMatcher`), each with its kind's icon, its detail
+/// and its documentation beside the list (`CodeCompletionWidget`), and
+/// accepted at every caret; a snippet's stops (`insertSnippet(_:)`,
+/// `CodeSnippet`) moved between with Tab and Shift-Tab.
+///
 /// **What a screen reader reads** (#432): the file, through the bridge's
 /// text interface (`accessibleText`, `AccessibleText`) — offsets from its
 /// start, a range or a line at a time, read from the buffer as they are
@@ -220,14 +228,12 @@ public final class CodeEditor: Control, TextInputTarget {
     @sideways
     public let panel: VirtualizingPanel
 
-    /// The completion's list.
-    @sideways
-    public let completion: Element
-
-    /// What to offer when a completion is asked for, given the editor and
-    /// the word before the caret; none for nothing. A function rather than
-    /// a list, because what fits depends on where the caret is.
-    public var completionProvider: ((CodeEditor, String) -> CompletionItem[>..])? = none
+    /// Whether accepting a completion replaces the rest of the word after
+    /// the caret too (an item's `replaceRange`), as Monaco's
+    /// `suggest.insertMode` "replace" does, rather than only what was typed
+    /// of it (`insertRange`), its "insert" and the default. Shift-Enter and
+    /// Shift-Tab accept the other way.
+    public var completionReplaces: Bool = false
 
     /// What adds to its context menu as it opens, after its own Cut, Copy,
     /// Paste and Command Palette; none for nothing.
@@ -337,8 +343,6 @@ public final class CodeEditor: Control, TextInputTarget {
     var batched: Bool = false
     var stopColumns: Int[>..] = []
     var stopCells: Int[>..] = []
-    var anchorX: F32 = 0
-    var anchorTop: F32 = 0
 
     // The folds given (`setFolds`), in order of their first lines, and the
     // folds collapsed, in the same order: each a range from its first
@@ -346,10 +350,14 @@ public final class CodeEditor: Control, TextInputTarget {
     var givenMarks: TrackedRange[>..] = []
     var collapsedMarks: TrackedRange[>..] = []
     var gutterRows: CodeGutterRow[>..] = []
-    var offered: CompletionItem[>..] = []
-    var offeredRows: Element[>..] = []
-    var chosen: Int = 0
+
+    // Its completion and its snippets (`CodeEditor+Completion.sb`): none
+    // until first wanted; and whether a list is shown or awaited, and
+    // whether a snippet's stops are moved between, which is all an editor
+    // that does neither reads on a key, a character typed and a move.
+    var suggest: CodeCompletionState? = none
     var completing: Bool = false
+    var snippeting: Bool = false
     var editing: Bool = false
     var composing: String = ""
     var composingAt: Int = 0
@@ -400,11 +408,9 @@ public final class CodeEditor: Control, TextInputTarget {
         caretLayer = over
         currentLinePart = Element("code-current-line")
         probe = Element("code-metrics")
-        completion = CodeCompletionList()
         super.init("code-editor", id: id, classes: classes)
         under.editor = self
         over.editor = self
-        (completion as! CodeCompletionList).editor = self
         append(gutter)
         append(body)
         body.append(selectionLayer)
@@ -412,9 +418,7 @@ public final class CodeEditor: Control, TextInputTarget {
         body.append(caretLayer)
         body.append(currentLinePart)
         gutter.append(probe)
-        append(completion)
         probe.text = "0"
-        completion.addClass("hidden")
         panel.makeRow = { CodeLine() }
         panel.bindRow = [weak self] (row, item) => {
             if let owner = self {
@@ -725,16 +729,6 @@ public final class CodeEditor: Control, TextInputTarget {
             return made
         }
     }
-
-    /// What the completion offers now, filtered by the word before the
-    /// caret.
-    public var completions: CompletionItem[>..] => offered
-
-    /// Which of them is chosen.
-    public var completionIndex: Int => chosen
-
-    /// Whether the completion is up.
-    public var isCompleting: Bool => completing
 
     /// How tall a row is: the cascade's `--row-height`, as for every
     /// virtualised list.
@@ -1085,6 +1079,9 @@ public final class CodeEditor: Control, TextInputTarget {
     fn scrolled() {
         realiseGutter()
         layersChanged()
+        if completing {
+            completionScrolled()
+        }
     }
 
     fn layersChanged() {
@@ -2346,6 +2343,10 @@ public final class CodeEditor: Control, TextInputTarget {
         if serving != none {
             servicesCaretMoved()
         }
+
+        if completing || snippeting {
+            suggestMoved()
+        }
     }
 
     fn announce() {
@@ -2499,10 +2500,13 @@ public final class CodeEditor: Control, TextInputTarget {
         composing = ""
         shownGeneration += 1
         composingAt = 0
-        insert(event.args.text, typed: true)
+        // One of the chosen completion's commit characters accepts it
+        // first.
         if completing {
-            showCompletion()
+            completionTyped(event.args.text)
         }
+
+        insert(event.args.text, typed: true)
 
         if serving != none {
             servicesTyped(event.args.text)
@@ -2588,7 +2592,7 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
-        if completing && completionKey(args.key) {
+        if (completing || snippeting) && suggestKey(args.key, args.modifiers) {
             event.handled = true
             return
         }
@@ -2693,7 +2697,7 @@ public final class CodeEditor: Control, TextInputTarget {
                 document.focus(self)
             }
 
-            if folded(event.source) || completion.contains(event.source) {
+            if folded(event.source) {
                 event.handled = true
                 return
             }
@@ -2783,10 +2787,6 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         if args.count == 1 {
-            if completion.contains(event.source) {
-                return
-            }
-
             if let document = self.document {
                 document.focus(self)
             }
@@ -2871,144 +2871,6 @@ public final class CodeEditor: Control, TextInputTarget {
         restartBlink()
         layersChanged()
         announce()
-    }
-
-    // ---- Completion --------------------------------------------------------------
-
-    /// Asks `completionProvider` what fits the word before the caret and
-    /// shows it, below the caret; takes the completion down if nothing
-    /// does.
-    public fn showCompletion() {
-        offered.removeAll(keepingCapacity: true)
-        let typedWord = store.word(before: place)
-        if let provide = completionProvider {
-            let folded = typedWord.lowercased()
-            for item in provide(self, typedWord) {
-                if typedWord.isEmpty || item.label.lowercased().hasPrefix(folded) {
-                    offered.append(item)
-                }
-            }
-        }
-
-        if offered.isEmpty {
-            hideCompletion()
-            return
-        }
-
-        completing = true
-        if chosen > offered.count - 1 {
-            chosen = offered.count - 1
-        }
-
-        while offeredRows.count < offered.count {
-            let made = Element("code-completion-item")
-            offeredRows.append(made)
-            completion.append(made)
-        }
-
-        var at = 0
-        while at < offeredRows.count {
-            let row = offeredRows[at]
-            if at >= offered.count {
-                row.addClass("parked")
-            } else {
-                row.removeClass("parked")
-                row.text = offered[at].shown
-                if at == chosen {
-                    row.addClass("selected")
-                } else {
-                    row.removeClass("selected")
-                }
-            }
-
-            at += 1
-        }
-
-        let word = toScreen(place.at(column: place.column - typedWord.count))
-        anchorX = word.x - bounds.x
-        anchorTop = word.y - bounds.y
-        completion.removeClass("hidden")
-        placeCompletion()
-        if listened {
-            completionSpoken()
-        }
-    }
-
-    // Puts the completion below the start of the word, or above it where
-    // it would not fit below and does there, and keeps it inside the
-    // editor across: the editor clips what overflows it. Done again once
-    // the list has a size (`CodeCompletionList.onResized`).
-    fn placeCompletion() {
-        let size = completion.bounds
-        let below = anchorTop + rowHeight
-        var y = below
-        if size.height > 0 && below + size.height > bounds.height && anchorTop - size.height >= 0 {
-            y = anchorTop - size.height
-        }
-
-        var x = anchorX
-        if size.width > 0 && x + size.width > bounds.width {
-            x = bounds.width - size.width
-        }
-
-        completion.offset = PointF(x: x > 0 ? x : 0, y: y)
-    }
-
-    /// Takes the completion down.
-    public fn hideCompletion() {
-        completing = false
-        chosen = 0
-        offered.removeAll(keepingCapacity: true)
-        completion.addClass("hidden")
-    }
-
-    /// Puts the chosen completion in place of the word being typed — the
-    /// word goes and the whole label comes, so a word typed in another case
-    /// is not kept; whether there was one. At every caret, each the word
-    /// before it, where there are several.
-    @discardable
-    public fn acceptCompletion() -> Bool {
-        if !completing || chosen >= offered.count {
-            return false
-        }
-
-        let item = offered[chosen]
-        let typedWord = store.word(before: place)
-        let edit = begin()
-        if !others.isEmpty && !isReadOnly {
-            takeWordsBefore()
-        } else if !typedWord.isEmpty && !isReadOnly {
-            editing = true
-            place = take(from: place.at(column: place.column - typedWord.count), to: place)
-            other = place
-            editing = false
-        }
-
-        hideCompletion()
-        insert(item.label)
-        commit(edit, typing: false)
-        EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
-        return true
-    }
-
-    // Whether a key was the completion's.
-    fn completionKey(_ key: KeyCode) -> Bool {
-        let count = offered.count > 1 ? offered.count : 1
-        if key == .Down {
-            chosen = (chosen + 1) % count
-        } else if key == .Up {
-            chosen = (chosen + count - 1) % count
-        } else if key == .Enter || key == .KeypadEnter || key == .Tab {
-            return acceptCompletion()
-        } else if key == .Escape {
-            hideCompletion()
-            return true
-        } else {
-            return false
-        }
-
-        showCompletion()
-        return true
     }
 
     /// A screen reader that comes or goes may wrap its lines again
@@ -3100,26 +2962,6 @@ final class CodeOverlay: Element {
             owner.drawCaret(&recorder)
         } else {
             owner.drawSelection(&recorder)
-        }
-    }
-}
-
-// The completion's list: placed again by its editor once it has a size,
-// since whether it fits below the caret depends on how tall it is.
-final class CodeCompletionList: Element {
-    weak var editor: CodeEditor? = none
-
-    init() {
-        super.init("code-completion")
-    }
-
-    override var observesSize: Bool => true
-
-    override fn onResized() {
-        if let owner = editor {
-            if owner.isCompleting {
-                owner.placeCompletion()
-            }
         }
     }
 }

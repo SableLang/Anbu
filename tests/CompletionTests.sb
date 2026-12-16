@@ -1,0 +1,651 @@
+module CompletionTests
+
+// A CodeEditor's completion and snippets (#423), as Monaco's suggest
+// widget and snippet controller: the items of its language services'
+// completion provider, asked for by Control-Space or a trigger character,
+// filtered fuzzily as the word is typed, shown in a CodeCompletionWidget
+// with their kinds, details and documentation, and accepted at every
+// caret; and the snippets an item or insertSnippet puts in, whose stops
+// Tab moves between. A feature suite: no one type owns this — the editor,
+// its services, the widget and the snippet do it together.
+//
+// The answers come at once, or are held at a gate until the test opens
+// it; the services' scheduler is flushed by hand. Nothing waits on a
+// clock, a task or a server.
+
+import Sable.Drawing
+import Sable.Testing
+import Anbu
+import Anbu.Controls
+import Anbu.Controls.Advanced
+import Anbu.Input
+import Anbu.Reactive
+import Anbu.Testing
+import Anbu.Text
+
+fn at(_ line: Int, _ column: Int) -> TextPosition => TextPosition(line: line, column: column)
+
+fn caret(_ line: Int, _ column: Int) -> CodeSelection => CodeSelection(at: at(line, column))
+
+// An editor 400 by 200 in TestMono, focused, its lines built.
+fn mounted(_ source: String) -> (TestDocument, CodeEditor) {
+    let ui = TestDocument(width: 420, height: 220)
+    AdvancedTheme.install(in: ui.document)
+    ui.load("root { padding: 10px; background-color: var(--surface) } code-editor { width: 400px; height: 200px; flex-grow: 0 }")
+    if let mono = try? Font.load("tests/fonts/TestMono.ttf") {
+        ui.document.fonts = FontChain(mono)
+    }
+
+    let editor = ui.mount(CodeEditor()) as! CodeEditor
+    editor.source = source
+    ui.run(.Layout)
+    editor.refresh()
+    ui.run(.Layout)
+    ui.document.focus(editor)
+    ui.run(.Layout)
+    return (ui, editor)
+}
+
+fn lines(_ count: Int) -> String {
+    var made: String[>..] = []
+    var line = 0
+    while line < count {
+        made.append("line \(line)")
+        line += 1
+    }
+
+    return made.joined(separator: "\n")
+}
+
+// A language's completion: the items it offers, answered at once or held
+// at a gate until the test opens it, and every question it was asked.
+final class Completer {
+    let scheduler: EffectScheduler
+    let services: CodeLanguageServices
+    var items: CompletionItem[>..]
+    var incomplete: Bool = false
+    var gated: Bool = false
+    var held: CodeReply<CompletionList>[>..] = []
+    var asked: CodeQuery[>..] = []
+    var resolved: Int = 0
+
+    init(_ items: CompletionItem[>..]) {
+        self.items = items
+        scheduler = EffectScheduler(in: ReactiveGraph())
+        services = CodeLanguageServices("toy", on: scheduler)
+        services.completion = [weak self] (buffer, query, reply) => {
+            if let completer = self {
+                completer.asked.append(query)
+                if completer.gated {
+                    completer.held.append(reply)
+                } else {
+                    reply.answer(CompletionList(completer.items, isIncomplete: completer.incomplete))
+                }
+            }
+        }
+    }
+
+    // Lets what was asked be asked and what was answered land.
+    fn settle() {
+        scheduler.flush()
+        scheduler.flush()
+    }
+
+    // Answers every question held, in the order asked, and lets the
+    // answers land.
+    fn open() {
+        gated = false
+        let waiting = held
+        held = []
+        for reply in waiting {
+            reply.answer(CompletionList(items, isIncomplete: incomplete))
+        }
+
+        scheduler.flush()
+    }
+}
+
+fn completing(_ editor: CodeEditor, _ items: CompletionItem[>..]) -> Completer {
+    let completer = Completer(items)
+    editor.languageServices = completer.services
+    return completer
+}
+
+fn controlSpace(_ ui: TestDocument) {
+    ui.hold(.Control).pressKey(.Space)
+    ui.hold(.None)
+}
+
+fn labels(_ editor: CodeEditor) -> String[>..] {
+    var made: String[>..] = []
+    for item in editor.completions {
+        made.append(item.label)
+    }
+
+    return made
+}
+
+final class Heard {
+    var accepted: CompletionItem[>..] = []
+}
+
+fn listen(_ editor: CodeEditor) -> Heard {
+    let heard = Heard()
+    EventRouter.addHandler(CompletionAcceptedEvent.self, on: editor) { element, event in
+        heard.accepted.append(event.args.item)
+    }
+
+    return heard
+}
+
+// ---- Asking, filtering and accepting --------------------------------------------------
+
+@test
+fn theCompletionFiltersMovesAndAccepts() {
+    let (ui, editor) = mounted("")
+    let heard = listen(editor)
+    let completer = completing(editor, [CompletionItem("Strength", detail: "float"), CompletionItem("Stretch", detail: "float"), CompletionItem("Other")])
+    ui.type("st")
+    controlSpace(ui)
+    expect(editor.isAwaitingCompletion && !editor.isCompleting)
+    completer.settle()
+    expect(editor.isCompleting && labels(editor) == ["Strength", "Stretch"] && editor.completionWidget!.isOpen)
+    ui.pressKey(.Down)
+    expect(editor.completionIndex == 1)
+    ui.pressKey(.Down)
+    expect(editor.completionIndex == 0)
+    ui.pressKey(.Up)
+    expect(editor.completionIndex == 1)
+    // Typing while it is up filters it again, without asking again.
+    ui.type("r")
+    expect(labels(editor) == ["Strength", "Stretch"] && editor.isCompleting && completer.asked.count == 1)
+    ui.type("e")
+    expect(labels(editor) == ["Strength", "Stretch"])
+    // "stret" is in "Strength" too, scattered: the run first.
+    ui.type("t")
+    expect(labels(editor) == ["Stretch", "Strength"] && completer.asked.count == 1)
+    ui.pressKey(.Enter)
+    // The word typed is replaced, not added to: "stret" in another case.
+    expect(editor.source == "Stretch" && heard.accepted.count == 1 && heard.accepted[0].label == "Stretch" && !editor.isCompleting)
+    expect(!editor.completionWidget!.isOpen)
+}
+
+@test
+fn itIsShownFromTheRootBelowTheStartOfTheWordAndNotCutOffByTheEditor() {
+    let (ui, editor) = mounted("ab cd")
+    let completer = completing(editor, [CompletionItem("cdef")])
+    editor.move(to: at(0, 5))
+    editor.showCompletion()
+    completer.settle()
+    ui.run(.Layout)
+    let widget = editor.completionWidget!
+    expect(widget.parent! === ui.document.root)
+    let word = editor.toScreen(at(0, 3))
+    let list = widget.list.bounds
+    expect((list.x - word.x).abs() < 0.5 && (list.y - (word.y + editor.rowHeight)).abs() < 0.5, "\(list) under \(word)")
+}
+
+@test
+fn nearTheBottomItOpensAboveTheCaret() {
+    let (ui, editor) = mounted(lines(200))
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("beta"), CompletionItem("gamma"), CompletionItem("delta")])
+    let last = Int((editor.scroller.bounds.height / editor.rowHeight).floor()) - 1
+    editor.move(to: at(last, 0))
+    editor.showCompletion()
+    completer.settle()
+    ui.run(.Layout)
+    let shown = editor.completionWidget!.bounds
+    expect(editor.isCompleting && shown.height > 0)
+    expect(shown.y + shown.height <= editor.toScreen(at(last, 0)).y + 0.5, "\(shown)")
+}
+
+@test
+fn escapeTakesItDownAndLeavesTheTextAlone() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("Strength")])
+    ui.type("St")
+    controlSpace(ui)
+    completer.settle()
+    expect(editor.isCompleting)
+    ui.pressKey(.Escape)
+    expect(!editor.isCompleting && editor.source == "St" && !editor.acceptCompletion())
+}
+
+@test
+fn nothingThatMatchesAndNoServicesAreNoCompletion() {
+    let (ui, editor) = mounted("zz")
+    editor.move(to: at(0, 2))
+    controlSpace(ui)
+    expect(!editor.isCompleting && !editor.isAwaitingCompletion && editor.completionWidget == none)
+    let completer = completing(editor, [CompletionItem("alpha")])
+    editor.showCompletion()
+    completer.settle()
+    expect(!editor.isCompleting && editor.completionWidget == none)
+}
+
+@test
+fn aWordLeftOrAPressElsewhereTakesItDown() {
+    let (ui, editor) = mounted("one two")
+    let completer = completing(editor, [CompletionItem("twofold")])
+    editor.move(to: at(0, 7))
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.isCompleting)
+    ui.type(" ")
+    expect(!editor.isCompleting)
+    ui.pressKey(.Backspace)
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.isCompleting)
+    ui.click(x: 5, y: 210)
+    expect(!editor.isCompleting && !editor.completionWidget!.isOpen)
+}
+
+@test
+fn aCompletionAcceptedIsOneStepOfUndo() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("Console")])
+    ui.type("con")
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion() && editor.source == "Console")
+    expect(editor.undo() && editor.source == "con")
+    expect(editor.undo() && editor.source == "" && !editor.undo())
+}
+
+@test
+fn aCompletionIsAcceptedAtEveryCaret() {
+    let (_, editor) = mounted("pr\nx pr")
+    let completer = completing(editor, [CompletionItem("print")])
+    editor.selections = [caret(0, 2), caret(1, 4)]
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion() && editor.source == "print\nx print")
+    expect(editor.undo() && editor.source == "pr\nx pr" && editor.selections == [caret(0, 2), caret(1, 4)])
+}
+
+@test
+fn aPressOnARowAcceptsIt() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("beta")])
+    editor.showCompletion()
+    completer.settle()
+    ui.run(.Layout)
+    let list = editor.completionWidget!.list
+    // As tall as its rows: no scroll bar over them.
+    expect(list.scroller.bounds.height == 2 * list.rowHeight, "\(list.scroller.bounds)")
+    let row = list.row(for: 1)!
+    // Low in the last row, where the list's bar lies with nothing to
+    // scroll.
+    ui.click(x: row.bounds.x + 4, y: row.bounds.y + row.bounds.height - 2)
+    expect(editor.source == "beta" && !editor.isCompleting && ui.document.focused! === editor)
+}
+
+// ---- Fuzzy matching ---------------------------------------------------------------------
+
+@test
+fn whatIsTypedMatchesFuzzilyTheBestFirstAndIsMarked() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("glob"), CompletionItem("getLength"), CompletionItem("angle"), CompletionItem("gaol"), CompletionItem("toGlobal")])
+    ui.type("gl")
+    editor.showCompletion()
+    completer.settle()
+    // A run at the start, then two word starts, then a hump and a run,
+    // then a gap inside a word; "angle" has its g only inside a word.
+    expect(labels(editor) == ["glob", "getLength", "toGlobal", "gaol"], "\(labels(editor))")
+    ui.run(.Layout)
+    let label = editor.completionWidget!.list.row(for: 1)!.child(at: 1) as! MatchedText
+    expect(label.label == "getLength" && label.runs == ["g", "et", "L", "ength"] && label.child(at: 2).hasClass("match"))
+}
+
+@test
+fn itemsOrderedAsWellAreOrderedByTheirSortText() {
+    let (_, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("zeta", sortText: "1"), CompletionItem("alpha", sortText: "2"), CompletionItem("beta")])
+    editor.showCompletion()
+    completer.settle()
+    expect(labels(editor) == ["zeta", "alpha", "beta"])
+}
+
+@test
+fn anItemIsMatchedByItsFilterText() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("Write line", filterText: "println"), CompletionItem("print")])
+    ui.type("pln")
+    editor.showCompletion()
+    completer.settle()
+    expect(labels(editor) == ["Write line"])
+}
+
+// ---- Trigger characters ------------------------------------------------------------------
+
+@test
+fn aTriggerCharacterAsksAndOthersDoNot() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("length", kind: .Property), CompletionItem("lowercased", kind: .Method)])
+    completer.services.completionTriggerCharacters = ".:"
+    ui.type("name")
+    completer.settle()
+    expect(completer.asked.isEmpty && !editor.isCompleting)
+    ui.type(".")
+    completer.settle()
+    expect(completer.asked.count == 1 && completer.asked[0].text == "." && completer.asked[0].position == at(0, 5))
+    expect(editor.isCompleting && labels(editor) == ["length", "lowercased"])
+    ui.type("lo")
+    expect(labels(editor) == ["lowercased"] && completer.asked.count == 1)
+    // Control-Space asks with no character.
+    controlSpace(ui)
+    completer.settle()
+    expect(completer.asked.count == 2 && completer.asked[1].text.isEmpty)
+}
+
+// ---- Answers that come later -----------------------------------------------------------
+
+@test
+fn anAnswerHeldAtAGateIsShownWhenItComes() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("beta")])
+    completer.gated = true
+    editor.showCompletion()
+    completer.scheduler.flush()
+    expect(completer.held.count == 1 && editor.isAwaitingCompletion && !editor.isCompleting)
+    completer.open()
+    expect(editor.isCompleting && labels(editor) == ["alpha", "beta"] && !editor.isAwaitingCompletion)
+    ui.pressKey(.Escape)
+    expect(!editor.isCompleting)
+}
+
+@test
+fn anAnswerForATextSinceEditedIsDroppedAndTheNewTextAskedAbout() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("albatross")])
+    completer.gated = true
+    editor.showCompletion()
+    completer.scheduler.flush()
+    let stale = completer.held[0]
+    completer.held = []
+    // Typed while it was awaited: asked again about the new text.
+    ui.type("alb")
+    completer.scheduler.flush()
+    expect(completer.asked.count == 2 && completer.asked[1].version == editor.buffer.version)
+    expect(stale.isCancelled && !stale.answer(CompletionList([CompletionItem("old")])))
+    completer.open()
+    expect(editor.isCompleting && labels(editor) == ["albatross"])
+}
+
+@test
+fn anAnswerThatComesOnceTheCaretHasLeftTheWordIsDropped() {
+    let (ui, editor) = mounted("one two")
+    let completer = completing(editor, [CompletionItem("twofold")])
+    completer.gated = true
+    editor.move(to: at(0, 7))
+    editor.showCompletion()
+    completer.scheduler.flush()
+    ui.pressKey(.Home)
+    completer.open()
+    expect(!editor.isCompleting && !editor.isAwaitingCompletion)
+}
+
+@test
+fn anIncompleteListIsAskedForAgainAsTheWordIsTyped() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("alps")])
+    completer.incomplete = true
+    editor.showCompletion()
+    completer.settle()
+    expect(labels(editor) == ["alpha", "alps"])
+    ui.type("alp")
+    // Filtered at once, and asked again.
+    expect(labels(editor) == ["alpha", "alps"] && editor.isCompleting)
+    completer.items = [CompletionItem("alphabet")]
+    completer.settle()
+    expect(completer.asked.count == 2 && labels(editor) == ["alphabet"])
+}
+
+// ---- Insert and replace, additional edits, commit characters -------------------------------
+
+@test
+fn acceptedAsUsualItReplacesTheWordBeforeTheCaretAndTheOtherWayAllOfIt() {
+    let (ui, editor) = mounted("cotal")
+    let completer = completing(editor, [CompletionItem("count")])
+    editor.move(to: at(0, 2))
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion() && editor.source == "counttal")
+    expect(editor.undo())
+    editor.move(to: at(0, 2))
+    editor.showCompletion()
+    completer.settle()
+    // Shift-Enter accepts the other way.
+    ui.hold(.Shift).pressKey(.Enter)
+    ui.hold(.None)
+    expect(editor.source == "count" && editor.caret == at(0, 5))
+    expect(editor.undo())
+    editor.completionReplaces = true
+    editor.move(to: at(0, 2))
+    editor.showCompletion()
+    completer.settle()
+    ui.pressKey(.Tab)
+    expect(editor.source == "count")
+}
+
+@test
+fn anItemsOwnRangesAreWhatItReplaces() {
+    let (_, editor) = mounted("obj.@na")
+    let item = CompletionItem("@name", insertRange: TextRange(start: at(0, 4), end: at(0, 7)), replaceRange: TextRange(start: at(0, 0), end: at(0, 7)))
+    let completer = completing(editor, [item])
+    editor.move(to: at(0, 7))
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion() && editor.source == "obj.@name")
+    expect(editor.undo())
+    editor.move(to: at(0, 7))
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion(replacing: true) && editor.source == "@name")
+}
+
+@test
+fn additionalEditsAreMadeInTheSameStep() {
+    let (_, editor) = mounted("\nlet x = Lis")
+    let edit = CodeTextEdit(range: TextRange(at: at(0, 0)), text: "import Collections")
+    let completer = completing(editor, [CompletionItem("List", kind: .Class, additionalEdits: [edit])])
+    editor.move(to: at(1, 11))
+    editor.showCompletion()
+    completer.settle()
+    expect(editor.acceptCompletion() && editor.source == "import Collections\nlet x = List" && editor.caret == at(1, 12))
+    expect(editor.undo() && editor.source == "\nlet x = Lis")
+}
+
+@test
+fn aCommitCharacterAcceptsTheChosenItemBeforeItGoesIn() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("print", kind: .Function, commitCharacters: "("), CompletionItem("println")])
+    ui.type("pri")
+    editor.showCompletion()
+    completer.settle()
+    // Not a commit character of the one chosen: it goes in as typed.
+    ui.pressKey(.Down)
+    ui.type("(")
+    expect(editor.source == "pri(" && !editor.isCompleting)
+    ui.type("pri")
+    editor.showCompletion()
+    completer.settle()
+    ui.type("(")
+    expect(editor.source == "pri(print(" && !editor.isCompleting, "\(editor.source)")
+}
+
+// ---- Kinds and documentation ------------------------------------------------------------
+
+@test
+fn aRowShowsItsKindsIconItsLabelAndItsDetail() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("count", kind: .Variable, detail: "Int"), CompletionItem("compute", kind: .Method)])
+    editor.showCompletion()
+    completer.settle()
+    ui.run(.Layout)
+    let list = editor.completionWidget!.list
+    let row = list.row(for: 1)!
+    let icon = row.child(at: 0) as! Icon
+    expect(icon.name == "symbol-variable" && icon.hasClass("kind-variable") && icon.art != none)
+    expect((row.child(at: 1) as! MatchedText).label == "count" && row.child(at: 2).text == "Int")
+    expect(list.row(for: 0)!.hasClass("selected") && !row.hasClass("selected"))
+    expect(editor.completionWidget!.chosenRow! === list.row(for: 0)!)
+    ui.pressKey(.Down)
+    expect(row.hasClass("selected") && editor.completionWidget!.chosenRow! === row)
+}
+
+@test
+fn theChosenItemsDocumentationIsShownBesideTheList() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha", detail: "Int", documentation: "The first."), CompletionItem("beta")])
+    editor.showCompletion()
+    completer.settle()
+    let widget = editor.completionWidget!
+    expect(!widget.details.hasClass("hidden") && widget.detailPart.text == "Int" && widget.documentationPart.text == "The first.")
+    ui.pressKey(.Down)
+    expect(widget.details.hasClass("hidden"))
+}
+
+@test
+fn anItemIsFilledInByTheServicesAsItIsChosen() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("alpha"), CompletionItem("beta")])
+    completer.services.resolveCompletion = [weak completer] (buffer, query, reply) => {
+        if let asked = completer {
+            asked.resolved += 1
+        }
+
+        var item = query.item!
+        item.documentation = "About \(item.label)."
+        reply.answer(item)
+    }
+
+    editor.showCompletion()
+    completer.settle()
+    completer.settle()
+    let widget = editor.completionWidget!
+    expect(completer.resolved == 1 && widget.documentationPart.text == "About alpha." && editor.completions[0].documentation == "About alpha.")
+    ui.pressKey(.Down)
+    completer.settle()
+    expect(completer.resolved == 2 && widget.documentationPart.text == "About beta.")
+    // Each is filled in once.
+    ui.pressKey(.Up)
+    completer.settle()
+    expect(completer.resolved == 2 && widget.documentationPart.text == "About alpha.")
+}
+
+// ---- Snippets ---------------------------------------------------------------------------
+
+@test
+fn tabAndShiftTabMoveBetweenASnippetsStops() {
+    let (ui, editor) = mounted("    ")
+    editor.move(to: at(0, 4))
+    editor.insertSnippet("if ${1:condition} {\n\t${2:body}\n}$0")
+    expect(editor.source == "    if condition {\n        body\n    }" && editor.selectedText == "condition" && editor.isInSnippet)
+    ui.type("ready")
+    ui.pressKey(.Tab)
+    expect(editor.selectedText == "body" && editor.selection == TextRange(start: at(1, 8), end: at(1, 12)))
+    ui.hold(.Shift).pressKey(.Tab)
+    ui.hold(.None)
+    expect(editor.selectedText == "ready")
+    ui.pressKey(.Tab)
+    ui.pressKey(.Tab)
+    expect(editor.caret == at(2, 5) && !editor.hasSelection && !editor.isInSnippet)
+    // Tab is Tab again.
+    ui.pressKey(.Tab)
+    expect(editor.source.hasSuffix("}   "))
+}
+
+@test
+fn anEmptyStopTakesInWhatIsTypedAtItAndItsNeighbourDoesNot() {
+    let (ui, editor) = mounted("")
+    editor.insertSnippet("f($1$2)")
+    expect(editor.source == "f()" && editor.caret == at(0, 2))
+    ui.type("a")
+    ui.pressKey(.Tab)
+    ui.type("b")
+    ui.hold(.Shift).pressKey(.Tab)
+    ui.hold(.None)
+    expect(editor.source == "f(ab)" && editor.selectedText == "a")
+}
+
+@test
+fn mirrorsAreEditedTogether() {
+    let (ui, editor) = mounted("")
+    editor.insertSnippet("for ${1:i} in 0..<n { use($1) }")
+    expect(editor.source == "for i in 0..<n { use(i) }" && editor.selections.count == 2)
+    ui.type("index")
+    expect(editor.source == "for index in 0..<n { use(index) }")
+    expect(editor.undo() && editor.source == "for i in 0..<n { use(i) }")
+}
+
+@test
+fn aChoiceIsOfferedInTheListAndAcceptedInItsPlace() {
+    let (ui, editor) = mounted("")
+    editor.insertSnippet("let x: ${1|Int,Bool,String|} = $0")
+    expect(editor.source == "let x: Int = " && editor.selectedText == "Int")
+    expect(editor.isCompleting && labels(editor) == ["Int", "Bool", "String"])
+    ui.pressKey(.Down)
+    ui.pressKey(.Enter)
+    expect(editor.source == "let x: Bool = " && editor.isInSnippet && !editor.isCompleting)
+    ui.pressKey(.Tab)
+    expect(editor.caret == at(0, 14) && !editor.isInSnippet)
+}
+
+@test
+fn escapeOrLeavingTheStopEndsTheSnippet() {
+    let (ui, editor) = mounted("")
+    editor.insertSnippet("a(${1:x}, ${2:y})")
+    ui.pressKey(.Escape)
+    expect(!editor.isInSnippet && editor.selectedText == "x")
+    editor.insertSnippet("b(${1:x}, ${2:y})")
+    ui.pressKey(.End)
+    expect(!editor.isInSnippet)
+}
+
+@test
+fn aSnippetItemIsPutInWithItsStopsAndPlaceholdersAreDecorated() {
+    let (ui, editor) = mounted("")
+    let completer = completing(editor, [CompletionItem("fn", kind: .Snippet, insertText: "fn ${1:name}(${2:args}) {\n\t$0\n}", isSnippet: true)])
+    ui.type("fn")
+    editor.showCompletion()
+    completer.settle()
+    ui.pressKey(.Enter)
+    expect(editor.source == "fn name(args) {\n    \n}" && editor.selectedText == "name" && editor.isInSnippet)
+    let marked = editor.decorations(on: 0)
+    expect(marked.count == 2 && marked[0].inlineClass == "code-snippet-placeholder" && marked[1].range == TextRange(start: at(0, 8), end: at(0, 12)))
+    ui.pressKey(.Tab)
+    ui.pressKey(.Tab)
+    expect(editor.caret == at(1, 4) && editor.decorations(on: 0).isEmpty)
+}
+
+@test
+fn aSnippetIsPutInAtEveryCaret() {
+    let (ui, editor) = mounted("\n")
+    editor.selections = [caret(0, 0), caret(1, 0)]
+    editor.insertSnippet("<${1:p}>$0")
+    expect(editor.source == "<p>\n<p>" && editor.selections.count == 2 && editor.selectedText == "p")
+    ui.type("b")
+    expect(editor.source == "<b>\n<b>")
+    ui.pressKey(.Tab)
+    expect(editor.selections == [caret(0, 3), caret(1, 3)])
+}
+
+@test
+fn aSnippetsVariablesAreTheEditors() {
+    let (_, editor) = mounted("value")
+    editor.selectAll()
+    editor.insertSnippet("print(${TM_SELECTED_TEXT}) // line $TM_LINE_NUMBER of ${UNKNOWN:file}")
+    expect(editor.source == "print(value) // line 1 of file")
+}
+
+// ---- What it costs ------------------------------------------------------------------------
+
+@test
+fn anEditorThatNeverCompletesMakesNoneOfIt() {
+    let (ui, editor) = mounted("one\ntwo")
+    ui.type("x")
+    ui.pressKey(.Tab)
+    expect(editor.completionWidget == none && !editor.isCompleting && !editor.isInSnippet)
+}
