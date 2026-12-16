@@ -1,0 +1,1375 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Anbu.Reactive
+import Sable.Time
+
+// A `CodeEditor`'s language services (#422): the questions it asks of a
+// `CodeLanguageServices`, each kind a `CodeServiceChannel` (an
+// `AsyncComputed`), and what it does with the answers — decorations,
+// edits applied as one step of undo, the hover, the rename box, the code
+// actions' menu, the outline.
+//
+// All of it is kept in one `CodeServiceState`, made as services are given:
+// an editor with none tests that one field on an edit, a caret's move, a
+// row bound and a key typed, and does nothing else. What the editor calls
+// behind that test is out of line (`@inline(never)`).
+extension CodeEditor {
+    // ---- The services ----------------------------------------------------------------
+
+    /// What its language's tooling answers (`CodeLanguageServices`): none
+    /// until given. Given, the diagnostics, the semantic tokens, the inlay
+    /// hints, the code lenses and the symbols are asked for at once and
+    /// after every edit; the commands of the services (Go to Definition,
+    /// Rename Symbol, Format Document, Quick Fix…) can run. Taken away or
+    /// replaced, every question in flight is cancelled and what the old
+    /// services showed goes.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.inlayHints = { buffer, query, reply in
+    ///     reply.answer([CodeDecoration(range: TextRange(at: TextPosition(line: 0, column: 5)), inlay: ": Int")])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1"
+    /// editor.languageServices = services
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.decorations(on: 0)[0].inlay == ": Int")
+    /// editor.languageServices = none
+    /// assert(editor.decorations(on: 0).isEmpty)
+    /// ```
+    public var languageServices: CodeLanguageServices? {
+        get => serving?.services
+        set {
+            if let old = serving {
+                if let given = newValue {
+                    if given === old.services {
+                        return
+                    }
+                }
+
+                letServicesGo(old)
+            }
+
+            guard let given = newValue else {
+                return
+            }
+
+            let held = CodeServiceState(given)
+            serving = held
+            askServices(held)
+        }
+    }
+
+    /// Asks its services again for everything they keep up to date (the
+    /// diagnostics, the semantic tokens, the inlay hints, the code lenses,
+    /// the symbols): what an application calls when a provider was added
+    /// after the services were given, or what a provider knows changed
+    /// other than by an edit of this buffer.
+    public fn refreshLanguageServices() {
+        if let held = serving {
+            askServices(held)
+        }
+    }
+
+    // The services go: every question in flight is cancelled with the
+    // owner, and what they showed is taken away.
+    fn letServicesGo(_ held: CodeServiceState) {
+        held.owner.dispose()
+        serving = none
+        if completing {
+            hideCompletion()
+        }
+
+        closeRename(held)
+        for set in [held.inlaySet, held.referenceSet, held.bulbSet] {
+            if let made = set {
+                made.clear()
+            }
+        }
+
+        if held.services.diagnostics != none {
+            setDiagnostics([])
+        }
+
+        if held.services.codeLenses != none {
+            setCodeLenses([])
+        }
+
+        if !held.tokens.isEmpty {
+            held.tokens.removeAll()
+            shownGeneration += 1
+            refresh()
+        }
+    }
+
+    // Asks every kind of question kept up to date about the buffer as it
+    // is now.
+    fn askServices(_ held: CodeServiceState) {
+        let services = held.services
+        let query = CodeQuery(version: store.version)
+        // A hover is shown through the decorations' hover, which the
+        // pointer reaches only where there are decorations.
+        if services.hover != none && decor == none {
+            _ = decorState
+        }
+
+        if services.diagnostics != none {
+            diagnosticsChannel(held).ask(query)
+        }
+
+        if services.semanticTokens != none {
+            semanticChannel(held).ask(query)
+        }
+
+        if services.inlayHints != none {
+            inlayChannel(held).ask(query)
+        }
+
+        if services.codeLenses != none {
+            lensChannel(held).ask(query)
+        }
+
+        if services.documentSymbols != none {
+            symbolChannel(held).ask(query)
+        }
+
+        held.actionsLine = -1
+    }
+
+    // An edit of the buffer, anyone's: the semantic tokens move with their
+    // text, and what is kept up to date is asked for again.
+    @inline(never)
+    fn servicesEdited(_ change: CodeChange) {
+        guard let held = serving else {
+            return
+        }
+
+        if !held.tokens.isEmpty {
+            CodeEditor.move(&held.tokens, through: change)
+        }
+
+        askServices(held)
+    }
+
+    // ---- Edits -----------------------------------------------------------------------
+
+    /// Applies edits to the buffer as one step of undo, each range read in
+    /// the text as it was before any of them, and none overlapping another:
+    /// what a rename, a format and a code action do, and Monaco's
+    /// `executeEdits`. Given a `version`, only to that version of the
+    /// buffer (`CodeBuffer.version`), so that edits worked out for a text
+    /// that has since changed are not made to it. Whether they were made:
+    /// not in a read-only editor, not to another version, not where two
+    /// overlap.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "a+b"
+    /// let version = editor.buffer.version
+    /// let spaced: CodeTextEdit[>..] = [CodeTextEdit(range: TextRange(start: TextPosition(line: 0, column: 1), end: TextPosition(line: 0, column: 2)), text: " + ")]
+    /// assert(editor.applyEdits(spaced, version: version) && editor.source == "a + b")
+    /// assert(!editor.applyEdits(spaced, version: version) && editor.source == "a + b")
+    /// ```
+    @discardable
+    public fn applyEdits(_ edits: CodeTextEdit[>..], version: Int? = none) -> Bool {
+        if isReadOnly {
+            return false
+        }
+
+        if let wanted = version {
+            if wanted != store.version {
+                return false
+            }
+        }
+
+        var ordered = edits
+        ordered.sort(by: { a, b in a.range.start < b.range.start })
+        var index = 1
+        while index < ordered.count {
+            if ordered[index].range.start < ordered[index - 1].range.end {
+                return false
+            }
+
+            index += 1
+        }
+
+        if ordered.isEmpty {
+            return true
+        }
+
+        let edit = begin()
+        editing = true
+        // From the last, so that each made moves none still to be made.
+        index = ordered.count - 1
+        while index >= 0 {
+            let each = ordered[index]
+            var at = store.clamp(each.range.start)
+            if !each.range.isEmpty {
+                at = take(from: at, to: store.clamp(each.range.end))
+            }
+
+            if !each.text.isEmpty {
+                _ = put(each.text, at: at)
+            }
+
+            index -= 1
+        }
+
+        editing = false
+        if !others.isEmpty {
+            mergeCarets()
+        }
+
+        commit(edit, typing: false)
+        refresh()
+        moved()
+        return true
+    }
+
+    // ---- Hover -----------------------------------------------------------------------
+
+    /// Asks the services what to say of the caret's place, and shows it in
+    /// the hover (`hover`) until a key or a press takes it down: Show Hover.
+    public fn showHover() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.hover == none {
+            return
+        }
+
+        held.hoverByKeys = true
+        hoverChannel(held).ask(CodeQuery(version: store.version, position: place))
+    }
+
+    // The pointer moved over the text while the services hover: the
+    // hover waits to be asked for on the word under it. Whether this was
+    // the services' to do.
+    @inline(never)
+    fn servicesHovered(_ held: CodeDecor, _ x: F32, _ y: F32, _ said: String, _ now: Duration) -> Bool {
+        guard let state = serving else {
+            return false
+        }
+
+        if state.services.hover == none {
+            return false
+        }
+
+        guard let under = characterUnder(x, y) else {
+            hideHover()
+            return true
+        }
+
+        let word = wordRange(at: under)?.start ?? under
+        let shown = held.tip != none && held.tip!.isOpen
+        if (held.waiting || shown) && held.place == word {
+            return true
+        }
+
+        hideHover()
+        held.message = said
+        held.place = word
+        held.since = now
+        held.waiting = true
+        if let document = self.document {
+            document.requestFrames(for: self)
+        }
+
+        return true
+    }
+
+    // The pointer has rested: the services are asked, where they hover.
+    // Whether they were.
+    @inline(never)
+    fn servicesRested(_ held: CodeDecor) -> Bool {
+        guard let state = serving else {
+            return false
+        }
+
+        if state.services.hover == none {
+            return false
+        }
+
+        state.hoverByKeys = false
+        hoverChannel(state).ask(CodeQuery(version: store.version, position: held.place))
+        return true
+    }
+
+    fn hoverAnswered(_ answer: CodeAnswer<String>) {
+        guard let kept = serving else {
+            return
+        }
+
+        if kept.hoverByKeys {
+            kept.hoverByKeys = false
+            showHover(answer.value, at: answer.query.position, byKeys: true)
+            return
+        }
+
+        // The pointer's: shown while it is still on the place asked about,
+        // after what the decorations there say.
+        let held = decorState
+        if !state.contains(.Hover) || held.place != answer.query.position {
+            return
+        }
+
+        var said = held.message
+        if !answer.value.isEmpty {
+            said = said.isEmpty ? answer.value : said + "\n" + answer.value
+        }
+
+        showHover(said, at: answer.query.position, byKeys: false)
+        if let document = self.document {
+            document.requestFrames(for: self)
+        }
+    }
+
+    // ---- Definition and references ---------------------------------------------------
+
+    /// Asks the services where the name at the caret is declared, and puts
+    /// the caret at the first place they answer: Go to Definition (F12).
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.definition = { buffer, query, reply in reply.answer([TextRange(at: TextPosition(line: 0, column: 4))]) }
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1\nx"
+    /// editor.languageServices = services
+    /// editor.move(to: TextPosition(line: 1, column: 0))
+    /// editor.goToDefinition()
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.caret == TextPosition(line: 0, column: 4))
+    /// ```
+    public fn goToDefinition() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.definition != none {
+            definitionChannel(held).ask(CodeQuery(version: store.version, position: place))
+        }
+    }
+
+    /// Asks the services where the name at the caret is used, and
+    /// highlights each place (`code-reference`), on the overview ruler too:
+    /// Go to References (Shift-F12).
+    public fn findReferences() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.references != none {
+            referenceChannel(held).ask(CodeQuery(version: store.version, position: place))
+        }
+    }
+
+    /// The places Go to References last highlighted, each where it is now,
+    /// in order.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.references = { buffer, query, reply in
+    ///     reply.answer([TextRange(start: TextPosition(line: 0, column: 4), end: TextPosition(line: 0, column: 5)), TextRange(start: TextPosition(line: 1, column: 0), end: TextPosition(line: 1, column: 1))])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1\nx"
+    /// editor.languageServices = services
+    /// editor.findReferences()
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// editor.buffer.insert("\n", at: TextPosition.start)
+    /// assert(editor.references.count == 2 && editor.references[1].start == TextPosition(line: 2, column: 0))
+    /// ```
+    public var references: TextRange[>..] {
+        get {
+            var made: TextRange[>..] = []
+            if let held = serving {
+                if let set = held.referenceSet {
+                    for each in set.decorations {
+                        made.append(each.range)
+                    }
+                }
+            }
+
+            return made
+        }
+    }
+
+    // ---- Rename ----------------------------------------------------------------------
+
+    /// Opens the rename box on the name at the caret, its text selected
+    /// (Monaco's rename, F2): the services say which range can be renamed
+    /// (`CodeLanguageServices.prepareRename`), or, with no such provider,
+    /// the word there is. Enter in the box renames (`rename(to:)`), Escape
+    /// closes it.
+    public fn rename() {
+        guard let held = serving else {
+            return
+        }
+
+        if isReadOnly || held.services.rename == none {
+            return
+        }
+
+        if held.services.prepareRename != none {
+            prepareChannel(held).ask(CodeQuery(version: store.version, position: place))
+            return
+        }
+
+        if let word = wordRange(at: place) {
+            openRename(held, word)
+        }
+    }
+
+    /// Asks the services for the edits that rename the name at the caret
+    /// (or where the rename box was opened) to another, and applies them as
+    /// one step of undo, if the buffer is still the version asked about.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.rename = { buffer, query, reply in
+    ///     reply.answer([CodeTextEdit(range: TextRange(start: TextPosition(line: 0, column: 4), end: TextPosition(line: 0, column: 5)), text: query.text)])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1"
+    /// editor.languageServices = services
+    /// editor.rename(to: "count")
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.source == "let count = 1" && editor.undo() && editor.source == "let x = 1")
+    /// ```
+    public fn rename(to newName: String) {
+        guard let held = serving else {
+            return
+        }
+
+        if isReadOnly || held.services.rename == none || newName.isEmpty {
+            return
+        }
+
+        let at = held.renameWidget != none ? held.renamePlace : place
+        closeRename(held)
+        renameChannel(held).ask(CodeQuery(version: store.version, position: at, text: newName))
+    }
+
+    /// The rename box's text box, while it is open (`rename()`).
+    public var renameInput: TextBox? => serving?.renameBox
+
+    fn prepared(_ answer: CodeAnswer<TextRange?>) {
+        guard let held = serving else {
+            return
+        }
+
+        if let range = answer.value {
+            openRename(held, range)
+        }
+    }
+
+    fn openRename(_ held: CodeServiceState, _ range: TextRange) {
+        closeRename(held)
+        useServiceStyles()
+        let box = TextBox(classes: ["code-rename-input"])
+        box.value = store.slice(from: range.start, to: range.end)
+        let frame = Element("code-rename")
+        frame.append(box)
+        let widget = CodeContentWidget(frame, at: range.start)
+        held.renameWidget = widget
+        held.renameBox = box
+        held.renamePlace = range.start
+        addWidget(widget)
+        EventRouter.addHandler(SubmitEvent.self, on: box, [weak self] (element, event) => {
+            if let editor = self {
+                event.handled = true
+                editor.rename(to: event.args.text)
+                if let document = editor.document {
+                    document.focus(editor)
+                }
+            }
+        })
+
+        EventRouter.addHandler(KeyEvent.self, on: box, [weak self] (element, event) => {
+            if event.args.phase == .Down && event.args.key == .Escape {
+                if let editor = self {
+                    event.handled = true
+                    if let state = editor.serving {
+                        editor.closeRename(state)
+                    }
+
+                    if let document = editor.document {
+                        document.focus(editor)
+                    }
+                }
+            }
+        })
+
+        box.selectAll()
+        if let document = self.document {
+            document.focus(box)
+        }
+    }
+
+    fn closeRename(_ held: CodeServiceState) {
+        if let widget = held.renameWidget {
+            removeWidget(widget)
+        }
+
+        held.renameWidget = none
+        held.renameBox = none
+    }
+
+    // Whether a key came from what the services show over the lines, which
+    // is theirs to handle.
+    @inline(never)
+    fn keyedInServices(_ source: Element?) -> Bool {
+        guard let held = serving else {
+            return false
+        }
+
+        if let widget = held.renameWidget {
+            if let from = source {
+                return widget.element.contains(from)
+            }
+        }
+
+        return false
+    }
+
+    // ---- Formatting ------------------------------------------------------------------
+
+    /// Asks the services for the edits that format the whole file, and
+    /// applies them as one step of undo: Format Document (Shift-Alt-F).
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.formatDocument = { buffer, query, reply in
+    ///     reply.answer([CodeTextEdit(range: TextRange(start: TextPosition(line: 0, column: 5), end: TextPosition(line: 0, column: 6)), text: " = ")])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "let x=1"
+    /// editor.languageServices = services
+    /// editor.formatDocument()
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.source == "let x = 1")
+    /// ```
+    public fn formatDocument() {
+        guard let held = serving else {
+            return
+        }
+
+        if !isReadOnly && held.services.formatDocument != none {
+            formatChannel(held).ask(CodeQuery(version: store.version, position: place))
+        }
+    }
+
+    /// Asks the services for the edits that format the selection — the
+    /// caret's line where nothing is selected — and applies them as one
+    /// step of undo: Format Selection.
+    public fn formatSelection() {
+        guard let held = serving else {
+            return
+        }
+
+        if isReadOnly || held.services.formatRange == none {
+            return
+        }
+
+        var range = selection
+        if range.isEmpty {
+            range = TextRange(start: TextPosition(line: place.line, column: 0), end: TextPosition(line: place.line, column: store.length(of: place.line)))
+        }
+
+        formatRangeChannel(held).ask(CodeQuery(version: store.version, position: place, range: range))
+    }
+
+    // Text was typed: where it ends in a character the services complete
+    // or format on, they are asked to.
+    @inline(never)
+    fn servicesTyped(_ text: String) {
+        guard let held = serving else {
+            return
+        }
+
+        guard let last = text.last else {
+            return
+        }
+
+        let services = held.services
+        if services.completion != none && services.completionTriggerCharacters.contains(last) {
+            askCompletion("\(last)")
+        }
+
+        if services.formatOnType == none || !services.formatOnTypeCharacters.contains(last) {
+            return
+        }
+
+        formatOnTypeChannel(held).ask(CodeQuery(version: store.version, position: place, text: "\(last)"))
+    }
+
+    fn formatted(_ answer: CodeAnswer<CodeTextEdit[>..]>) {
+        applyEdits(answer.value, version: answer.query.version)
+    }
+
+    // ---- Code actions ----------------------------------------------------------------
+
+    /// Asks the services what can be done at the selection, given the
+    /// diagnostics on it, and shows them in a menu, the preferred first:
+    /// Quick Fix (Control-.). Choosing one applies it
+    /// (`applyCodeAction(_:)`).
+    public fn showCodeActions() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.codeActions == none {
+            return
+        }
+
+        held.actionsWanted = true
+        askActions(held)
+    }
+
+    /// What the services last said could be done at the caret, the
+    /// preferred first: asked for as the caret goes to another line, and
+    /// shown by a light bulb beside it where there are any.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.codeActions = { buffer, query, reply in
+    ///     reply.answer([CodeAction(title: "Other"), CodeAction(title: "Fix", kind: "quickfix", isPreferred: true)])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "one\ntwo"
+    /// editor.languageServices = services
+    /// editor.move(to: TextPosition(line: 1, column: 0))
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// assert(editor.codeActions.count == 2 && editor.codeActions[0].title == "Fix")
+    /// assert(editor.decorations(on: 1)[0].glyphClass == "code-light-bulb")
+    /// ```
+    public var codeActions: CodeAction[>..] => serving?.actionList ?? []
+
+    /// Applies an action's edits as one step of undo; whether they were
+    /// applied.
+    @discardable
+    public fn applyCodeAction(_ action: CodeAction) -> Bool {
+        if let menu = serving?.actionMenu {
+            if menu.isOpen {
+                menu.close()
+            }
+        }
+
+        return applyEdits(action.edits)
+    }
+
+    /// Its menu of code actions, as Quick Fix opens it: none until first
+    /// shown.
+    public var codeActionMenu: ContextMenu? => serving?.actionMenu
+
+    // The caret moved: on another line, the code actions there are asked
+    // for, for the light bulb.
+    @inline(never)
+    fn servicesCaretMoved() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.codeActions == none || held.actionsLine == place.line {
+            return
+        }
+
+        askActions(held)
+    }
+
+    fn askActions(_ held: CodeServiceState) {
+        held.actionsLine = place.line
+        let range = selection
+        var said: CodeDiagnostic[>..] = []
+        if decor != none {
+            for each in diagnostics {
+                if each.range.start.line <= place.line && each.range.end.line >= place.line {
+                    said.append(each)
+                }
+            }
+        }
+
+        actionChannel(held).ask(CodeQuery(version: store.version, position: place, range: range, diagnostics: said))
+    }
+
+    fn actionsAnswered(_ answer: CodeAnswer<CodeAction[>..]>) {
+        guard let held = serving else {
+            return
+        }
+
+        var ordered: CodeAction[>..] = []
+        for each in answer.value {
+            if each.isPreferred {
+                ordered.append(each)
+            }
+        }
+
+        for each in answer.value {
+            if !each.isPreferred {
+                ordered.append(each)
+            }
+        }
+
+        held.actionList = ordered
+        let line = answer.query.position.line
+        if ordered.isEmpty {
+            if let bulb = held.bulbSet {
+                bulb.clear()
+            }
+        } else {
+            useServiceStyles()
+            let bulb = held.bulbSet ?? createDecorations()
+            held.bulbSet = bulb
+            bulb.set([CodeDecoration(range: TextRange(at: TextPosition(line: line, column: 0)), glyphClass: "code-light-bulb")])
+        }
+
+        if !held.actionsWanted {
+            return
+        }
+
+        held.actionsWanted = false
+        if ordered.isEmpty {
+            return
+        }
+
+        guard let shownIn = document else {
+            return
+        }
+
+        let menu = held.actionMenu ?? makeActionMenu(held)
+        let old = menu.children
+        for child in old {
+            menu.remove(child)
+        }
+
+        var index = 0
+        for each in ordered {
+            menu.append(MenuItem(label: each.title, id: "code-action-\(index)"))
+            index += 1
+        }
+
+        let at = toScreen(place)
+        menu.show(atX: at.x, y: at.y + rowHeight, in: shownIn)
+    }
+
+    fn makeActionMenu(_ held: CodeServiceState) -> ContextMenu {
+        let made = ContextMenu(classes: ["code-action-menu"])
+        EventRouter.addHandler(ClickEvent.self, on: made, [weak self] (element, event) => {
+            guard let editor = self else {
+                return
+            }
+
+            guard let item = event.source as? MenuItem else {
+                return
+            }
+
+            guard let state = editor.serving else {
+                return
+            }
+
+            var index = 0
+            for child in element.children {
+                if child === item {
+                    break
+                }
+
+                index += 1
+            }
+
+            if index >= 0 && index < state.actionList.count {
+                editor.applyCodeAction(state.actionList[index])
+            }
+        })
+
+        held.actionMenu = made
+        return made
+    }
+
+    // ---- Symbols ---------------------------------------------------------------------
+
+    /// What the services last said the file declares, in order, each inside
+    /// those before it of a smaller `depth` whose range holds it: the
+    /// outline.
+    public var documentSymbols: CodeSymbol[>..] => serving?.symbolList ?? []
+
+    /// The symbols the caret is inside, the outermost first: the
+    /// breadcrumbs.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.documentSymbols = { buffer, query, reply in
+    ///     let whole = TextRange(start: TextPosition.start, end: TextPosition(line: 2, column: 1))
+    ///     let inner = TextRange(start: TextPosition(line: 1, column: 4), end: TextPosition(line: 1, column: 13))
+    ///     reply.answer([CodeSymbol(name: "Point", kind: .Struct, range: whole), CodeSymbol(name: "x", kind: .Field, range: inner, depth: 1)])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "struct Point {\n    var x = 0\n}"
+    /// editor.languageServices = services
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// editor.move(to: TextPosition(line: 1, column: 8))
+    /// assert(editor.documentSymbols.count == 2 && editor.breadcrumbs.count == 2 && editor.breadcrumbs[1].name == "x")
+    /// ```
+    public var breadcrumbs: CodeSymbol[>..] {
+        get {
+            var made: CodeSymbol[>..] = []
+            if let held = serving {
+                for each in held.symbolList {
+                    if each.range.start <= place && place <= each.range.end {
+                        made.append(each)
+                    }
+                }
+            }
+
+            return made
+        }
+    }
+
+    /// Shows the symbols in its command palette, each under its kind, and
+    /// puts the caret at the name of the one chosen: Go to Symbol
+    /// (Control-Shift-O). Asks the services for them first.
+    public fn showOutline() {
+        guard let held = serving else {
+            return
+        }
+
+        if held.services.documentSymbols == none {
+            return
+        }
+
+        held.outlineWanted = true
+        symbolChannel(held).ask(CodeQuery(version: store.version, position: place))
+    }
+
+    fn symbolsAnswered(_ answer: CodeAnswer<CodeSymbol[>..]>) {
+        guard let held = serving else {
+            return
+        }
+
+        held.symbolList = answer.value
+        if !held.outlineWanted {
+            return
+        }
+
+        held.outlineWanted = false
+        let registry = CommandRegistry()
+        var index = 0
+        for each in answer.value {
+            let target = each.selectionRange.start
+            let command = EditorCommand("code-symbol-\(index)", title: CodeEditor.indented(each.name, each.depth), run: [weak self] () => {
+                if let editor = self {
+                    editor.move(to: target)
+                }
+            })
+
+            command.category = each.kind.title
+            registry.add(command)
+            index += 1
+        }
+
+        let shown = palette ?? makePalette()
+        shown.removeClass("hidden")
+        shown.show(registry)
+        if let shownIn = document {
+            shownIn.focus(shown.input)
+        }
+    }
+
+    // ---- Semantic tokens -------------------------------------------------------------
+
+    /// The semantic tokens the services last said, each moved with its text
+    /// since, in order of line and start.
+    ///
+    /// ```sable
+    /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
+    /// let services = CodeLanguageServices("toy", on: scheduler)
+    /// services.semanticTokens = { buffer, query, reply in
+    ///     reply.answer([CodeSemanticToken(line: 0, start: 4, length: 1, scope: CodeScope("variable.parameter"))])
+    /// }
+    ///
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1"
+    /// editor.languageServices = services
+    /// scheduler.flush()
+    /// scheduler.flush()
+    /// editor.buffer.insert("  ", at: TextPosition.start)
+    /// assert(editor.semanticTokens[0].start == 6 && editor.semanticTokens[0].scope.name == "variable.parameter")
+    /// ```
+    public var semanticTokens: CodeSemanticToken[>..] => serving?.tokens ?? []
+
+    fn semanticAnswered(_ answer: CodeAnswer<CodeSemanticToken[>..]>) {
+        guard let held = serving else {
+            return
+        }
+
+        var ordered = answer.value
+        ordered.sort(by: { a, b in a.line < b.line || (a.line == b.line && a.start < b.start) })
+        held.tokens = ordered
+        shownGeneration += 1
+        refreshForAnswer()
+    }
+
+    // A line's runs, as its tokenizer made them (`scratch`): the semantic
+    // tokens on it laid over them, each cutting the runs it covers and
+    // giving its part of them its scope.
+    @inline(never)
+    fn layerSemantic(_ line: Int) {
+        guard let held = serving else {
+            return
+        }
+
+        let tokens = held.tokens
+        if tokens.isEmpty {
+            return
+        }
+
+        var low = 0
+        var high = tokens.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if tokens[middle].line < line {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low >= tokens.count || tokens[low].line != line {
+            return
+        }
+
+        var made: CodeToken[>..] = []
+        made.reserveCapacity(scratch.count + 4)
+        var next = low
+        for run in scratch {
+            var at = run.start
+            while at < run.end {
+                // The tokens before this point are passed.
+                while next < tokens.count && tokens[next].line == line && tokens[next].end <= at {
+                    next += 1
+                }
+
+                if next >= tokens.count || tokens[next].line != line || tokens[next].start >= run.end {
+                    made.append(CodeToken(start: at, length: run.end - at, scope: run.scope))
+                    break
+                }
+
+                let token = tokens[next]
+                if token.start > at {
+                    made.append(CodeToken(start: at, length: token.start - at, scope: run.scope))
+                    at = token.start
+                }
+
+                let end = token.end < run.end ? token.end : run.end
+                made.append(CodeToken(start: at, length: end - at, scope: token.scope))
+                at = end
+            }
+        }
+
+        scratch = made
+    }
+
+    // The semantic tokens through an edit: those before it stay, those
+    // after it on its last line move with its end, those of later lines
+    // move by the lines it added or took, and those it touched go until
+    // the services say again.
+    static fn move(_ tokens: inout CodeSemanticToken[>..], through change: CodeChange) {
+        let first = change.range.start
+        let last = change.range.end
+        let delta = change.lineDelta
+        var kept: CodeSemanticToken[>..] = []
+        kept.reserveCapacity(tokens.count)
+        for each in tokens {
+            if each.line < first.line || (each.line == first.line && each.end <= first.column) {
+                kept.append(each)
+            } else if each.line > last.line {
+                var moved = each
+                moved.line += delta
+                kept.append(moved)
+            } else if each.line == last.line && each.start >= last.column {
+                var moved = each
+                moved.line = change.end.line
+                moved.start = each.start - last.column + change.end.column
+                kept.append(moved)
+            }
+        }
+
+        tokens = kept
+    }
+
+    // ---- Answers kept up to date -----------------------------------------------------
+
+    fn inlaysAnswered(_ answer: CodeAnswer<CodeDecoration[>..]>) {
+        guard let held = serving else {
+            return
+        }
+
+        if answer.value.isEmpty && held.inlaySet == none {
+            return
+        }
+
+        let set = held.inlaySet ?? createDecorations()
+        held.inlaySet = set
+        set.set(answer.value)
+    }
+
+    fn referencesAnswered(_ answer: CodeAnswer<TextRange[>..]>) {
+        guard let held = serving else {
+            return
+        }
+
+        var made: CodeDecoration[>..] = []
+        made.reserveCapacity(answer.value.count)
+        for each in answer.value {
+            made.append(CodeDecoration(range: each, inlineClass: "code-reference", overviewClass: "code-reference"))
+        }
+
+        useServiceStyles()
+        let set = held.referenceSet ?? createDecorations()
+        held.referenceSet = set
+        set.set(made)
+    }
+
+    fn definitionAnswered(_ answer: CodeAnswer<TextRange[>..]>) {
+        if answer.value.isEmpty {
+            return
+        }
+
+        move(to: answer.value[0].start)
+    }
+
+    // ---- Channels --------------------------------------------------------------------
+
+    // A channel for one kind of question: asking reads the provider then,
+    // so one given later is used; an answer reaches `apply` only while the
+    // services are still this editor's and the buffer is the version it
+    // was asked about.
+    fn channel<T: Sendable>(_ held: CodeServiceState, _ pick: @escaping (CodeLanguageServices) -> ((CodeBuffer, CodeQuery, CodeReply<T>) -> Void)?, _ apply: @escaping (CodeEditor, CodeAnswer<T>) -> Void) -> CodeServiceChannel<T> {
+        let services = held.services
+        refreshAfterAnswers(held)
+        return CodeServiceChannel(
+            on: services.scheduler,
+            under: held.owner,
+            provide: [weak self] (query, reply) => {
+                if let editor = self {
+                    if let provider = pick(services) {
+                        provider(editor.store, query, reply)
+                    }
+                }
+            },
+            apply: [weak self] (answer) => {
+                if let editor = self {
+                    if let current = editor.serving {
+                        if current.services === services && answer.query.version == editor.store.version {
+                            current.applying = true
+                            apply(editor, answer)
+                            current.applying = false
+                            if current.refreshWanted {
+                                if let landed = current.landed {
+                                    landed.value += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    // The effect that shows the answers of a flush once, after them, made
+    // with the first channel: each answer would refresh the editor over
+    // the rows, and a keystroke has four or five (#431).
+    fn refreshAfterAnswers(_ held: CodeServiceState) {
+        if held.refresher != none {
+            return
+        }
+
+        let scheduler = held.services.scheduler
+        let landed = Signal(0, in: scheduler.graph)
+        held.landed = landed
+        held.owner.run {
+            held.refresher = Effect(on: scheduler, [weak self] () => {
+                _ = landed.value
+                scheduler.graph.untracked {
+                    if let editor = self {
+                        editor.answersLanded()
+                    }
+                }
+            })
+        }
+    }
+
+    // The refresh the answers of a flush asked for.
+    fn answersLanded() {
+        if let held = serving {
+            if held.refreshWanted {
+                held.refreshWanted = false
+                refresh()
+            }
+        }
+    }
+
+    // What an answer changed shown: by the refresh after the flush's
+    // answers while one is applied, at once otherwise.
+    fn refreshForAnswer() {
+        if let held = serving {
+            if held.applying {
+                held.refreshWanted = true
+                return
+            }
+        }
+
+        refresh()
+    }
+
+    fn hoverChannel(_ held: CodeServiceState) -> CodeServiceChannel<String> {
+        if let made = held.hover {
+            return made
+        }
+
+        let made = channel(held, { services in services.hover }, { editor, answer in editor.hoverAnswered(answer) })
+        held.hover = made
+        return made
+    }
+
+    fn definitionChannel(_ held: CodeServiceState) -> CodeServiceChannel<TextRange[>..]> {
+        if let made = held.definition {
+            return made
+        }
+
+        let made = channel(held, { services in services.definition }, { editor, answer in editor.definitionAnswered(answer) })
+        held.definition = made
+        return made
+    }
+
+    fn referenceChannel(_ held: CodeServiceState) -> CodeServiceChannel<TextRange[>..]> {
+        if let made = held.references {
+            return made
+        }
+
+        let made = channel(held, { services in services.references }, { editor, answer in editor.referencesAnswered(answer) })
+        held.references = made
+        return made
+    }
+
+    fn prepareChannel(_ held: CodeServiceState) -> CodeServiceChannel<TextRange?> {
+        if let made = held.prepareRename {
+            return made
+        }
+
+        let made = channel(held, { services in services.prepareRename }, { editor, answer in editor.prepared(answer) })
+        held.prepareRename = made
+        return made
+    }
+
+    fn renameChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeTextEdit[>..]> {
+        if let made = held.rename {
+            return made
+        }
+
+        let made = channel(held, { services in services.rename }, { editor, answer in editor.formatted(answer) })
+        held.rename = made
+        return made
+    }
+
+    fn formatChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeTextEdit[>..]> {
+        if let made = held.formatting {
+            return made
+        }
+
+        let made = channel(held, { services in services.formatDocument }, { editor, answer in editor.formatted(answer) })
+        held.formatting = made
+        return made
+    }
+
+    fn formatRangeChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeTextEdit[>..]> {
+        if let made = held.formattingRange {
+            return made
+        }
+
+        let made = channel(held, { services in services.formatRange }, { editor, answer in editor.formatted(answer) })
+        held.formattingRange = made
+        return made
+    }
+
+    fn formatOnTypeChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeTextEdit[>..]> {
+        if let made = held.formattingOnType {
+            return made
+        }
+
+        let made = channel(held, { services in services.formatOnType }, { editor, answer in editor.formatted(answer) })
+        held.formattingOnType = made
+        return made
+    }
+
+    fn symbolChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeSymbol[>..]> {
+        if let made = held.symbols {
+            return made
+        }
+
+        let made = channel(held, { services in services.documentSymbols }, { editor, answer in editor.symbolsAnswered(answer) })
+        held.symbols = made
+        return made
+    }
+
+    fn actionChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeAction[>..]> {
+        if let made = held.actions {
+            return made
+        }
+
+        let made = channel(held, { services in services.codeActions }, { editor, answer in editor.actionsAnswered(answer) })
+        held.actions = made
+        return made
+    }
+
+    fn semanticChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeSemanticToken[>..]> {
+        if let made = held.semantic {
+            return made
+        }
+
+        let made = channel(held, { services in services.semanticTokens }, { editor, answer in editor.semanticAnswered(answer) })
+        held.semantic = made
+        return made
+    }
+
+    fn inlayChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeDecoration[>..]> {
+        if let made = held.inlays {
+            return made
+        }
+
+        let made = channel(held, { services in services.inlayHints }, { editor, answer in editor.inlaysAnswered(answer) })
+        held.inlays = made
+        return made
+    }
+
+    fn lensChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeLens[>..]> {
+        if let made = held.lenses {
+            return made
+        }
+
+        let made = channel(held, { services in services.codeLenses }, { editor, answer in editor.setCodeLenses(answer.value) })
+        held.lenses = made
+        return made
+    }
+
+    fn diagnosticsChannel(_ held: CodeServiceState) -> CodeServiceChannel<CodeDiagnostic[>..]> {
+        if let made = held.diagnostics {
+            return made
+        }
+
+        let made = channel(held, { services in services.diagnostics }, { editor, answer in editor.setDiagnostics(answer.value) })
+        held.diagnostics = made
+        return made
+    }
+
+    // A symbol's name in the outline, two spaces a level in.
+    static fn indented(_ name: String, _ depth: Int) -> String {
+        var made = ""
+        var level = 0
+        while level < depth {
+            made += "  "
+            level += 1
+        }
+
+        return made + name
+    }
+
+    // ---- Commands --------------------------------------------------------------------
+
+    // Runs one of the services' commands (`CodeEditorCommands`).
+    fn executeService(_ id: String) {
+        if id == CodeEditorCommands.showHover {
+            showHover()
+        } else if id == CodeEditorCommands.goToDefinition {
+            goToDefinition()
+        } else if id == CodeEditorCommands.goToReferences {
+            findReferences()
+        } else if id == CodeEditorCommands.rename {
+            rename()
+        } else if id == CodeEditorCommands.formatDocument {
+            formatDocument()
+        } else if id == CodeEditorCommands.formatSelection {
+            formatSelection()
+        } else if id == CodeEditorCommands.quickFix {
+            showCodeActions()
+        } else if id == CodeEditorCommands.goToSymbol {
+            showOutline()
+        }
+    }
+
+    // Whether one of the services' commands can run: the services have a
+    // provider for it, and it edits nothing or the editor can be edited.
+    fn canExecuteService(_ id: String) -> Bool {
+        guard let held = serving else {
+            return false
+        }
+
+        let services = held.services
+        if id == CodeEditorCommands.showHover {
+            return services.hover != none
+        }
+
+        if id == CodeEditorCommands.goToDefinition {
+            return services.definition != none
+        }
+
+        if id == CodeEditorCommands.goToReferences {
+            return services.references != none
+        }
+
+        if id == CodeEditorCommands.goToSymbol {
+            return services.documentSymbols != none
+        }
+
+        if isReadOnly {
+            return false
+        }
+
+        if id == CodeEditorCommands.rename {
+            return services.rename != none
+        }
+
+        if id == CodeEditorCommands.formatDocument {
+            return services.formatDocument != none
+        }
+
+        if id == CodeEditorCommands.formatSelection {
+            return services.formatRange != none
+        }
+
+        return services.codeActions != none
+    }
+
+    // ---- Inside ----------------------------------------------------------------------
+
+    // The services' look, loaded into its document with the first thing
+    // they show.
+    fn useServiceStyles() {
+        if let shownIn = document {
+            shownIn.use(CodeLanguageServices.styles)
+        }
+    }
+}

@@ -1,0 +1,640 @@
+module Anbu.Controls.Advanced
+
+import Sable.Text
+
+/// A tokenizer written as a grammar: Monaco's Monarch, a state machine
+/// with a stack of states, each state a list of regular expressions tried
+/// in order where the line has got to, each giving what it matched a scope
+/// (`CodeScope`) and moving the stack (`CodeGrammarMove`). Its members are
+/// the grammars Anbu has: `csharp`, `raven`, `sable`, `json`, `acss` and
+/// `axml`.
+///
+/// **Monarch's model rather than TextMate's.** A TextMate grammar is
+/// regular expressions too, but begin/end pairs matched with
+/// back-references and look-behind, and a line's state is the stack of
+/// rules it is inside with what each began with — an object, compared
+/// field by field to know where an edit stops mattering. Sable's `Regex`
+/// runs in time linear in the text and has neither back-references nor
+/// look-around (they are `.Backtracking`'s, which can take exponential
+/// time on a line being typed), and Monarch needs neither. A Monarch state
+/// is a stack of state names, and that is a number:
+///
+/// **The state is the stack, packed into an `Int`.** Each state of the
+/// stack is a few bits (enough for the grammar's states), the top in the
+/// lowest; 0 is the first state with nothing pushed on it, as a
+/// `CodeTokenizer`'s first state is. So the editor's one `Int` per line is
+/// the whole of what a line hands the next, two lines end alike exactly
+/// where their numbers are equal, and re-reading after an edit stops at
+/// the first line that ends as it did before. A stack deeper than the
+/// bits hold (twenty states for a grammar of up to seven) forgets its
+/// bottom, so that what is nested deeper still is coloured, and what is
+/// popped back to past it is the first state.
+///
+/// **A line at a time, and no line read twice for its state.** The rules
+/// see one line: `^` is its start and `$` its end, and a pop that matches
+/// nothing at the end of a line (`$`) is tried there, which is how a state
+/// that cannot cross a line ends with it. A string not closed is still a
+/// string to the end of its line, rather than the file, where its grammar
+/// says it cannot cross one.
+///
+/// **Embedding.** A grammar can be made with others' states besides its
+/// own (`embedding`), named `<grammar>.<state>`: AXML's `@code` block is
+/// Sable, read by Sable's rules, its strings and comments included.
+///
+/// A grammar's expressions keep what they have learnt of the text between
+/// searches, so a grammar is used from one thread at a time, as the
+/// elements that use it are.
+///
+/// ```sable
+/// let ini = try! CodeGrammar("ini", states: [
+///     CodeGrammarState("root", rules: [
+///         CodeGrammarRule(#";.*"#, scope: "comment.line"),
+///         CodeGrammarRule(#"\[[^\]]*\]"#, scope: "entity.name.section"),
+///         CodeGrammarRule(#"([\w.]+)\s*(=)"#, groups: ["variable", "keyword.operator"], next: .Push("value")),
+///     ]),
+///     CodeGrammarState("value", scope: "string", rules: [CodeGrammarRule("$", next: .Pop)]),
+/// ])
+/// var tokens: CodeToken[>..] = []
+/// let state = ini.tokenize("name = Anbu", state: 0, into: &tokens)
+/// assert(state == 0 && tokens.count == 4)
+/// assert(tokens[0] == CodeToken(start: 0, length: 4, scope: CodeScope("variable")))
+/// assert(tokens[3] == CodeToken(start: 6, length: 5, scope: CodeScope("string")))
+/// ```
+public final class CodeGrammar: CodeTokenizer {
+    /// Its name: a language's, as `csharp`.
+    public let name: String
+
+    /// Its states, the first the one a file starts in, then those of the
+    /// grammars it embeds, each named `<grammar>.<state>`.
+    public let states: CodeGrammarState[>..]
+
+    // Every state's rules, the included ones in their places, one state
+    // after another: where each state's start (and the next's, where its
+    // end); the characters each can start with (`GrammarStarts`); and each
+    // state's scope.
+    let rules: GrammarRule[>..]
+    let ruleStarts: Int[>..]
+    let lows: U64[>..]
+    let highs: U64[>..]
+
+    // The shape of each rule's pattern where it is matched without its
+    // regex, and the masks of what it goes on with (`GrammarStarts.run`).
+    let shapes: Int[>..]
+    let restLows: U64[>..]
+    let restHighs: U64[>..]
+
+    // Whether each rule's pattern starts with `^`, matching only where the
+    // line does.
+    let atStarts: Bool[>..]
+
+    // A character each rule's every match has in it, or -1
+    // (`GrammarStarts.required`): not tried where the line has no more of it.
+    let requireds: Int[>..]
+    let fallbacks: CodeScope[>..]
+
+    // The bits each state of the stack takes, and how many fit in a state.
+    let bits: Int
+    let depth: Int
+
+    /// A grammar of these states, the first the one a file starts in, and
+    /// the states of the grammars it embeds; an expression that is not one
+    /// is the `RegexError` that says why. A move to, or an include of, a
+    /// state that is not one is a mistake in the grammar, and stops the
+    /// program.
+    public init(_ name: String, states: CodeGrammarState[>..], embedding: CodeGrammar[>..] = []) throws(RegexError) {
+        precondition(!states.isEmpty, "a grammar has a state")
+        var all = states
+        var owners: String[>..] = []
+        for _ in states {
+            owners.append("")
+        }
+
+        for other in embedding {
+            for state in other.states {
+                var renamed = state
+                renamed.name = "\(other.name).\(state.name)"
+                all.append(renamed)
+                owners.append("\(other.name).")
+            }
+        }
+
+        var numbered: [String: Int] = [:]
+        var at = 0
+        for state in all {
+            numbered[state.name] = at
+            at += 1
+        }
+
+        var made: GrammarRule[>..] = []
+        var starts: Int[>..] = []
+        var scopes: CodeScope[>..] = []
+        var expressions: [String: Regex] = [:]
+        at = 0
+        for state in all {
+            starts.append(made.count)
+            try CodeGrammar.compile(state, owners[at], all, owners, numbered, &expressions, into: &made, nesting: 0)
+            scopes.append(CodeScope(state.scope))
+            at += 1
+        }
+
+        starts.append(made.count)
+        var low: U64[>..] = []
+        var high: U64[>..] = []
+        var shaped: Int[>..] = []
+        var restLow: U64[>..] = []
+        var restHigh: U64[>..] = []
+        var startsLine: Bool[>..] = []
+        var needed: Int[>..] = []
+        for rule in made {
+            needed.append(GrammarStarts.required(of: rule.regex.pattern))
+            startsLine.append(rule.regex.pattern.hasPrefix("^"))
+            let (l, h) = GrammarStarts.of(rule.regex.pattern)
+            low.append(l)
+            high.append(h)
+            let (shape, rl, rh) = GrammarStarts.run(of: rule.regex.pattern)
+            shaped.append(shape)
+            restLow.append(rl)
+            restHigh.append(rh)
+        }
+
+        var width = 1
+        while (1 << width) <= all.count {
+            width += 1
+        }
+
+        self.name = name
+        self.states = all
+        rules = made
+        ruleStarts = starts
+        lows = low
+        highs = high
+        shapes = shaped
+        restLows = restLow
+        restHighs = restHigh
+        atStarts = startsLine
+        requireds = needed
+        fallbacks = scopes
+        bits = width
+        depth = 62 / width
+        super.init()
+    }
+
+    /// C#'s grammar: its keywords, types and literals, its strings of every
+    /// shape — verbatim (`@"…"`) and raw (`"""…"""`) ones across lines,
+    /// interpolated ones with the code in their holes read as code — its
+    /// comments, and a `#` that starts a line as a preprocessor line. A
+    /// name before `(` is a function's, and one after `class`, `struct`,
+    /// `interface`, `enum`, `record` or `namespace` a type's.
+    ///
+    /// A regular string not closed ends at the end of its line, as the
+    /// compiler says it does, rather than swallowing the file.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// let state = CodeGrammar.csharp.tokenize("var s = @\"first", state: 0, into: &tokens)
+    /// assert(CodeGrammar.csharp.stateName(of: state) == "verbatim")
+    /// tokens.removeAll()
+    /// _ = CodeGrammar.csharp.tokenize("second\"; Say(s);", state: state, into: &tokens)
+    /// assert(tokens[0] == CodeToken(start: 0, length: 7, scope: CodeScope("string.quoted.verbatim")))
+    /// assert(tokens[3] == CodeToken(start: 9, length: 3, scope: CodeScope("entity.name.function")))
+    /// ```
+    public static let csharp: CodeGrammar = .makeCSharp()
+
+    /// Raven's grammar, Vixen's shading language: a C of its own words,
+    /// with `#` or `@` starting a line a directive to the line's end.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// _ = CodeGrammar.raven.tokenize("let x: float = 1.5;", state: 0, into: &tokens)
+    /// assert(tokens[0] == CodeToken(start: 0, length: 3, scope: CodeScope("keyword")))
+    /// assert(tokens[4] == CodeToken(start: 7, length: 5, scope: CodeScope("storage.type")))
+    /// ```
+    public static let raven: CodeGrammar = .makeRaven()
+
+    /// Sable's grammar: its keywords and literals, strings with code in
+    /// their `\(…)` holes, multi-line (`"""`) and raw (`#"…"#`) ones, block
+    /// comments that nest, attributes (`@test`), and a name that starts
+    /// with a capital a type's, or after a dot an enum's case.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// let state = CodeGrammar.sable.tokenize("let s = \"\"\"", state: 0, into: &tokens)
+    /// assert(CodeGrammar.sable.stateName(of: state) == "lines")
+    /// tokens.removeAll()
+    /// _ = CodeGrammar.sable.tokenize("fn greet(_ name: String) {", state: 0, into: &tokens)
+    /// assert(tokens[2] == CodeToken(start: 3, length: 5, scope: CodeScope("entity.name.function")))
+    /// ```
+    public static let sable: CodeGrammar = .makeSable()
+
+    /// JSON's grammar, comments allowed (JSONC): an object's keys told
+    /// from its values, by a state for each object and array the line is
+    /// inside, and a word other than `true`, `false` and `null` invalid.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// _ = CodeGrammar.json.tokenize("{ \"name\": \"Anbu\" }", state: 0, into: &tokens)
+    /// assert(tokens[2] == CodeToken(start: 2, length: 6, scope: CodeScope("support.type.property-name")))
+    /// assert(tokens[5] == CodeToken(start: 10, length: 6, scope: CodeScope("string.quoted.double")))
+    /// ```
+    public static let json: CodeGrammar = .makeJson()
+
+    /// ACSS's grammar: selectors and at-rules, blocks nested in blocks
+    /// (CSS Nesting), each declaration's property, custom property and
+    /// value — numbers with their units, colours, functions, strings — and
+    /// comments. A name and a colon in a block is a property, so a nested
+    /// selector of a tag and a pseudo-class (`a:hover`) reads as one; one
+    /// that starts with `&` does not.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// _ = CodeGrammar.acss.tokenize("a.b { color: #fff; }", state: 0, into: &tokens)
+    /// assert(tokens[0] == CodeToken(start: 0, length: 1, scope: CodeScope("entity.name.tag")))
+    /// assert(tokens[5] == CodeToken(start: 6, length: 5, scope: CodeScope("support.type.property-name")))
+    /// assert(tokens[8] == CodeToken(start: 13, length: 4, scope: CodeScope("constant.other.color")))
+    /// ```
+    public static let acss: CodeGrammar = .makeAcss()
+
+    /// AXML's grammar: tags, their attributes and the `@` bindings in
+    /// their values, comments, directives (`@component`, `@param`) at the
+    /// start of a line, and an `@code` block read as Sable, by Sable's
+    /// grammar (`sable`), to the brace that closes it.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// let state = CodeGrammar.axml.tokenize("@code {", state: 0, into: &tokens)
+    /// assert(CodeGrammar.axml.stateName(of: state) == "code")
+    /// tokens.removeAll()
+    /// _ = CodeGrammar.axml.tokenize("    let count = 0", state: state, into: &tokens)
+    /// assert(tokens[1] == CodeToken(start: 4, length: 3, scope: CodeScope("keyword")))
+    /// ```
+    public static let axml: CodeGrammar = .makeAxml()
+
+    /// The name of the state on top of a state's stack: what a line that
+    /// starts in it is inside.
+    ///
+    /// ```sable
+    /// var tokens: CodeToken[>..] = []
+    /// let state = CodeGrammar.csharp.tokenize("x = 1; /* open", state: 0, into: &tokens)
+    /// assert(CodeGrammar.csharp.stateName(of: state) == "comment" && CodeGrammar.csharp.stateName(of: 0) == "root")
+    /// ```
+    public fn stateName(of state: Int) -> String => states[top(state)].name
+
+    public override fn tokenize(_ line: String, state: Int, into tokens: inout CodeToken[>..]) -> Int {
+        let bytes = line.utf8Count
+        let ascii = bytes == line.count
+        let piece = line[line.startIndex..<line.endIndex]
+        let first = tokens.count
+        let all = rules
+        let starts = ruleStarts
+        let low = lows
+        let high = highs
+        let shape = shapes
+        let restLow = restLows
+        let restHigh = restHighs
+        let anchored = atStarts
+        let needing = requireds
+
+        // The last place of the character a rule last required, found once
+        // a line.
+        var sought = -1
+        var soughtAt = -1
+        var stack = state
+        var at = 0
+        var column = 0
+        while at < bytes {
+            let current = top(stack)
+            let lead = line.utf8[at]
+            var matched = false
+            var index = starts[current]
+            let last = starts[current + 1]
+            while index < last {
+                // Not tried where it cannot start.
+                if lead < 64 {
+                    if ((low[index] >> U64(lead)) & 1) == 0 {
+                        index += 1
+                        continue
+                    }
+                } else if lead < 128 {
+                    if ((high[index] >> U64(lead - 64)) & 1) == 0 {
+                        index += 1
+                        continue
+                    }
+                }
+
+                if anchored[index] && at != 0 {
+                    index += 1
+                    continue
+                }
+
+                let needs = needing[index]
+                if needs >= 0 {
+                    if needs != sought {
+                        sought = needs
+                        soughtAt = CodeGrammar.lastByte(line, U8(needs), bytes)
+                    }
+
+                    if soughtAt < at {
+                        index += 1
+                        continue
+                    }
+                }
+
+                // A run of a class or two, over ASCII, without the regex;
+                // -1 where it meets a character outside ASCII.
+                var end = -1
+                if lead < 128 && shape[index] != 0 {
+                    end = at + 1
+                    if shape[index] == 2 {
+                        let more = restLow[index]
+                        let most = restHigh[index]
+                        while end < bytes {
+                            let next = line.utf8[end]
+                            if next >= 128 {
+                                end = -1
+                                break
+                            }
+
+                            let inside = next < 64 ? ((more >> U64(next)) & 1) != 0 : ((most >> U64(next - 64)) & 1) != 0
+                            if !inside {
+                                break
+                            }
+
+                            end += 1
+                        }
+                    }
+                }
+
+                let rule = all[index]
+                index += 1
+                if end < 0 {
+                    guard let found = rule.regex.matchEnd(in: piece, startingAt: String.Index(utf8Offset: at)) else {
+                        continue
+                    }
+
+                    end = found.utf8Offset
+                }
+
+                if (end == at || rule.lookahead) && (rule.step != 2 || stack == 0) {
+                    continue
+                }
+
+                if rule.lookahead {
+                    stack = stack >> bits
+                    matched = true
+                    break
+                }
+
+                let scope = rule.hasScope ? rule.scope : fallbacks[current]
+                if !rule.groups.isEmpty {
+                    column = emitGroups(line, rule, scope, at, end, column, ascii, first, &tokens)
+                } else {
+                    let stop = ascii ? end : column + CodeGrammar.scalars(line, at, end)
+                    var named = scope
+                    if !rule.words.isEmpty {
+                        if let word = rule.words[line[String.Index(utf8Offset: at)..<String.Index(utf8Offset: end)]] {
+                            named = word
+                        }
+                    }
+
+                    CodeGrammar.emit(&tokens, first, column, stop, named)
+                    column = stop
+                }
+
+                stack = moved(stack, rule)
+                at = end
+                matched = true
+                break
+            }
+
+            if !matched {
+                let size = lead < 0x80 ? 1 : (lead < 0xE0 ? 2 : (lead < 0xF0 ? 3 : 4))
+                CodeGrammar.emit(&tokens, first, column, column + 1, fallbacks[current])
+                column += 1
+                at += size
+            }
+        }
+
+        // The states a line's end ends: a pop that matches nothing there.
+        var popped = true
+        while popped && stack != 0 {
+            popped = false
+            var index = starts[top(stack)]
+            let stop = starts[top(stack) + 1]
+            while index < stop {
+                let rule = all[index]
+                index += 1
+                if rule.step == 2 {
+                    if let found = rule.regex.matchEnd(in: piece, startingAt: String.Index(utf8Offset: bytes)) {
+                        if found.utf8Offset == bytes {
+                            stack = moved(stack, rule)
+                            popped = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        return stack
+    }
+
+    // The state on top of a stack.
+    fn top(_ stack: Int) -> Int => stack == 0 ? 0 : (stack & ((1 << bits) - 1)) - 1
+
+    // The stack after a rule's move.
+    fn moved(_ stack: Int, _ rule: GrammarRule) -> Int {
+        if rule.step == 1 {
+            var kept = stack
+            if (stack >> (bits * (depth - 1))) != 0 {
+                kept = stack & ((1 << (bits * (depth - 1))) - 1)
+            }
+
+            return (kept << bits) | (rule.target + 1)
+        }
+
+        if rule.step == 2 {
+            return stack >> bits
+        }
+
+        if rule.step == 3 {
+            return ((stack >> bits) << bits) | (rule.target + 1)
+        }
+
+        return stack
+    }
+
+    // A match whose groups have scopes of their own: each group's run, and
+    // what lies between them the rule's. The column after it.
+    fn emitGroups(_ line: String, _ rule: GrammarRule, _ scope: CodeScope, _ from: Int, _ to: Int, _ column: Int, _ ascii: Bool, _ first: Int, _ tokens: inout CodeToken[>..]) -> Int {
+        var byte = from
+        var at = column
+        if let captures = rule.regex.wholeMatch(line[String.Index(utf8Offset: from)..<String.Index(utf8Offset: to)]) {
+            var group = 1
+            while group <= rule.groups.count && group < captures.count {
+                if let range = captures.range(at: group) {
+                    let start = range.lowerBound.utf8Offset
+                    let end = range.upperBound.utf8Offset
+                    if start >= byte {
+                        let before = ascii ? start : at + CodeGrammar.scalars(line, byte, start)
+                        CodeGrammar.emit(&tokens, first, at, before, scope)
+                        let after = ascii ? end : before + CodeGrammar.scalars(line, start, end)
+                        var named = rule.groups[group - 1]
+                        if group == 1 && !rule.words.isEmpty {
+                            if let word = rule.words[line[range]] {
+                                named = word
+                            }
+                        }
+
+                        CodeGrammar.emit(&tokens, first, before, after, named)
+                        at = after
+                        byte = end
+                    }
+                }
+
+                group += 1
+            }
+        }
+
+        let stop = ascii ? to : at + CodeGrammar.scalars(line, byte, to)
+        CodeGrammar.emit(&tokens, first, at, stop, scope)
+        return stop
+    }
+
+    // Adds a run, or lengthens the last one this line added where it is of
+    // the same scope and ends where this starts.
+    static fn emit(_ tokens: inout CodeToken[>..], _ first: Int, _ from: Int, _ to: Int, _ scope: CodeScope) {
+        if to <= from {
+            return
+        }
+
+        let last = tokens.count - 1
+        if last >= first && tokens[last].scope == scope && tokens[last].end == from {
+            tokens[last].length += to - from
+            return
+        }
+
+        tokens.append(CodeToken(start: from, length: to - from, scope: scope))
+    }
+
+    // Where a line last has a byte, or -1.
+    static fn lastByte(_ line: String, _ byte: U8, _ bytes: Int) -> Int {
+        var at = bytes - 1
+        while at >= 0 {
+            if line.utf8[at] == byte {
+                return at
+            }
+
+            at -= 1
+        }
+
+        return -1
+    }
+
+    // How many scalars the bytes from one offset to another are.
+    static fn scalars(_ line: String, _ from: Int, _ to: Int) -> Int {
+        var count = 0
+        var at = from
+        while at < to {
+            if (line.utf8[at] & 0xC0) != 0x80 {
+                count += 1
+            }
+
+            at += 1
+        }
+
+        return count
+    }
+
+    // A state's rules, compiled, its includes in their places.
+    static fn compile(_ state: CodeGrammarState, _ owner: String, _ all: CodeGrammarState[>..], _ owners: String[>..], _ numbered: [String: Int], _ expressions: inout [String: Regex], into rules: inout GrammarRule[>..], nesting: Int) throws(RegexError) {
+        precondition(nesting < 16, "a grammar's includes do not go round in a circle")
+        for rule in state.rules {
+            if !rule.included.isEmpty {
+                let index = CodeGrammar.find(rule.included, owner, numbered)
+                try CodeGrammar.compile(all[index], owners[index], all, owners, numbered, &expressions, into: &rules, nesting: nesting + 1)
+                continue
+            }
+
+            var regex: Regex
+            if let known = expressions[rule.pattern] {
+                regex = known
+            } else {
+                regex = try Regex(rule.pattern)
+                expressions[rule.pattern] = regex
+            }
+
+            var words: [String: CodeScope] = [:]
+            for (scope, list) in rule.words {
+                let named = CodeScope(scope)
+                for word in list {
+                    words[word] = named
+                }
+            }
+
+            var groups: CodeScope[>..] = []
+            for group in rule.groups {
+                groups.append(CodeScope(group))
+            }
+
+            var step = 0
+            var target = 0
+            match rule.next {
+                case .Stay => step = 0
+                case .Push(let next) => {
+                    step = 1
+                    target = CodeGrammar.find(next, owner, numbered)
+                }
+                case .Pop => step = 2
+                case .Switch(let next) => {
+                    step = 3
+                    target = CodeGrammar.find(next, owner, numbered)
+                }
+            }
+
+            rules.append(GrammarRule(regex: regex, hasScope: rule.scope != none, scope: CodeScope(rule.scope ?? ""), groups: groups, words: words, step: step, target: target, lookahead: rule.lookahead))
+        }
+    }
+
+    // The number of a state named from a grammar's: its own state of the
+    // name, where it is embedded, before the embedding grammar's.
+    static fn find(_ name: String, _ owner: String, _ numbered: [String: Int]) -> Int {
+        if !owner.isEmpty {
+            if let own = numbered[owner + name] {
+                return own
+            }
+        }
+
+        guard let found = numbered[name] else {
+            fatalError("a grammar has no state '\(name)'")
+        }
+
+        return found
+    }
+}
+
+// A rule, compiled: its expression, its scopes and its words by their
+// text; its step (0 stay, 1 push, 2 pop, 3 switch), the state it moves
+// to, and whether it leaves what it matched. A class, so that trying a
+// rule at each place in a line holds one reference rather than its
+// expression, its groups and its words.
+final class GrammarRule {
+    let regex: Regex
+    let hasScope: Bool
+    let scope: CodeScope
+    let groups: CodeScope[>..]
+    let words: [String: CodeScope]
+    let step: Int
+    let target: Int
+    let lookahead: Bool
+
+    init(regex: Regex, hasScope: Bool, scope: CodeScope, groups: CodeScope[>..], words: [String: CodeScope], step: Int, target: Int, lookahead: Bool) {
+        self.regex = regex
+        self.hasScope = hasScope
+        self.scope = scope
+        self.groups = groups
+        self.words = words
+        self.step = step
+        self.target = target
+        self.lookahead = lookahead
+    }
+}

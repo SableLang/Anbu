@@ -1,0 +1,963 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Draw
+import Anbu.Input
+import Sable.Drawing
+
+// A `CodeEditor`'s carets past the first, as Monaco has them (#425): each
+// a selection of its own, and every edit, move, paste, indent and undo
+// made at each of them.
+//
+// **The primary caret is the editor's own and the others a list.** The
+// primary one — what `caret`, `anchor` and `selection` speak of, which the
+// view follows and an input method composes at — is the range the editor
+// always had (`selectionMark`); the others are `CodeCaret`s, each a range
+// tracked in the buffer too, so that an edit of anyone's moves them all.
+// An editor with one caret has an empty list, and every path it takes
+// tests a count and nothing more, so one caret costs what it did before
+// there could be more.
+//
+// **They never overlap.** The others are kept in the order of the text,
+// and two carets that come to overlap — or to touch, where one of them
+// selects nothing — are made one, as Monaco merges them; the primary one
+// is kept where it is one of the two.
+//
+// **An edit at several carets is one edit,** recorded as one step of undo
+// with every caret before and after it (`CodeEdit`), made from the last
+// caret in the text to the first, so that what one caret puts in moves
+// only the carets after it, which have had their turn.
+extension CodeEditor {
+    // ---- The list -----------------------------------------------------------------
+
+    /// Every caret and what it selects: the primary one first — the one
+    /// `caret`, `anchor` and `selection` speak of, which the view follows —
+    /// then the others in the order they are in the text. Set, the first
+    /// given is the primary one; each is kept in the text, and two that
+    /// overlap are made one. An empty list changes nothing.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "one\ntwo\nthree"
+    /// editor.selections = [
+    ///     CodeSelection(at: TextPosition(line: 1, column: 0)),
+    ///     CodeSelection(at: TextPosition(line: 0, column: 0)),
+    ///     CodeSelection(at: TextPosition(line: 2, column: 0)),
+    /// ]
+    /// editor.insert("- ")
+    /// assert(editor.source == "- one\n- two\n- three" && editor.caret == TextPosition(line: 1, column: 2))
+    /// assert(editor.selections.count == 3 && editor.selections[1].caret == TextPosition(line: 0, column: 2))
+    /// ```
+    public var selections: CodeSelection[>..] {
+        get {
+            var made: CodeSelection[>..] = [CodeSelection(anchor: other, caret: place)]
+            for each in others {
+                made.append(each.selection)
+            }
+
+            return made
+        }
+        set {
+            if newValue.isEmpty {
+                return
+            }
+
+            dropOthers()
+            let first = newValue[0]
+            select(store.clamp(first.caret), anchor: store.clamp(first.anchor))
+            var index = 1
+            while index < newValue.count {
+                others.append(track(newValue[index]))
+                index += 1
+            }
+
+            mergeCarets()
+            moved()
+        }
+    }
+
+    /// Adds a caret, or a selection, as the primary one: the one there was
+    /// is kept as another, and one it overlaps is made one with it. What
+    /// Alt with a click does.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "a\nb"
+    /// editor.addSelection(CodeSelection(at: TextPosition(line: 1, column: 1)))
+    /// editor.insert("!")
+    /// assert(editor.source == "!a\nb!" && editor.caret == TextPosition(line: 1, column: 2))
+    /// ```
+    public fn addSelection(_ selection: CodeSelection) {
+        var all = selections
+        all.insert(selection, at: 0)
+        selections = all
+    }
+
+    /// Takes every caret but the primary one away, as Escape does.
+    public fn removeSecondarySelections() {
+        if !others.isEmpty {
+            dropOthers()
+            layersChanged()
+            announce()
+        }
+    }
+
+    /// A caret on the row above every caret, as far across as it is: what
+    /// Control-Alt-Up (Command-Option-Up on a Mac) does. The highest one
+    /// added is the primary one, so that the next adds above it. Whether
+    /// any was added: none is above the first row.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "abc\nabc\nabc"
+    /// editor.move(to: TextPosition(line: 2, column: 1))
+    /// assert(editor.addCaretAbove() && editor.addCaretAbove() && !editor.addCaretAbove())
+    /// editor.insert("|")
+    /// assert(editor.source == "a|bc\na|bc\na|bc" && editor.caret == TextPosition(line: 0, column: 2))
+    /// ```
+    @discardable
+    public fn addCaretAbove() -> Bool => addCarets(-1)
+
+    /// A caret on the row below every caret, as `addCaretAbove` adds one
+    /// above: Control-Alt-Down, Command-Option-Down on a Mac.
+    @discardable
+    public fn addCaretBelow() -> Bool => addCarets(1)
+
+    /// Selects a box: on each line from one place's to the other's, from
+    /// the cell across of one to the cell across of the other, as Shift
+    /// and Alt with a drag do. Cells rather than columns, so a tab or a wide
+    /// character keeps the box square; a line too short to reach the box is
+    /// left out, and the caret on the other place's line is the primary one.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "abcd\n\nabcd"
+    /// editor.selectColumns(from: TextPosition(line: 0, column: 1), to: TextPosition(line: 2, column: 3))
+    /// assert(editor.selections.count == 2 && editor.selectedText == "bc")
+    /// editor.insert("_")
+    /// assert(editor.source == "a_d\n\na_d")
+    /// ```
+    public fn selectColumns(from anchor: TextPosition, to caret: TextPosition) {
+        let from = store.clamp(anchor)
+        let to = store.clamp(caret)
+        selectBox(from.line, cellAt(from.line, from.column), to.line, cellAt(to.line, to.column))
+    }
+
+    /// Selects the next place the primary selection's text occurs, after
+    /// it and on from the start past the end, as another selection that
+    /// becomes the primary one: Control-D, Command-D on a Mac. Where nothing
+    /// is selected, the word at each caret is selected first; while that
+    /// word is what is selected, only whole words are found. A place
+    /// selected already is passed over. Whether anything was selected.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "let item = items[item]"
+    /// editor.move(to: TextPosition(line: 0, column: 5))
+    /// assert(editor.selectNextOccurrence() && editor.selectedText == "item")
+    /// assert(editor.selectNextOccurrence() && editor.caret == TextPosition(line: 0, column: 21))
+    /// assert(!editor.selectNextOccurrence() && editor.selections.count == 2)
+    /// editor.insert("entry")
+    /// assert(editor.source == "let entry = items[entry]")
+    /// ```
+    @discardable
+    public fn selectNextOccurrence() -> Bool {
+        if !hasSelection {
+            return selectWords()
+        }
+
+        var whole = wholeOccurrences
+        if others.isEmpty {
+            whole = false
+            if let word = wordSelected {
+                whole = word == selection
+            }
+        }
+
+        wholeOccurrences = whole
+        let search = CodeSearch(selectedText, wholeWord: whole)
+        var from = selection.end
+        var tries = 0
+        while tries <= others.count + 1 {
+            guard let found = store.nextRange(of: search, from: from) else {
+                return false
+            }
+
+            if !isSelected(found) {
+                addSelection(CodeSelection(found))
+                return true
+            }
+
+            from = found.end
+            tries += 1
+        }
+
+        return false
+    }
+
+    /// Selects every place the primary selection's text occurs, the word at
+    /// the caret where nothing is selected — whole words only for that
+    /// word, as `selectNextOccurrence` finds them: Control-Shift-L,
+    /// Command-Shift-L on a Mac. The primary selection stays the primary
+    /// one. Whether there was anything to look for.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "x = x + max(x)"
+    /// editor.move(to: TextPosition.start)
+    /// assert(editor.selectAllOccurrences() && editor.selections.count == 3)
+    /// editor.insert("y")
+    /// assert(editor.source == "y = y + max(y)")
+    /// ```
+    @discardable
+    public fn selectAllOccurrences() -> Bool {
+        var whole = !others.isEmpty && wholeOccurrences
+        if !hasSelection {
+            guard let word = wordRange(at: place) else {
+                return false
+            }
+
+            select(word.end, anchor: word.start)
+            wordSelected = word
+            whole = true
+        } else if let word = wordSelected {
+            if word == selection {
+                whole = true
+            }
+        }
+
+        wholeOccurrences = whole
+        let mine = selection
+        var all: CodeSelection[>..] = [CodeSelection(anchor: other, caret: place)]
+        for found in store.ranges(of: CodeSearch(selectedText, wholeWord: whole)) {
+            if found != mine {
+                all.append(CodeSelection(found))
+            }
+        }
+
+        selections = all
+        return true
+    }
+
+    // ---- The carets, one at a time ---------------------------------------------------
+
+    // Whether any caret selects anything.
+    var anySelected: Bool {
+        get {
+            if hasSelection {
+                return true
+            }
+
+            if !others.isEmpty {
+                for each in others {
+                    if !each.mark.range.isEmpty {
+                        return true
+                    }
+                }
+            }
+
+            return false
+        }
+    }
+
+    // The others' selections, in the order of the text: what an edit
+    // records of them.
+    var otherSelections: CodeSelection[>..] {
+        get {
+            var made: CodeSelection[>..] = []
+            for each in others {
+                made.append(each.selection)
+            }
+
+            return made
+        }
+    }
+
+    // A caret is named by a number: -1 for the primary one, else where it
+    // is in `others`.
+    fn placeOf(_ id: Int) -> TextPosition => id < 0 ? place : others[id].place
+
+    fn otherOf(_ id: Int) -> TextPosition => id < 0 ? other : others[id].other
+
+    fn spanOf(_ id: Int) -> TextRange => id < 0 ? selectionMark.range : others[id].mark.range
+
+    fn setCaret(_ id: Int, _ caret: TextPosition, anchor: TextPosition) {
+        if id < 0 {
+            select(caret, anchor: anchor)
+        } else {
+            others[id].select(caret, anchor: anchor)
+        }
+    }
+
+    // Every caret, in the order of the text.
+    fn caretOrder() -> Int[>..] {
+        var order: Int[>..] = []
+        let start = selectionMark.range.start
+        var placed = false
+        var index = 0
+        while index < others.count {
+            if !placed && start < others[index].mark.range.start {
+                order.append(-1)
+                placed = true
+            }
+
+            order.append(index)
+            index += 1
+        }
+
+        if !placed {
+            order.append(-1)
+        }
+
+        return order
+    }
+
+    // A text for every caret: the same one at each.
+    fn each(_ text: String) -> String[>..] {
+        var made: String[>..] = []
+        var count = others.count + 1
+        while count > 0 {
+            made.append(text)
+            count -= 1
+        }
+
+        return made
+    }
+
+    // A selection as a caret the buffer moves, kept in the text.
+    fn track(_ selection: CodeSelection) -> CodeCaret {
+        let caret = store.clamp(selection.caret)
+        let anchor = store.clamp(selection.anchor)
+        return CodeCaret(store.track(TextRange(start: caret, end: anchor), stickiness: .AlwaysGrows), caretFirst: caret <= anchor)
+    }
+
+    // Every caret but the primary one gone, and the buffer told.
+    fn dropOthers() {
+        for each in others {
+            store.untrack(each.mark)
+        }
+
+        others.removeAll()
+    }
+
+    // The others made these, as an undo or a redo puts them back.
+    fn restoreOthers(_ rest: CodeSelection[>..]) {
+        dropOthers()
+        for each in rest {
+            others.append(track(each))
+        }
+
+        mergeCarets()
+    }
+
+    // The others put in the order of the text, and every two carets that
+    // overlap, or touch where one selects nothing, made one: the union of
+    // the two, its caret at the end the one kept had it at — or the other
+    // had, where the one kept selected nothing. The primary one is kept
+    // where it is one of the two, else the first.
+    fn mergeCarets() {
+        if others.isEmpty {
+            return
+        }
+
+        others.sort(by: { a, b in a.mark.range.start < b.mark.range.start })
+        let order = caretOrder()
+        var gone: Bool[>..] = []
+        for _ in others {
+            gone.append(false)
+        }
+
+        var merged = false
+        var last = order[0]
+        var index = 1
+        while index < order.count {
+            let id = order[index]
+            index += 1
+            let before = spanOf(last)
+            let next = spanOf(id)
+            let touching = before.isEmpty || next.isEmpty ? next.start <= before.end : next.start < before.end
+            if !touching {
+                last = id
+                continue
+            }
+
+            let keep = id < 0 ? id : last
+            let lose = id < 0 ? last : id
+            let reversed = spanOf(keep).isEmpty ? placeOf(lose) < otherOf(lose) : placeOf(keep) < otherOf(keep)
+            let start = before.start
+            let end = next.end > before.end ? next.end : before.end
+            setCaret(keep, reversed ? start : end, anchor: reversed ? end : start)
+            store.untrack(others[lose].mark)
+            gone[lose] = true
+            merged = true
+            last = keep
+        }
+
+        if !merged {
+            return
+        }
+
+        var kept: CodeCaret[>..] = []
+        var at = 0
+        while at < others.count {
+            if !gone[at] {
+                kept.append(others[at])
+            }
+
+            at += 1
+        }
+
+        others = kept
+    }
+
+    // Whether a caret selects exactly this.
+    fn isSelected(_ range: TextRange) -> Bool {
+        if selectionMark.range == range {
+            return true
+        }
+
+        for each in others {
+            if each.mark.range == range {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // ---- Moving them --------------------------------------------------------------------
+
+    // Where a motion takes a caret from a place; none where it cannot go,
+    // as Up from a line folded away.
+    fn target(_ motion: CaretMotion, from at: TextPosition) -> TextPosition? {
+        match motion {
+            case .Back      => return store.back(at)
+            case .Forward   => return store.forward(at)
+            case .WordStart => return store.wordStart(at)
+            case .WordEnd   => return store.wordEnd(at)
+            case .Home      => return home(at)
+            case .LineStart => return at.at(column: 0)
+            case .LineEnd   => return at.at(column: store.length(of: at.line))
+            case .FileStart => return .start
+            case .FileEnd   => return store.end
+            case .RowUp     => return stepped(at, -1)
+            case .RowDown   => return stepped(at, 1)
+            case .PageUp    => return stepped(at, -visibleRows)
+            case .PageDown  => return stepped(at, visibleRows)
+        }
+    }
+
+    // Every caret moved as a key moves it, extending its selection with
+    // Shift.
+    fn moveCarets(_ motion: CaretMotion, extending: Bool) {
+        if others.isEmpty {
+            if let to = target(motion, from: place) {
+                self.move(to: to, extending: extending)
+            }
+
+            return
+        }
+
+        var id = -1
+        while id < others.count {
+            if let to = target(motion, from: placeOf(id)) {
+                setCaret(id, store.clamp(to), anchor: extending ? otherOf(id) : store.clamp(to))
+            }
+
+            id += 1
+        }
+
+        mergeCarets()
+        moved()
+    }
+
+    // ---- Editing at each --------------------------------------------------------------
+
+    // Backspace or Delete at every caret: what each selects taken out, or
+    // what is between it and where the motion takes it.
+    fn eraseCarets(_ motion: CaretMotion) {
+        if others.isEmpty {
+            if motion == .Back {
+                erase(forward: false)
+            } else if motion == .Forward {
+                erase(forward: true)
+            } else if let to = target(motion, from: place) {
+                erase(to: to)
+            }
+
+            return
+        }
+
+        if isReadOnly {
+            return
+        }
+
+        let edit = begin()
+        editing = true
+        let order = caretOrder()
+        var index = order.count - 1
+        while index >= 0 {
+            let id = order[index]
+            index -= 1
+            let at = placeOf(id)
+            let from = otherOf(id)
+            var hole = at
+            if from != at {
+                hole = take(from: from, to: at)
+            } else if let to = target(motion, from: at) {
+                if to != at {
+                    hole = take(from: at, to: to)
+                }
+            }
+
+            setCaret(id, hole, anchor: hole)
+        }
+
+        editing = false
+        mergeCarets()
+        commit(edit, typing: false)
+        refresh()
+        moved()
+    }
+
+    // A text in place of every caret's selection, one each in the order of
+    // the text; the carets after what they put in. Typing, where nothing is
+    // selected and no line is broken: one run of it is one step of undo.
+    fn replaceCarets(_ texts: String[>..], typed: Bool) {
+        if isReadOnly {
+            return
+        }
+
+        var typing = typed && !anySelected
+        for text in texts {
+            if text.contains("\n") || text.contains("\r") {
+                typing = false
+            }
+        }
+
+        let edit = begin()
+        editing = true
+        let order = caretOrder()
+        var index = order.count - 1
+        // The caret after this one, which has had its turn.
+        var after = -2
+        while index >= 0 {
+            let id = order[index]
+            // The caret before this one, which is still to have its turn.
+            let before = index > 0 ? order[index - 1] : -2
+            let beforeEnd = before != -2 ? spanOf(before).end : .start
+            var at = placeOf(id)
+            let from = otherOf(id)
+            if from != at {
+                at = take(from: from, to: at)
+            }
+
+            let text = texts[index]
+            let end = text.isEmpty ? at : put(text, at: at)
+            setCaret(id, end, anchor: end)
+            // Text put in at a selection's edge goes inside it. A caret
+            // after, which selects nothing at the very place, stays before
+            // what went in, and goes after it; a selection before, which
+            // ends there, takes it in, and ends where it did.
+            if after != -2 && end != at && placeOf(after) == at && otherOf(after) == at {
+                setCaret(after, end, anchor: end)
+            }
+
+            if before != -2 && end != at && beforeEnd == at {
+                let span = spanOf(before)
+                let reversed = placeOf(before) < otherOf(before)
+                setCaret(before, reversed ? span.start : at, anchor: reversed ? at : span.start)
+            }
+
+            after = id
+            index -= 1
+        }
+
+        // The carets it brought together made one, before the edit records
+        // where they are.
+        editing = false
+        mergeCarets()
+        commit(edit, typing: typing)
+        refresh()
+        moved()
+    }
+
+    // Enter at every caret: a line started with the indent of the one it
+    // leaves, each its own (`autoIndent`).
+    fn newLine() {
+        // After an opening bracket, where the language indents there
+        // (`CodeEditor+Brackets.sb`).
+        if bracketIndenting && bracketNewLine() {
+            return
+        }
+
+        let indented = autoIndent
+        if others.isEmpty {
+            insert(indented ? "\n" + store.line(place.line).slice(from: 0, to: store.indent(of: place.line)) : "\n")
+            return
+        }
+
+        var texts: String[>..] = []
+        for id in caretOrder() {
+            let line = placeOf(id).line
+            texts.append(indented ? "\n" + store.line(line).slice(from: 0, to: store.indent(of: line)) : "\n")
+        }
+
+        replaceCarets(texts, typed: false)
+    }
+
+    // A paste at several carets: a line each where the clipboard has as
+    // many as there are carets, all of it at each where it has not.
+    fn pasteEach(_ pasted: String) {
+        let lines = pasted.split("\n")
+        if lines.count == others.count + 1 {
+            replaceCarets(lines, typed: false)
+        } else {
+            replaceCarets(each(pasted), typed: false)
+        }
+    }
+
+    // What every caret selects, in the order of the text, a line each.
+    fn joinedSelections() -> String {
+        var parts: String[>..] = []
+        for id in caretOrder() {
+            parts.append(store.slice(from: otherOf(id), to: placeOf(id)))
+        }
+
+        return parts.joined(separator: "\n")
+    }
+
+    // Tab and Shift-Tab with several carets: spaces to the next tab stop at
+    // each, where none selects anything; else every line any of them
+    // selects indented, or an indent taken off it, once however many
+    // carets are on it.
+    fn indentCarets(forward: Bool, lines indentingLines: Bool) {
+        let size = tabWidth
+        if forward && !anySelected && !indentingLines {
+            var texts: String[>..] = []
+            for id in caretOrder() {
+                texts.append(toNextStop(placeOf(id)))
+            }
+
+            replaceCarets(texts, typed: false)
+            return
+        }
+
+        var lines: Int[>..] = []
+        for id in caretOrder() {
+            let (first, last) = CodeBuffer.ordered(otherOf(id), placeOf(id))
+            let to = last.line > first.line && last.column == 0 ? last.line - 1 : last.line
+            var line = first.line
+            while line <= to {
+                if lines.isEmpty || lines[lines.count - 1] < line {
+                    lines.append(line)
+                }
+
+                line += 1
+            }
+        }
+
+        let pad = indentUnit
+        let edit = begin()
+        editing = true
+        for line in lines {
+            if forward {
+                _ = put(pad, at: TextPosition(line: line, column: 0))
+            } else {
+                let cut = outdent(of: line, size)
+                if cut > 0 {
+                    _ = take(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: cut))
+                }
+            }
+        }
+
+        editing = false
+        mergeCarets()
+        commit(edit, typing: false)
+        refresh()
+        layersChanged()
+        announce()
+    }
+
+    // ---- Adding them ------------------------------------------------------------------
+
+    fn addCarets(_ delta: Int) -> Bool {
+        let all = selections
+        var added: CodeSelection[>..] = []
+        for each in all {
+            if let to = stepped(each.caret, delta) {
+                if rowAt(to) != rowAt(each.caret) && !CodeEditor.isCaret(to, all) {
+                    added.append(CodeSelection(at: to))
+                }
+            }
+        }
+
+        if added.isEmpty {
+            return false
+        }
+
+        // The one furthest the way they went leads.
+        var far = 0
+        var index = 1
+        while index < added.count {
+            if delta < 0 ? added[index].caret < added[far].caret : added[index].caret > added[far].caret {
+                far = index
+            }
+
+            index += 1
+        }
+
+        var made: CodeSelection[>..] = [added[far]]
+        for each in all {
+            made.append(each)
+        }
+
+        index = 0
+        while index < added.count {
+            if index != far {
+                made.append(added[index])
+            }
+
+            index += 1
+        }
+
+        selections = made
+        return true
+    }
+
+    // Whether a caret of these is at a place already.
+    static fn isCaret(_ place: TextPosition, _ all: CodeSelection[>..]) -> Bool {
+        for each in all {
+            if each.caret == place {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The run of word characters a place is in or beside; none where it
+    // is beside none.
+    fn wordRange(at position: TextPosition) -> TextRange? {
+        let line = CodeBuffer.characters(store.line(position.line))
+        var start = position.column
+        var end = position.column
+        while start > 0 && CodeBuffer.isWord(line[start - 1]) {
+            start -= 1
+        }
+
+        while end < line.count && CodeBuffer.isWord(line[end]) {
+            end += 1
+        }
+
+        return start < end ? TextRange(start: position.at(column: start), end: position.at(column: end)) : none
+    }
+
+    // The word at every caret that selects nothing selected, as Control-D
+    // does first; whether any was.
+    fn selectWords() -> Bool {
+        var found = false
+        var id = -1
+        while id < others.count {
+            let at = placeOf(id)
+            if at == otherOf(id) {
+                if let word = wordRange(at: at) {
+                    setCaret(id, word.end, anchor: word.start)
+                    found = true
+                }
+            }
+
+            id += 1
+        }
+
+        if !found {
+            return false
+        }
+
+        mergeCarets()
+        wordSelected = selection
+        wholeOccurrences = true
+        moved()
+        return true
+    }
+
+    // ---- The keys and the pointer --------------------------------------------------
+
+    // The keys before the editor's own: find's (#424) — Escape hides its
+    // widget before it takes the other carets away — then Escape with
+    // several carets, then whatever chord the key map binds (#426,
+    // `commandKey`): adding carets (Control-Alt-Up and Down), the next and
+    // every occurrence (Control-D, Control-Shift-L), the line operations
+    // and the rest. Whether the key was one of them.
+    fn caretKey(_ key: KeyCode, _ held: KeyModifiers) -> Bool {
+        if findAlias(key, held) {
+            return true
+        }
+
+        if held == .None && key == .Escape && !others.isEmpty {
+            removeSecondarySelections()
+            return true
+        }
+
+        return commandKey(key, held, findOnly: false)
+    }
+
+    // A press with Alt held: with Shift, a column box from the primary
+    // caret to the point; without, a caret added where it lands, or the
+    // caret there taken away where there are others.
+    fn altPressed(x: F32, y: F32, box: Bool) {
+        if box {
+            boxing = true
+            pressAdded = false
+            boxLine = place.line
+            boxCell = cellAt(place.line, place.column)
+            altDragged(x: x, y: y)
+            return
+        }
+
+        boxing = false
+        let at = toPosition(x: x, y: y)
+        var all = selections
+        if all.count > 1 {
+            var index = 0
+            while index < all.count {
+                if all[index].isEmpty && all[index].caret == at {
+                    all.remove(at: index)
+                    selections = all
+                    pressAdded = false
+                    return
+                }
+
+                index += 1
+            }
+        }
+
+        all.insert(CodeSelection(at: at), at: 0)
+        selections = all
+        pressAdded = true
+    }
+
+    // The pointer moved after a press with Alt: the box drawn to it, or
+    // the caret added dragged to it.
+    fn altDragged(x: F32, y: F32) {
+        if boxing {
+            let origin = scroller.content.bounds
+            let cell = rowHeight
+            var row = Int(((y - origin.y) / (cell > 0 ? cell : 1)).floor())
+            let count = rowMap.rowCount
+            if row > count - 1 {
+                row = count - 1
+            }
+
+            if row < 0 {
+                row = 0
+            }
+
+            let line = count == 0 ? 0 : rowMap.line(ofRow: row)
+            let across = cellAt(line, startOf(row)) + Int(((x - origin.x) / characterWidth).rounded())
+            selectBox(boxLine, boxCell, line, across > 0 ? across : 0)
+            return
+        }
+
+        select(toPosition(x: x, y: y), anchor: other)
+        mergeCarets()
+        moved()
+    }
+
+    // A box of cells selected, a selection on each line from `fromLine` to
+    // `toLine` long enough to reach it, the one nearest `toLine` the
+    // primary one. Lines folded away are left out.
+    fn selectBox(_ fromLine: Int, _ fromCell: Int, _ toLine: Int, _ toCell: Int) {
+        let left = fromCell < toCell ? fromCell : toCell
+        let right = fromCell < toCell ? toCell : fromCell
+        let down = toLine >= fromLine ? 1 : -1
+        var made: CodeSelection[>..] = []
+        var line = fromLine
+        while true {
+            if rowOf(line) >= 0 && cellAt(line, store.length(of: line)) >= left {
+                let start = TextPosition(line: line, column: columnAtCell(line, left))
+                let end = TextPosition(line: line, column: columnAtCell(line, right))
+                made.append(toCell < fromCell ? CodeSelection(anchor: end, caret: start) : CodeSelection(anchor: start, caret: end))
+            }
+
+            if line == toLine {
+                break
+            }
+
+            line += down
+        }
+
+        if made.isEmpty {
+            made.append(CodeSelection(at: TextPosition(line: toLine, column: columnAtCell(toLine, toCell))))
+        }
+
+        let lead = made.removeLast()
+        made.insert(lead, at: 0)
+        selections = made
+    }
+
+    // The column of a line at a cell across it, the nearer side of a
+    // cluster the cell is inside, and never past the line's end.
+    fn columnAtCell(_ line: Int, _ cell: Int) -> Int {
+        let column = columnAt(line, from: 0, across: F32(cell))
+        let length = store.length(of: line)
+        return column > length ? length : column
+    }
+
+    // ---- Drawing them -----------------------------------------------------------------
+
+    // The others' selections, or their rows where they select nothing, on
+    // the rows in view.
+    fn drawOtherSelections(_ recorder: inout DrawRecorder) {
+        let (low, high) = linesInView
+        for each in others {
+            let range = each.mark.range
+            if range.end.line < low || range.start.line > high {
+                continue
+            }
+
+            if range.isEmpty {
+                drawCurrentLine(range.start, &recorder)
+            } else {
+                drawRange(range.start, range.end, &recorder)
+            }
+        }
+    }
+
+    // The others' carets, a line each as the primary one is, on the rows
+    // in view.
+    fn drawOtherCarets(_ recorder: inout DrawRecorder) {
+        let origin = scroller.content.bounds
+        let cell = rowHeight
+        let width = characterWidth
+        let thin = width * 0.1 > 1 ? width * 0.1 : 1
+        let ink = Paint.Solid(caretLayer.caretColor)
+        let (low, high) = linesInView
+        for each in others {
+            let at = each.place
+            if at.line < low || at.line > high {
+                continue
+            }
+
+            let row = rowAt(at)
+            if row >= 0 {
+                recorder.fill(rect: RectF(x: origin.x + F32(cellsAcross(row, at.line, at.column)) * width, y: origin.y + F32(row) * cell, width: thin, height: cell), with: ink)
+            }
+        }
+    }
+
+    // The first and the last line the rows in view show.
+    var linesInView: (Int, Int) {
+        get {
+            let count = rowMap.rowCount
+            if count == 0 {
+                return (0, -1)
+            }
+
+            let first = panel.firstItem < count ? panel.firstItem : count - 1
+            let past = first + panel.rows.count
+            let last = past - 1 < count ? past - 1 : count - 1
+            return (rowMap.line(ofRow: first > 0 ? first : 0), rowMap.line(ofRow: last > 0 ? last : 0))
+        }
+    }
+}

@@ -1,0 +1,672 @@
+module Anbu.Controls.Advanced
+
+/// Which line of a `CodeEditor`'s buffer each row shows, and at which
+/// column of it each row starts: Monaco's view model of lines. A line is a
+/// row; one too long for the view where `CodeEditor.wordWrap` is on is as
+/// many rows as it is broken onto; the lines a collapsed fold hides are
+/// none.
+///
+/// **Kept, not worked out again** (#431). The cells each line is wide, and
+/// where it wraps, are measured once, when the file is read or the width
+/// wrapped at changes, and after that only for the lines an edit replaced:
+/// typing in a file of a million lines measures the line typed in. A row is
+/// found from a line, and a line from a row, in steps of the logarithm of
+/// the lines (`CodeLineList`); while nothing wraps and nothing is folded,
+/// a row is its line. The folds collapsed are kept as the runs of lines
+/// they hide, so a fold costs the folds there are, not the lines in them.
+///
+/// `measured` counts the lines it has measured since it was made: what a
+/// test reads to say an edit measured what it had to and no more.
+///
+/// ```sable
+/// let editor = CodeEditor()
+/// editor.source = "outer\n    inner\nafter"
+/// editor.toggleFold(0)
+/// let map = editor.rowMap
+/// assert(map.rowCount == 2 && map.line(ofRow: 1) == 2 && map.row(of: 1) == -1)
+/// editor.buffer.insert("x", at: TextPosition(line: 2, column: 0))
+/// assert(map.row(of: 2) == 1)
+/// ```
+public final class CodeRowMap {
+    // The cells each line is wide, and, while wrapping, the columns each
+    // row of it after its first starts at: none for a line on one row.
+    let widths: CodeLineList<Int> = CodeLineList()
+    var breaks: CodeLineList<Int[>..]>? = none
+
+    // How many lines are each width: below `narrowWidths` in an array, any
+    // wider in a dictionary, so the widest is found again when it goes.
+    var narrow: Int[>..] = []
+    var wide: [Int: Int] = [:]
+    var widest: Int = 0
+    var wrapAt: Int = 0
+    var tabs: Int = 4
+
+    // The runs of lines collapsed folds hide, in order and apart: from
+    // `hideFrom` to `hideTo`. `hiddenThrough` is the rows hidden by a run
+    // and every run before it, and `resumesAt` the row the line after a run
+    // is shown on.
+    var hideFrom: Int[>..] = []
+    var hideTo: Int[>..] = []
+    var hiddenThrough: Int[>..] = []
+    var resumesAt: Int[>..] = []
+    var count: Int = 0
+
+    // What a line is measured into, kept so that measuring allocates
+    // nothing it need not.
+    var madeWidths: Int[>..] = []
+    var madeBreaks: Int[>..][>..] = []
+    var stopColumns: Int[>..] = []
+    var stopCells: Int[>..] = []
+
+    // While a batch of edits is held (`hold`) — a replace of every match,
+    // an undo — the lines its edits changed in place, measured once each
+    // as it is let go (`release`) rather than at every edit: a line a
+    // replace of three matches changed six times is measured once. An
+    // edit that puts lines in or takes some out measures those held
+    // first. `lastHeld` is the line held last, so that the edits of one
+    // line, which come together, hold it once; -1 while none is.
+    var holding: Int = 0
+    var held: Int[>..] = []
+    var lastHeld: Int = -1
+
+    // The rows a refresh laid out with decorations among them — a view
+    // zone's rows (`CodeViewZone`), which give the line below them, and the
+    // lines with inlays measured with their cells — in place of those kept,
+    // while there are any (#427): each row's line and column, whether it is
+    // a zone's, each line's first row of its own (-1 where it has none) and
+    // the widest line with its inlays.
+    var laid: Bool = false
+    var laidLines: Int[>..] = []
+    var laidStarts: Int[>..] = []
+    var laidZone: Bool[>..] = []
+    var laidFirst: Int[>..] = []
+    var laidWidest: Int = 0
+
+    /// How many lines it has measured since it was made.
+    public private(set) var measured: Int = 0
+
+    /// How many times rows with decorations among them (zones, inlays)
+    /// were laid over those it keeps: once a refresh of an editor that has
+    /// some.
+    public private(set) var laidOver: Int = 0
+
+    init() { }
+
+    /// How many rows there are.
+    public var rowCount: Int {
+        get {
+            if laid {
+                return laidLines.count
+            }
+
+            let all = breaks == none ? count : breaks!.weight
+            return hiddenThrough.isEmpty ? all : all - hiddenThrough[hiddenThrough.count - 1]
+        }
+    }
+
+    /// How many lines it maps: its buffer's.
+    public var lineCount: Int => count
+
+    /// The cells the widest line takes.
+    public var longest: Int => laid && laidWidest > widest ? laidWidest : widest
+
+    /// How many characters across lines are broken at; none while they are
+    /// not.
+    public var columns: Int => wrapAt
+
+    /// The row a line is shown on — the first of its rows — or -1 for a
+    /// line a collapsed fold hides.
+    public fn row(of line: Int) -> Int {
+        if laid {
+            return line >= 0 && line < laidFirst.count ? laidFirst[line] : -1
+        }
+
+        let span = spanAtOrBefore(line)
+        if span < 0 {
+            return unhiddenRow(line)
+        }
+
+        if line <= hideTo[span] {
+            return -1
+        }
+
+        return unhiddenRow(line) - hiddenThrough[span]
+    }
+
+    /// The line a row shows.
+    public fn line(ofRow row: Int) -> Int {
+        let (line, _) = place(ofRow: row)
+        return line
+    }
+
+    /// The column of its line a row starts at.
+    public fn start(ofRow row: Int) -> Int {
+        let (line, part) = place(ofRow: row)
+        return start(line, part)
+    }
+
+    /// How many rows a line is broken onto: one, unless it wraps.
+    public fn rows(of line: Int) -> Int {
+        if laid {
+            return breaksOf(line).count + 1
+        }
+
+        guard let wrapped = breaks else {
+            return 1
+        }
+
+        return wrapped[line].count + 1
+    }
+
+    // The line a row shows, and which of the line's rows it is.
+    fn place(ofRow row: Int) -> (Int, Int) {
+        if laid {
+            // A zone's row is its line's first; one after the last line
+            // gives the line count.
+            let line = laidLines[row]
+            let first = line < laidFirst.count ? laidFirst[line] : -1
+            return (line, first < 0 || row < first ? 0 : row - first)
+        }
+
+        var unhidden = row
+        if !resumesAt.isEmpty {
+            // The last run whose next line is shown at or before the row.
+            var low = 0
+            var high = resumesAt.count
+            while low < high {
+                let middle = (low + high) / 2
+                if resumesAt[middle] <= row {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+
+            if low > 0 {
+                unhidden = row + hiddenThrough[low - 1]
+            }
+        }
+
+        guard let wrapped = breaks else {
+            return (unhidden, 0)
+        }
+
+        return wrapped.index(atWeight: unhidden)
+    }
+
+    // The column a line's row starts at.
+    fn start(_ line: Int, _ part: Int) -> Int {
+        if part == 0 {
+            return 0
+        }
+
+        if laid {
+            return laidStarts[laidFirst[line] + part]
+        }
+
+        return breaks![line][part - 1]
+    }
+
+    // The column the next row of a line starts at, or -1 where the row is
+    // its last.
+    fn next(_ line: Int, _ part: Int) -> Int {
+        if laid {
+            let first = line < laidFirst.count ? laidFirst[line] : -1
+            let row = first + part + 1
+            return first >= 0 && row < laidLines.count && laidLines[row] == line && !laidZone[row] ? laidStarts[row] : -1
+        }
+
+        guard let wrapped = breaks else {
+            return -1
+        }
+
+        let starts = wrapped[line]
+        return part < starts.count ? starts[part] : -1
+    }
+
+    // The columns the rows of a line after its first start at.
+    fn breaksOf(_ line: Int) -> Int[>..] {
+        if laid {
+            var made: Int[>..] = []
+            let first = line < laidFirst.count ? laidFirst[line] : -1
+            if first >= 0 {
+                var row = first + 1
+                while row < laidLines.count && laidLines[row] == line && !laidZone[row] {
+                    made.append(laidStarts[row])
+                    row += 1
+                }
+            }
+
+            return made
+        }
+
+        guard let wrapped = breaks else {
+            return []
+        }
+
+        return wrapped[line]
+    }
+
+    // Whether a line can be more than a row: wrapping, or laid out with
+    // decorations, whose inlays can wrap it.
+    var wraps: Bool => laid || breaks != none
+
+    // The rows laid out with decorations put in place of those kept: a
+    // row's line, the column it starts at and whether it is a zone's.
+    fn lay(_ lines: Int[>..], _ starts: Int[>..], _ zones: Bool[>..], widest wide: Int) {
+        laid = true
+        laidOver += 1
+        laidLines.removeAll(keepingCapacity: true)
+        laidLines.append(contentsOf: lines)
+        laidStarts.removeAll(keepingCapacity: true)
+        laidStarts.append(contentsOf: starts)
+        laidZone.removeAll(keepingCapacity: true)
+        laidZone.append(contentsOf: zones)
+        laidWidest = wide
+        laidFirst.removeAll(keepingCapacity: true)
+        laidFirst.append(repeating: -1, count: count)
+        var row = laidLines.count - 1
+        while row >= 0 {
+            if !laidZone[row] && laidLines[row] < count {
+                laidFirst[laidLines[row]] = row
+            }
+
+            row -= 1
+        }
+    }
+
+    // The rows kept, each's line and the column it starts at, appended in
+    // order: a walk of the lines shown, the runs folded away stepped over.
+    fn kept(lines: inout Int[>..], starts: inout Int[>..]) {
+        var span = 0
+        var line = 0
+        while line < count {
+            if span < hideFrom.count && line == hideFrom[span] {
+                line = hideTo[span] + 1
+                span += 1
+                continue
+            }
+
+            lines.append(line)
+            starts.append(0)
+            if let wrapped = breaks {
+                for start in wrapped[line] {
+                    lines.append(line)
+                    starts.append(start)
+                }
+            }
+
+            line += 1
+        }
+    }
+
+    // The rows kept answered again, the decorations' gone.
+    fn unlay() {
+        laid = false
+    }
+
+    // The row a line's first row would be on, were nothing folded.
+    fn unhiddenRow(_ line: Int) -> Int {
+        guard let wrapped = breaks else {
+            return line
+        }
+
+        return wrapped.weight(before: line)
+    }
+
+    // The last run of hidden lines that starts at or before a line, or -1.
+    fn spanAtOrBefore(_ line: Int) -> Int {
+        var low = 0
+        var high = hideFrom.count
+        while low < high {
+            let middle = (low + high) / 2
+            if hideFrom[middle] <= line {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low - 1
+    }
+
+    // ---- Kept --------------------------------------------------------------------
+
+    // Every line measured again: a new file, or another width or tab size.
+    fn build(_ buffer: CodeBuffer, columns: Int, tabSize: Int) {
+        wrapAt = columns
+        tabs = tabSize
+        narrow.removeAll(keepingCapacity: true)
+        wide.removeAll()
+        widest = 0
+        count = buffer.lineCount
+        // The lines read a chunk at a time, not looked up one by one, and
+        // measured into chunks as long as theirs.
+        var made: Int[>..][>..] = []
+        var starts: Int[>..][>..][>..] = []
+        let plain = buffer.plain
+        for chunk in buffer.rows.chunks {
+            var widthsOf: Int[>..] = []
+            widthsOf.reserveCapacity(chunk.count)
+            var startsOf: Int[>..][>..] = []
+            if columns > 0 {
+                startsOf.reserveCapacity(chunk.count)
+            }
+
+            for text in chunk {
+                let width = plain ? text.count : CodeBuffer.cells(text, to: text.count, tabSize: tabSize)
+                widthsOf.append(width)
+                tally(width, 1)
+                if columns > 0 {
+                    startsOf.append(wrap(text, width))
+                }
+            }
+
+            made.append(widthsOf)
+            if columns > 0 {
+                starts.append(startsOf)
+            }
+        }
+
+        measured += count
+        held.removeAll(keepingCapacity: true)
+        lastHeld = -1
+        widths.reset(chunks: made)
+        breaks = columns > 0 ? CodeLineList(chunks: starts, weighing: CodeRowMap.rowsOf) : none
+    }
+
+    // An edit of the buffer: the lines it replaced measured again, those
+    // around them left as they were.
+    fn edited(_ change: CodeChange, _ buffer: CodeBuffer) {
+        let first = change.range.start.line
+        let last = change.range.end.line
+        let now = change.end.line
+        if last >= count || (first == 0 && last == count - 1) {
+            // Not what was measured, something the map did not hear; or
+            // every line replaced, a new text: measured as a new file is,
+            // a chunk of the buffer at a time.
+            build(buffer, columns: wrapAt, tabSize: tabs)
+            return
+        }
+
+        if holding > 0 {
+            if now == last {
+                // Measured as the batch is let go.
+                var line = first
+                while line <= last {
+                    if line != lastHeld {
+                        held.append(line)
+                        lastHeld = line
+                    }
+
+                    line += 1
+                }
+
+                return
+            }
+
+            // The lines held moved with the edit, those it replaced
+            // measured with it.
+            shiftHeld(first, last, now - last)
+        }
+
+        var line = first
+        while line <= last {
+            tally(widths[line], -1)
+            line += 1
+        }
+
+        let plain = buffer.plain
+        if now == last {
+            // As many lines as before, each changed where it is.
+            line = first
+            while line <= now {
+                let text = buffer.line(line)
+                let width = measure(text, plain)
+                widths[line] = width
+                if breaks != none {
+                    breaks![line] = wrap(text, width)
+                }
+
+                line += 1
+            }
+
+            return
+        }
+
+        madeWidths.removeAll(keepingCapacity: true)
+        madeBreaks.removeAll(keepingCapacity: true)
+        line = first
+        while line <= now {
+            let text = buffer.line(line)
+            let width = measure(text, plain)
+            madeWidths.append(width)
+            if breaks != none {
+                madeBreaks.append(wrap(text, width))
+            }
+
+            line += 1
+        }
+
+        widths.replace(first, removing: last - first + 1, with: madeWidths)
+        if breaks != none {
+            breaks!.replace(first, removing: last - first + 1, with: madeBreaks)
+            madeBreaks.removeAll(keepingCapacity: true)
+        }
+
+        count += now - last
+        if holding > 0 {
+            settle(buffer)
+        }
+    }
+
+    // Edits from here on are measured as the batch is let go, not one by
+    // one; batches held inside one are let go with it.
+    fn hold() {
+        holding += 1
+    }
+
+    // A batch held let go: the lines its edits changed measured, once
+    // each.
+    fn release(_ buffer: CodeBuffer) {
+        holding -= 1
+        if holding == 0 {
+            settle(buffer)
+        }
+    }
+
+    // The lines held measured, each where it is in the buffer now. Asked
+    // at every refresh: `lastHeld`, which is -1 only while none is held,
+    // rather than the array's count, which retains it.
+    fn settle(_ buffer: CodeBuffer) {
+        if lastHeld < 0 {
+            return
+        }
+
+        let plain = buffer.plain
+        for line in held {
+            tally(widths[line], -1)
+            let text = buffer.line(line)
+            let width = measure(text, plain)
+            widths[line] = width
+            if breaks != none {
+                breaks![line] = wrap(text, width)
+            }
+        }
+
+        held.removeAll(keepingCapacity: true)
+        lastHeld = -1
+    }
+
+    // The lines held, after an edit replaced lines `first` to `last` with
+    // `delta` more or fewer: those it replaced dropped, as it measures
+    // them, and those below it moved.
+    fn shiftHeld(_ first: Int, _ last: Int, _ delta: Int) {
+        var kept = 0
+        var at = 0
+        while at < held.count {
+            let line = held[at]
+            if line < first || line > last {
+                held[kept] = line > last ? line + delta : line
+                kept += 1
+            }
+
+            at += 1
+        }
+
+        while held.count > kept {
+            held.removeLast()
+        }
+
+        lastHeld = kept > 0 ? held[kept - 1] : -1
+    }
+
+    // The runs of lines hidden by the folds collapsed, given in order of
+    // their first lines: a fold whose first line another hides is inside
+    // that one, and hides nothing more.
+    fn hide(_ collapsed: TrackedRange[>..]) {
+        if collapsed.isEmpty && hideFrom.isEmpty {
+            return
+        }
+
+        hideFrom.removeAll(keepingCapacity: true)
+        hideTo.removeAll(keepingCapacity: true)
+        hiddenThrough.removeAll(keepingCapacity: true)
+        resumesAt.removeAll(keepingCapacity: true)
+        var through = 0
+        for mark in collapsed {
+            let start = mark.range.start.line
+            let end = mark.range.end.line < count ? mark.range.end.line : count - 1
+            if end <= start || (!hideTo.isEmpty && start <= hideTo[hideTo.count - 1]) {
+                continue
+            }
+
+            let first = unhiddenRow(start + 1)
+            resumesAt.append(first - through)
+            through += unhiddenRow(end + 1) - first
+            hideFrom.append(start + 1)
+            hideTo.append(end)
+            hiddenThrough.append(through)
+        }
+    }
+
+    // A line's width in cells.
+    fn measure(_ text: String, _ plain: Bool) -> Int {
+        measured += 1
+        let width = plain ? text.count : CodeBuffer.cells(text, to: text.count, tabSize: tabs)
+        tally(width, 1)
+        return width
+    }
+
+    // How many lines are a width, changed by one.
+    fn tally(_ width: Int, _ change: Int) {
+        var left = 0
+        if width < narrowWidths {
+            while narrow.count <= width {
+                narrow.append(0)
+            }
+
+            narrow[width] += change
+            left = narrow[width]
+        } else {
+            left = (wide[width] ?? 0) + change
+            if left > 0 {
+                wide[width] = left
+            } else {
+                wide.remove(width)
+            }
+        }
+
+        if change > 0 {
+            if width > widest {
+                widest = width
+            }
+
+            return
+        }
+
+        if width == widest && left == 0 {
+            // The widest went: the next one down, of the wide ones first.
+            widest = 0
+            for (each, _) in wide {
+                if each > widest {
+                    widest = each
+                }
+            }
+
+            if widest == 0 {
+                var at = (width < narrow.count ? width : narrow.count) - 1
+                while at > 0 && narrow[at] == 0 {
+                    at -= 1
+                }
+
+                widest = at > 0 ? at : 0
+            }
+        }
+    }
+
+    // Where a line of a width wraps: the columns its rows after the first
+    // start at, after the last space that fits; none where it fits, or
+    // nothing wraps.
+    fn wrap(_ text: String, _ width: Int) -> Int[>..] {
+        if wrapAt <= 0 || width <= wrapAt {
+            return []
+        }
+
+        let characters = CodeBuffer.characters(text)
+        CodeBuffer.stops(text, tabSize: tabs, columns: &stopColumns, cells: &stopCells)
+        let last = stopColumns.count - 1
+        var starts: Int[>..] = []
+        var at = 0
+        while true {
+            at = CodeRowMap.breakAfter(characters, stopColumns, stopCells, at, wrapAt)
+            if at >= last {
+                break
+            }
+
+            starts.append(stopColumns[at])
+        }
+
+        return starts
+    }
+
+    // The rows a line takes, from where it breaks.
+    static fn rowsOf(_ starts: Int[>..]) -> Int => starts.count + 1
+
+    // Where a row starting at a cluster boundary ends, which is where the
+    // next one starts, as an index of the line's boundaries (`stops`):
+    // after the last space that fits in the cells across, keeping the space
+    // on the row it ended; at the last boundary that fits where no space
+    // does; after one cluster where not even that fits.
+    static fn breakAfter(_ line: Char[>..], _ columns: Int[>..], _ cells: Int[>..], _ at: Int, _ across: Int) -> Int {
+        let last = cells.count - 1
+        let limit = cells[at] + across
+        if cells[last] <= limit {
+            return last
+        }
+
+        var end = at
+        while end < last && cells[end + 1] <= limit {
+            end += 1
+        }
+
+        if end == at {
+            return at + 1
+        }
+
+        var index = end
+        while index > at {
+            let before = line[columns[index - 1]]
+            if before == ' ' || before == '\t' {
+                return index
+            }
+
+            index -= 1
+        }
+
+        return end
+    }
+}
+
+// The widths counted in an array; any wider in a dictionary.
+const narrowWidths = 4096
