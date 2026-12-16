@@ -31,13 +31,13 @@ second way.
 
 ## What it measured
 
-On an Apple M-series laptop, Sable 0.9.2 built in release, .NET 11 in
-release, both on the same loaded machine (#60).
+On an Apple M-series laptop, Sable 0.17.0 built in release, .NET 11 in
+release, six runs of each in turn on the same loaded machine (#60).
 
 | | Anbu (Sable) | Vixen (C#) |
 |---|---|---|
-| with the ancestor filter | **507 µs** ± 3, median 508 µs | mean 611–612 µs, median 514–516 µs, floor 501–508 µs |
-| without it | **577 µs** ± 2, median 577 µs | mean 565–569 µs, median 564–569 µs, floor 561 µs |
+| with the ancestor filter | **474–495 µs** | 497–511 µs |
+| without it | **537–552 µs** | 554–566 µs |
 | allocations | **0** | **0 B** |
 | retains a pass | **1** | — |
 | matches found | **3,214** | **3,214** |
@@ -53,15 +53,12 @@ agreement issue #7 asks for, measured rather than asserted.
 either: the compiled form is indices into flat arrays on both sides, and the
 store is arrays on both sides.
 
-**Time is equal with the filter and 2 % behind without it.** Against the
-C#'s median Anbu is level with the filter on, the path the cascade takes, and
-1.5–2.5 % slower with it off; against its mean Anbu is ahead on both, because
-the C# has collections in its samples. Reference counting is no longer in it:
-one retain a pass. What closed the gap (#60) was the store's accessors:
-`StyleTree`'s check that an id is one of its elements was a `precondition`,
-which builds its message where it stands and so kept every accessor from
-being inlined, and a class test asked the store for the element's slot once
-per class. The remaining 2 % is open in #60.
+**Anbu is a little ahead in time, with the filter and without it.** Neither
+pair of ranges overlaps. Reference counting is not in it: one retain a pass.
+It was 10–20 % behind once (#60). What closed the gap was Sable no longer
+retaining a class passed through a generic, the store's accessors being
+inlined, and a class test asking the store for the element's slot once
+rather than once per class.
 
-The ancestor filter earns its keep on both sides — 12 % here, 9 % in the C# —
+The ancestor filter earns its keep on both sides — 12 % here, 10 % in the C# —
 and the two selectors that can match nothing are what it earns it on.
