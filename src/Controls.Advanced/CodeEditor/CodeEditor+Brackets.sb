@@ -1,0 +1,524 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Draw
+import Sable.Drawing
+
+// A `CodeEditor`'s brackets and quotes (#426), from its language's
+// punctuation (`language`, `CodeLanguageConfiguration`): the bracket that
+// matches the one at the caret, drawn and jumped to; a bracket or a quote
+// typed closing itself, wrapping a selection, or stepped over; Enter after
+// an opening bracket indenting a stop more, and a closing one typed on a
+// line of indent alone outdenting it to the opening one's.
+//
+// **An editor of plain text pays a field.** Every one of these is read
+// from two flags set as the language is (`pairing`, `bracketIndenting`):
+// a keystroke of an editor whose language does none of it tests a flag.
+// The match is looked for over at most `bracketSearchLimit` characters
+// either way, and kept for the text's version and the caret's place; it
+// is drawn as two cells in the selection's colour, half as strong, until
+// there are decorations (#427). Brackets in strings and comments count:
+// the tokenizer is not asked (#428).
+extension CodeEditor {
+    /// Its language's punctuation: its comments, brackets and the pairs
+    /// that close themselves. `CodeLanguageConfiguration.plain`, which does
+    /// none of it, until it is given another.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.language = .cStyle
+    /// editor.insert("f")
+    /// editor.insertTyped("(")
+    /// assert(editor.source == "f()" && editor.caret.column == 2)
+    /// editor.insertTyped(")")
+    /// assert(editor.source == "f()" && editor.caret.column == 3)
+    /// ```
+    public var language: CodeLanguageConfiguration {
+        get => rules ?? CodeLanguageConfiguration.plain
+        set {
+            rules = newValue
+            bracketIndenting = newValue.indentsInBrackets && newValue.hasBrackets
+            pairing = newValue.autoCloses || bracketIndenting
+            matching = newValue.hasBrackets
+            bracketVersion = -1
+            layersChanged()
+        }
+    }
+
+    /// Text put in as if typed: what a keystroke's text does, which a
+    /// bracket or a quote closes, wraps a selection with or steps over
+    /// (`language`). `insert(_:)` puts text in as it is.
+    public fn insertTyped(_ text: String) {
+        insert(text, typed: true)
+    }
+
+    /// The bracket beside the primary caret — the one after it, else the
+    /// one before — and the bracket that matches it; none where neither
+    /// side is a bracket, or its match is not found.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.language = .cStyle
+    /// editor.source = "f(a[1])"
+    /// editor.move(to: TextPosition(line: 0, column: 1))
+    /// assert(editor.matchedBrackets!.1 == TextPosition(line: 0, column: 6))
+    /// assert(editor.jumpToBracket() && editor.caret.column == 7)
+    /// ```
+    public var matchedBrackets: (TextPosition, TextPosition)? {
+        get {
+            if !matching {
+                return none
+            }
+
+            if bracketVersion == store.version && bracketPlace == place {
+                return bracketMatch
+            }
+
+            bracketVersion = store.version
+            bracketPlace = place
+            bracketMatch = matchingBracket(at: place)
+            return bracketMatch
+        }
+    }
+
+    /// The bracket beside a place — the one after it, else the one before
+    /// — and the bracket that matches it.
+    public fn matchingBracket(at position: TextPosition) -> (TextPosition, TextPosition)? {
+        let given = language
+        if !given.hasBrackets {
+            return none
+        }
+
+        let at = store.clamp(position)
+        if let found = bracketPair(at, given) {
+            return found
+        }
+
+        if at.column > 0 {
+            return bracketPair(at.at(column: at.column - 1), given)
+        }
+
+        return none
+    }
+
+    /// Moves every caret to the bracket that matches the one beside it
+    /// (Control-Shift-\): before an opening one, after a closing one, so
+    /// that going again comes back. Whether its language has brackets.
+    @discardable
+    public fn jumpToBracket() -> Bool {
+        let given = language
+        if !given.hasBrackets {
+            return false
+        }
+
+        var anyMoved = false
+        var id = -1
+        while id < others.count {
+            if let found = matchingBracket(at: placeOf(id)) {
+                let target = found.1
+                var to = target
+                if let character = character(at: target) {
+                    if given.opening(of: character) != none {
+                        to = target.at(column: target.column + 1)
+                    }
+                }
+
+                setCaret(id, to, anchor: to)
+                anyMoved = true
+            }
+
+            id += 1
+        }
+
+        if anyMoved {
+            mergeCarets()
+            moved()
+        }
+
+        return true
+    }
+
+    // ---- Typing -------------------------------------------------------------------------
+
+    // A character typed where the language pairs: a closing one before the
+    // same one at every caret stepped over; an opening one wrapping every
+    // selection, or closing itself where every caret is before nothing or
+    // whitespace or a closing character (a quote not after a word); a
+    // closing bracket outdenting a line of indent alone. Whether it was
+    // one of these; else it goes in as typed.
+    fn typedPair(_ inserted: String) -> Bool {
+        if inserted.count != 1 {
+            return false
+        }
+
+        var typed = ' '
+        for character in inserted {
+            typed = character
+        }
+
+        let given = language
+        let selecting = anySelected
+        if !selecting && given.isAutoClosing(typed) && everyCaret({ at in self.character(at: at) == typed }) {
+            moveCarets(.Forward, extending: false)
+            return true
+        }
+
+        if let closer = given.autoClosing(of: typed) {
+            if selecting {
+                if !everyCaret(selecting: true) {
+                    return false
+                }
+
+                surround(typed, closer)
+                return true
+            }
+
+            if !everyCaret({ at in self.closes(at, typed, given) }) {
+                return false
+            }
+
+            let edit = begin()
+            replaceCarets(each("\(typed)\(closer)"), typed: false)
+            var id = -1
+            while id < others.count {
+                let at = placeOf(id)
+                let back = at.at(column: at.column - 1)
+                setCaret(id, back, anchor: back)
+                id += 1
+            }
+
+            commit(edit, typing: false)
+            layersChanged()
+            return true
+        }
+
+        if bracketIndenting && !selecting && given.opening(of: typed) != none {
+            return outdent(closing: typed, given)
+        }
+
+        return false
+    }
+
+    // Whether a pair may close itself at a place: what is after it is
+    // nothing, whitespace or a closing character, and a quote is not
+    // after a word or another quote.
+    fn closes(_ at: TextPosition, _ opener: Char, _ given: CodeLanguageConfiguration) -> Bool {
+        if let next = character(at: at) {
+            let before: Char[>..] = [';', ':', '.', ',', '=', '>', ')', ']', '}']
+            if !next.isWhitespace && !before.contains(next) && !given.isAutoClosing(next) {
+                return false
+            }
+        }
+
+        if given.autoClosing(of: opener) == opener && at.column > 0 {
+            if let previous = character(at: at.at(column: at.column - 1)) {
+                if CodeBuffer.isWord(previous) || previous == opener {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    // Every selection wrapped in a pair, and the text inside it still
+    // selected.
+    fn surround(_ opener: Char, _ closer: Char) {
+        editCarets { id in
+            let span = self.spanOf(id)
+            let reversed = self.placeOf(id) < self.otherOf(id)
+            _ = self.put("\(closer)", at: span.end)
+            _ = self.put("\(opener)", at: span.start)
+            let start = span.start.at(column: span.start.column + 1)
+            let end = span.end.line == span.start.line ? span.end.at(column: span.end.column + 1) : span.end
+            self.setCaret(id, reversed ? start : end, anchor: reversed ? end : start)
+        }
+    }
+
+    // A closing bracket typed where only indent is before every caret: each
+    // line's indent made the indent of the line its match opens on, or a
+    // stop less where none is found, then the bracket put in. Whether any
+    // line's indent changed; where none did, it goes in as typed.
+    fn outdent(closing typed: Char, _ given: CodeLanguageConfiguration) -> Bool {
+        guard let opener = given.opening(of: typed) else {
+            return false
+        }
+
+        var wanted: String[>..] = []
+        var changes = false
+        let order = caretOrder()
+        for id in order {
+            let at = placeOf(id)
+            if at.column == 0 || store.indent(of: at.line) < at.column {
+                return false
+            }
+
+            let now = store.line(at.line).slice(from: 0, to: at.column)
+            var indent = ""
+            if let found = scanBack(at, opener, typed) {
+                indent = store.line(found.line).slice(from: 0, to: store.indent(of: found.line))
+            } else {
+                indent = now.slice(from: outdent(of: at.line, tabWidth), to: now.count)
+            }
+
+            if indent != now {
+                changes = true
+            }
+
+            wanted.append(indent)
+        }
+
+        if !changes {
+            return false
+        }
+
+        let edit = begin()
+        editing = true
+        var index = order.count - 1
+        while index >= 0 {
+            let id = order[index]
+            let at = placeOf(id)
+            let line = TextPosition(line: at.line, column: 0)
+            _ = take(from: line, to: at)
+            let end = put(wanted[index], at: line)
+            setCaret(id, end, anchor: end)
+            index -= 1
+        }
+
+        editing = false
+        replaceCarets(each("\(typed)"), typed: false)
+        commit(edit, typing: false)
+        return true
+    }
+
+    // Enter where an opening bracket is before a caret, past any
+    // whitespace: the new line indented a stop more than the one it leaves,
+    // and where the bracket's closing one is right after the caret, that
+    // put on a line of its own with the old indent. Whether any caret was
+    // after a bracket; where none was, Enter is as ever.
+    fn bracketNewLine() -> Bool {
+        if anySelected {
+            return false
+        }
+
+        let given = language
+        var texts: String[>..] = []
+        var closers: String[>..] = []
+        var anyMoved = false
+        let order = caretOrder()
+        for id in order {
+            let at = placeOf(id)
+            let indent = autoIndent ? store.line(at.line).slice(from: 0, to: store.indent(of: at.line)) : ""
+            var before: Char? = none
+            var column = at.column
+            while column > 0 && before == none {
+                column -= 1
+                if let character = character(at: at.at(column: column)) {
+                    if !character.isWhitespace {
+                        before = character
+                    }
+                }
+            }
+
+            var opens = false
+            var closing = ""
+            if let opener = before {
+                if let closer = given.closing(of: opener) {
+                    opens = true
+                    if character(at: at) == closer {
+                        closing = "\n" + indent
+                    }
+                }
+            }
+
+            anyMoved = anyMoved || opens
+            texts.append("\n" + indent + (opens ? indentUnit : ""))
+            closers.append(closing)
+        }
+
+        if !anyMoved {
+            return false
+        }
+
+        let edit = begin()
+        replaceCarets(texts, typed: false)
+        let after = caretOrder()
+        if after.count == order.count {
+            editing = true
+            var index = after.count - 1
+            while index >= 0 {
+                if !closers[index].isEmpty {
+                    _ = put(closers[index], at: placeOf(after[index]))
+                }
+
+                index -= 1
+            }
+
+            editing = false
+        }
+
+        commit(edit, typing: false)
+        refresh()
+        moved()
+        return true
+    }
+
+    // ---- Inside -------------------------------------------------------------------------
+
+    // The character at a place; none at a line's end.
+    fn character(at position: TextPosition) -> Char? {
+        if position.line < 0 || position.line >= store.lineCount || position.column < 0 {
+            return none
+        }
+
+        var at = 0
+        for character in store.line(position.line) {
+            if at == position.column {
+                return character
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    // Whether something holds at every caret's place.
+    fn everyCaret(_ test: (TextPosition) -> Bool) -> Bool {
+        var id = -1
+        while id < others.count {
+            if !test(placeOf(id)) {
+                return false
+            }
+
+            id += 1
+        }
+
+        return true
+    }
+
+    // Whether every caret selects something.
+    fn everyCaret(selecting: Bool) -> Bool {
+        var id = -1
+        while id < others.count {
+            if spanOf(id).isEmpty == selecting {
+                return false
+            }
+
+            id += 1
+        }
+
+        return true
+    }
+
+    // The bracket at a place and its match, where it is one.
+    fn bracketPair(_ at: TextPosition, _ given: CodeLanguageConfiguration) -> (TextPosition, TextPosition)? {
+        guard let character = character(at: at) else {
+            return none
+        }
+
+        if let closer = given.closing(of: character) {
+            if let found = scanForward(at.at(column: at.column + 1), character, closer) {
+                return (at, found)
+            }
+
+            return none
+        }
+
+        if let opener = given.opening(of: character) {
+            if let found = scanBack(at, opener, character) {
+                return (at, found)
+            }
+        }
+
+        return none
+    }
+
+    // The closing bracket that matches an opening one, from just after it.
+    fn scanForward(_ from: TextPosition, _ opener: Char, _ closer: Char) -> TextPosition? {
+        var depth = 1
+        var budget = CodeEditor.bracketSearchLimit
+        var line = from.line
+        var start = from.column
+        while line < store.lineCount {
+            var column = 0
+            for character in store.line(line) {
+                if column >= start {
+                    if character == opener {
+                        depth += 1
+                    } else if character == closer {
+                        depth -= 1
+                        if depth == 0 {
+                            return TextPosition(line: line, column: column)
+                        }
+                    }
+
+                    budget -= 1
+                    if budget <= 0 {
+                        return none
+                    }
+                }
+
+                column += 1
+            }
+
+            line += 1
+            start = 0
+        }
+
+        return none
+    }
+
+    // The opening bracket that matches a closing one, from just before a
+    // place.
+    fn scanBack(_ before: TextPosition, _ opener: Char, _ closer: Char) -> TextPosition? {
+        var depth = 1
+        var budget = CodeEditor.bracketSearchLimit
+        var line = before.line
+        var end = before.column
+        while line >= 0 {
+            let characters = CodeBuffer.characters(store.line(line))
+            var column = (end < characters.count ? end : characters.count) - 1
+            while column >= 0 {
+                let character = characters[column]
+                if character == closer {
+                    depth += 1
+                } else if character == opener {
+                    depth -= 1
+                    if depth == 0 {
+                        return TextPosition(line: line, column: column)
+                    }
+                }
+
+                budget -= 1
+                if budget <= 0 {
+                    return none
+                }
+
+                column -= 1
+            }
+
+            line -= 1
+            end = .max
+        }
+
+        return none
+    }
+
+    // The bracket at the caret and its match, two cells in the selection's
+    // colour half as strong, while it has the focus.
+    fn drawMatchedBrackets(_ recorder: inout DrawRecorder) {
+        if !state.contains(.Focus) {
+            return
+        }
+
+        guard let found = matchedBrackets else {
+            return
+        }
+
+        let color = selectionLayer.color
+        let paint = color.withAlpha(color.a * 0.5)
+        drawRange(found.0, found.0.at(column: found.0.column + 1), &recorder, paint)
+        drawRange(found.1, found.1.at(column: found.1.column + 1), &recorder, paint)
+    }
+}

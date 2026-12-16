@@ -122,6 +122,21 @@ import Sable.Time
 /// (`CodeSearch`) and the selection alone are its toggles; replacing all
 /// is one step of undo. An editor whose find was never shown has no widget.
 ///
+/// **Its actions are commands, as Monaco's** (`CodeEditorCommands`,
+/// `execute(_:)`): each run by an id, bound to a chord in a key map
+/// (`keys`) and answered on the command route while it has the focus, so
+/// that a menu, its context menu (a secondary press) and its command
+/// palette (F1, `showCommandPalette()`) reach it. The line operations —
+/// move and copy lines (Alt and Shift-Alt with Up and Down), delete them
+/// (Control-Shift-K), insert one above or below (Control-Shift-Enter,
+/// Control-Enter), join, sort, transpose, trim, duplicate, change case,
+/// indent and outdent (Control-] and Control-[) — are each one step of
+/// undo at every caret. Its language's punctuation (`language`) toggles a
+/// line comment (Control-/) and a block comment (Shift-Alt-A), matches and
+/// jumps between brackets (Control-Shift-\), closes a bracket or a quote as
+/// it is typed and wraps a selection in it, and indents after an opening
+/// bracket; plain text, its own until it is given another, does none of it.
+///
 /// ```sable
 /// let editor = CodeEditor()
 /// editor.tokenizer = CodeGrammar.csharp
@@ -154,6 +169,13 @@ public final class CodeEditor: Control, TextInputTarget {
     /// Whether a line too long for the view is broken across rows.
     public static let wordWrapProperty = ElementProperty<Bool>("wordWrap", on: CodeEditor.self, defaultValue: false)
 
+    /// How many characters the bracket that matches another is looked for
+    /// over, either way, before it is given up on.
+    public static let bracketSearchLimit: Int = 100000
+
+    /// Whether Tab and an indent put in spaces, or else tabs.
+    public static let insertSpacesProperty = ElementProperty<Bool>("insertSpaces", on: CodeEditor.self, defaultValue: true)
+
     /// The column of numbers and fold arrows down the left.
     @sideways
     public let gutter: Element
@@ -174,6 +196,10 @@ public final class CodeEditor: Control, TextInputTarget {
     /// the word before the caret; none for nothing. A function rather than
     /// a list, because what fits depends on where the caret is.
     public var completionProvider: ((CodeEditor, String) -> CompletionItem[>..])? = none
+
+    /// What adds to its context menu as it opens, after its own Cut, Copy,
+    /// Paste and Command Palette; none for nothing.
+    public var contextMenuOpening: ((CodeEditor, ContextMenu) -> Void)? = none
 
     @sideways
     let probe: Element
@@ -221,6 +247,31 @@ public final class CodeEditor: Control, TextInputTarget {
     // The find widget (`CodeEditor+Find.sb`), made the first time it is
     // shown: none until then, which is all an editor without it reads.
     var finder: CodeFindWidget? = none
+
+    // Its commands (#426, `CodeEditor+Commands.sb`): the key map it was
+    // given, its own registry, palette and context menu, each made the
+    // first time it is wanted; and whether it answers its commands on the
+    // command route, which it does from the first time it, or anything in
+    // it, has the focus. None of it is made for an editor that never needs
+    // it.
+    var keyBindings: KeyMap? = none
+    var ownCommands: CommandRegistry? = none
+    var palette: CommandPalette? = none
+    var menu: ContextMenu? = none
+    var answering: Bool = false
+
+    // The language's punctuation (`language`; none for plain), and what of
+    // it a keystroke does, as two flags: an editor of plain text reads a
+    // field (`CodeEditor+Brackets.sb`). The bracket matched at the caret,
+    // kept for the text's version and the caret's place it was found at;
+    // `matching`, whether there are brackets to match.
+    var rules: CodeLanguageConfiguration? = none
+    var pairing: Bool = false
+    var bracketIndenting: Bool = false
+    var matching: Bool = false
+    var bracketVersion: Int = -1
+    var bracketPlace: TextPosition = .start
+    var bracketMatch: (TextPosition, TextPosition)? = none
     var colouring: CodeTokenizer = PlainTokenizer.shared
     var visual: Int[>..] = []
     var visualStarts: Int[>..] = []
@@ -355,6 +406,10 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         EventRouter.addHandler(FocusEvent.self, on: self) { element, event in
+            if event.args.gained {
+                (element as! CodeEditor).answerCommands()
+            }
+
             if event.source === element {
                 let focused = element as! CodeEditor
                 if event.args.gained {
@@ -452,6 +507,14 @@ public final class CodeEditor: Control, TextInputTarget {
     public var wordWrap: Bool {
         get => CodeEditor.wordWrapProperty.value(of: self)
         set => CodeEditor.wordWrapProperty.set(newValue, on: self)
+    }
+
+    /// Whether Tab and an indent put in spaces (`insertSpacesProperty`),
+    /// or else tabs, a tab a stop: what `detectIndentation()` reads from
+    /// the text.
+    public var insertSpaces: Bool {
+        get => CodeEditor.insertSpacesProperty.value(of: self)
+        set => CodeEditor.insertSpacesProperty.set(newValue, on: self)
     }
 
     public override fn onPropertyChanged(_ property: ElementPropertyKey) {
@@ -1530,10 +1593,15 @@ public final class CodeEditor: Control, TextInputTarget {
 
         if !hasSelection {
             drawCurrentLine(place, &recorder)
-            return
+        } else {
+            drawRange(other, place, &recorder)
         }
 
-        drawRange(other, place, &recorder)
+        // The bracket at the caret and its match (#426), where the
+        // language has brackets.
+        if matching {
+            drawMatchedBrackets(&recorder)
+        }
     }
 
     // The row a caret with nothing selected is on, lit across the view.
@@ -1723,6 +1791,11 @@ public final class CodeEditor: Control, TextInputTarget {
 
     fn insert(_ inserted: String, typed: Bool) {
         if isReadOnly {
+            return
+        }
+
+        // A bracket or a quote typed, where the language pairs them.
+        if typed && pairing && typedPair(inserted) {
             return
         }
 
@@ -2247,26 +2320,28 @@ public final class CodeEditor: Control, TextInputTarget {
     // them; an end at the start of a line indented stays there, since text
     // put in at the selection's edge goes inside it, so the indent is
     // selected with the line.
-    fn indent(forward: Bool) {
+    // `lines`: the lines indented even where nothing is selected, as
+    // Control-] does. Tabs rather than spaces where `insertSpaces` is off.
+    fn indent(forward: Bool, lines: Bool = false) {
         if isReadOnly {
             return
         }
 
         if !others.isEmpty {
-            indentCarets(forward: forward)
+            indentCarets(forward: forward, lines: lines)
             return
         }
 
         let size = tabWidth
-        if !hasSelection && forward {
-            insert(" ".repeated(size - cellAt(place.line, place.column) % size))
+        if !hasSelection && forward && !lines {
+            insert(toNextStop(place))
             return
         }
 
         let (first, last) = CodeBuffer.ordered(other, place)
         let from = first.line
         let to = last.line > from && last.column == 0 ? last.line - 1 : last.line
-        let pad = " ".repeated(size)
+        let pad = indentUnit
         let edit = begin()
         editing = true
         var line = from
@@ -2288,6 +2363,20 @@ public final class CodeEditor: Control, TextInputTarget {
         refresh()
         layersChanged()
         announce()
+    }
+
+    // What indents a stop: spaces, or a tab where `insertSpaces` is off.
+    var indentUnit: String => insertSpaces ? " ".repeated(tabWidth) : "\t"
+
+    // What Tab puts in at a place with nothing selected: the spaces to the
+    // next tab stop, or a tab.
+    fn toNextStop(_ at: TextPosition) -> String {
+        if !insertSpaces {
+            return "\t"
+        }
+
+        let size = tabWidth
+        return " ".repeated(size - cellAt(at.line, at.column) % size)
     }
 
     // How many characters of a line's indent Shift-Tab takes: up to one
@@ -2394,6 +2483,12 @@ public final class CodeEditor: Control, TextInputTarget {
             }
         }
 
+        if let shown = palette {
+            if shown.contains(event.source) {
+                return
+            }
+        }
+
         if completing && completionKey(args.key) {
             event.handled = true
             return
@@ -2446,28 +2541,11 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             indent(forward: !shift)
-        } else if verb == UndoCommands.selectAll {
-            selectAll()
-        } else if verb == UndoCommands.copy {
-            // Nothing selected: the application's Copy is not taken.
-            if !copy() {
-                return
-            }
-        } else if verb == UndoCommands.cut {
-            if !cut() {
-                return
-            }
-        } else if verb == UndoCommands.paste {
-            if !paste() {
-                return
-            }
-        } else if verb == UndoCommands.undo {
-            // Nothing to undo: the application's Undo is not taken.
-            if !undo() {
-                return
-            }
-        } else if verb == UndoCommands.redo {
-            if !redo() {
+        } else if !verb.isEmpty {
+            // Run by its id (`execute`): nothing selected to copy, or
+            // nothing to undo, and the application's Copy or Undo is not
+            // taken.
+            if !execute(verb) {
                 return
             }
         } else if held.contains(.Control) && key == .Space {
@@ -2485,6 +2563,12 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         let args = event.args
+        if args.phase == .Down && args.button == .Secondary && !args.device.isDirect {
+            showContextMenu(x: args.x, y: args.y)
+            event.handled = true
+            return
+        }
+
         if args.phase == .Down && args.button == .Primary {
             // A finger or a pen starts no selection: its drag is the
             // view's, and the caret comes on the tap.
