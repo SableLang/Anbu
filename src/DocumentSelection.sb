@@ -1,0 +1,1119 @@
+module Anbu
+
+import Anbu.Input
+import Anbu.Styling
+import Anbu.Text
+import Sable.Drawing
+import Sable.Math.Geometry
+import Sable.Text
+import Sable.Time
+
+/// The text a person has selected in a document, across its elements
+/// (`Document.selection`): from where the press was (`anchor`) to where the
+/// pointer or the program took it (`focus`), in document order, over the
+/// text the elements draw.
+///
+/// A press and a drag with a mouse select; a double click selects a word
+/// and a triple click a paragraph, and the drag then extends by those;
+/// Shift with a click extends what there is, and a click elsewhere clears
+/// it. Dragged past the edge of a scroller, the scroller scrolls on the
+/// document's clock (`Document.advance(to:)`) and the selection follows. A
+/// press that a control took (`RoutedEvent.handled`, or the pointer
+/// captured) selects nothing, and nor does a finger's or a pen's, whose
+/// drag scrolls.
+///
+/// **What can be selected is `user-select`'s to say** (`UserSelect`):
+/// text, unless something around it says `none`, as the controls' own
+/// sheets do for what is pressed rather than read. What is `none` is left
+/// out of the highlight and of `text` where a selection goes over it, and
+/// a press on it leaves the selection as it was; what is `all` is selected
+/// whole. An application that wants no selection says so once:
+/// `:root { user-select: none }`.
+///
+/// **Copy and Select All** are answered on the command route
+/// (`CommandRoute`) after everything else on it: `UndoCommands.copy` while
+/// anything is selected, and `UndoCommands.selectAll` where there is
+/// text to select and no text field has the focus.
+///
+/// The highlight is the theme's `--selection-color` as each element
+/// inherits it, or the system's `Highlight` where nothing sets it. A text
+/// field and a code editor keep a selection of their own, and only one
+/// thing in a document holds one at a time (`Document.takeSelection(for:)`).
+///
+/// ```sable
+/// let document = Document(width: 200, height: 100)
+/// document.fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
+/// document.load("root { display: block } p, h1 { display: block } .quiet { user-select: none }")
+/// for (tag, words) in [("h1", "Title"), ("p", "First words"), ("p", "Last")] {
+///     let element = Element(tag)
+///     element.text = words
+///     document.root.append(element)
+/// }
+///
+/// document.update()
+/// let selection = document.selection
+/// selection.selectAll()
+/// assert(selection.text == "Title\nFirst words\n\nLast")
+/// selection.select(from: SelectionPoint(document.root.child(at: 1), 6), to: SelectionPoint(document.root.child(at: 2), 2))
+/// assert(selection.text == "words\n\nLa" && selection.copy())
+/// assert(document.clipboard!.read() == "words\n\nLa")
+/// document.root.child(at: 1).addClass("quiet")
+/// document.update()
+/// assert(selection.text == "La")
+/// selection.clear()
+/// assert(selection.isEmpty && selection.text == "")
+/// ```
+public final class DocumentSelection {
+    /// How long after one press the next still counts towards a double or
+    /// a triple click, as an event's timestamps tell it.
+    public static let clickInterval: Duration = .milliseconds(500)
+
+    /// How far the pointer may move between presses that count as one
+    /// double or triple click, in pixels.
+    public static let clickSlop: F32 = 4
+
+    /// How many times a second a scroller is scrolled by as far as the
+    /// pointer is past its edge while a drag selects.
+    public static let edgeRate: F32 = 20
+
+    weak var shownIn: Document?
+
+    // Where it starts and ends as it was made, and each element's text as
+    // it was then: a text replaced takes a place in it back to its start.
+    var from: SelectionPoint? = none
+    var to: SelectionPoint? = none
+    var fromText: String = ""
+    var toText: String = ""
+
+    // What is highlighted and copied: the two in order, taken out to the
+    // whole of what is `user-select: all`.
+    var low: SelectionPoint? = none
+    var high: SelectionPoint? = none
+
+    // Which texts are in it and can be selected, a byte for each style
+    // node, and how many. Moved on by what a change of the selection
+    // crossed, and made again only where the tree or a `user-select` in it
+    // changed (`stale`).
+    var marks: U8[>..] = []
+    var marked: Int = 0
+    var stale: Bool = false
+
+    // The laid-out offsets `low` and `high` come to, for the draw pass.
+    var lowLaid: Int = 0
+    var highLaid: Int = 0
+
+    // The drag: the unit pressed, which it extends by, and where the
+    // pointer is.
+    var unit: SelectionUnit = .Character
+    var pressed: (SelectionPoint, SelectionPoint)? = none
+    var pressedOn: Element? = none
+    var dragging: Bool = false
+    var pointer: PointF = .zero
+    var scrolling: Bool = false
+    var scrolledAt: Duration? = none
+
+    // Presses in a row.
+    var presses: Int = 0
+    var pressedAt: Duration = .zero
+    var pressedPoint: PointF = .zero
+
+    let useId: Int
+    let colourId: Int
+
+    init(_ document: Document) {
+        shownIn = document
+        useId = document.styles.properties.intern("user-select")
+        colourId = document.styles.properties.intern("--selection-color")
+    }
+
+    // ---- What is selected ------------------------------------------------------
+
+    /// Where it was started, or none where nothing is.
+    public var anchor: SelectionPoint? {
+        get {
+            settle()
+            return from
+        }
+    }
+
+    /// Where it was taken to, which Shift with a click and a drag move;
+    /// before the anchor where it was taken backwards.
+    public var focus: SelectionPoint? {
+        get {
+            settle()
+            return to
+        }
+    }
+
+    /// Whether nothing is selected: no place was pressed, or the two ends
+    /// have nothing between them that can be.
+    public var isEmpty: Bool {
+        get {
+            settle()
+            return marked == 0
+        }
+    }
+
+    /// The words selected, in document order, as a copy gives them: each
+    /// text as it is shown but in the case it was written in, a line break
+    /// between two blocks and a second after a `p`, a tab between two cells of a table's row, and
+    /// nothing between the parts of a line. What is hidden, or
+    /// `user-select: none`, is left out.
+    public var text: String {
+        get {
+            settle()
+            guard let document = shownIn else {
+                return ""
+            }
+
+            guard let start = low else {
+                return ""
+            }
+
+            guard let end = high else {
+                return ""
+            }
+
+            if marked == 0 {
+                return ""
+            }
+
+            let builder = TextBuilder()
+            var last: Element? = none
+            var next: Element? = start.element
+            let top = surfaceRoot(of: start.element)
+            while let at = next {
+                if isMarked(at) && SelectionWalk.isShown(at) {
+                    let piece = SelectionText.shown(
+                        at,
+                        from: at === start.element ? start.offset : 0,
+                        to: at === end.element ? end.offset : .max
+                    )
+                    if !piece.isEmpty {
+                        if let before = last {
+                            builder.append(SelectionText.between(before, at, in: document))
+                        }
+
+                        builder.append(piece)
+                        last = at
+                    }
+                }
+
+                if at === end.element {
+                    break
+                }
+
+                next = SelectionWalk.after(at, within: top)
+            }
+
+            return builder.build()
+        }
+    }
+
+    /// Whether any of an element's own text is selected.
+    public fn contains(_ element: Element) -> Bool {
+        settle()
+        return isMarked(element)
+    }
+
+    /// Whether a person can select an element's text: its `user-select`,
+    /// `Auto` answered by what it is in, as the last style pass left it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// document.load(".off { user-select: none }")
+    /// let panel = Element("panel", classes: ["off"])
+    /// let label = Element("label")
+    /// panel.append(label)
+    /// document.root.append(panel)
+    /// document.update()
+    /// assert(document.selection.use(of: label) == .None && document.selection.use(of: document.root) == .Text)
+    /// ```
+    public fn use(of element: Element) -> UserSelect {
+        var walk: Element? = element
+        while let at = walk {
+            let own = declared(at.applied)
+            if own != .Auto {
+                return own
+            }
+
+            walk = at.parentLink
+        }
+
+        return UserSelect.Auto.used(under: .Text)
+    }
+
+    // ---- Selecting ---------------------------------------------------------------
+
+    /// Selects from one place to another, the second being the `focus`;
+    /// each is kept within its element's text. Both are in the same
+    /// surface's tree, or nothing is selected.
+    public fn select(from start: SelectionPoint, to end: SelectionPoint) {
+        unit = .Character
+        pressed = none
+        dragging = false
+        set(start, end)
+        if from != none {
+            pressed = (from!, from!)
+        }
+    }
+
+    /// Takes the `focus` somewhere else, the `anchor` staying; selects
+    /// from there to there where nothing was.
+    public fn extend(to end: SelectionPoint) {
+        guard let start = anchor else {
+            select(from: end, to: end)
+            return
+        }
+
+        set(start, end)
+    }
+
+    /// Selects the word or the paragraph a place is in; nothing, with the
+    /// place as both ends, for `.Character`.
+    ///
+    /// ```sable
+    /// let document = Document(width: 200, height: 100)
+    /// document.fonts = FontChain(try! Font.load("tests/fonts/SableTestSans.ttf"))
+    /// let label = Element("label")
+    /// label.text = "one two"
+    /// document.root.append(label)
+    /// document.update()
+    /// document.selection.select(.Word, at: SelectionPoint(label, 5))
+    /// assert(document.selection.text == "two")
+    /// document.selection.select(.Paragraph, at: SelectionPoint(label, 5))
+    /// assert(document.selection.text == "one two")
+    /// ```
+    public fn select(_ unit: SelectionUnit, at point: SelectionPoint) {
+        let around = range(of: unit, at: point, .Downstream)
+        select(from: around.0, to: around.1)
+        self.unit = unit
+        pressed = around
+    }
+
+    /// Selects all the text there is to select on a surface, by default the
+    /// one the keys go to; whether there was any.
+    @discardable
+    public fn selectAll(on surface: Surface? = none) -> Bool {
+        guard let document = shownIn else {
+            return false
+        }
+
+        let top = (surface ?? document.keyPeek ?? document.focusSurface).root
+        guard let start = edge(of: top, last: false) else {
+            return false
+        }
+
+        let end = edge(of: top, last: true)!
+        select(from: SelectionPoint(start, 0), to: SelectionPoint(end, end.text.utf8Count))
+        return true
+    }
+
+    /// Selects nothing.
+    public fn clear() {
+        dragging = false
+        scrolling = false
+        pressed = none
+        pressedOn = none
+        from = none
+        to = none
+        fromText = ""
+        toText = ""
+        refresh()
+    }
+
+    /// Puts what is selected on the document's clipboard
+    /// (`Document.clipboard`); whether there was anything, and a clipboard.
+    @discardable
+    public fn copy() -> Bool {
+        guard let board = shownIn?.clipboard else {
+            return false
+        }
+
+        let words = text
+        if words.isEmpty {
+            return false
+        }
+
+        board.write(words)
+        return true
+    }
+
+    // ---- The pointer ---------------------------------------------------------------
+
+    // A press nothing took: what it selects, and the drag it starts.
+    // `under` is the element it was on.
+    fn press(_ event: PointerEvent, on under: Element, _ surface: Surface) {
+        guard let document = shownIn else {
+            return
+        }
+
+        dragging = false
+        scrolling = false
+        if use(of: under) == .None {
+            // As a browser's: a toolbar's button acts on the selection.
+            presses = 0
+            return
+        }
+
+        let at = PointF(x: event.x, y: event.y)
+        let near = isNearPress(at)
+        let soon = presses > 0 && event.timestamp - pressedAt <= DocumentSelection.clickInterval
+        let extending = event.modifiers.contains(.Shift)
+        presses = !extending && near && soon ? presses % 3 + 1 : 1
+        pressedAt = event.timestamp
+        pressedPoint = at
+        guard let hit = place(at, under, surface.root, in: document) else {
+            clear()
+            return
+        }
+
+        if extending && anchor != none && surfaceRoot(of: from!.element) === surface.root {
+            extend(over: hit)
+        } else {
+            unit = .of(presses: presses)
+            let around = range(of: unit, at: hit.0, hit.1)
+            set(around.0, around.1)
+            pressed = around
+        }
+
+        pressedOn = under
+        pointer = at
+        dragging = true
+    }
+
+    private fn isNearPress(_ at: PointF) -> Bool {
+        return (at.x - pressedPoint.x).abs() <= DocumentSelection.clickSlop && (at.y - pressedPoint.y).abs() <= DocumentSelection.clickSlop
+    }
+
+    // The pointer moved while it is down, or came up: `under` is what it is
+    // over, or none.
+    fn drag(_ event: PointerEvent, over under: Element?, _ surface: Surface) {
+        guard let document = shownIn else {
+            return
+        }
+
+        if !dragging {
+            return
+        }
+
+        if document.capturedElement != none {
+            // The press became something else's drag.
+            clear()
+            return
+        }
+
+        guard let on = pressedOn else {
+            return
+        }
+
+        if surfaceRoot(of: on) !== surface.root {
+            // Over another window, whose places are its own.
+            return
+        }
+
+        pointer = PointF(x: event.x, y: event.y)
+        if !isNearPress(pointer) {
+            // A drag is no click for the next press to be a second to.
+            presses = 0
+        }
+
+        follow(under, surface.root, in: document)
+        if event.phase != .Move {
+            dragging = false
+            scrolling = false
+            return
+        }
+
+        if !scrolling && pulled() != none {
+            scrolling = true
+            scrolledAt = none
+        }
+    }
+
+    // A frame: the scroller the pointer is past the edge of goes on, by as
+    // far as it is past it `edgeRate` times a second, and the selection
+    // goes to what is under the pointer since the last.
+    fn tick(_ now: Duration) {
+        guard let document = shownIn else {
+            return
+        }
+
+        // Followed before it is asked whether there is more to scroll: the
+        // last scroll brought something under the pointer too.
+        if let on = pressedOn {
+            let top = surfaceRoot(of: on)
+            if let shown = document.surface(of: on) {
+                follow(document.hitTest(x: pointer.x, y: pointer.y, on: shown), top, in: document)
+            }
+        }
+
+        let before = scrolledAt
+        scrolledAt = now
+        guard let pull = pulled() else {
+            scrolling = false
+            return
+        }
+
+        guard let last = before else {
+            return
+        }
+
+        let share = F32((now - last).inSeconds) * DocumentSelection.edgeRate
+        if share > 0 {
+            EventRouter.raise(ScrollEvent(x: pointer.x, y: pointer.y, deltaX: pull.x * share, deltaY: pull.y * share, timestamp: now), at: pull.scroller)
+        }
+    }
+
+    // The selection taken to where the pointer is.
+    private fn follow(_ under: Element?, _ top: Element, in document: Document) {
+        if let hit = place(pointer, under ?? top, top, in: document) {
+            extend(over: hit)
+        }
+    }
+
+    // The nearest scroller around what was pressed that the pointer is past
+    // the edge of, on a side it can still scroll to, and how far past.
+    private fn pulled() -> (scroller: Element, x: F32, y: F32)? {
+        var walk = pressedOn
+        while let at = walk {
+            if let extent = at.scrollExtent {
+                let box = at.box
+                var x = pointer.x < box.x ? pointer.x - box.x : (pointer.x > box.maxX ? pointer.x - box.maxX : 0)
+                var y = pointer.y < box.y ? pointer.y - box.y : (pointer.y > box.maxY ? pointer.y - box.maxY : 0)
+                if (x < 0 && extent.x >= 0) || (x > 0 && -extent.x >= extent.width) {
+                    x = 0
+                }
+
+                if (y < 0 && extent.y >= 0) || (y > 0 && -extent.y >= extent.height) {
+                    y = 0
+                }
+
+                if x != 0 || y != 0 {
+                    return (scroller: at, x: x, y: y)
+                }
+            }
+
+            walk = at.parentLink
+        }
+
+        return none
+    }
+
+    // The place in a text nearest a point that can be selected, and the
+    // side of it the point is on.
+    private fn place(_ point: PointF, _ under: Element, _ top: Element, in document: Document) -> (SelectionPoint, CaretAffinity)? {
+        guard let found = SelectionWalk.nearest(point, from: under, within: top, self, in: document) else {
+            return none
+        }
+
+        let hit = SelectionGeometry.hit(found.element, found.at, in: document)
+        return (SelectionPoint(found.element, SelectionText.source(hit.index.utf8Offset, of: found.element)), hit.affinity)
+    }
+
+    // The focus taken to a place by the unit the press took: the whole of
+    // what was pressed stays in.
+    private fn extend(over hit: (SelectionPoint, CaretAffinity)) {
+        guard let base = pressed else {
+            extend(to: hit.0)
+            return
+        }
+
+        if unit == .Character {
+            set(base.0, hit.0)
+            return
+        }
+
+        let around = range(of: unit, at: hit.0, hit.1)
+        if DocumentSelection.precedes(around.0, base.0) {
+            set(base.1, around.0)
+        } else {
+            set(base.0, DocumentSelection.precedes(base.1, around.1) ? around.1 : base.1)
+        }
+    }
+
+    // ---- Words and paragraphs ----------------------------------------------------
+
+    // The word or paragraph a place is in, over every inline element of its
+    // paragraph. At a word's edge it is the word on the side the point is
+    // on.
+    private fn range(of unit: SelectionUnit, at point: SelectionPoint, _ affinity: CaretAffinity) -> (SelectionPoint, SelectionPoint) {
+        if unit == .Character || point.element.paragraph == none {
+            return (point, point)
+        }
+
+        guard let document = shownIn else {
+            return (point, point)
+        }
+
+        let texts = SelectionWalk.paragraph(around: point.element, in: document)
+        let builder = TextBuilder()
+        var starts: Int[>..] = []
+        var length = 0
+        var at = 0
+        for element in texts {
+            starts.append(length)
+            if element === point.element {
+                at = length + SelectionText.laid(point.offset, of: element)
+            }
+
+            let words = element.paragraph!.shaped.text
+            builder.append(words)
+            length += words.utf8Count
+        }
+
+        starts.append(length)
+        let whole = builder.build()
+        if length == 0 {
+            return (point, point)
+        }
+
+        // The character the place is before, or after at the far side of one
+        // and at the end.
+        if (affinity == .Upstream && at > 0) || at >= length {
+            at = (at > length ? length : at) - 1
+        }
+
+        var low = 0
+        var high = length
+        if unit == .Word {
+            for piece in whole.words {
+                let end = piece.endIndex.utf8Offset
+                if end > at {
+                    low = piece.startIndex.utf8Offset
+                    high = end
+                    break
+                }
+            }
+        } else {
+            // A line feed is never part of another character in UTF-8.
+            let bytes = whole.utf8
+            low = at
+            while low > 0 && bytes[low - 1] != 0x0A {
+                low -= 1
+            }
+
+            high = at
+            while high < length && bytes[high] != 0x0A {
+                high += 1
+            }
+        }
+
+        var first = 0
+        while first + 1 < texts.count && starts[first + 1] <= low {
+            first += 1
+        }
+
+        var last = first
+        while last + 1 < texts.count && starts[last + 1] < high {
+            last += 1
+        }
+
+        return (
+            SelectionPoint(texts[first], SelectionText.source(low - starts[first], of: texts[first])),
+            SelectionPoint(texts[last], SelectionText.source(high - starts[last], of: texts[last]))
+        )
+    }
+
+    // ---- Keeping it right ----------------------------------------------------------
+
+    // Both ends given, each kept in its text.
+    private fn set(_ start: SelectionPoint, _ end: SelectionPoint) {
+        guard let document = shownIn else {
+            return
+        }
+
+        if !document.holds(start.element) || !document.holds(end.element) || surfaceRoot(of: start.element) !== surfaceRoot(of: end.element) {
+            clear()
+            return
+        }
+
+        let first = DocumentSelection.kept(start)
+        let second = DocumentSelection.kept(end)
+        if !stale {
+            if let wasFrom = from {
+                if let wasTo = to {
+                    if wasFrom == first && wasTo == second {
+                        return
+                    }
+                }
+            }
+        }
+
+        from = first
+        to = second
+        fromText = first.element.text
+        toText = second.element.text
+        refresh()
+    }
+
+    // Brought up to date with what changed under it: a text replaced, the
+    // tree, a `user-select`; what the draw pass and every question ask
+    // first.
+    fn settle() {
+        guard let start = from else {
+            return
+        }
+
+        guard let end = to else {
+            return
+        }
+
+        // A text replaced whole takes a place in it to its start, as the
+        // DOM's "replace data" does to a range's.
+        var moved = false
+        if start.element.text != fromText {
+            from = SelectionPoint(start.element, 0)
+            fromText = start.element.text
+            moved = true
+        }
+
+        if end.element.text != toText {
+            to = SelectionPoint(end.element, 0)
+            toText = end.element.text
+            moved = true
+        }
+
+        if moved || stale {
+            refresh()
+        }
+
+        if let first = low {
+            lowLaid = SelectionText.laid(first.offset, of: first.element)
+        }
+
+        if let last = high {
+            highLaid = SelectionText.laid(last.offset, of: last.element)
+        }
+    }
+
+    // Works out what is selected from the two ends, and marks what that
+    // changes: the texts the ends went over, where the tree is the one the
+    // marks were made in.
+    private fn refresh() {
+        guard let document = shownIn else {
+            return
+        }
+
+        let wasLow = low
+        let wasHigh = high
+        low = none
+        high = none
+        if let bounds = bounds() {
+            low = bounds.0
+            high = bounds.1
+        }
+
+        if stale {
+            stale = false
+            marked = 0
+            var at = 0
+            while at < marks.count {
+                marks[at] = 0
+                at += 1
+            }
+
+            markAll()
+        } else if wasLow != none && low != none && wasLow!.element === low!.element {
+            moveHigh(from: wasHigh!.element, to: high!.element)
+        } else if wasHigh != none && high != none && wasHigh!.element === high!.element {
+            moveLow(from: wasLow!.element, to: low!.element)
+        } else {
+            if wasLow != none {
+                mark(from: wasLow!.element, through: wasHigh!.element, false)
+            }
+
+            markAll()
+        }
+
+        document.highlighting = marked > 0
+        document.owedPasses = document.owedPasses | .Draw
+        if marked > 0 {
+            document.giveUpSelection()
+        }
+    }
+
+    private fn markAll() {
+        if let start = low {
+            mark(from: start.element, through: high!.element, true)
+        }
+    }
+
+    private fn moveHigh(from old: Element, to new: Element) {
+        if old === new {
+            return
+        }
+
+        let top = surfaceRoot(of: new)
+        if SelectionWalk.precedes(old, new) {
+            if let next = SelectionWalk.after(old, within: top) {
+                mark(from: next, through: new, true)
+            }
+        } else if let next = SelectionWalk.after(new, within: top) {
+            mark(from: next, through: old, false)
+        }
+    }
+
+    private fn moveLow(from old: Element, to new: Element) {
+        if old === new {
+            return
+        }
+
+        let top = surfaceRoot(of: new)
+        if SelectionWalk.precedes(new, old) {
+            if let last = SelectionWalk.before(old, within: top) {
+                mark(from: new, through: last, true)
+            }
+        } else if let last = SelectionWalk.before(new, within: top) {
+            mark(from: old, through: last, false)
+        }
+    }
+
+    // Puts the texts from one to another in, or takes them out; those that
+    // cannot be selected stay out.
+    private fn mark(from first: Element, through last: Element, _ on: Bool) {
+        guard let document = shownIn else {
+            return
+        }
+
+        while marks.count < document.bySlot.count {
+            marks.append(0)
+        }
+
+        let top = surfaceRoot(of: first)
+        // Texts beside each other are mostly in the same thing.
+        var owner: Element? = none
+        var around = UserSelect.Text
+        var next: Element? = first
+        while let at = next {
+            let slot = at.node.index
+            if slot >= 0 && slot < marks.count {
+                if on {
+                    let own = declared(at.applied)
+                    if own == .Auto && (owner == none || owner! !== at.parentLink) {
+                        owner = at.parentLink
+                        around = owner == none ? .Text : use(of: owner!)
+                    }
+
+                    if own.used(under: around) != .None && marks[slot] == 0 {
+                        marks[slot] = 1
+                        marked += 1
+                    }
+                } else if marks[slot] != 0 {
+                    marks[slot] = 0
+                    marked -= 1
+                }
+            }
+
+            if at === last {
+                return
+            }
+
+            next = SelectionWalk.after(at, within: top)
+        }
+    }
+
+    fn isMarked(_ element: Element) -> Bool {
+        let slot = element.node.index
+        return slot >= 0 && slot < marks.count && marks[slot] != 0
+    }
+
+    // The two ends in order, each taken out to the whole of what is
+    // `user-select: all` around it, and past a text it only touches; none
+    // where there is nothing between them.
+    private fn bounds() -> (SelectionPoint, SelectionPoint)? {
+        guard let start = from else {
+            return none
+        }
+
+        guard let end = to else {
+            return none
+        }
+
+        let backwards = DocumentSelection.precedes(end, start)
+        var first = backwards ? end : start
+        var last = backwards ? start : end
+        let top = surfaceRoot(of: first.element)
+        // An end in what has no text, or has none any more, is at its
+        // start: before everything in it.
+        if !SelectionWalk.isText(first.element) {
+            guard let next = SelectionWalk.first(under: first.element) ?? SelectionWalk.after(first.element, within: top) else {
+                return none
+            }
+
+            first = SelectionPoint(next, 0)
+        }
+
+        if !SelectionWalk.isText(last.element) {
+            last = SelectionPoint(last.element, 0)
+        }
+
+        if let whole = whole(around: first.element) {
+            if let text = SelectionWalk.first(under: whole) {
+                first = SelectionPoint(text, 0)
+            }
+        }
+
+        if let whole = whole(around: last.element) {
+            if let text = SelectionWalk.last(under: whole) {
+                last = SelectionPoint(text, text.text.utf8Count)
+            }
+        }
+
+        if last.offset == 0 && last.element !== first.element {
+            guard let before = SelectionWalk.before(last.element, within: top) else {
+                return none
+            }
+
+            last = SelectionPoint(before, before.text.utf8Count)
+        }
+
+        if first.element !== last.element && first.offset >= first.element.text.utf8Count {
+            if let next = SelectionWalk.after(first.element, within: top) {
+                first = SelectionPoint(next, 0)
+            }
+        }
+
+        return DocumentSelection.precedes(first, last) ? (first, last) : none
+    }
+
+    // The outermost element around a text that is selected whole, or none.
+    private fn whole(around element: Element) -> Element? {
+        if use(of: element) == .None {
+            return none
+        }
+
+        var found: Element? = none
+        var walk: Element? = element
+        while let at = walk {
+            if declared(at.applied) == .All {
+                found = at
+            }
+
+            walk = at.parentLink
+        }
+
+        return found
+    }
+
+    // What a style says of `user-select`, before its parent is asked.
+    fn declared(_ style: ComputedStyle?) -> UserSelect {
+        guard let held = style else {
+            return .Auto
+        }
+
+        guard let value = held.value(of: useId) else {
+            return .Auto
+        }
+
+        guard let document = shownIn else {
+            return .Auto
+        }
+
+        return .parse(document.styles.values.text(of: value))
+    }
+
+    // An element was given another style in a style pass: where what it
+    // says of `user-select` moved, everything in it may have.
+    fn restyled(_ element: Element, to style: ComputedStyle) {
+        if from != none && declared(element.applied) != declared(style) {
+            stale = true
+        }
+    }
+
+    // An element is being taken out of the tree, still in it: an end inside
+    // it goes to where it was, the start of what comes after it or the end
+    // of what came before, as a DOM range's goes to its place in its parent.
+    fn leaving(_ element: Element) {
+        if let on = pressedOn {
+            if element.contains(on) {
+                pressedOn = element.parentLink
+            }
+        }
+
+        stale = from != none
+        guard let start = from else {
+            return
+        }
+
+        guard let end = to else {
+            return
+        }
+
+        let losesStart = element.contains(start.element)
+        let losesEnd = element.contains(end.element)
+        var losesPress = false
+        if let base = pressed {
+            losesPress = element.contains(base.0.element) || element.contains(base.1.element)
+        }
+
+        if !losesStart && !losesEnd && !losesPress {
+            return
+        }
+
+        let top = surfaceRoot(of: start.element)
+        guard let next = beside(element, top) else {
+            clear()
+            return
+        }
+
+        if losesStart {
+            from = next
+            fromText = next.element.text
+        }
+
+        if losesEnd {
+            to = next
+            toText = next.element.text
+        }
+
+        if losesPress {
+            pressed = (next, next)
+        }
+
+        // What was marked is worked out again from where the ends are now.
+        low = none
+        high = none
+    }
+
+    private fn beside(_ element: Element, _ top: Element) -> SelectionPoint? {
+        if element === top {
+            return none
+        }
+
+        if let next = SelectionWalk.after(element, within: top) {
+            return SelectionPoint(next, 0)
+        }
+
+        if let before = SelectionWalk.before(element, within: top) {
+            return SelectionPoint(before, before.text.utf8Count)
+        }
+
+        return none
+    }
+
+    private static fn kept(_ point: SelectionPoint) -> SelectionPoint {
+        let length = point.element.text.utf8Count
+        return point.offset < 0 ? SelectionPoint(point.element, 0) : (point.offset > length ? SelectionPoint(point.element, length) : point)
+    }
+
+    private static fn precedes(_ a: SelectionPoint, _ b: SelectionPoint) -> Bool {
+        return a.element === b.element ? a.offset < b.offset : SelectionWalk.precedes(a.element, b.element)
+    }
+
+    // The root of the surface an element is on.
+    private fn surfaceRoot(of element: Element) -> Element {
+        var at = element
+        while at.surfaceLink == none {
+            guard let owner = at.parentLink else {
+                break
+            }
+
+            at = owner
+        }
+
+        return at
+    }
+
+    // The first or last text on a surface that is shown and can be
+    // selected.
+    private fn edge(of top: Element, last: Bool) -> Element? {
+        var next = last ? SelectionWalk.last(under: top) : SelectionWalk.first(under: top)
+        while let at = next {
+            if use(of: at) != .None && SelectionWalk.isShown(at) {
+                return at
+            }
+
+            next = last ? SelectionWalk.before(at, within: top) : SelectionWalk.after(at, within: top)
+        }
+
+        return none
+    }
+
+    // ---- The command route ---------------------------------------------------------
+
+    // What the document answers a command with after everything on the
+    // route: Copy while something is selected, and Select All where there
+    // is something to select and no text input has the focus.
+    static fn answer(_ id: String, in document: Document) -> CommandHandler? {
+        if id == UndoCommands.copy {
+            guard let held = document.selecting else {
+                return none
+            }
+
+            if held.isEmpty {
+                return none
+            }
+
+            return CommandHandler(run: [weak document] () => {
+                if let shown = document {
+                    shown.selection.copy()
+                }
+            }, enablement: [weak document] () => {
+                return document?.clipboard != none
+            })
+        }
+
+        if id == UndoCommands.selectAll {
+            if let focused = document.focusedElement {
+                if (focused as? any TextInputTarget) != none {
+                    return none
+                }
+            }
+
+            let top = (document.keyPeek ?? document.focusSurface).root
+            if document.selection.edge(of: top, last: false) == none {
+                return none
+            }
+
+            return CommandHandler(run: [weak document] () => {
+                if let shown = document {
+                    shown.selection.selectAll()
+                }
+            })
+        }
+
+        return none
+    }
+
+    // ---- The highlight ---------------------------------------------------------------
+
+    // Draws what is selected of an element's text, under the text and its
+    // shadows.
+    fn highlight(_ element: Element, in document: Document) {
+        if !isMarked(element) {
+            return
+        }
+
+        // Taken out once: each time is all its references retained.
+        guard let laid = element.paragraph else {
+            return
+        }
+
+        // Text nothing would show of costs no rectangles and no colour: of a
+        // long document all selected, most of it.
+        if document.recorder.misses(SelectionGeometry.extent(element, laid, in: document), on: document.drawnSurface) {
+            return
+        }
+
+        let start = element === low!.element ? lowLaid : 0
+        let end = element === high!.element ? highLaid : .max
+        let fill = Paint.Solid(colour(of: element, in: document))
+        SelectionGeometry.eachRect(element, laid, from: start, to: end, in: document) { rect in
+            document.recorder.fill(rect: rect, with: fill)
+        }
+    }
+
+    // `--selection-color` as the element has it, or the system's.
+    private fn colour(of element: Element, in document: Document) -> Color {
+        guard let style = element.applied else {
+            return document.systemColors[.Highlight]
+        }
+
+        guard let value = style.custom?.value(of: colourId) ?? style.value(of: colourId) else {
+            return document.systemColors[.Highlight]
+        }
+
+        return document.selectionColour(value) ?? document.systemColors[.Highlight]
+    }
+}

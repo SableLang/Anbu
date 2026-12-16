@@ -79,6 +79,7 @@ says when one no longer fails, so that it can be taken off.
 | `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
 | `controls-screen` | a screenful of controls — sixty rows of a button, a toggle button, a check box, a switch, a radio group of three, a link and a separator — built, themed and shown, and the two frames after one check box is ticked and unticked |
 | `text-typing` | a key typed at the end of a text area of forty lines and taken back with Backspace, a frame after each: what a keystroke costs a document showing a page of text |
+| `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, and the frame after one beside a frame where one paragraph's colour changed |
 | `theme-switch` | the same 2,047 elements coloured through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 | `charts-data` | a sample appended to a full ring of 100,000 rows (time, value, category), and a thousand values into a column's reserved room: neither allocates |
