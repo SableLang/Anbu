@@ -75,6 +75,7 @@ says when one no longer fails, so that it can be taken off.
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |
 | `text-balance` | sixteen headings, shaped once, wrapped with `text-wrap: balance`: their opportunities collected once each, greedy first fit, ten bisections of the width |
 | `text-layout` | a 7,000-byte paragraph of both directions laid out at a width: lines ordered by bidi, runs and clusters placed, heights, every glyph's place |
+| `vertical-text` | a vertical paragraph of Japanese with Latin words and figures, `text-orientation: mixed`: shaped, its characters cut into upright and turned runs; and laid out in columns 600 pixels tall, every glyph's place read out |
 | `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
 | `controls-screen` | a screenful of controls — sixty rows of a button, a toggle button, a check box, a switch, a radio group of three, a link and a separator — built, themed and shown, and the two frames after one check box is ticked and unticked |
 | `text-typing` | a key typed at the end of a text area of forty lines and taken back with Backspace, a frame after each: what a keystroke costs a document showing a page of text |

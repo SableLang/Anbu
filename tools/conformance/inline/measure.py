@@ -7,13 +7,15 @@ the test fonts under `tests/fonts` — and prints every box's rectangles. This
 script serves the repository's root on a loopback port, opens the page in
 headless Chrome, and writes what it printed to `tests/InlineChromeCases.tsv`
 (or `--out`), which `InlineConformanceTests` reads and lays out again.
+`--page vertical` measures `vertical.html` instead, the fixtures of vertical
+text (#369), into `tests/VerticalChromeCases.tsv`, for `VerticalTextConformanceTests`.
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
 one on the machine (`--chrome`, `CHROME`, or the usual install paths). The
 output is small and committed, unlike the other suites' data, because no CI
 runner has the browser to make it.
 
-    python3 -I tools/conformance/inline/measure.py [--chrome PATH] [--out PATH]
+    python3 -I tools/conformance/inline/measure.py [--page vertical] [--chrome PATH] [--out PATH]
 
 Python 3's standard library alone.
 """
@@ -29,7 +31,7 @@ import sys
 import threading
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
-PAGE = "tools/conformance/inline/measure.html"
+PAGES = {"measure": "InlineChromeCases.tsv", "vertical": "VerticalChromeCases.tsv"}
 CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -63,8 +65,10 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "InlineChromeCases.tsv"))
+    parser.add_argument("--page", choices=sorted(PAGES), default="measure", help="the page of fixtures beside this script")
+    parser.add_argument("--out", help="the file to write, by default the page's own under tests/")
     args = parser.parse_args()
+    args.out = args.out or os.path.join(ROOT, "tests", PAGES[args.page])
 
     chrome = find_chrome(args.chrome)
     if chrome is None:
@@ -72,7 +76,7 @@ def main():
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/%s" % (server.server_address[1], PAGE)
+    url = "http://127.0.0.1:%d/tools/conformance/inline/%s.html" % (server.server_address[1], args.page)
     try:
         # The page measures once its fonts have loaded; the budget is for
         # that, and --dump-dom prints the document once it is spent.
