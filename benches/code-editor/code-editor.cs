@@ -3,8 +3,9 @@
 
 // The C# this benchmark is ported from: the same C# file of ten thousand
 // lines, coloured by the C# tokenizer, in the same 800 by 600 view of
-// 18-pixel rows of TestMono at 13 pixels, the same sheet and the same two
-// measurements, against Vixen.Ui.Controls.Advanced's own CodeEditor.
+// 18-pixel rows of TestMono at 13 pixels, the same sheet and the same four
+// measurements, against Vixen.Ui.Controls.Advanced's own CodeEditor and its
+// C# tokenizer (Anbu's is a grammar, #428).
 //
 // It is not built by this repository — Anbu depends on nothing but the Sable
 // toolchain — and is run against a Release build of Vixen:
@@ -118,6 +119,48 @@ Measure("buildingAndShowingTenThousandLines", () => {
 
     Measure("aKeyTypedAndTakenBackInTheMiddleOfTheFile", () => {
         document.Dispatch(new TextInputEvent { Text = "a" });
+        document.Update();
+        document.Draw();
+        document.Dispatch(new KeyEvent { Key = InputKey.Backspace, Action = KeyAction.Pressed });
+        document.Update();
+        document.Draw();
+        return editor.Buffer[middle].Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    });
+}
+
+{
+    var sourceLines = text.Split('\n');
+    var tokens = new List<CodeToken>();
+    Measure("highlightingTenThousandLines", () => {
+        var state = 0;
+        var runs = 0;
+        foreach (var line in sourceLines) {
+            tokens.Clear();
+            state = CStyleTokenizer.CSharp.Tokenize(line, state, tokens);
+            runs += tokens.Count;
+        }
+
+        return $"{runs} runs, state {state}";
+    });
+}
+
+{
+    var (document, editor) = Made();
+    document.Update();
+    document.Focus(editor);
+    var middle = lines / 2;
+    editor.Move(new TextPosition(middle, 0));
+    document.Update();
+    document.Draw();
+
+    Measure("aCommentOpenedAndClosedInTheMiddleOfTheFile", () => {
+        document.Dispatch(new TextInputEvent { Text = "/" });
+        document.Update();
+        document.Draw();
+        document.Dispatch(new TextInputEvent { Text = "*" });
+        document.Update();
+        document.Draw();
+        document.Dispatch(new KeyEvent { Key = InputKey.Backspace, Action = KeyAction.Pressed });
         document.Update();
         document.Draw();
         document.Dispatch(new KeyEvent { Key = InputKey.Backspace, Action = KeyAction.Pressed });
