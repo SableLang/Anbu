@@ -122,9 +122,24 @@ import `Anbu.Charts.Geo`.
   written in Sable takes one through `TemplateHost` and makes an instance
   per item (`MarkupSlotTemplate.make`), and a pooled one gives an instance
   its next item by writing its context (`MarkupTemplateInstance.set`),
-  never building it again: `VirtualizingPanel`'s rows, `ComboBox`'s
-  options for its `items`, and `DataGrid`'s cells, by column heading or
-  `DataGridColumn.template`. Each instance is a build of its own, ending
+  never building it again: `VirtualizingPanel`'s rows and
+  `VirtualizingGrid`'s tiles, the options of `ComboBox`, `Select` and
+  `MultiSelect` for their `items` and `MultiSelect`'s chips, `TreeView`'s
+  rows, and `DataGrid`'s cells, by column heading or
+  `DataGridColumn.template` (#465). One spelling across them, recorded in
+  `TemplateHost`: the slot of what a control makes per item is `item`
+  (another part has its own name: `chip`; a grid's column, its heading);
+  in the context, `item` is the item itself and `index` its index in the
+  control's items, a control holding only a count giving `index` alone;
+  a fact about the item is named as the item's property is (`text`,
+  `depth`, `isExpanded`, `isSelected`, `label`), and a value a template
+  could not reach through the item (markup reads no field of a Sable
+  object) is given beside it. A control written in Sable keeps its code
+  way (`makeRow`/`bindRow`, `TreeView.rowBound`) for a program with no
+  markup. The controls that take their items as children (`Tabs`,
+  `Menu`, `MenuBar`, `Breadcrumb`, `KeyValueList`, `RadioGroup`,
+  `Toolbar`) take no template: markup writes their items with a keyed
+  `@for`, which is a template per item already. Each instance is a build of its own, ending
   with what made it, its components' code with it. A template nothing
   takes is M338, a `let:` its context does not give M340; at the top of a
   document, a template is the build's, by name, for a program to give a
