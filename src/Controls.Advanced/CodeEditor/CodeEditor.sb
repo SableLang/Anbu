@@ -60,6 +60,19 @@ import Sable.Time
 /// are read from the text where they are asked for, so they cannot be
 /// anywhere but where the text says.
 ///
+/// **Decorations are sets of ranges the buffer moves** (Monaco's
+/// decorations, `CodeEditor+Decorations.sb`): each source keeps a set of
+/// its own (`createDecorations`) and replaces it whole, and a decoration
+/// gives its range's text a class, its lines' rows and numbers classes, a
+/// glyph in the gutter, a squiggle, a mark on the overview ruler, a message
+/// on hover, or an inlay hint (`CodeDecoration`). The diagnostics are one
+/// such set (`setDiagnostics`; F8 and Shift-F8 go through them). A zone is
+/// rows between two lines holding an element (`CodeViewZone`), as a code
+/// lens's row is (`setCodeLenses`); a widget is an element over the lines
+/// at a place (`CodeContentWidget`). What is built for them is built only
+/// for the rows in view, and an editor with none of them builds nothing for
+/// them.
+///
 /// **Undo:** each edit it makes is recorded into the undo manager nearest
 /// it (`Element.findUndoManager()`), looked up on every edit, and nothing is
 /// recorded while that manager is undoing or redoing; an editor with no
@@ -152,7 +165,9 @@ public final class CodeEditor: Control, TextInputTarget {
     /// colours (`CodeScope.rules`).
     public static let styles: TypeStyles = TypeStyles("code-editor", #embed("CodeEditor.acss") + "@layer components {\n" + CodeScope.rules + "}\n")
 
-    public override var typeStyles: TypeStyles? => CodeEditor.styles
+    /// The look of its decorations (`CodeDecoration.styles`) too, once it
+    /// has had one.
+    public override var typeStyles: TypeStyles? => decorated ? CodeDecoration.styles : CodeEditor.styles
 
     /// How many cells apart the tab stops are.
     public static let tabSizeProperty = ElementProperty<Int>("tabSize", on: CodeEditor.self, defaultValue: 4)
@@ -284,12 +299,12 @@ public final class CodeEditor: Control, TextInputTarget {
     var shownGeneration: Int = 0
     var scratch: CodeToken[>..] = []
 
-    // What is said, each with the range that moves it.
-    var said: CodeDiagnostic[>..] = []
-    var saidMarks: TrackedRange[>..] = []
-
-    // The worst severity said of each line; made at the first diagnostic.
-    var worst: [Int: CodeSeverity]? = none
+    // The decorations, the diagnostics among them, the zones, the lenses,
+    // the widgets and the hover (`CodeEditor+Decorations.sb`); made at the
+    // first of them. `decorated`, whether one of them was shown, so that
+    // its document has their look (`loadDecorationStyles`).
+    var decor: CodeDecor? = none
+    var decorated: Bool = false
     var stopColumns: Int[>..] = []
     var stopCells: Int[>..] = []
     var anchorX: F32 = 0
@@ -551,7 +566,9 @@ public final class CodeEditor: Control, TextInputTarget {
     public var gutterPool: CodeGutterRow[>..] => gutterRows
 
     /// Which line of the buffer each row shows, folded lines left out and
-    /// a wrapped line once for each of its rows.
+    /// a wrapped line once for each of its rows; a zone's rows
+    /// (`CodeViewZone`) give the line below them, the line count past the
+    /// last.
     public var rows: Int[>..] => visual
 
     /// Which column of its line each row starts at: all zero while nothing
@@ -597,9 +614,6 @@ public final class CodeEditor: Control, TextInputTarget {
     public var composition: String => composing
 
     var isComposing: Bool => !composing.isEmpty
-
-    /// What is said about the file.
-    public var diagnostics: CodeDiagnostic[>..] => said
 
     /// The lines that can be collapsed, in order of their first lines: those
     /// given (`setFolds`), or, while `autoFold` is on, those the
@@ -718,6 +732,13 @@ public final class CodeEditor: Control, TextInputTarget {
             line += 1
         }
 
+        // The decorations' rows and cells, after the walk so that it
+        // costs nothing without them: zones are rows above their line, and
+        // inlays cells of theirs.
+        if decor != none {
+            putDecorationRows(columns, size, plain)
+        }
+
         panel.contentWidth = columns > 0 ? 0 : F32(longest + 2) * characterWidth
         if panel.rowCount == visual.count {
             panel.realise()
@@ -790,8 +811,12 @@ public final class CodeEditor: Control, TextInputTarget {
         }
     }
 
-    // The cell a column of a line is drawn at, from the line's start.
-    fn cellAt(_ line: Int, _ column: Int) -> Int => store.cells(of: line, to: column, tabSize: tabWidth)
+    // The cell a column of a line is drawn at, from the line's start: after
+    // the inlays before it.
+    fn cellAt(_ line: Int, _ column: Int) -> Int {
+        let cell = store.cells(of: line, to: column, tabSize: tabWidth)
+        return hasInlays ? cell + inlayCells(line, before: column) : cell
+    }
 
     // How many cells across its row a column of a line is drawn.
     fn cellsAcross(_ row: Int, _ line: Int, _ column: Int) -> Int {
@@ -805,12 +830,17 @@ public final class CodeEditor: Control, TextInputTarget {
     // never before the row's start.
     fn columnAt(_ line: Int, from start: Int, across: F32) -> Int {
         let text = store.line(line)
-        if CodeBuffer.isPlain(text) {
+        let inlaid = hasInlays
+        if !inlaid && CodeBuffer.isPlain(text) {
             let column = start + Int(across.rounded())
             return column < start ? start : column
         }
 
         CodeBuffer.stops(text, tabSize: tabWidth, columns: &stopColumns, cells: &stopCells)
+        if inlaid {
+            shiftStops(line)
+        }
+
         var index = 0
         while index + 1 < stopColumns.count && stopColumns[index] < start {
             index += 1
@@ -888,6 +918,10 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        if decor != none && bindZone(line, row) {
+            return
+        }
+
         let index = visual[row]
         let from = visualStarts[row]
         let (words, to) = shown(index, row)
@@ -902,7 +936,19 @@ public final class CodeEditor: Control, TextInputTarget {
         line.boundGeneration = shownGeneration
         scratch.removeAll(keepingCapacity: true)
         _ = colouring.tokenize(words, state: lineStates.state(at: index, colouring, store), into: &scratch)
-        line.bind(words, scratch, from: from, to: to, tabSize: words.contains("\t") ? tabWidth : 0)
+        // What is being composed moves the columns after it: its line's
+        // runs are shown undecorated meanwhile.
+        var marks: CodeLineMarks? = none
+        if let held = decor {
+            if isComposing && place.line == index {
+                held.marks.reset()
+                marks = held.marks
+            } else {
+                marks = marksOf(index)
+            }
+        }
+
+        line.bind(words, scratch, from: from, to: to, tabSize: words.contains("\t") ? tabWidth : 0, marks: marks, last: isLastRowOf(row))
 
         flag(line, index)
     }
@@ -932,7 +978,7 @@ public final class CodeEditor: Control, TextInputTarget {
         while at < gutterRows.count {
             let shown = gutterRows[at]
             let row = first + at
-            if at >= built || row >= visual.count || panel.rows[at].hasClass("parked") {
+            if at >= built || row >= visual.count || panel.rows[at].hasClass("parked") || zoneAt(row) != none {
                 shown.index = -1
                 shown.addClass("parked")
                 at += 1
@@ -940,7 +986,7 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             let index = visual[row]
-            let continued = row > 0 && visual[row - 1] == index
+            let continued = row > 0 && visual[row - 1] == index && zoneAt(row - 1) == none
             shown.removeClass("parked")
             // The number is written again only for a row now showing
             // another line, or another row of it: a scroll or a refresh
@@ -967,6 +1013,10 @@ public final class CodeEditor: Control, TextInputTarget {
             flag(shown, index)
             at += 1
         }
+
+        if decor != none {
+            placeZones()
+        }
     }
 
     // The gutter as wide as the last line's number needs: the probe, in
@@ -987,25 +1037,11 @@ public final class CodeEditor: Control, TextInputTarget {
         }
     }
 
-    // The worst diagnostic on a line, as a class: looked up, not searched
-    // for, since each row bound asks.
+    // The classes a line's decorations give a row of it, or its gutter
+    // row: nothing to do in an editor that has never had a decoration.
     fn flag(_ element: Element, _ line: Int) {
-        var found: CodeSeverity? = none
-        if let ranked = worst {
-            found = ranked[line]
-        }
-
-        // Each severity in turn, with no list of them made for each row.
-        CodeEditor.mark(element, .Hint, found)
-        CodeEditor.mark(element, .Warning, found)
-        CodeEditor.mark(element, .Error, found)
-    }
-
-    static fn mark(_ element: Element, _ severity: CodeSeverity, _ found: CodeSeverity?) {
-        if found == severity {
-            element.addClass(severity.className)
-        } else {
-            element.removeClass(severity.className)
+        if decor != none {
+            flagDecorated(element, line)
         }
     }
 
@@ -1017,6 +1053,11 @@ public final class CodeEditor: Control, TextInputTarget {
     fn layersChanged() {
         selectionLayer.invalidate(.Draw)
         caretLayer.invalidate(.Draw)
+        if let held = decor {
+            if let layer = held.squiggles {
+                layer.invalidate(.Draw)
+            }
+        }
     }
 
     // The wheel over the gutter scrolls the lines, as every editor's
@@ -1059,8 +1100,8 @@ public final class CodeEditor: Control, TextInputTarget {
     fn bufferChanged(_ change: CodeChange) {
         shownGeneration += 1
         lineStates.edited(change)
-        if !said.isEmpty {
-            diagnosticsMoved()
+        if decor != none {
+            decorationsMoved()
         }
 
         if !givenMarks.isEmpty {
@@ -1122,8 +1163,8 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         others.removeAll()
-        for mark in saidMarks {
-            store.untrack(mark)
+        if decor != none {
+            dropDecorations()
         }
 
         for mark in givenMarks {
@@ -1134,96 +1175,11 @@ public final class CodeEditor: Control, TextInputTarget {
             store.untrack(mark)
         }
 
-        said.removeAll()
-        saidMarks.removeAll()
-        worst = none
         givenMarks.removeAll()
         collapsedMarks.removeAll()
     }
 
-    // ---- Diagnostics and folds -------------------------------------------------
-
-    /// Says these things about the file, in place of what was said before.
-    /// Each is held as a range the buffer moves (`CodeBuffer.track`), so
-    /// that it stays on its text through every edit, this editor's or
-    /// anyone's; one whose text is taken out goes with it.
-    ///
-    /// ```sable
-    /// let editor = CodeEditor()
-    /// editor.source = "one\ntwo"
-    /// editor.setDiagnostics([CodeDiagnostic(line: 1, column: 0, length: 3, severity: .Error, message: "bad")])
-    /// editor.buffer.insert("zero\n", at: TextPosition.start)
-    /// assert(editor.diagnostics[0].line == 2 && editor.diagnostics[0].length == 3)
-    /// ```
-    public fn setDiagnostics(_ items: CodeDiagnostic[>..]) {
-        for mark in saidMarks {
-            store.untrack(mark)
-        }
-
-        saidMarks.removeAll(keepingCapacity: true)
-        said = items
-        for each in items {
-            let start = TextPosition(line: each.line, column: each.column)
-            saidMarks.append(store.track(TextRange(start: start, end: start.at(column: each.column + each.length))))
-        }
-
-        rankDiagnostics()
-        panel.realise()
-        realiseGutter()
-    }
-
-    // The diagnostics read again from the ranges the buffer moved: on the
-    // line their range starts on, as long as it is on that line. One that
-    // had text and has none is dropped.
-    fn diagnosticsMoved() {
-        var kept = 0
-        var index = 0
-        while index < said.count {
-            let mark = saidMarks[index]
-            let range = mark.range
-            var each = said[index]
-            index += 1
-            if range.isEmpty && each.length > 0 {
-                store.untrack(mark)
-                continue
-            }
-
-            each.line = range.start.line
-            each.column = range.start.column
-            each.length = (range.end.line == range.start.line ? range.end.column : store.length(of: range.start.line)) - range.start.column
-            said[kept] = each
-            saidMarks[kept] = mark
-            kept += 1
-        }
-
-        while said.count > kept {
-            said.removeLast()
-            saidMarks.removeLast()
-        }
-
-        rankDiagnostics()
-    }
-
-    // The worst severity said of each line, for `flag`.
-    fn rankDiagnostics() {
-        if said.isEmpty {
-            worst = none
-            return
-        }
-
-        var ranked: [Int: CodeSeverity] = [:]
-        for each in said {
-            if let was = ranked[each.line] {
-                if each.severity <= was {
-                    continue
-                }
-            }
-
-            ranked[each.line] = each.severity
-        }
-
-        worst = ranked
-    }
+    // ---- Folds -----------------------------------------------------------------
 
     // The range a fold is tracked as: from its first line's start to its
     // last line's end, so that a line put in above it moves it and one put
@@ -1505,6 +1461,11 @@ public final class CodeEditor: Control, TextInputTarget {
             }
         }
 
+        // Past the zones above it, which give it too.
+        if decor != none && low < visual.count {
+            low = textRow(low, 1)
+        }
+
         return low < visual.count && visual[low] == line ? low : -1
     }
 
@@ -1532,6 +1493,11 @@ public final class CodeEditor: Control, TextInputTarget {
 
         if row < 0 {
             row = 0
+        }
+
+        // On a zone, the line below it.
+        if decor != none {
+            row = textRow(row, 1)
         }
 
         let line = visual.isEmpty ? 0 : visual[row]
@@ -1632,7 +1598,7 @@ public final class CodeEditor: Control, TextInputTarget {
         var row = first
         while row < visual.count && row < first + panel.rows.count {
             let line = visual[row]
-            if line >= from.line && line <= to.line {
+            if line >= from.line && line <= to.line && (decor == none || zoneAt(row) == none) {
                 let lower = line == from.line ? from.column : 0
                 let upper = line == to.line ? to.column : store.length(of: line) + 1
                 let length = store.length(of: line)
@@ -1718,9 +1684,11 @@ public final class CodeEditor: Control, TextInputTarget {
     /// assert(!editor.caretLit)
     /// ```
     public override fn onFrame(_ now: Duration) -> Bool {
+        // The hover waits on the same frames, focused or not.
+        let hovering = decor != none && hoverFrame(now)
         if !state.contains(.Focus) {
             restartBlink()
-            return false
+            return hovering
         }
 
         guard let from = blinkFrom else {
@@ -2293,6 +2261,11 @@ public final class CodeEditor: Control, TextInputTarget {
             target = 0
         }
 
+        // Over the zones in the way.
+        if decor != none {
+            target = textRow(target, delta < 0 ? -1 : 1)
+        }
+
         // The same cells across, which is the same column only where both
         // rows are a cell a character.
         let line = visual[target]
@@ -2494,6 +2467,11 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        // A key takes down what the hover shows.
+        if decor != none {
+            hideHover()
+        }
+
         if caretKey(args.key, args.modifiers) {
             event.handled = true
             return
@@ -2550,6 +2528,11 @@ public final class CodeEditor: Control, TextInputTarget {
             }
         } else if held.contains(.Control) && key == .Space {
             showCompletion()
+        } else if key == .F8 {
+            // Nothing said: F8 is left for what holds the editor.
+            if !(shift ? previousProblem() : nextProblem()) {
+                return
+            }
         } else {
             return
         }
@@ -2563,6 +2546,10 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         let args = event.args
+        if decor != none && pointedAtDecorations(event) {
+            return
+        }
+
         if args.phase == .Down && args.button == .Secondary && !args.device.isDirect {
             showContextMenu(x: args.x, y: args.y)
             event.handled = true
