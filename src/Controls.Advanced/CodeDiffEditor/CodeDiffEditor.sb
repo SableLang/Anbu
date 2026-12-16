@@ -1,0 +1,861 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Sable.Time
+
+/// Two texts and what differs between them, as Monaco's diff editor shows
+/// it: side by side, the `original` read-only on the left and the
+/// `modified` on the right, or inline, the modified text alone with the
+/// lines taken out shown above where they were. Tag `code-diff-editor`,
+/// holding two `CodeEditor`s (classes `original` and `modified`; the
+/// original's is hidden inline).
+///
+/// **What differs** is a `CodeDiff` of the two buffers (`changes`): lines
+/// taken out and their characters are marked on the original (classes
+/// `diff-removed-line` on their rows and `diff-removed` on their numbers,
+/// `diff-removed-text` on the characters, a mark on the overview ruler),
+/// lines put in on the modified (`diff-inserted-line`, `diff-inserted`,
+/// `diff-inserted-text`), each a decoration of the editor's
+/// (`CodeDecoration`). Side by side, the shorter side of each change is
+/// padded with rows (a `CodeViewZone` holding a `code-diff-padding`) so
+/// that the lines alike on the two sides are on the same rows, and the two
+/// scroll together. Inline, the lines taken out are a zone above the lines
+/// that replaced them (`code-diff-removed`, a `code-diff-removed-line` a
+/// line), their characters marked as they are side by side. The two
+/// editors do not fold by indentation and do not wrap, since either would
+/// move one side's rows and not the other's.
+///
+/// **Unchanged regions hidden** (`hideUnchangedRegions`): a stretch of
+/// lines alike longer than twice `contextLines` is folded on both sides to
+/// its first line, but for `contextLines` lines next to each change, with
+/// a bar above it saying how many lines it hides
+/// (`code-diff-hidden`); a press on the bar shows them, for as long as the
+/// diff editor shows these buffers.
+///
+/// **Live:** an edit of the modified text is diffed again `delay` after
+/// the last keystroke, on the document's frames (`Document.advance(to:)`),
+/// and only over the lines it touched and the changes they touch: the
+/// edit's lines (`CodeChange`) widened to whole changes and mapped to the
+/// original through the lines alike around them; until then, the marks
+/// and zones move with the text, as every decoration does. A new text on
+/// either side, or an edit of the original, is diffed whole, at the next
+/// frame. `update()` diffs at once, for whoever cannot wait for a frame.
+///
+/// **F7 and Shift-F7** (`CodeEditorCommands.nextDifference`,
+/// `previousDifference`) go to the next and the previous change from the
+/// caret of the side that has the focus, as in Monaco, from the last to
+/// the first again (`nextChange()`, `previousChange()`).
+///
+/// ```sable
+/// let diff = CodeDiffEditor()
+/// diff.original.source = "let a = 1\nlet b = 2\nlet c = 3"
+/// diff.modified.source = "let a = 1\nlet b = 20\nlet c = 3\nlet d = 4"
+/// diff.update()
+/// assert(diff.changes.count == 2 && diff.changes[0].characters.count == 1)
+/// // The original is padded where the modified has a line more.
+/// assert(diff.original.rows == [0, 1, 2, 3] && diff.modified.rows == [0, 1, 2, 3])
+/// assert(diff.original.isReadOnly && diff.nextChange() && diff.modified.caret.line == 1)
+/// ```
+public final class CodeDiffEditor: Control {
+    /// Its look (`CodeDiffEditor.acss`): the rules a document loads with the
+    /// first diff editor in it (`TypeStyles`), beside the code editor's.
+    public static let styles: TypeStyles = TypeStyles("code-diff-editor", #embed("CodeDiffEditor.acss"))
+
+    public override var typeStyles: TypeStyles? => CodeDiffEditor.styles
+
+    /// Whether the two texts are side by side, or the modified alone with
+    /// what was taken out inline.
+    public static let sideBySideProperty = ElementProperty<Bool>("sideBySide", on: CodeDiffEditor.self, defaultValue: true)
+
+    /// Whether stretches of lines alike are folded away.
+    public static let hideUnchangedRegionsProperty = ElementProperty<Bool>("hideUnchangedRegions", on: CodeDiffEditor.self, defaultValue: false)
+
+    /// Whether lines that differ only in the whitespace they begin and end
+    /// with are alike.
+    public static let ignoreTrimWhitespaceProperty = ElementProperty<Bool>("ignoreTrimWhitespace", on: CodeDiffEditor.self, defaultValue: true)
+
+    /// The text it was, read-only: the left side.
+    @sideways
+    public let original: CodeEditor
+
+    /// The text it is now: the right side, or inline the only one.
+    @sideways
+    public let modified: CodeEditor
+
+    /// How long after the last edit it diffs again, on the document's
+    /// frames.
+    public var delay: Duration = .milliseconds(200)
+
+    /// How many steps through the edit graph a diff takes before it gives
+    /// up on what is left (`CodeDiff.defaultBudget`).
+    public var budget: Int = CodeDiff.defaultBudget
+
+    /// How many lines alike are shown next to a change where unchanged
+    /// regions are hidden.
+    public var contextLines: Int = 3
+
+    // The changes, in the buffers' line numbers now: moved through each
+    // edit of the modified text until it is diffed again.
+    var found: CodeLineChange[>..] = []
+    var complete: Bool = true
+
+    // Whether the next diff is of the whole texts; else the modified lines
+    // from `dirtyFrom` up to `dirtyTo` are diffed again (-1 for none).
+    var stale: Bool = true
+    var dirtyFrom: Int = -1
+    var dirtyTo: Int = -1
+
+    // Whether a diff waits for a frame, and the frame it began waiting at.
+    var waiting: Bool = true
+    var since: Duration? = none
+
+    // The buffers it hears, and what stops it hearing them.
+    var watchedOriginal: CodeBuffer
+    var watchedModified: CodeBuffer
+    var originalToken: Int = 0
+    var modifiedToken: Int = 0
+
+    // What it shows on each side, made again after each diff.
+    let originalMarks: CodeDecorationSet
+    let modifiedMarks: CodeDecorationSet
+    var originalZones: CodeViewZone[>..] = []
+    var modifiedZones: CodeViewZone[>..] = []
+
+    // The regions hidden on the modified side, by the line they are folded
+    // to, and those a press showed, as ranges of the modified text.
+    var hiddenAt: Int[>..] = []
+    var revealed: TrackedRange[>..] = []
+
+    // Whether one side is being scrolled to where the other is.
+    var syncing: Bool = false
+
+    /// A diff editor of two empty texts.
+    public init(id: String = "", classes: String[:] = []) {
+        let left = CodeEditor(classes: ["original"])
+        let right = CodeEditor(classes: ["modified"])
+        original = left
+        modified = right
+        watchedOriginal = left.buffer
+        watchedModified = right.buffer
+        originalMarks = left.createDecorations()
+        modifiedMarks = right.createDecorations()
+        super.init("code-diff-editor", id: id, classes: classes)
+        left.isReadOnly = true
+        left.autoFold = false
+        right.autoFold = false
+        left.diffHost = self
+        right.diffHost = self
+        append(left)
+        append(right)
+        watch()
+        EventRouter.addHandler(ScrollChangedEvent.self, on: self) { element, event in
+            (element as! CodeDiffEditor).scrolled(event.source)
+        }
+    }
+
+    /// Whether the texts are side by side (`sideBySideProperty`), or the
+    /// modified alone with the lines taken out shown inline.
+    public var sideBySide: Bool {
+        get => CodeDiffEditor.sideBySideProperty.value(of: self)
+        set => CodeDiffEditor.sideBySideProperty.set(newValue, on: self)
+    }
+
+    /// Whether stretches of lines alike are folded away
+    /// (`hideUnchangedRegionsProperty`).
+    public var hideUnchangedRegions: Bool {
+        get => CodeDiffEditor.hideUnchangedRegionsProperty.value(of: self)
+        set => CodeDiffEditor.hideUnchangedRegionsProperty.set(newValue, on: self)
+    }
+
+    /// Whether whitespace at the ends of lines is ignored
+    /// (`ignoreTrimWhitespaceProperty`), as Monaco ignores it by default.
+    public var ignoreTrimWhitespace: Bool {
+        get => CodeDiffEditor.ignoreTrimWhitespaceProperty.value(of: self)
+        set => CodeDiffEditor.ignoreTrimWhitespaceProperty.set(newValue, on: self)
+    }
+
+    public override fn onPropertyChanged(_ property: ElementPropertyKey) {
+        super.onPropertyChanged(property)
+        if property === CodeDiffEditor.sideBySideProperty {
+            if sideBySide {
+                original.removeClass("hidden")
+            } else {
+                original.addClass("hidden")
+            }
+
+            show()
+        } else if property === CodeDiffEditor.hideUnchangedRegionsProperty {
+            show()
+        } else if property === CodeDiffEditor.ignoreTrimWhitespaceProperty {
+            stale = true
+            wait()
+        }
+    }
+
+    /// The lines changed, as of the last diff, in order, each where its
+    /// lines are now: moved with every edit since.
+    public var changes: CodeLineChange[>..] => found
+
+    /// Whether the last diff was worked out whole within its budget
+    /// (`CodeDiff.isComplete`).
+    public var isComplete: Bool => complete
+
+    /// Whether an edit waits to be diffed.
+    public var isPending: Bool => waiting
+
+    /// Diffs now what changed since the last diff, and shows it: what the
+    /// first frame `delay` after the last edit does.
+    ///
+    /// ```sable
+    /// let diff = CodeDiffEditor()
+    /// diff.original.source = "a\nb"
+    /// diff.modified.source = "a\nb"
+    /// diff.update()
+    /// diff.modified.buffer.insert("!", at: TextPosition(line: 1, column: 1))
+    /// assert(diff.isPending && diff.changes.isEmpty)
+    /// diff.update()
+    /// assert(!diff.isPending && diff.changes.count == 1 && diff.changes[0].modifiedStart == 1)
+    /// ```
+    public fn update() {
+        if original.buffer !== watchedOriginal || modified.buffer !== watchedModified {
+            rewatch()
+        }
+
+        waiting = false
+        since = none
+        if !stale && dirtyFrom < 0 {
+            return
+        }
+
+        var left = budget
+        var done = true
+        if stale {
+            found = CodeDiff.between(original.buffer, 0, original.buffer.lineCount, modified.buffer, 0, modified.buffer.lineCount, ignoreTrimWhitespace, &left, &done)
+            complete = done
+        } else {
+            rediff(&left, &done)
+            complete = complete && done
+        }
+
+        stale = false
+        dirtyFrom = -1
+        dirtyTo = -1
+        show()
+    }
+
+    // ---- Navigation ----------------------------------------------------------------------
+
+    /// Puts the modified side's caret at the start of the next change after
+    /// it, from the first again past the last: what F7 does. Whether there
+    /// was one.
+    @discardable
+    public fn nextChange() -> Bool => go(forward: true, from: modified)
+
+    /// Puts the modified side's caret at the start of the change before it,
+    /// from the last again before the first: what Shift-F7 does. Whether
+    /// there was one.
+    ///
+    /// ```sable
+    /// let diff = CodeDiffEditor()
+    /// diff.original.source = "a\nb\nc\nd"
+    /// diff.modified.source = "A\nb\nc\nD"
+    /// diff.update()
+    /// assert(diff.previousChange() && diff.modified.caret.line == 3)
+    /// assert(diff.previousChange() && diff.modified.caret.line == 0)
+    /// ```
+    @discardable
+    public fn previousChange() -> Bool => go(forward: false, from: modified)
+
+    // The next or the previous change from an editor's caret, the caret put
+    // at its start on that side and shown.
+    @discardable
+    fn go(forward: Bool, from editor: CodeEditor) -> Bool {
+        if found.isEmpty {
+            return false
+        }
+
+        let left = editor === original
+        let line = editor.caret.line
+        var index = -1
+        if forward {
+            var each = 0
+            while each < found.count {
+                if CodeDiffEditor.start(found[each], left) > line {
+                    index = each
+                    break
+                }
+
+                each += 1
+            }
+
+            if index < 0 {
+                index = 0
+            }
+        } else {
+            var each = found.count - 1
+            while each >= 0 {
+                if CodeDiffEditor.start(found[each], left) < line {
+                    index = each
+                    break
+                }
+
+                each -= 1
+            }
+
+            if index < 0 {
+                index = found.count - 1
+            }
+        }
+
+        let last = editor.buffer.lineCount - 1
+        let target = CodeDiffEditor.start(found[index], left)
+        editor.move(to: TextPosition(line: target > last ? last : target, column: 0))
+        editor.reveal()
+        return true
+    }
+
+    static fn start(_ change: CodeLineChange, _ original: Bool) -> Int => original ? change.originalStart : change.modifiedStart
+
+    // ---- Hearing the buffers ---------------------------------------------------------------
+
+    fn watch() {
+        originalToken = watchedOriginal.observe([weak self] (change) => {
+            if let owner = self {
+                owner.originalEdited()
+            }
+        })
+
+        modifiedToken = watchedModified.observe([weak self] (change) => {
+            if let owner = self {
+                owner.modifiedEdited(change)
+            }
+        })
+    }
+
+    // Either side was given another buffer: hear the new ones, show what
+    // differs between them from scratch.
+    fn rewatch() {
+        watchedOriginal.stopObserving(originalToken)
+        watchedModified.stopObserving(modifiedToken)
+        for mark in revealed {
+            watchedModified.untrack(mark)
+        }
+
+        revealed.removeAll()
+        watchedOriginal = original.buffer
+        watchedModified = modified.buffer
+        watch()
+        originalZones.removeAll()
+        modifiedZones.removeAll()
+        hiddenAt.removeAll()
+        found.removeAll()
+        stale = true
+    }
+
+    // What a side's editor says when it is given another buffer.
+    fn bufferReplaced() {
+        if original.buffer !== watchedOriginal || modified.buffer !== watchedModified {
+            rewatch()
+            wait()
+        }
+    }
+
+    fn originalEdited() {
+        stale = true
+        wait()
+    }
+
+    // An edit of the modified text: the changes below it move with it, and
+    // the lines it touched wait to be diffed again.
+    fn modifiedEdited(_ change: CodeChange) {
+        wait()
+        if stale {
+            return
+        }
+
+        let start = change.range.start.line
+        let end = change.range.end.line
+        let now = change.end.line
+        let delta = now - end
+        if delta != 0 {
+            var index = found.count - 1
+            while index >= 0 {
+                var each = found[index]
+                if each.modifiedEnd <= start && each.modifiedStart < start {
+                    break
+                }
+
+                let whole = each.modifiedStart > end
+                each.modifiedStart = CodeDiffEditor.moved(each.modifiedStart, start, end, delta)
+                each.modifiedEnd = CodeDiffEditor.moved(each.modifiedEnd, start, end, delta)
+                if whole {
+                    var character = 0
+                    while character < each.characters.count {
+                        each.characters[character].modified.start.line += delta
+                        each.characters[character].modified.end.line += delta
+                        character += 1
+                    }
+                }
+
+                found[index] = each
+                index -= 1
+            }
+        }
+
+        if dirtyFrom < 0 {
+            dirtyFrom = start
+            dirtyTo = now + 1
+        } else {
+            let from = CodeDiffEditor.moved(dirtyFrom, start, end, delta)
+            let to = CodeDiffEditor.moved(dirtyTo, start, end, delta)
+            dirtyFrom = from < start ? from : start
+            dirtyTo = to > now + 1 ? to : now + 1
+        }
+    }
+
+    // Where a line boundary of the modified text is after an edit of its
+    // lines from `start` to `end` that left them `delta` more: those after
+    // the edit move with it, those inside it go no further than its end.
+    static fn moved(_ line: Int, _ start: Int, _ end: Int, _ delta: Int) -> Int {
+        if line <= start {
+            return line
+        }
+
+        if line > end {
+            return line + delta
+        }
+
+        let last = end + delta + 1
+        return line < last ? line : last
+    }
+
+    // A diff waits for a frame, or for `update()`.
+    fn wait() {
+        waiting = true
+        since = none
+        if let shownIn = document {
+            shownIn.requestFrames(for: self)
+        }
+    }
+
+    public override fn onAttached() {
+        super.onAttached()
+        if waiting {
+            if let shownIn = document {
+                shownIn.requestFrames(for: self)
+            }
+        }
+    }
+
+    /// Diffs what an edit changed once `delay` has passed since the frame
+    /// after it, and a new text at the first frame.
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if !waiting {
+            return false
+        }
+
+        if stale {
+            update()
+            return false
+        }
+
+        guard let from = since else {
+            since = now
+            return true
+        }
+
+        if now - from >= delay {
+            update()
+            return false
+        }
+
+        return true
+    }
+
+    // The modified lines an edit touched, widened to the changes they
+    // touch and to lines alike on both sides, diffed again; the changes
+    // above and below it are kept.
+    fn rediff(_ budget: inout Int, _ done: inout Bool) {
+        let originalCount = original.buffer.lineCount
+        let modifiedCount = modified.buffer.lineCount
+        var first = 0
+        while first < found.count && found[first].modifiedEnd < dirtyFrom {
+            first += 1
+        }
+
+        var last = first
+        while last < found.count && found[last].modifiedStart <= dirtyTo {
+            last += 1
+        }
+
+        // Both ends are in lines alike: above, those after the change
+        // before the window, which no edit moved; below, those before the
+        // change after it, moved with every edit, or the texts' ends.
+        var modifiedFrom = dirtyFrom
+        if first < last && found[first].modifiedStart < modifiedFrom {
+            modifiedFrom = found[first].modifiedStart
+        }
+
+        var originalFrom = modifiedFrom + CodeDiffEditor.offset(found, first - 1)
+        var modifiedTo = dirtyTo
+        if first < last && found[last - 1].modifiedEnd > modifiedTo {
+            modifiedTo = found[last - 1].modifiedEnd
+        }
+
+        let below = last < found.count ? found[last].originalStart - found[last].modifiedStart : originalCount - modifiedCount
+        var originalTo = modifiedTo + below
+        modifiedTo = modifiedTo > modifiedCount ? modifiedCount : modifiedTo
+        originalTo = originalTo > originalCount ? originalCount : originalTo
+        originalFrom = originalFrom > originalTo ? originalTo : originalFrom
+        modifiedFrom = modifiedFrom > modifiedTo ? modifiedTo : modifiedFrom
+        let window = CodeDiff.between(original.buffer, originalFrom, originalTo, modified.buffer, modifiedFrom, modifiedTo, ignoreTrimWhitespace, &budget, &done)
+        var spliced: CodeLineChange[>..] = []
+        spliced.reserveCapacity(found.count - (last - first) + window.count)
+        var index = 0
+        while index < first {
+            spliced.append(found[index])
+            index += 1
+        }
+
+        for each in window {
+            spliced.append(each)
+        }
+
+        index = last
+        while index < found.count {
+            spliced.append(found[index])
+            index += 1
+        }
+
+        found = spliced
+    }
+
+    // How many lines further down the original a line alike is than the
+    // modified line it matches, after a change (-1 for before the first).
+    static fn offset(_ changes: CodeLineChange[>..], _ after: Int) -> Int => after < 0 ? 0 : changes[after].originalEnd - changes[after].modifiedEnd
+
+    // ---- Scrolling ---------------------------------------------------------------------
+
+    // One side scrolled: the other is put where it is, row for row.
+    fn scrolled(_ source: Element) {
+        if syncing || !sideBySide {
+            return
+        }
+
+        var from = original
+        var to = modified
+        if source === modified.scroller {
+            from = modified
+            to = original
+        } else if source !== original.scroller {
+            return
+        }
+
+        syncing = true
+        to.scroller.scrollTop = from.scroller.scrollTop
+        to.scroller.scrollLeft = from.scroller.scrollLeft
+        syncing = false
+    }
+
+    // ---- Showing ---------------------------------------------------------------------
+
+    // The changes as decorations and zones on both sides, and the regions
+    // alike hidden.
+    fn show() {
+        let side = sideBySide
+        var left: CodeDecoration[>..] = []
+        var right: CodeDecoration[>..] = []
+        let modifiedLast = modified.buffer.lineCount - 1
+        for change in found {
+            if change.originalCount > 0 && side {
+                left.append(CodeDecoration(range: CodeDiffEditor.lines(original.buffer, change.originalStart, change.originalEnd), lineClass: "diff-removed-line", lineNumberClass: "diff-removed", overviewClass: "diff-removed"))
+            }
+
+            if change.modifiedCount > 0 {
+                right.append(CodeDecoration(range: CodeDiffEditor.lines(modified.buffer, change.modifiedStart, change.modifiedEnd), lineClass: "diff-inserted-line", lineNumberClass: "diff-inserted", overviewClass: "diff-inserted"))
+            } else if !side {
+                // Inline, a deletion's mark on the ruler is where it was.
+                let line = change.modifiedStart > modifiedLast ? modifiedLast : change.modifiedStart
+                right.append(CodeDecoration(range: TextRange(at: TextPosition(line: line, column: 0)), overviewClass: "diff-removed"))
+            }
+
+            for each in change.characters {
+                if side && !each.original.isEmpty {
+                    left.append(CodeDecoration(range: each.original, inlineClass: "diff-removed-text"))
+                }
+
+                if !each.modified.isEmpty {
+                    right.append(CodeDecoration(range: each.modified, inlineClass: "diff-inserted-text"))
+                }
+            }
+        }
+
+        original.changeDecorations {
+            originalMarks.set(left)
+            for zone in originalZones {
+                original.removeZone(zone)
+            }
+
+            originalZones.removeAll()
+            if side {
+                for change in found {
+                    if change.modifiedCount > change.originalCount {
+                        let zone = CodeViewZone(afterLine: change.originalEnd - 1, rows: change.modifiedCount - change.originalCount, element: Element("code-diff-padding"))
+                        original.addZone(zone)
+                        originalZones.append(zone)
+                    }
+                }
+            }
+
+            hide(in: original, side && hideUnchangedRegions)
+        }
+
+        modified.changeDecorations {
+            modifiedMarks.set(right)
+            for zone in modifiedZones {
+                modified.removeZone(zone)
+            }
+
+            modifiedZones.removeAll()
+            for change in found {
+                if side {
+                    if change.originalCount > change.modifiedCount {
+                        let zone = CodeViewZone(afterLine: change.modifiedEnd - 1, rows: change.originalCount - change.modifiedCount, element: Element("code-diff-padding"))
+                        modified.addZone(zone)
+                        modifiedZones.append(zone)
+                    }
+                } else if change.originalCount > 0 {
+                    let zone = CodeViewZone(afterLine: change.modifiedStart - 1, rows: change.originalCount, element: removedLines(change))
+                    modified.addZone(zone)
+                    modifiedZones.append(zone)
+                }
+            }
+
+            hide(in: modified, hideUnchangedRegions)
+        }
+
+        if side {
+            syncing = true
+            original.scroller.scrollTop = modified.scroller.scrollTop
+            syncing = false
+        }
+    }
+
+    // The range of some whole lines: to the start of the line after the
+    // last, or the end of the text.
+    static fn lines(_ buffer: CodeBuffer, _ start: Int, _ end: Int) -> TextRange {
+        if end < buffer.lineCount {
+            return TextRange(start: TextPosition(line: start, column: 0), end: TextPosition(line: end, column: 0))
+        }
+
+        return TextRange(start: TextPosition(line: start, column: 0), end: buffer.end)
+    }
+
+    // The lines a change took out, shown inline: a row each, its characters
+    // taken out marked, its tabs drawn as the editor draws them.
+    fn removedLines(_ change: CodeLineChange) -> Element {
+        let made = Element("code-diff-removed")
+        let size = modified.tabSize
+        var line = change.originalStart
+        while line < change.originalEnd {
+            let row = Element("code-diff-removed-line")
+            let text = original.buffer.line(line)
+            var cut: Int[>..] = [0]
+            var marked: Bool[>..] = []
+            for each in change.characters {
+                let from = each.original.start.line < line ? 0 : (each.original.start.line == line ? each.original.start.column : text.count)
+                let to = each.original.end.line > line ? text.count : (each.original.end.line == line ? each.original.end.column : 0)
+                if to > from {
+                    if from > cut[cut.count - 1] {
+                        marked.append(false)
+                        cut.append(from)
+                    }
+
+                    marked.append(true)
+                    cut.append(to)
+                }
+            }
+
+            if cut[cut.count - 1] < text.count {
+                marked.append(false)
+                cut.append(text.count)
+            }
+
+            var index = 0
+            var cells = 0
+            while index < marked.count {
+                let piece = CodeDiffEditor.expanded(text.slice(from: cut[index], to: cut[index + 1]), &cells, size)
+                let run = Element("code-diff-text")
+                run.text = piece
+                if marked[index] {
+                    run.addClass("diff-removed-text")
+                }
+
+                row.append(run)
+                index += 1
+            }
+
+            made.append(row)
+            line += 1
+        }
+
+        return made
+    }
+
+    // Text with each tab put out as the spaces to the next stop, counted
+    // from `cells` across the line.
+    static fn expanded(_ text: String, _ cells: inout Int, _ size: Int) -> String {
+        if !text.contains("\t") {
+            cells += text.count
+            return text
+        }
+
+        var made = ""
+        for character in text {
+            if character == '\t' {
+                let to = size > 0 ? (cells / size + 1) * size : cells + 1
+                made = made + " ".repeated(to - cells)
+                cells = to
+            } else {
+                made = made + "\(character)"
+                cells += 1
+            }
+        }
+
+        return made
+    }
+
+    // ---- Unchanged regions -------------------------------------------------------------
+
+    // Folds a side's stretches of lines alike, but for the context next to
+    // each change, with a bar above each saying how many lines it hides; or
+    // folds none.
+    fn hide(in editor: CodeEditor, _ hiding: Bool) {
+        let left = editor === original
+        if !left {
+            hiddenAt.removeAll()
+        }
+
+        var folds: CodeFold[>..] = []
+        var bars: (Int, Int)[>..] = []
+        if hiding {
+            let count = editor.buffer.lineCount
+            var from = 0
+            var index = 0
+            while index <= found.count {
+                let to = index < found.count ? CodeDiffEditor.start(found[index], left) : count
+                let first = from == 0 ? 0 : from + contextLines
+                let past = index == found.count ? count : to - contextLines
+                if past - first >= 2 && !isRevealed(first, past, left, index) {
+                    folds.append(CodeFold(start: first, end: past - 1))
+                    bars.append((first, past - first - 1))
+                    if !left {
+                        hiddenAt.append(first)
+                    }
+                }
+
+                if index < found.count {
+                    from = left ? found[index].originalEnd : found[index].modifiedEnd
+                }
+
+                index += 1
+            }
+        }
+
+        editor.setFolds(folds)
+        for fold in folds {
+            if !editor.isCollapsed(fold.start) {
+                editor.toggleFold(fold.start)
+            }
+        }
+
+        for bar in bars {
+            let zone = CodeViewZone(afterLine: bar.0 - 1, rows: 1, element: hiddenBar(bar.1, bar.0, left))
+            editor.addZone(zone)
+            if left {
+                originalZones.append(zone)
+            } else {
+                modifiedZones.append(zone)
+            }
+        }
+    }
+
+    // Whether a region was shown by a press: one the press's range is in,
+    // found by the modified lines of the region.
+    fn isRevealed(_ first: Int, _ past: Int, _ left: Bool, _ before: Int) -> Bool {
+        if revealed.isEmpty {
+            return false
+        }
+
+        let shift = left ? -CodeDiffEditor.offset(found, before - 1) : 0
+        let from = first + shift
+        let to = past + shift
+        for mark in revealed {
+            let line = mark.range.start.line
+            if line >= from && line < to {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The bar over a hidden region: how many lines it hides, which a press
+    // shows.
+    fn hiddenBar(_ lines: Int, _ first: Int, _ left: Bool) -> Element {
+        let bar = Element("code-diff-hidden")
+        bar.text = lines == 1 ? "⋯ 1 hidden line" : "⋯ \(lines) hidden lines"
+        let modifiedLine = left ? first - CodeDiffEditor.offset(found, CodeDiffEditor.changeBefore(found, first, true)) : first
+        // On the press, before the editor takes it for a place in the text.
+        EventRouter.addHandler(PointerEvent.self, on: bar, [weak self] (element, event) => {
+            if event.args.phase == .Down && event.args.button == .Primary {
+                if let owner = self {
+                    owner.reveal(modifiedLine)
+                    event.handled = true
+                }
+            }
+        })
+
+        return bar
+    }
+
+    // The last change before an original or modified line, -1 for none.
+    static fn changeBefore(_ changes: CodeLineChange[>..], _ line: Int, _ original: Bool) -> Int {
+        var index = changes.count - 1
+        while index >= 0 {
+            let end = original ? changes[index].originalEnd : changes[index].modifiedEnd
+            if end <= line {
+                return index
+            }
+
+            index -= 1
+        }
+
+        return -1
+    }
+
+    /// Shows the hidden region that starts at a modified line, on both
+    /// sides; whether one did.
+    @discardable
+    public fn reveal(_ line: Int) -> Bool {
+        var found = false
+        for start in hiddenAt {
+            if start == line {
+                found = true
+            }
+        }
+
+        if !found {
+            return false
+        }
+
+        revealed.append(modified.buffer.track(TextRange(at: TextPosition(line: line, column: 0))))
+        show()
+        return true
+    }
+
+    /// The modified lines the hidden regions are folded to, in order.
+    public var hiddenRegions: Int[>..] => hiddenAt
+}
