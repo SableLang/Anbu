@@ -43,28 +43,53 @@ element, from HTML's defaults: `display: block`, `box-sizing: content-box`. An
 offset is translated from the `offsetParent`'s padding edge, where CSSOM View
 measures it, to the parent's border edge, where a case records it, and is read
 only where the parent is that `offsetParent` (or the body). A used
-`margin-left` is read as the left edge it puts a block-level box at.
+`margin-left` is read as the left edge it puts a block-level box at, in a
+horizontal writing mode.
 
 Selectors are compounds of a type, ids, classes and `:nth-child(<n>)`, joined by
 descendant and child combinators. The flow-relative properties
 (`margin-block-start`, `padding-inline-end`, `inline-size`…) are read as the
-physical ones they are in a horizontal writing mode, and `rem` as 16 pixels. A
-`<div>` holding one word of text and nothing else is a measured leaf in Ahem:
+physical ones they are in the writing mode and direction of the box that has
+them, and `rem` as 16 pixels. `writing-mode` is inherited and written on each box that is vertical
+(`writingMode`, below); offsets and sizes are physical in any mode, as the DOM's
+are. A `<div>` holding one word of text and nothing else is a measured leaf in Ahem:
 `font`, `font-size`, `font-family` and `line-height` are inherited down to it,
 and its `measure` carries the font size as `fontSize`, each glyph a square of
 that size with its baseline 0.8 of it down; text in any other font, or with a
 line height other than 1, is refused.
 
+A `<span>` is inline, an `inline-block` one mostly, and a `<br>` is a leaf whose
+`measure` is `{"kind": "lineBreak"}`: it ends its line and takes no room on it.
+Both are read only where what a case does not carry cannot show: `line-height`
+is 0, so a line is as high as the boxes on it, no block-level box stands beside
+them, and no white space between two of them on one line. An item of a grid or a
+flex container is made block-level, as CSS Display 3 § 2.7 has it.
+
 A file the converter cannot read whole — text beside elements or in a font
-other than Ahem, an element that is not a `<div>` (an inline-level `<span>` or
-`<br>` among them), a selector, property or external stylesheet it does not
-know, a vertical writing mode, an assertion a box does not hold
+other than Ahem, an element that is not a `<div>`, a `<span>` or a `<br>`,
+inline content other than the above, a selector, property or external stylesheet
+it does not know, an assertion a box does not hold
 (`data-expected-scroll-height`) — is kept as an `unparsed` case whose `note`
 says why, and `ConformanceTests.wptFixture` skips it with that note. At the
-pinned revision **18 of the 30 run**; of the 12 that skip, 4 are because of a
-`<p>` (3 of them prose above a `display: table`, #34), and 5 of the subgrid
-baseline tests because they set `writing-mode: vertical-rl` or lay out
-inline-block `<span>`s across a `<br>` (#402).
+pinned revision **23 of the 30 run**, every subgrid one among them; of the 7
+that skip, 4 are because of a `<p>` (3 of them prose above a `display: table`,
+#34), and one each of an external stylesheet, `vertical-align` and
+`data-expected-scroll-height`.
+
+### The `subgrid` suite: our own subgrids, measured in Chrome (#402)
+
+web-platform-tests holds an orthogonal subgrid, a wider gutter or a
+`repeat(auto-fill, …)` to a reference page, not to numbers. `subgrid.html` has
+fixtures of our own: each subgrid edge, gutter, name, baseline and repetition in
+each writing mode and direction, and a few nested ones a program made up.
+`subgrid.py` opens it in headless Chrome, reads the markup with `fetch.py`'s
+converter, and writes both with the boxes Chrome gave to
+`tests/SubgridChromeCases.json`. That file is committed, since no CI runner has
+the browser to make it, and `ConformanceTests.subgridFixture` runs it with
+nothing fetched. What every box says unless it says otherwise is written once,
+as `defaults`.
+
+    python3 -I tools/conformance/layout/subgrid.py [--chrome PATH]
 
 ## Running it
 
@@ -221,7 +246,8 @@ The combined document. One element of its `cases` array is exactly what a
 
 `measure` is present only for a leaf the harness sizes with a measure function.
 A `wpt` case's also carries `fontSize`, the size of its Ahem glyphs; a Taffy
-case's are ten.
+case's are ten. The `kind` is `"text"`, or `"lineBreak"` for a `wpt` case's
+`<br>`.
 `children` is omitted for a leaf.
 
 ### A style
@@ -315,13 +341,14 @@ margins/padding/borders and aspect ratio are all in scope and are never marked.
 | `overflow-scroll` | `overflow:scroll` on either axis |
 | `contain` | the `contain` property (Taffy only) |
 | `text-align` | the `text-align` property (Taffy only, block layout) |
-| `vertical-writing-mode` | `writing-mode:vertical-*` (Taffy only) |
+| `vertical-writing-mode` | `writing-mode:vertical-*`: Taffy's on a measured leaf (`measure.writingMode`), a `wpt` case's on any box (`style.writingMode`, `verticalRl` or `verticalLr`) |
+| `inline` | an inline-level box or a `<br>` (`wpt` only) |
 | `flex-balance` | `flex-wrap:balance` / `flex-line-count`, from CSS Flexbox Level 2 (Taffy only) |
 | `no-rounding` | the suite asserts unrounded layout for this case |
 | `unparsed` | the parser could not fully understand the case |
 
 An `unparsed` case is **kept**, never dropped, and carries a `"note"` saying
-what defeated the parser. At the pinned revisions there are none.
+what defeated the parser. At the pinned revisions only `wpt` has any.
 
 ## The measurement rules
 

@@ -1198,8 +1198,8 @@ def convert_taffy(files):
 # 800-pixel window less the body's margins, and its children are the body's
 # elements. A <div> holding one word of text in Ahem is a measured leaf
 # whose measure carries the font size (`wpt_text_measure`). A file the
-# converter cannot read whole -- other text, an element other than <div>, a
-# selector or property it does not know, an external stylesheet, an
+# converter cannot read whole -- other text, an element other than <div>,
+# <span> and <br>, a selector or property it does not know, an external stylesheet, an
 # assertion it cannot express -- is kept as an "unparsed" case with a note
 # saying why, so the test that reads it skips with that reason.
 
@@ -1262,9 +1262,21 @@ WPT_DEFAULT_FONT = (16.0, "serif", "normal")
 # (`wpt_font`) and not as layout of their own.
 WPT_FONT_PROPERTIES = {"font", "font-size", "font-family", "line-height"}
 
-# The flow-relative properties, as the physical ones they are in a
-# horizontal writing mode: the block axis runs top to bottom, and the
-# inline axis's start is the left under `ltr` and the right under `rtl`.
+# The writing modes a box can have, and their names in a case's style. A
+# style says `writingMode` only where it is not horizontal, on every box
+# that has it: the property is inherited in CSS and not in a layout tree.
+WPT_WRITING_MODES = {
+    "horizontal-tb": "horizontalTb",
+    "vertical-rl": "verticalRl",
+    "vertical-lr": "verticalLr",
+}
+
+# The elements read, and the display HTML gives each. A <br> is a forced
+# line break (`measure.kind` is `lineBreak`) and has no box of its own.
+WPT_ELEMENTS = {"div": "block", "span": "inline", "br": "inline"}
+
+# The flow-relative sizes, as the physical ones they are in a horizontal
+# writing mode; `wpt_physical` reads them in the element's own.
 WPT_LOGICAL_SIZES = {
     "inline-size": "width",
     "block-size": "height",
@@ -1343,7 +1355,7 @@ WPT_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
 
 class WptElement:
-    __slots__ = ("tag", "attrs", "children", "text", "parent")
+    __slots__ = ("tag", "attrs", "children", "text", "parent", "spaced")
 
     def __init__(self, tag, attrs, parent):
         self.tag = tag
@@ -1351,6 +1363,8 @@ class WptElement:
         self.children = []
         self.text = ""
         self.parent = parent
+        # Whether white space comes after it, before its next sibling.
+        self.spaced = False
 
 
 class WptDocument(html.parser.HTMLParser):
@@ -1419,7 +1433,10 @@ class WptDocument(html.parser.HTMLParser):
         elif self.in_script:
             return
         elif self.stack:
-            self.stack[-1].text += data
+            parent = self.stack[-1]
+            parent.text += data
+            if parent.children:
+                parent.children[-1].spaced = True
 
 
 def wpt_compound(text):
@@ -1544,8 +1561,13 @@ def wpt_cascade(element, rules):
     for _, _, selector, declarations in rules:
         if wpt_matches(element, selector):
             for name, value in declarations:
+                # Last, and not where a rule before gave it: a flow-relative
+                # property and the physical one it is are one property, so
+                # their order is what decides between them.
+                declared.pop(name, None)
                 declared[name] = value
     for name, value in wpt_declarations(element.attrs.get("style", "")):
+        declared.pop(name, None)
         declared[name] = value
     return declared
 
@@ -1600,7 +1622,7 @@ def wpt_font(declared, inherited):
     return size, family, line_height
 
 
-def wpt_text_measure(element, font):
+def wpt_text_measure(element, font, mode):
     """The measure of a <div> holding one word of text and nothing else,
     in Ahem, whose every glyph is a square of the font size with its
     baseline 0.8 of it down, and whose line is that square where the
@@ -1615,7 +1637,26 @@ def wpt_text_measure(element, font):
         raise Unparsed("text in a font other than Ahem")
     if line_height not in ("1", "normal", "%gpx" % size, "100%"):
         raise Unparsed("line-height: %s" % line_height)
-    return {"kind": "text", "text": text, "writingMode": "horizontal", "fontSize": size}
+    axis = "horizontal" if mode == "horizontal-tb" else "vertical"
+    return {"kind": "text", "text": text, "writingMode": axis, "fontSize": size}
+
+
+def wpt_inline_content(element, styles, font):
+    """Refuses inline-level children that need what a case does not carry:
+    the font a line box's height starts from, unless `line-height: 0` makes
+    it nothing, and the space between two of them on one line."""
+    inline = [style["display"].startswith("inline") and style.get("position", "static") in ("static", "relative")
+              and "float" not in style for style in styles]
+    if not any(inline):
+        return
+    if font[2] not in ("0", "0px"):
+        raise Unparsed("inline content with a line-height other than 0")
+    if not all(inline):
+        raise Unparsed("inline content beside block-level boxes")
+    for at in range(len(inline) - 1):
+        child, after = element.children[at], element.children[at + 1]
+        if child.spaced and child.tag != "br" and after.tag != "br":
+            raise Unparsed("white space between two inline-level boxes")
 
 
 def wpt_box_sides(value):
@@ -1651,34 +1692,54 @@ def wpt_border_width(token):
     return length["value"]
 
 
-def wpt_physical(name, direction):
-    """A flow-relative property's physical name in a horizontal writing
-    mode, or the name itself."""
+def wpt_side(axis, edge, direction, mode):
+    """The physical side of a flow-relative edge (CSS Writing Modes 4 § 6.4)."""
+    start = edge == "start"
+    if axis == "block":
+        sides = {
+            "horizontal-tb": ("top", "bottom"),
+            "vertical-rl": ("right", "left"),
+            "vertical-lr": ("left", "right"),
+        }[mode]
+    else:
+        sides = ("left", "right") if mode == "horizontal-tb" else ("top", "bottom")
+        start = start == (direction == "ltr")
+    return sides[0 if start else 1]
+
+
+def wpt_physical(name, direction, mode):
+    """A flow-relative property's physical name in the element's own
+    direction and writing mode, or the name itself."""
     if name in WPT_LOGICAL_SIZES:
-        return WPT_LOGICAL_SIZES[name]
+        physical = WPT_LOGICAL_SIZES[name]
+        if mode == "horizontal-tb":
+            return physical
+        return physical.replace("width", "\0").replace("height", "width").replace("\0", "height")
     match = re.match(r"^(margin|padding)-(block|inline)-(start|end)$", name)
     if not match:
         return name
     box, axis, edge = match.groups()
-    if axis == "block":
-        side = "top" if edge == "start" else "bottom"
-    else:
-        side = "left" if (edge == "start") == (direction == "ltr") else "right"
-    return "%s-%s" % (box, side)
+    return "%s-%s" % (box, wpt_side(axis, edge, direction, mode))
 
 
-def wpt_style(declared, direction="ltr"):
+def wpt_style(declared, direction="ltr", mode="horizontal-tb", display="block"):
     """The case's style object of one element, and its used border widths."""
     style = dict(WPT_DEFAULTS)
+    style["display"] = display
+    if mode != "horizontal-tb":
+        style["writingMode"] = WPT_WRITING_MODES[mode]
     widths = {side: "medium" for side in WPT_SIDES}
     styles = {side: "none" for side in WPT_SIDES}
     for name, value in declared.items():
         if name in WPT_PAINT_ONLY or name in WPT_FONT_PROPERTIES or name.startswith("-"):
             continue
-        name = wpt_physical(name, direction)
+        name = wpt_physical(name, direction, mode)
         if name in ("margin-block", "margin-inline", "padding-block", "padding-inline"):
-            raise Unparsed("the property '%s'" % name)
-        if name == "display":
+            box, axis = name.split("-")
+            tokens = value.split()
+            for edge, token in (("start", tokens[0]), ("end", tokens[-1])):
+                style.setdefault(box, {})[wpt_side(axis, edge, direction, mode)] = wpt_length(token, name)
+        elif name == "display":
             style["display"] = camel(value)
         elif name in WPT_KEYWORDS:
             style[WPT_KEYWORDS[name]] = camel(value)
@@ -1758,8 +1819,7 @@ def wpt_style(declared, direction="ltr"):
             style["flexBasis"] = wpt_length(value, name)
         elif name in ("direction", "writing-mode"):
             # Read by the caller, which sees what is inherited.
-            if name == "writing-mode" and value != "horizontal-tb":
-                raise Unparsed("writing-mode: %s" % value)
+            continue
         else:
             raise Unparsed("the property '%s'" % name)
 
@@ -1790,6 +1850,8 @@ def wpt_features(style, features):
         features.add("box-sizing")
     if "scroll" in (style.get("overflowX"), style.get("overflowY")):
         features.add("overflow-scroll")
+    if "writingMode" in style:
+        features.add("vertical-writing-mode")
 
 
 WPT_CHECKED = {
@@ -1804,20 +1866,34 @@ WPT_CHECKED = {
 
 def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAULT_FONT):
     """(node json, expected json) of one element and its subtree. `parent` is
-    the parent's (style, used border, direction, whether it is positioned, and
-    the body's margins if it is the body, else None). `offset_base` is where
+    the parent's (style, used border, direction, whether it is positioned, the
+    body's margins if it is the body, else None, and its writing mode). `offset_base` is where
     an offset is measured from when the parent is not the offsetParent: the
     nearest positioned ancestor's used border, or the body's margins."""
-    parent_style, parent_border, parent_direction, parent_positioned, body_margins = parent
-    if element.tag != "div":
+    parent_style, parent_border, parent_direction, parent_positioned, body_margins, parent_mode = parent
+    if element.tag not in WPT_ELEMENTS:
         raise Unparsed("a <%s> element" % element.tag)
     declared = wpt_cascade(element, rules)
     direction = declared.get("direction", parent_direction)
     if direction not in ("ltr", "rtl"):
         raise Unparsed("direction: %s" % direction)
+    mode = declared.get("writing-mode", parent_mode)
+    if mode not in WPT_WRITING_MODES:
+        raise Unparsed("writing-mode: %s" % mode)
     font = wpt_font(declared, font)
-    measure = wpt_text_measure(element, font) if element.text.strip() else None
-    style, border = wpt_style(declared, direction)
+    measure = wpt_text_measure(element, font, mode) if element.text.strip() else None
+    style, border = wpt_style(declared, direction, mode, WPT_ELEMENTS[element.tag])
+    if element.tag == "br":
+        if len(declared) > 0:
+            raise Unparsed("a style on a <br>")
+        measure = {"kind": "lineBreak"}
+    elif parent_style["display"] in ("grid", "inlineGrid", "flex", "inlineFlex") \
+            and style["display"].startswith("inline"):
+        # CSS Display 3 § 2.7: an item of a flex or grid container is
+        # block-level.
+        style["display"] = {"inline": "block", "inlineBlock": "block"}.get(
+            style["display"], style["display"][6:].lower()
+        )
     if direction != parent_direction:
         style["direction"] = direction
     wpt_features(style, features)
@@ -1859,6 +1935,8 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
         elif attribute == "data-expected-margin-left":
             # A block-level box's border box starts at its containing block's
             # content edge plus its used margin-left (CSS 2.1 § 10.3.3).
+            if parent_mode != "horizontal-tb":
+                raise Unparsed("a used margin in a vertical writing mode")
             if style.get("float") or style.get("position") in ("absolute", "fixed"):
                 raise Unparsed("a used margin of a box that is not in flow")
             padding = (parent_style.get("padding") or {}).get("left", point(0.0))
@@ -1886,10 +1964,12 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
         child_base = offset_base
     for child in element.children:
         kid, kid_expected = wpt_node(
-            child, rules, (style, border, direction, positioned, None), features, child_base, font
+            child, rules, (style, border, direction, positioned, None, mode), features, child_base, font
         )
         kids.append(kid)
         expected_kids.append(kid_expected)
+    if style["display"] not in ("grid", "inlineGrid", "flex", "inlineFlex"):
+        wpt_inline_content(element, [kid["style"] for kid in kids], font)
     if kids:
         node["children"] = kids
         expected["children"] = expected_kids
@@ -1933,7 +2013,7 @@ def convert_wpt_case(path, source):
     expected_kids = []
     for child in body.children:
         kid, kid_expected = wpt_node(
-            child, rules, (root_style, WPT_NO_BORDER, direction, False, margins), features, None, font
+            child, rules, (root_style, WPT_NO_BORDER, direction, False, margins, "horizontal-tb"), features, None, font
         )
         kids.append(kid)
         expected_kids.append(kid_expected)
