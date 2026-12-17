@@ -69,7 +69,12 @@ import `Anbu.Charts.Geo`.
   Its `@code` is the exception: compiled with the program by Anbu's
   generator (`@markupCode`, `generatorInputs`) and never interpreted, so a
   document whose code was not compiled is an error (M323), and a change to
-  `@code` needs the program built again (#436).
+  `@code` needs the program built again (#436). The generated file is in
+  the module of the one that declares the `@markupCode` type and has its
+  imports, beside the ones it writes itself (`Anbu`, `Anbu.Input`,
+  `Anbu.Markup`, `Anbu.Markup.Core`, `Anbu.Reactive`): a document's code
+  names the types of `Anbu.Controls` or `Sable.Time` once that file imports
+  them, and needs no import of its own (#493).
   A document that says `@component Card` is compiled in by the same
   generator, its text and its code, and the program registers every one at
   once (`types.register(components: Views.markupComponents())`), each the

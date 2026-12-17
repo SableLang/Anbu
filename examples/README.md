@@ -15,7 +15,9 @@ Programs built on the toolkit.
   clock's code follows a timer from `appeared` and stops it when an `@if`
   takes the clock out (#440). The tile, the step counter and the clock are
   components (`@component`), registered from what the generator found,
-  with no document parsed or named by hand (#444). CI runs it.
+  with no document parsed or named by hand (#444); a page's code names
+  types of `Anbu.Controls` and `Sable.Time`, as the file with
+  `@markupCode` imports them (#493). CI runs it.
 
 The first application to write, once there is something to mount, is the one
 #359's last "Done when" item asks for: an application on Anbu and the
