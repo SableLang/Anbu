@@ -87,7 +87,8 @@ converter, and writes both with the boxes Chrome gave to
 `tests/SubgridChromeCases.json`. That file is committed, since no CI runner has
 the browser to make it, and `ConformanceTests.subgridFixture` runs it with
 nothing fetched. What every box says unless it says otherwise is written once,
-as `defaults`.
+as `defaults`. Its `grid-` fixtures are ordinary grids, kept beside them for the
+same reason.
 
     python3 -I tools/conformance/layout/subgrid.py [--chrome PATH]
 

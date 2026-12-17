@@ -4,6 +4,8 @@
 `subgrid.html` beside this script holds each fixture: subgrids in every
 writing mode and direction, with the edges, gutters, names, baselines and
 automatic repetitions no check-layout test of web-platform-tests covers.
+The `grid-` ones have no subgrid: ordinary grids that comparing random ones
+with Chrome found laid out otherwise (#506 to #510).
 This script opens the page in headless Chrome, reads each fixture's markup
 the way `fetch.py` reads web-platform-tests' (the same converter, so the
 same shape), takes the boxes Chrome gave it as what is expected, and writes

@@ -150,6 +150,11 @@ public final class LayoutTree {
     // lay out allocates nothing for it.
     var walkStack: SmallVec<Int, 128> = SmallVec()
 
+    // The main sizes of the items of the lines being laid out whose shares
+    // broke a bound, the innermost line's last, and whether each is frozen
+    // (`FlexPass.settleFlexedSizes`).
+    var flexedSizes: (size: F32, isFrozen: Bool)[>..] = []
+
     // The absolute origin, left then top, of each node `PixelGrid` has
     // left on `walkStack`.
     var originStack: F64[>..] = []
@@ -209,9 +214,23 @@ public final class LayoutTree {
     // step 3), so a tree with none pays one test per grid.
     private var rowDependentCount = 0
 
+    // How many nodes' styles make a width out of a height: a wrapping
+    // column, a ratio (`widensWithHeight`), kept the same way
+    // (`heightDecidesWidth`).
+    private var widensWithHeightCount = 0
+
     // The content sizes `ContentSizing` measured this run, by node. Empty
     // until a tree with a content keyword is laid out.
     private var contentSizes: [Int: ContentSizeMemo] = [:]
+
+    // The measurements of this run that a change of containing block would
+    // have forgotten (`OwnerAnswers`), and by node where its first set is.
+    // Empty until a node is asked under two, and again when the run ends.
+    private var ownerAnswers: OwnerAnswers[>..] = []
+    private var firstOwnerAnswers: [Int: Int] = [:]
+
+    // The baselines this run has laid grid items out for, by node.
+    private var itemBaselines: [Int: ItemBaseline] = [:]
 
     // The exclusion list the block pass places floats in, made the first
     // time a tree with a float in it is laid out; see `FloatContext`.
@@ -423,6 +442,10 @@ public final class LayoutTree {
             rowDependentCount -= 1
         }
 
+        if LayoutTree.widensWithHeight(styles[index]) {
+            widensWithHeightCount -= 1
+        }
+
         if styles[index].display.isInlineLevel {
             inlineLevelCount -= 1
         }
@@ -596,6 +619,10 @@ public final class LayoutTree {
 
         if LayoutTree.dependsOnRows(styles[index]) {
             rowDependentCount -= 1
+        }
+
+        if LayoutTree.widensWithHeight(styles[index]) {
+            widensWithHeightCount -= 1
         }
 
         if styles[index].display.isInlineLevel {
@@ -841,12 +868,20 @@ public final class LayoutTree {
             rowDependentCount -= 1
         }
 
+        if LayoutTree.widensWithHeight(styles[index]) {
+            widensWithHeightCount -= 1
+        }
+
         if LayoutTree.writesSizingKeyword(style) {
             sizingKeywordCount += 1
         }
 
         if LayoutTree.dependsOnRows(style) {
             rowDependentCount += 1
+        }
+
+        if LayoutTree.widensWithHeight(style) {
+            widensWithHeightCount += 1
         }
 
         if styles[index].display.isInlineLevel {
@@ -2425,6 +2460,7 @@ public final class LayoutTree {
     ) {
         endMarkEpoch()
         FlexPass(self).run(validated(node), ownerWidth, ownerHeight, direction)
+        forgetRunAnswers()
         endMarkEpoch()
     }
 
@@ -2663,6 +2699,15 @@ public final class LayoutTree {
     // aspect ratio and an `align-self` that may stretch it by name.
     var hasRowDependentSizes: Bool => rowDependentCount > 0
 
+    // Whether anything in the tree can be of another width for being of
+    // another height: what asks an item that was flexed down a column how
+    // wide it was before (`FlexPass.contentCrossSize`).
+    var heightDecidesWidth: Bool => widensWithHeightCount > 0 || rowDependentCount > 0 || !writingModes.isEmpty
+
+    // Whether a style is one `widensWithHeightCount` counts.
+    private static fn widensWithHeight(_ style: LayoutStyle) -> Bool =>
+        style.aspectRatio > 0 || (style.flexWrap != .NoWrap && !style.flexDirection.isHorizontal)
+
     // Whether a style is one `rowDependentCount` counts.
     static fn dependsOnRows(_ style: LayoutStyle) -> Bool =>
         writesPercentageHeight(style)
@@ -2707,6 +2752,119 @@ public final class LayoutTree {
     // Keeps them.
     fn keepContentSizes(_ index: Int, _ memo: ContentSizeMemo) {
         contentSizes[index] = memo
+    }
+
+    // Puts the measurements a node gave under its latest containing block
+    // aside, before it is asked under another, and answers with how many it
+    // gave under that one, put back in its ring.
+    @inline(never)
+    fn exchangeOwnerAnswers(
+        _ index: Int,
+        _ leavingFrame: WritingMode,
+        _ ownerDirection: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> U8 {
+        var leaving = OwnerAnswers()
+        leaving.frame = leavingFrame
+        leaving.ownerDirection = results[index].lastReadOwnerDirection
+        leaving.ownerWidth = results[index].lastOwnerWidth
+        leaving.ownerHeight = results[index].lastOwnerHeight
+        leaving.count = results[index].nextCachedMeasurementsIndex
+        leaving.measurements = results[index].cachedMeasurements
+        let baselinesAt = index * LayoutTree.baselineSlots * 2
+        if !lineBaselines.isEmpty {
+            for i in 0..<LayoutLimits.maximumCachedMeasurements * 2 {
+                leaving.baselines[i] = cachedLineBaselines[baselinesAt + i]
+            }
+        }
+
+        let first = firstOwnerAnswers[index] ?? -1
+        var at = first
+        var last = -1
+        var others = 0
+        while at >= 0 {
+            if ownerAnswers[at].ownerDirection == ownerDirection
+                && ownerAnswers[at].frame == frame
+                && LayoutTree.isSame(ownerAnswers[at].ownerWidth, ownerWidth)
+                && LayoutTree.isSame(ownerAnswers[at].ownerHeight, ownerHeight) {
+                let count = ownerAnswers[at].count
+                results[index].cachedMeasurements = ownerAnswers[at].measurements
+                if !lineBaselines.isEmpty {
+                    for i in 0..<LayoutLimits.maximumCachedMeasurements * 2 {
+                        cachedLineBaselines[baselinesAt + i] = ownerAnswers[at].baselines[i]
+                    }
+                }
+
+                leaving.next = ownerAnswers[at].next
+                ownerAnswers[at] = leaving
+                return count
+            }
+
+            last = at
+            others += 1
+            at = ownerAnswers[at].next
+        }
+
+        if others == OwnerAnswers.maximumOthers {
+            ownerAnswers[last] = leaving
+        } else {
+            leaving.next = first
+            firstOwnerAnswers[index] = ownerAnswers.count
+            ownerAnswers.append(leaving)
+        }
+
+        return 0
+    }
+
+    // Not within a tolerance: the widths a box is asked under differ in
+    // their last digits too, and each has its own answers.
+    private static fn isSame(_ a: F32, _ b: F32) -> Bool => a == b || (a.isNaN && b.isNaN)
+
+    // What `keepItemBaseline` kept of the same question, if anything.
+    fn itemBaseline(_ index: Int, _ question: ItemBaseline) -> ItemBaseline? {
+        if let kept = itemBaselines[index] {
+            if LayoutTree.isSame(kept.inlineSize, question.inlineSize)
+                && LayoutTree.isSame(kept.blockSize, question.blockSize)
+                && LayoutTree.isSame(kept.ownerWidth, question.ownerWidth)
+                && LayoutTree.isSame(kept.ownerHeight, question.ownerHeight) {
+                return kept
+            }
+        }
+
+        return none
+    }
+
+    fn keepItemBaseline(_ index: Int, _ baseline: ItemBaseline) {
+        itemBaselines[index] = baseline
+    }
+
+    // Forgets what `exchangeOwnerAnswers` put aside and the items'
+    // baselines: another run may ask the same of a tree that has changed.
+    // The room they took is kept for that run where it is little, so that
+    // laying out a tree again allocates nothing.
+    fn forgetRunAnswers() {
+        if !ownerAnswers.isEmpty {
+            let keeps = ownerAnswers.count <= OwnerAnswers.maximumKeptRoom
+            ownerAnswers.removeAll(keepingCapacity: keeps)
+            firstOwnerAnswers.removeAll(keepingCapacity: keeps)
+        }
+
+        if !itemBaselines.isEmpty {
+            itemBaselines.removeAll(keepingCapacity: itemBaselines.count <= OwnerAnswers.maximumKeptRoom)
+        }
+    }
+
+    // Forgets the kept layouts of the boxes a node is in, where a
+    // measurement has laid the node out: answered from one, a box would
+    // leave the node where the measurement put it. Their sizes hold.
+    @inline(never)
+    fn forgetLayoutsAround(_ index: Int) {
+        var around = links[index].parent
+        while around >= 0 {
+            results[around].cachedLayout = .unanswered()
+            around = links[around].parent
+        }
     }
 
     // The block pass's exclusion list, made on first use. One list serves
@@ -3039,7 +3197,7 @@ public final class LayoutTree {
     // Stopping at the first ancestor that is already dirty is what makes
     // marking a leaf cost nothing in a frame that has already touched
     // something above it, rather than walking to the root every time.
-    private fn markDirtyAndPropagate(_ from: Int) {
+    fn markDirtyAndPropagate(_ from: Int) {
         var index = from
         while index >= 0 && !flags[index].contains(.Dirty) {
             flags[index] = flags[index] | .Dirty
