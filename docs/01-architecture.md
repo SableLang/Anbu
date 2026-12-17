@@ -30,7 +30,14 @@ at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
    images, clips, layers and transforms, and nothing device-specific.
 4. **Input** — `Anbu.Input`'s events are hit-tested against what was
    arranged and routed to elements, which may change state and so start the
-   next pass.
+   next pass. A pointer event, once routed, is told to the document's
+   `GestureRecognizer` (`Document.gestures`), which raises `TapEvent`,
+   `LongPressEvent`, `DragEvent` and `TransformEvent` at the element the
+   press landed on. Time is the events' `timestamp` and what
+   `Document.advance(to:)` is told, which a host keeps on one clock; the
+   thresholds are the application's (`GestureSettings`). A control that
+   raises a `ClickEvent` is tapped as well, and markup's `click` hears the
+   one and not the other (`ControlTypes`).
 
 `Anbu.Reactive` sits under all four: an element reads state through it, and a
 change marks what read it as needing the passes again.

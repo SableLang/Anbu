@@ -1,0 +1,587 @@
+module Anbu
+
+import Anbu.Input
+import Sable.Math
+import Sable.Time
+
+/// Turns pointer events into taps, long presses, drags and pinches, each
+/// raised at an element as an event of its own (`TapEvent`,
+/// `LongPressEvent`, `DragEvent`, `TransformEvent`).
+///
+/// Ported from Vixen's `GestureRecognizer`. A document has one
+/// (`Document.gestures`) and tells it every pointer event once it has been
+/// routed, whether or not a handler handled it: a control that deals with a
+/// press has not stopped the press being part of a tap.
+///
+/// **Time comes from the events**, and from `tick(_:)`, which
+/// `Document.advance(to:)` calls: a long press is the absence of input, so
+/// no input can report it. Both are on one clock, the host's; nothing here
+/// reads one.
+///
+/// **A gesture goes to the element its press landed on**, however far the
+/// pointer travels. One pointer makes a tap, a long press or a drag; state is
+/// kept for each, so two fingers on two controls are two gestures. Two that
+/// move relative to each other become one `TransformEvent` at the nearest
+/// element that holds both, and what they had begun is cancelled. A third
+/// finger is not part of it.
+///
+/// Only the primary button, or a press that names none, makes a gesture: a
+/// right click is no tap, as it is no `click` in a browser.
+///
+/// ```sable
+/// let map = Element("map")
+/// var heard: String[>..] = []
+/// EventRouter.addHandler(TapEvent.self, on: map) { _, event in heard.append("tap \(event.args.count)") }
+/// EventRouter.addHandler(LongPressEvent.self, on: map) { _, _ in heard.append("held") }
+/// EventRouter.addHandler(DragEvent.self, on: map) { _, event in heard.append("\(event.args.phase) \(event.args.totalX)") }
+///
+/// let gestures = GestureRecognizer()
+/// gestures.process(PointerEvent(phase: .Down, x: 10, y: 10), at: map)
+/// gestures.process(PointerEvent(phase: .Up, x: 10, y: 10, timestamp: .milliseconds(40)), at: map)
+///
+/// gestures.process(PointerEvent(phase: .Down, x: 50, y: 10, timestamp: .seconds(1)), at: map)
+/// gestures.tick(.milliseconds(1500))
+/// gestures.process(PointerEvent(phase: .Move, x: 62, y: 10, timestamp: .milliseconds(1600)), at: map)
+/// gestures.process(PointerEvent(phase: .Up, x: 62, y: 10, timestamp: .milliseconds(1700)), at: map)
+/// assert(heard == ["tap 1", "held", "Started 12.0", "Completed 12.0"])
+/// ```
+public final class GestureRecognizer {
+    /// The thresholds it tells one gesture from another by.
+    public var settings: GestureSettings
+
+    // The pointers down, in the order they went down; the two that are, or
+    // may become, a pinch; and the last tap, which the next may follow.
+    var presses: GesturePress[>..] = []
+    var pair: GesturePair? = none
+    var lastTap: GestureTap? = none
+
+    /// A recogniser with nothing down.
+    public init(settings: GestureSettings = GestureSettings()) {
+        self.settings = settings
+    }
+
+    /// Whether no pointer is down that a gesture could be made of: there is
+    /// nothing to tell it but the next press.
+    public var isIdle: Bool => presses.isEmpty
+
+    /// Whether a press may yet become a long one, so that it has to be told
+    /// the time (`tick(_:)`) though nothing else happens.
+    ///
+    /// ```sable
+    /// let gestures = GestureRecognizer()
+    /// gestures.process(PointerEvent(phase: .Down, x: 0, y: 0), at: Element("box"))
+    /// assert(gestures.awaitsLongPress)
+    /// gestures.tick(.milliseconds(500))
+    /// assert(!gestures.awaitsLongPress && !gestures.isIdle)
+    /// ```
+    public var awaitsLongPress: Bool {
+        get {
+            for press in presses {
+                if press.mayBeLong {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    /// Tells it a pointer event, and the element it was routed to: none
+    /// where there was none. A press on nothing starts nothing.
+    public fn process(_ event: PointerEvent, at target: Element?) {
+        match event.phase {
+            case .Down => {
+                if let element = target {
+                    pressed(event, element)
+                }
+            }
+            case .Move => {
+                if let press = press(of: event.pointer) {
+                    press.latest = event
+                    // Until the two are a pinch they are two drags.
+                    if !pinched(event, press) {
+                        dragged(event, press)
+                    }
+                }
+            }
+            case .Up => {
+                if let press = press(of: event.pointer) {
+                    if let button = event.button {
+                        if button != .Primary {
+                            return
+                        }
+                    }
+
+                    remove(press)
+                    if !unpinched(event, press) {
+                        released(event, press)
+                    }
+                }
+            }
+            case .Cancel        => cancel(event.pointer)
+            case .Enter, .Leave => { }
+        }
+    }
+
+    /// Tells it the time, on the clock its events are stamped by: a press
+    /// that has been down and still for `GestureSettings.longPress` is a long
+    /// press.
+    public fn tick(_ now: Duration) {
+        // A copy: a handler may remove what others are on.
+        for press in presses {
+            if press.isDown && press.mayBeLong && now - press.down.timestamp >= settings.longPress {
+                press.isLong = true
+                GestureRecognizer.raise(LongPressEvent(
+                    x: press.down.x,
+                    y: press.down.y,
+                    pointer: press.down.pointer,
+                    device: press.down.device,
+                    modifiers: press.down.modifiers,
+                    timestamp: now
+                ), at: press.target)
+            }
+        }
+    }
+
+    /// Ends the run of taps, so that the next counts as the first: what a
+    /// control calls once it has acted on a double tap that put something
+    /// else under the pointer.
+    ///
+    /// A folder opened by a double tap leaves the pointer on the first thing
+    /// in it, and a double tap there would otherwise be taps three and four.
+    ///
+    /// ```sable
+    /// let gestures = GestureRecognizer()
+    /// let folder = Element("folder")
+    /// var counts: Int[>..] = []
+    /// EventRouter.addHandler(TapEvent.self, on: folder) { _, event in
+    ///     counts.append(event.args.count)
+    ///     if event.args.count == 2 {
+    ///         gestures.endTapRun()
+    ///     }
+    /// }
+    /// for _ in 0..<3 {
+    ///     gestures.process(PointerEvent(phase: .Down, x: 0, y: 0), at: folder)
+    ///     gestures.process(PointerEvent(phase: .Up, x: 0, y: 0), at: folder)
+    /// }
+    /// assert(counts == [1, 2, 1])
+    /// ```
+    public fn endTapRun() {
+        lastTap = none
+    }
+
+    /// Gives up on a pointer because something else took it; whether it was
+    /// down. A drag or a pinch it was in ends as `GesturePhase.Cancelled`
+    /// rather than `.Completed`, so that what was carried is put back.
+    ///
+    /// ```sable
+    /// let gestures = GestureRecognizer()
+    /// let card = Element("card")
+    /// var last = GesturePhase.Started
+    /// EventRouter.addHandler(DragEvent.self, on: card) { _, event in last = event.args.phase }
+    /// gestures.process(PointerEvent(phase: .Down, x: 0, y: 0), at: card)
+    /// gestures.process(PointerEvent(phase: .Move, x: 20, y: 0), at: card)
+    /// assert(gestures.cancel(.mouse) && last == .Cancelled)
+    /// assert(!gestures.cancel(.mouse))
+    /// ```
+    @discardable
+    public fn cancel(_ pointer: PointerId) -> Bool {
+        guard let press = press(of: pointer) else {
+            return false
+        }
+
+        remove(press)
+        if let two = pair {
+            if two.holds(press) {
+                pair = none
+                if two.isStarted {
+                    two.raise(.Cancelled, scale: two.lastScale, press.latest)
+                    return true
+                }
+            }
+        }
+
+        if press.isDragging {
+            press.raise(.Cancelled, x: press.lastX, y: press.lastY, press.latest)
+        }
+
+        return true
+    }
+
+    // Drops what is in progress on an element that is going away, or inside
+    // it. Silently: a cancelled drag tells its target to put back what it
+    // carried, and the target is what is being removed.
+    fn forget(_ element: Element) {
+        var kept = 0
+        var at = 0
+        while at < presses.count {
+            let press = presses[at]
+            if element.contains(press.target) {
+                press.isDown = false
+            } else {
+                presses[kept] = press
+                kept += 1
+            }
+
+            at += 1
+        }
+
+        while presses.count > kept {
+            presses.removeLast()
+        }
+
+        if let two = pair {
+            if !two.first.isDown || !two.second.isDown || element.contains(two.target) {
+                pair = none
+            }
+        }
+    }
+
+    // ---- One pointer ---------------------------------------------------------
+
+    fn press(of pointer: PointerId) -> GesturePress? {
+        for press in presses {
+            if press.down.pointer == pointer {
+                return press
+            }
+        }
+
+        return none
+    }
+
+    fn remove(_ press: GesturePress) {
+        press.isDown = false
+        var at = 0
+        while at < presses.count {
+            if presses[at] === press {
+                presses.remove(at: at)
+                return
+            }
+
+            at += 1
+        }
+    }
+
+    fn pressed(_ event: PointerEvent, _ target: Element) {
+        if let button = event.button {
+            if button != .Primary {
+                return
+            }
+        }
+
+        if press(of: event.pointer) != none {
+            // Its release never came.
+            cancel(event.pointer)
+        }
+
+        presses.append(GesturePress(event, target))
+        if pair == none && presses.count == 2 {
+            // Not a pinch yet: nothing is raised until they move relative to
+            // each other, so two fingers on a list still scroll it.
+            if let shared = GesturePair.enclosing(presses[0].target, presses[1].target) {
+                pair = GesturePair(presses[0], presses[1], at: shared)
+            }
+        }
+    }
+
+    fn dragged(_ event: PointerEvent, _ press: GesturePress) {
+        if press.isSuppressed {
+            return
+        }
+
+        if press.isDragging {
+            press.raise(.Updated, x: event.x, y: event.y, event)
+            return
+        }
+
+        // Once it has wandered this far it is never a tap again, though it
+        // comes back to where it started, as a flick that overshoots does.
+        let dx = event.x - press.down.x
+        let dy = event.y - press.down.y
+        if dx * dx + dy * dy >= settings.touchSlop * settings.touchSlop {
+            press.isDragging = true
+            press.raise(.Started, x: event.x, y: event.y, event)
+        }
+    }
+
+    fn released(_ event: PointerEvent, _ press: GesturePress) {
+        if press.isDragging {
+            press.raise(.Completed, x: event.x, y: event.y, event)
+            return
+        }
+
+        // The finger coming up after a long press is its end, not a tap too.
+        if press.isLong {
+            return
+        }
+
+        var count = 1
+        if let last = lastTap {
+            let dx = event.x - last.x
+            let dy = event.y - last.y
+            if event.timestamp - last.at <= settings.multiTapInterval
+                && dx * dx + dy * dy <= settings.multiTapSlop * settings.multiTapSlop {
+                count = last.count + 1
+            }
+        }
+
+        lastTap = GestureTap(at: event.timestamp, x: event.x, y: event.y, count: count)
+        GestureRecognizer.raise(TapEvent(
+            count: count,
+            x: event.x,
+            y: event.y,
+            pointer: event.pointer,
+            device: press.down.device,
+            modifiers: event.modifiers,
+            timestamp: event.timestamp
+        ), at: press.target)
+    }
+
+    // ---- Two -----------------------------------------------------------------
+
+    // Tells the two that one of them moved; whether the move was a pinch's.
+    fn pinched(_ event: PointerEvent, _ press: GesturePress) -> Bool {
+        guard let two = pair else {
+            return false
+        }
+
+        if !two.holds(press) {
+            return false
+        }
+
+        let scale = two.scale
+        two.turn()
+        if two.isStarted {
+            two.raise(.Updated, scale: scale, event)
+            return true
+        }
+
+        if (two.separation - two.startSeparation).abs() < settings.touchSlop && two.rotation.abs() < settings.rotationSlop {
+            return false
+        }
+
+        // What they were doing separately they do no more. A handler told so
+        // may remove what the pinch would be at.
+        two.isStarted = true
+        two.first.abandon(event)
+        two.second.abandon(event)
+        if let still = pair {
+            if still === two {
+                two.raise(.Started, scale: scale, event)
+            }
+        }
+
+        return true
+    }
+
+    // Ends the pinch one of whose pointers came up; whether that pointer's
+    // release is no more than that. The one still down stays suppressed: a
+    // hand relaxing off the screen is no drag.
+    fn unpinched(_ event: PointerEvent, _ press: GesturePress) -> Bool {
+        if let two = pair {
+            if two.holds(press) {
+                pair = none
+                if two.isStarted {
+                    two.raise(.Completed, scale: two.scale, event)
+                }
+            }
+        }
+
+        return press.isSuppressed
+    }
+
+    // Raises a gesture where something hears it: a drag nothing listens for
+    // makes no event.
+    static fn raise<E>(_ event: E, at target: Element) {
+        if EventRouter.hears(E.self, at: target) {
+            EventRouter.raise(event, at: target)
+        }
+    }
+}
+
+// A pointer since it went down.
+final class GesturePress {
+    let target: Element
+
+    // What put it down, and the last event it made.
+    let down: PointerEvent
+    var latest: PointerEvent
+
+    // Where the drag's last event was.
+    var lastX: F32
+    var lastY: F32
+
+    var isDown = true
+    var isDragging = false
+    var isLong = false
+
+    // Taken by a pinch, and so no drag, long press or tap of its own.
+    var isSuppressed = false
+
+    init(_ down: PointerEvent, _ target: Element) {
+        self.down = down
+        self.latest = down
+        self.target = target
+        self.lastX = down.x
+        self.lastY = down.y
+    }
+
+    var mayBeLong: Bool => !isDragging && !isLong && !isSuppressed
+
+    fn raise(_ phase: GesturePhase, x: F32, y: F32, _ event: PointerEvent) {
+        let deltaX = x - lastX
+        let deltaY = y - lastY
+        lastX = x
+        lastY = y
+        GestureRecognizer.raise(DragEvent(
+            phase: phase,
+            x: x,
+            y: y,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            totalX: x - down.x,
+            totalY: y - down.y,
+            pointer: down.pointer,
+            device: down.device,
+            modifiers: event.modifiers,
+            timestamp: event.timestamp
+        ), at: target)
+    }
+
+    // Makes it the pinch's, cancelling the drag it had begun.
+    fn abandon(_ event: PointerEvent) {
+        isSuppressed = true
+        if isDragging {
+            isDragging = false
+            raise(.Cancelled, x: latest.x, y: latest.y, event)
+        }
+    }
+}
+
+// Two pointers that are, or may become, one pinch.
+final class GesturePair {
+    let target: Element
+    let first: GesturePress
+    let second: GesturePress
+
+    // How far apart they were, never zero: two fingers at one point have no
+    // scale.
+    let startSeparation: F32
+    var isStarted = false
+
+    // The line between them as last seen, and how far it has turned since
+    // the start: over a half turn and more, so a knob never jumps back.
+    var angle: F32
+    var rotation: F32 = 0
+
+    // What the last event said.
+    var lastX: F32
+    var lastY: F32
+    var lastScale: F32 = 1
+    var lastRotation: F32 = 0
+
+    init(_ first: GesturePress, _ second: GesturePress, at target: Element) {
+        self.first = first
+        self.second = second
+        self.target = target
+        self.startSeparation = GesturePair.separation(first, second).max(0.001)
+        self.angle = GesturePair.angle(first, second)
+        self.lastX = (first.latest.x + second.latest.x) / 2
+        self.lastY = (first.latest.y + second.latest.y) / 2
+    }
+
+    var separation: F32 => GesturePair.separation(first, second)
+
+    var scale: F32 => separation / startSeparation
+
+    fn holds(_ press: GesturePress) -> Bool => press === first || press === second
+
+    fn turn() {
+        let now = GesturePair.angle(first, second)
+        var turned = now - angle
+        if turned > F32.pi {
+            turned -= 2 * F32.pi
+        } else if turned <= -F32.pi {
+            turned += 2 * F32.pi
+        }
+
+        angle = now
+        rotation += turned
+    }
+
+    fn raise(_ phase: GesturePhase, scale: F32, _ event: PointerEvent) {
+        let x = (first.latest.x + second.latest.x) / 2
+        let y = (first.latest.y + second.latest.y) / 2
+        let made = TransformEvent(
+            phase: phase,
+            x: x,
+            y: y,
+            scale: scale,
+            rotation: rotation,
+            deltaX: x - lastX,
+            deltaY: y - lastY,
+            deltaScale: lastScale > 0 ? scale / lastScale : 1,
+            deltaRotation: rotation - lastRotation,
+            first: first.down.pointer,
+            second: second.down.pointer,
+            modifiers: event.modifiers,
+            timestamp: event.timestamp
+        )
+        lastX = x
+        lastY = y
+        lastScale = scale
+        lastRotation = rotation
+        GestureRecognizer.raise(made, at: target)
+    }
+
+    static fn separation(_ first: GesturePress, _ second: GesturePress) -> F32 {
+        let dx = second.latest.x - first.latest.x
+        let dy = second.latest.y - first.latest.y
+        return (dx * dx + dy * dy).squareRoot()
+    }
+
+    static fn angle(_ first: GesturePress, _ second: GesturePress) -> F32 {
+        return .atan2(y: second.latest.y - first.latest.y, x: second.latest.x - first.latest.x)
+    }
+
+    // The nearest element that holds both, none where they are in two trees
+    // or two windows, whose places are not comparable.
+    static fn enclosing(_ first: Element, _ second: Element) -> Element? {
+        var at: Element? = first
+        while let element = at {
+            if element.contains(second) {
+                return GesturePair.window(first, below: element) === GesturePair.window(second, below: element) ? element : none
+            }
+
+            at = element.parentLink
+        }
+
+        return none
+    }
+
+    // The window's root an element is in below another, or that other.
+    static fn window(_ element: Element, below top: Element) -> Element {
+        var at = element
+        while !(at === top) {
+            if at.surfaceLink != none {
+                return at
+            }
+
+            guard let owner = at.parentLink else {
+                return top
+            }
+
+            at = owner
+        }
+
+        return top
+    }
+}
+
+// The last tap, which the next may follow.
+struct GestureTap {
+    var at: Duration
+    var x: F32
+    var y: F32
+    var count: Int
+}
