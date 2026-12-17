@@ -1,0 +1,389 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Sable.Time
+
+/// What is wrong with the files of some `CodeEditor`s, and the way to each:
+/// tag `problems-view`, a strip (`toolbar`, `problems-toolbar`) over a
+/// `DataGrid` (`grid`) over a line (`status`, `problems-status`) said while
+/// there is nothing to list. VS Code's Problems panel, over the
+/// `diagnostics` each editor has (#427).
+///
+/// `add(_:name:)` gives it an editor and its file's name. From then on its
+/// rows are kept in step: made again as what is said is set
+/// (`CodeDiagnosticsChangedEvent`), and once in a frame after an edit that
+/// moves it. They are listed by file in the order added, the worst first
+/// and then by place.
+///
+/// - **The strip.** A filter box (`search`), by message or file, and a
+///   toggle for each severity (`errors`, `warnings`, `hints`) with how many
+///   there are, which hides them.
+/// - **Going there.** A row chosen puts its editor's caret at the problem
+///   and its message beside it, the keyboard still the grid's; Enter or a
+///   double-click gives the editor the focus as well. An application with
+///   its editors in tabs brings the one to the front in `opening`.
+///
+/// To a screen reader it is a `Group`: a filter box, toggles and a grid.
+///
+/// ```sable
+/// let editor = CodeEditor()
+/// editor.source = "one\ntwo"
+/// let view = ProblemsView()
+/// view.add(editor, name: "main.sb")
+/// assert(view.rows.isEmpty && view.status.text == ControlStrings.problemsNone.text)
+/// editor.setDiagnostics([CodeDiagnostic(range: TextRange(at: TextPosition(line: 1, column: 0)), severity: .Error, message: "no")])
+/// assert(view.rows.count == 1 && view.rows[0].file == "main.sb" && view.rows[0].place == "2:1")
+/// view.grid.select(0)
+/// assert(editor.caret.line == 1)
+/// ```
+public final class ProblemsView: Control {
+    /// Its look (`ProblemsView.acss`): the rules a document loads with the
+    /// first problems view in it (`TypeStyles`).
+    public static let styles: TypeStyles = TypeStyles("problems-view", #embed("ProblemsView.acss"))
+
+    public override var typeStyles: TypeStyles? => ProblemsView.styles
+
+    /// The strip along the top.
+    @sideways
+    public let toolbar: Element
+
+    /// The filter box.
+    @sideways
+    public let search: SearchBox
+
+    /// Whether errors are listed, and how many there are.
+    @sideways
+    public let errors: ToggleButton
+
+    /// Whether warnings are, and how many.
+    @sideways
+    public let warnings: ToggleButton
+
+    /// Whether hints are, and how many.
+    @sideways
+    public let hints: ToggleButton
+
+    /// The grid of problems.
+    @sideways
+    public let grid: DataGrid
+
+    /// What is said in place of rows: that there are no problems, or none
+    /// the filter lets through.
+    @sideways
+    public let status: Element
+
+    /// What runs before a problem is gone to, with its editor: where an
+    /// application brings the editor's tab to the front.
+    public var opening: ((CodeEditor) -> Void)? = none
+
+    var files: ProblemFile[>..] = []
+    var shownRows: ProblemRow[>..] = []
+
+    // Which of `files` each row is of.
+    var owners: Int[>..] = []
+    var filter: String = ""
+    var stale: Bool = false
+
+    // Set while the view puts the grid's selection back itself.
+    var quiet: Bool = false
+
+    /// An empty view.
+    public init(id: String = "", classes: String[:] = []) {
+        toolbar = Element("problems-toolbar")
+        search = SearchBox(placeholder: ControlStrings.problemsFilter.text)
+        errors = ToggleButton(classes: ["has-error"])
+        warnings = ToggleButton(classes: ["has-warning"])
+        hints = ToggleButton(classes: ["has-hint"])
+        grid = DataGrid(classes: ["problems-grid"])
+        status = Element("problems-status")
+        super.init("problems-view", id: id, classes: classes)
+        toolbar.append(search)
+        for toggle in [errors, warnings, hints] {
+            toggle.size = .Small
+            toggle.isChecked = true
+            toolbar.append(toggle)
+        }
+
+        append(toolbar)
+        grid.multiSelect = false
+        append(grid)
+        append(status)
+        column(ControlStrings.problemsColumnMessage.text, 360) { row in row.diagnostic.message }
+        grid.columns[0].fill = [weak self] (cell, item) => {
+            if let view = self {
+                view.fillMessage(cell, item)
+            }
+        }
+
+        column(ControlStrings.problemsColumnFile.text, 140) { row in row.file }
+        column(ControlStrings.problemsColumnPlace.text, 70) { row in row.place }
+        for made in grid.columns {
+            made.isSortable = false
+        }
+
+        rebuild()
+        EventRouter.addHandler(ValueChangedEvent<String>.self, on: self) { element, event in
+            let view = element as! ProblemsView
+            if event.source === view.search {
+                view.filter = event.args.value.trimmed().lowercased()
+                view.rebuild()
+                event.handled = true
+            }
+        }
+
+        EventRouter.addHandler(ValueChangedEvent<Bool>.self, on: self) { element, event in
+            (element as! ProblemsView).rebuild()
+            event.handled = true
+        }
+
+        EventRouter.addHandler(SelectionChangedEvent.self, on: self) { element, event in
+            let view = element as! ProblemsView
+            let chosen = view.grid.selection
+            if !view.quiet && chosen.count == 1 {
+                view.go(to: chosen[0])
+            }
+        }
+
+        EventRouter.addHandler(RowActivatedEvent.self, on: self) { element, event in
+            (element as! ProblemsView).go(to: event.args.item, focusing: true)
+            event.handled = true
+        }
+    }
+
+    // ---- What it shows ----------------------------------------------------------
+
+    /// The rows the grid shows, by item.
+    public var rows: ProblemRow[>..] => shownRows
+
+    /// To a screen reader, a group of ordinary widgets.
+    public override var accessibleRole: AccessibleRole => .Group
+
+    /// Lists an editor's problems too, under its file's name; one already
+    /// listed takes the name. An editor that is gone is listed no more.
+    public fn add(_ editor: CodeEditor, name: String) {
+        for file in files {
+            if let shown = file.editor {
+                if shown === editor {
+                    file.name = name
+                    rebuild()
+                    return
+                }
+            }
+        }
+
+        let file = ProblemFile(editor, name)
+        file.set = EventRouter.addHandler(CodeDiagnosticsChangedEvent.self, on: editor, [weak self] (element, event) => {
+            if let view = self {
+                view.rebuild()
+            }
+        })
+
+        file.edited = EventRouter.addHandler(CodeChangedEvent.self, on: editor, [weak self] (element, event) => {
+            if let view = self {
+                view.moved()
+            }
+        })
+
+        files.append(file)
+        rebuild()
+    }
+
+    /// Lists an editor's problems no more.
+    public fn remove(_ editor: CodeEditor) {
+        var index = 0
+        while index < files.count {
+            if let shown = files[index].editor {
+                if shown === editor {
+                    EventRouter.removeHandler(files[index].set, from: editor)
+                    EventRouter.removeHandler(files[index].edited, from: editor)
+                    files.remove(at: index)
+                    rebuild()
+                    return
+                }
+            }
+
+            index += 1
+        }
+    }
+
+    /// Reads every editor's problems again, the chosen one kept where it
+    /// is still listed.
+    public fn rebuild() {
+        stale = false
+        var keep: ProblemRow? = none
+        let chosen = grid.selection
+        if chosen.count == 1 && chosen[0] >= 0 && chosen[0] < shownRows.count {
+            keep = shownRows[chosen[0]]
+        }
+
+        shownRows = []
+        owners = []
+        var counts = [0, 0, 0]
+        var index = 0
+        while index < files.count {
+            guard let editor = files[index].editor else {
+                files.remove(at: index)
+                continue
+            }
+
+            // Already in the order of where they start.
+            let said = editor.diagnostics
+            for severity in [CodeSeverity.Error, CodeSeverity.Warning, CodeSeverity.Hint] {
+                let listed = toggle(of: severity).isChecked
+                for each in said {
+                    if each.severity != severity {
+                        continue
+                    }
+
+                    counts[severity as Int] += 1
+                    if listed && matches(files[index].name, each.message) {
+                        shownRows.append(ProblemRow(file: files[index].name, diagnostic: each))
+                        owners.append(index)
+                    }
+                }
+            }
+
+            index += 1
+        }
+
+        errors.label = ControlStrings.problemsErrors.text.replacing("{0}", with: "\(counts[2])")
+        warnings.label = ControlStrings.problemsWarnings.text.replacing("{0}", with: "\(counts[1])")
+        hints.label = ControlStrings.problemsHints.text.replacing("{0}", with: "\(counts[0])")
+        let all = counts[0] + counts[1] + counts[2]
+        status.text = all == 0 ? ControlStrings.problemsNone.text : ControlStrings.problemsFiltered.text
+        if shownRows.isEmpty {
+            status.removeClass("hidden")
+        } else {
+            status.addClass("hidden")
+        }
+
+        quiet = true
+        grid.itemCount = shownRows.count
+        grid.select(place(of: keep))
+        grid.refresh()
+        quiet = false
+    }
+
+    /// Puts its editor's caret at a row's problem and shows its message
+    /// there, and gives the editor the focus too where asked. Whether there
+    /// is such a row.
+    @discardable
+    public fn go(to item: Int, focusing: Bool = false) -> Bool {
+        // What an edit moved is read first: the row may have gone.
+        if stale {
+            rebuild()
+        }
+
+        if item < 0 || item >= shownRows.count {
+            return false
+        }
+
+        guard let editor = files[owners[item]].editor else {
+            return false
+        }
+
+        if let open = opening {
+            open(editor)
+        }
+
+        if focusing {
+            if let shownIn = editor.document {
+                shownIn.focus(editor)
+            }
+        }
+
+        return editor.goToProblem(shownRows[item].diagnostic)
+    }
+
+    // A frame after an edit, however many there were before it.
+    fn moved() {
+        if stale {
+            return
+        }
+
+        stale = true
+        if let shownIn = document {
+            shownIn.requestFrames(for: self)
+        }
+    }
+
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if stale {
+            rebuild()
+        }
+
+        return false
+    }
+
+    // ---- Inside -----------------------------------------------------------------
+
+    fn column(_ header: String, _ width: F32, _ text: @escaping (ProblemRow) -> String) {
+        let made = DataGridColumn(header, text: [weak self] (item) => {
+            if let view = self {
+                if item >= 0 && item < view.shownRows.count {
+                    return text(view.shownRows[item])
+                }
+            }
+
+            return ""
+        })
+
+        made.width = width
+        grid.addColumn(made)
+    }
+
+    // The message's cell wears its severity, which colours the mark before
+    // it.
+    fn fillMessage(_ cell: DataCell, _ item: Int) {
+        cell.addClass("problem-message")
+        // A cell filled in has its words hidden, which these are.
+        cell.label.removeClass("hidden")
+        cell.label.text = item >= 0 && item < shownRows.count ? shownRows[item].diagnostic.message : ""
+        for severity in [CodeSeverity.Error, CodeSeverity.Warning, CodeSeverity.Hint] {
+            if item >= 0 && item < shownRows.count && shownRows[item].diagnostic.severity == severity {
+                cell.addClass(severity.className)
+            } else {
+                cell.removeClass(severity.className)
+            }
+        }
+    }
+
+    fn toggle(of severity: CodeSeverity) -> ToggleButton {
+        return match severity {
+            case .Error   => errors
+            case .Warning => warnings
+            case .Hint    => hints
+        }
+    }
+
+    fn matches(_ file: String, _ message: String) -> Bool {
+        return filter.isEmpty || message.lowercased().contains(filter) || file.lowercased().contains(filter)
+    }
+
+    // Where a row kept is now: the same thing said of the same file, the
+    // nearest to where it was; -1 for nowhere.
+    fn place(of kept: ProblemRow?) -> Int {
+        guard let row = kept else {
+            return -1
+        }
+
+        var best = -1
+        var least = Int.max
+        var index = 0
+        while index < shownRows.count {
+            let other = shownRows[index]
+            if other.file == row.file && other.diagnostic.message == row.diagnostic.message && other.diagnostic.severity == row.diagnostic.severity {
+                let apart = (other.diagnostic.range.start.line - row.diagnostic.range.start.line).magnitude as Int
+                if apart < least {
+                    least = apart
+                    best = index
+                }
+            }
+
+            index += 1
+        }
+
+        return best
+    }
+}
