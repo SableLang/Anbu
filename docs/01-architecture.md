@@ -30,7 +30,14 @@ at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
    images, clips, layers and transforms, and nothing device-specific.
 4. **Input** — `Anbu.Input`'s events are hit-tested against what was
    arranged and routed to elements, which may change state and so start the
-   next pass.
+   next pass. A pointer event, once routed, is told to the document's
+   `GestureRecognizer` (`Document.gestures`), which raises `TapEvent`,
+   `LongPressEvent`, `DragEvent` and `TransformEvent` at the element the
+   press landed on. Time is the events' `timestamp` and what
+   `Document.advance(to:)` is told, which a host keeps on one clock; the
+   thresholds are the application's (`GestureSettings`). A control that
+   raises a `ClickEvent` is tapped as well, and markup's `click` hears the
+   one and not the other (`ControlTypes`).
 
 `Anbu.Reactive` sits under all four: an element reads state through it, and a
 change marks what read it as needing the passes again.
@@ -69,7 +76,12 @@ import `Anbu.Charts.Geo`.
   Its `@code` is the exception: compiled with the program by Anbu's
   generator (`@markupCode`, `generatorInputs`) and never interpreted, so a
   document whose code was not compiled is an error (M323), and a change to
-  `@code` needs the program built again (#436).
+  `@code` needs the program built again (#436). The generated file is in
+  the module of the one that declares the `@markupCode` type and has its
+  imports, beside the ones it writes itself (`Anbu`, `Anbu.Input`,
+  `Anbu.Markup`, `Anbu.Markup.Core`, `Anbu.Reactive`): a document's code
+  names the types of `Anbu.Controls` or `Sable.Time` once that file imports
+  them, and needs no import of its own (#493).
   A document that says `@component Card` is compiled in by the same
   generator, its text and its code, and the program registers every one at
   once (`types.register(components: Views.markupComponents())`), each the

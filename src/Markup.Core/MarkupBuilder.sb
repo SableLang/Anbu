@@ -27,17 +27,16 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // (`MarkupTemplate.build(_:recording:on:)`).
     var recording: Bool = false
 
-    // Whether the build keeps what `redirect(_:to:)` needs: a recording
-    // build, which is what hot reload makes, and only that.
-    var rebindable: Bool = false
-
-    // What it needs: how each bound element was wired, and the pieces.
-    var rebinds: MarkupRebind<Target>[>..]? = none
-    var pieces: MarkupRegion<Target>[>..]? = none
+    // What `redirect(_:to:)` needs: kept by a recording build, which is what
+    // hot reload makes, and only that.
+    var rebinding: MarkupRebinding<Target>? = none
 
     // The handlers it added to elements that outlive it, in a build that
     // can be redirected: what `dispose()` takes off again.
     var handles: MarkupHandle<Target>[>..]? = none
+
+    // What makes the rows of its '@rows': the pool's element keeps it.
+    var rowMakers: MarkupRowMaker<Target>[>..]? = none
 
     // How many of the above, the handles and the watches there may be
     // before those a piece threw away are let go of (`letGo`).
@@ -79,6 +78,13 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         self.scheduler = scheduler
         super.init()
     }
+
+    // Whether it keeps the classes its expressions give, in `rebinding`
+    // (`MarkupDocument.keepsExpressionClasses`).
+    var keepsClasses: Bool = false
+
+    // Whether the build can be redirected.
+    var rebindable: Bool => rebinding != none
 
     fn report(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ arguments: String[:]) {
         diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
@@ -126,11 +132,42 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         keep(runner)
     }
 
+    // As `follow`, where what `action` does was done already: it runs once
+    // now, to read what it follows, and then only when that changes. What it
+    // reports now was reported as it was done.
+    fn followChanges(_ action: @escaping () -> Void) {
+        if disposed {
+            return
+        }
+
+        let reported = diagnostics.count
+        let runner = currentOwner().run { Effect(on: scheduler) { action() } }
+        keep(runner)
+        runner.start()
+        while diagnostics.count > reported {
+            diagnostics.removeLast()
+        }
+    }
+
     // Builds with another owner taking the effects.
     fn within(_ piece: Owner, _ body: () -> Void) {
         let previous = building
         building = piece
         body()
+        building = previous
+    }
+
+    // Builds a piece's content, its owner taking the effects and noted as
+    // that of the elements recorded. Always inlined: where it is called
+    // instead, what `body` captures is kept on the heap, for every piece.
+    @inline(always)
+    fn within(_ piece: MarkupRegion<Target>, _ body: () -> Void) {
+        let previous = building
+        let around = rebinding?.piece
+        building = piece.owner
+        rebinding?.piece = piece.owner
+        body()
+        rebinding?.piece = around
         building = previous
     }
 
@@ -278,12 +315,8 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // waits for what comes after.
     fn opening(in parent: Target.Node?, _ level: inout MarkupLevel<Target>) -> MarkupRegion<Target> {
         let piece = MarkupRegion(container: parent, outer: level.piece, parentOwner: currentOwner())
-        if rebindable {
-            if pieces == none {
-                pieces = [piece]
-            } else {
-                pieces!.append(piece)
-            }
+        if let kept = rebinding {
+            kept.pieces.append(piece)
         }
 
         if let around = level.piece {
@@ -309,8 +342,13 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         level.inserting = true
         level.before = piece.nextElement()
         level.mount = mount
-        within(piece.owner) {
+        let recorded = recordAgain()
+        within(piece) {
             fill(&level)
+        }
+
+        if recorded {
+            recordedAgain()
         }
 
         keepMount(mount)
@@ -355,14 +393,26 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         types.append(root, to: parent)
     }
 
-    // How many rebinds, handles, watches and pieces it holds, those a piece
-    // threw away and not yet let go of included.
-    var heldTotal: Int => (rebinds?.count ?? 0) + (handles?.count ?? 0) + (watches?.count ?? 0) + (pieces?.count ?? 0)
+    // How many rebinds, handles, watches, pieces and makers of rows it
+    // holds, those a piece threw away and not yet let go of included.
+    var heldTotal: Int => (rebinding?.rebinds.count ?? 0) + (handles?.count ?? 0) + (watches?.count ?? 0) + (rebinding?.pieces.count ?? 0) + (rowMakers?.count ?? 0)
 
     override fn held() -> Int => heldTotal
 
-    // Takes the handlers it added off the elements, which outlive it.
+    // Takes the handlers it added off the elements, which outlive it, and
+    // lets go of what holds the build in turn (#413): how each element was
+    // wired, and what makes a pool's rows, whose element keeps it.
     override fn unhook() {
+        rebinding = none
+        watches = none
+        if let all = rowMakers {
+            for maker in all {
+                maker.end()
+            }
+
+            rowMakers = none
+        }
+
         if let all = handles {
             for handle in all {
                 types.stopListening(handle.id, on: handle.element)
@@ -383,16 +433,16 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         var live = 0
-        if let all = rebinds {
+        if let kept = rebinding {
             var left: MarkupRebind<Target>[>..] = []
-            for rebind in all {
+            for rebind in kept.rebinds {
                 if !rebind.parentOwner.isDisposed {
                     left.append(rebind)
                 }
             }
 
             live += left.count
-            rebinds = left
+            kept.rebinds = left
         }
 
         if let all = handles {
@@ -419,16 +469,28 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             watches = left
         }
 
-        if let all = pieces {
+        if let kept = rebinding {
             var left: MarkupRegion<Target>[>..] = []
-            for piece in all {
+            for piece in kept.pieces {
                 if !piece.parentOwner.isDisposed {
                     left.append(piece)
                 }
             }
 
             live += left.count
-            pieces = left
+            kept.pieces = left
+        }
+
+        if let all = rowMakers {
+            var left: MarkupRowMaker<Target>[>..] = []
+            for maker in all {
+                if !maker.owner.isDisposed {
+                    left.append(maker)
+                }
+            }
+
+            live += left.count
+            rowMakers = left
         }
 
         heldPruneAt = live * 2 + 8
@@ -490,8 +552,78 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         if recording {
             elements.append(element)
             keys.append(key)
+            guard let kept = rebinding else {
+                return
+            }
+
+            if kept.piece != none || !kept.owners.isEmpty {
+                // Those before the first in a piece are in none.
+                while kept.owners.count < elements.count - 1 {
+                    kept.owners.append(none)
+                }
+
+                kept.owners.append(kept.piece)
+            }
         }
     }
+
+    // Begins to record what is built again after the build was made, where
+    // somebody follows it (`rebuilt`), and whether it did: what the build had
+    // recorded waits for `recordedAgain`, and is `elements` again after it.
+    fn recordAgain() -> Bool {
+        guard let kept = rebinding else {
+            return false
+        }
+
+        if kept.rebuilt == none || recording {
+            return false
+        }
+
+        kept.firstElements = elements
+        kept.firstKeys = keys
+        kept.firstOwners = kept.owners
+        elements = []
+        keys = []
+        kept.owners = []
+        recording = true
+        return true
+    }
+
+    // Hands what was built since `recordAgain` to who follows it, each
+    // element before what is inside it.
+    fn recordedAgain() {
+        guard let kept = rebinding else {
+            return
+        }
+
+        let made = elements
+        let madeKeys = keys
+        let madeOwners = kept.owners
+        recording = false
+        elements = kept.firstElements
+        keys = kept.firstKeys
+        kept.owners = kept.firstOwners
+        kept.firstElements = []
+        kept.firstKeys = []
+        kept.firstOwners = []
+        guard let tell = kept.rebuilt else {
+            return
+        }
+
+        scheduler.graph.untracked({
+            tell(made, madeKeys, madeOwners)
+        })
+    }
+
+    override fn following() -> ((Target.Node[:], (any Any)?[:], Owner?[:]) -> Void)? => rebinding?.rebuilt
+
+    override fn tell(_ rebuilt: ((Target.Node[:], (any Any)?[:], Owner?[:]) -> Void)?) {
+        rebinding?.rebuilt = rebuilt
+    }
+
+    override fn notedClasses() -> String[>..] => rebinding?.classes ?? []
+
+    override fn owners() -> Owner?[>..] => rebinding?.owners ?? []
 
     // What an element's 'key' attribute says: the value of its one
     // expression, else its text; none where it has none.
@@ -651,8 +783,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     }
 
     // Gives a component a parameter its tag sets, and again whenever what
-    // it says moves; one its tag binds is tied to the signal it was given
-    // from as well (`tie`).
+    // it says changes, and not before: the component's own write to it, even
+    // one made before the next flush, stays until then (#481). One its tag
+    // binds is tied to the signal it was given from as well (`tie`).
     fn argue(_ argument: MarkupArgument<Target>, on component: Target.Node, _ scope: MarkupScope) {
         if let constant = argument.constant {
             give(argument, constant, to: component)
@@ -660,31 +793,44 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         var reads = false
-        if let value = argumentValue(argument, scope, &reads) {
+        let first = argumentValue(argument, scope, &reads)
+        if let value = first {
             give(argument, value, to: component)
         }
 
-        var tied: MarkupPending? = none
+        var tied: MarkupGiven? = none
         if let source = argument.source {
             tied = tie(argument, source, to: component, scope)
         }
-
-        let pending = tied
 
         if !reads {
             return
         }
 
-        follow {
+        let given = tied ?? MarkupGiven()
+        given.value = first
+        followChanges {
             var again = false
-            if let value = self.argumentValue(argument, scope, &again) {
-                self.give(argument, value, to: component)
+            let now = self.argumentValue(argument, scope, &again)
+            // Its first run only reads: a closure, which nothing says is the
+            // one given already, is not given again.
+            if !given.followed {
+                given.followed = true
+                return
             }
 
-            // What the parent says now wins over a write not yet committed.
-            if let held = pending {
-                held.value = none
+            guard let value = now else {
+                return
             }
+
+            if BoxedValue.same(given.value, value) {
+                return
+            }
+
+            given.value = value
+            self.give(argument, value, to: component)
+            // What the parent says now wins over a write not yet committed.
+            given.pending = none
         }
     }
 
@@ -733,9 +879,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // one's. The parent's signal then changes, and gives the component the
     // value it holds already, which changes nothing: no write comes back.
     // With commit events, a write waits for one of them, and is dropped
-    // when the parent gives the parameter a new value first; what it gives
-    // back is what waits.
-    fn tie(_ argument: MarkupArgument<Target>, _ source: MarkupExpression, to component: Target.Node, _ scope: MarkupScope) -> MarkupPending? {
+    // when the parent gives the parameter a new value first. What it gives
+    // back is where both are kept; none where nothing can be tied.
+    fn tie(_ argument: MarkupArgument<Target>, _ source: MarkupExpression, to component: Target.Node, _ scope: MarkupScope) -> MarkupGiven? {
         if let signal = scope.signal(at: source.path, source.subscripts) {
             if signal.write == none {
                 report(AxmlDiagnostics.notASignal, source.span, [source.text, argument.written, "computed value"])
@@ -757,8 +903,12 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             // at all, which reading it said: found when written.
         }
 
+        let given = MarkupGiven()
         let graph = scheduler.graph
         let back = (value: any Any) => {
+            // The parent has it now: where it says what it said before
+            // instead, that is a change, and reaches the component.
+            given.value = value
             graph.untracked({
                 if let signal = scope.signal(at: source.path, source.subscripts) {
                     if let write = signal.write {
@@ -771,18 +921,17 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         let name = argument.parameter.name
         if argument.commits.isEmpty {
             _ = types.bindParameter(name, to: back, on: component)
-            return none
+            return given
         }
 
-        let pending = MarkupPending()
         _ = types.bindParameter(name, to: (value) => {
-            pending.value = value
+            given.pending = value
         }, on: component)
 
         for commit in argument.commits {
             types.listen(to: commit, on: component, capture: false, handledToo: false, { _, _, _ in
-                if let value = pending.value {
-                    pending.value = none
+                if let value = given.pending {
+                    given.pending = none
                     back(value)
                 }
 
@@ -792,7 +941,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             }
         }
 
-        return pending
+        return given
     }
 
     // Whether a parameter can hold what a signal of a type holds — a type
@@ -907,11 +1056,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         let rebind = MarkupRebind<Target>(element: element, parentOwner: parentOwner!, owner: own!, wire: keep())
-        if rebinds == none {
-            rebinds = [rebind]
-        } else {
-            rebinds!.append(rebind)
-        }
+        rebinding?.rebinds.append(rebind)
     }
 
     // Keeps a handler the build added, so that disposing the build takes it
@@ -931,22 +1076,24 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
 
     // Moves everything the build bound to `made` over to `kept`.
     override fn retarget(_ made: Target.Node, to kept: Target.Node) {
-        if disposed || !rebindable {
+        if disposed {
             return
         }
 
-        if let all = rebinds {
-            for rebind in all {
-                if rebind.element === made {
-                    rebind.owner.dispose()
-                    rebind.owner = rebind.parentOwner.makeChild()
-                    rebind.element = kept
-                    rewiring = true
-                    within(rebind.owner) {
-                        rebind.wire(kept)
-                    }
-                    rewiring = false
+        guard let moving = rebinding else {
+            return
+        }
+
+        for rebind in moving.rebinds {
+            if rebind.element === made {
+                rebind.owner.dispose()
+                rebind.owner = rebind.parentOwner.makeChild()
+                rebind.element = kept
+                rewiring = true
+                within(rebind.owner) {
+                    rebind.wire(kept)
                 }
+                rewiring = false
             }
         }
 
@@ -974,10 +1121,8 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             watches = left
         }
 
-        if let all = pieces {
-            for piece in all {
-                piece.retarget(made, to: kept, in: types)
-            }
+        for piece in moving.pieces {
+            piece.retarget(made, to: kept, in: types)
         }
 
         // A component made in place of a kept one is thrown away, and its
@@ -1197,6 +1342,10 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             return
         }
 
+        if keepsClasses {
+            noteClasses(read)
+        }
+
         if !reads {
             if let words = read {
                 for word in words.splitWhitespace() {
@@ -1221,6 +1370,17 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         followClasses(value, of: node, on: element, scope, added)
     }
 
+    // Keeps what a 'class' expression gave, where the document asks for it.
+    fn noteClasses(_ given: String?) {
+        guard let words = given, let kept = rebinding else {
+            return
+        }
+
+        for word in words.splitWhitespace() {
+            kept.note(word)
+        }
+    }
+
     // Kept apart from `classes` so that what the binding remembers is made
     // only for a binding.
     fn followClasses(_ value: MarkupValue, of node: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope, _ first: String[>..]) {
@@ -1229,6 +1389,10 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             var again = false
             guard let words = self.text(of: value, scope, &again) else {
                 return
+            }
+
+            if self.keepsClasses {
+                self.noteClasses(words)
             }
 
             var now: String[>..] = []
@@ -1833,7 +1997,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         piece.arm = chosen
         if chosen >= 0 {
             var inner = level.nested(in: piece)
-            within(piece.owner) {
+            within(piece) {
                 build(chosen == 0 ? node.children : node.otherwise, into: parent, scope, &inner)
             }
         }
@@ -1964,7 +2128,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         if let items = read {
             piece.rows = items
             var inner = level.nested(in: piece)
-            within(piece.owner) {
+            within(piece) {
                 rowsOf(node, items, into: parent, scope, &inner)
             }
         }
@@ -2019,7 +2183,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         if let items = read {
             piece.rows = items
             var inner = level.nested(in: piece)
-            within(piece.owner) {
+            within(piece) {
                 if items.isEmpty {
                     build(node.otherwise, into: piece.container, scope, &inner)
                 } else {
@@ -2116,12 +2280,8 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     fn keyedRow(_ node: MarkupNode<Target>, _ item: any Any, _ key: (any Any)?, _ at: Int, _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) -> MarkupKeyedRow<Target> {
         let graph = scheduler.graph
         let body = MarkupRegion(container: piece.container, outer: piece, parentOwner: piece.owner)
-        if rebindable {
-            if pieces == none {
-                pieces = [body]
-            } else {
-                pieces!.append(body)
-            }
+        if let kept = rebinding {
+            kept.pieces.append(body)
         }
 
         let shown = Signal(item, in: graph, equals: (a, b) => MarkupKey.same(a, b))
@@ -2136,7 +2296,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         var inner = level.nested(in: body)
-        within(body.owner) {
+        within(body) {
             build(node.children, into: body.container, row, &inner)
         }
 
@@ -2246,6 +2406,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         var anchor = piece.nextElement()
         var rows: MarkupKeyedRow<Target>[>..] = []
         rows.reserveCapacity(now.count)
+        let recorded = recordAgain()
         at = now.count - 1
         while at >= 0 {
             let source = sources[at]
@@ -2274,6 +2435,10 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
 
             rows.append(row)
             at -= 1
+        }
+
+        if recorded {
+            recordedAgain()
         }
 
         rows.reverse()
@@ -2333,7 +2498,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         piece.arm = chosen
         if chosen >= 0 {
             var inner = level.nested(in: piece)
-            within(piece.owner) {
+            within(piece) {
                 build(node.sections[chosen].nodes, into: parent, scope, &inner)
             }
         }
@@ -2362,52 +2527,14 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             return
         }
 
-        let row = node.children[0]
-        let graph = scheduler.graph
-        let rowsOwner = currentOwner()
-        var slots: Target.Node[>..] = []
-        var showing: Signal<Int>[>..] = []
-        let makeRow = () => {
-            let index = Signal(-1, in: graph)
-            let rowScope = MarkupScope(parent: scope)
-            if !node.index.isEmpty {
-                rowScope.set(node.index, signal: index)
-            }
-
-            var built: Target.Node? = none
-            // A row is made whole, even where the pool makes it while its
-            // '@rows' is being wired again on a kept pool.
-            let rewiring = self.rewiring
-            self.rewiring = false
-            self.within(rowsOwner.makeChild()) {
-                built = self.make(row, rowScope)
-            }
-            self.rewiring = rewiring
-            // A row binding refused is a bare element, so the pool still has
-            // a row to place.
-            let slot = built ?? self.types.make(MarkupNode(bare: row))
-            if built == none && self.componentScope != 0 {
-                self.types.mark(slot, componentScope: self.componentScope)
-            }
-
-            slots.append(slot)
-            showing.append(index)
-            return slot
+        let maker = MarkupRowMaker(self, node, scope, scheduler.graph, currentOwner())
+        if rowMakers == none {
+            rowMakers = [maker]
+        } else {
+            rowMakers!.append(maker)
         }
 
-        let bindRow = (slot: Target.Node, item: Int) => {
-            var at = 0
-            while at < slots.count {
-                if slots[at] === slot {
-                    showing[at].value = item
-                    return
-                }
-
-                at += 1
-            }
-        }
-
-        if !types.pool(element, makeRow: makeRow, bindRow: bindRow) {
+        if !types.pool(element, makeRow: { maker.make() }, bindRow: { slot, item in maker.bind(slot, item) }) {
             report(AxmlDiagnostics.notARowPool, node.span, [host.tag])
             return
         }
@@ -2536,23 +2663,95 @@ final class MarkupWatch<Target: MarkupTarget> {
     }
 }
 
-// How an element a rebindable build made was wired, so that the wiring can be
-// ended and done again on the element kept in its place.
-final class MarkupRebind<Target: MarkupTarget> {
-    var element: Target.Node
-    let parentOwner: Owner
-    var owner: Owner
-    let wire: (Target.Node) -> Void
+// What a component's parameter that follows something was given last, and
+// the write of one bound with commit events that waits for one.
+final class MarkupGiven {
+    var value: (any Any)? = none
 
-    init(element: Target.Node, parentOwner: Owner, owner: Owner, wire: @escaping (Target.Node) -> Void) {
-        self.element = element
-        self.parentOwner = parentOwner
-        self.owner = owner
-        self.wire = wire
-    }
+    // Whether what gives it has read what it follows.
+    var followed: Bool = false
+
+    var pending: (any Any)? = none
 }
 
-// A write of a parameter bound with commit events, waiting for one.
-final class MarkupPending {
-    var value: (any Any)? = none
+// The rows of one '@rows': makes one when the pool needs it, and says which
+// item it shows. The pool's element keeps it, and the build keeps the
+// element, so a build that is disposed takes itself out of it (#413).
+final class MarkupRowMaker<Target: MarkupTarget> {
+    // The build, until it is disposed (`end`): it holds this one, and a
+    // build that nothing but its elements holds still makes their rows.
+    @allow(reference_cycle)
+    var build: MarkupBuilder<Target>?
+
+    // What makes a row after that.
+    var types: Target? = none
+    let node: MarkupNode<Target>
+    let scope: MarkupScope
+    let graph: ReactiveGraph
+
+    // What owns the bindings of its rows.
+    let owner: Owner
+
+    // The rows made, and which item each shows.
+    var slots: Target.Node[>..] = []
+    var showing: Signal<Int>[>..] = []
+
+    init(_ build: MarkupBuilder<Target>, _ node: MarkupNode<Target>, _ scope: MarkupScope, _ graph: ReactiveGraph, _ owner: Owner) {
+        self.build = build
+        self.node = node
+        self.scope = scope
+        self.graph = graph
+        self.owner = owner
+    }
+
+    // Lets go of the build, which is disposed.
+    fn end() {
+        types = build?.types
+        build = none
+    }
+
+    // Makes a row; a bare element once the build is disposed, and where
+    // binding refused the row, so that the pool still has a row to place.
+    fn make() -> Target.Node {
+        let row = node.children[0]
+        guard let maker = build else {
+            return types!.make(MarkupNode(bare: row))
+        }
+
+        let index = Signal(-1, in: graph)
+        let rowScope = MarkupScope(parent: scope)
+        if !node.index.isEmpty {
+            rowScope.set(node.index, signal: index)
+        }
+
+        var built: Target.Node? = none
+        // A row is made whole, even where the pool makes it while its
+        // '@rows' is being wired again on a kept pool.
+        let rewiring = maker.rewiring
+        maker.rewiring = false
+        maker.within(owner.makeChild()) {
+            built = maker.make(row, rowScope)
+        }
+        maker.rewiring = rewiring
+        let slot = built ?? maker.types.make(MarkupNode(bare: row))
+        if built == none && maker.componentScope != 0 {
+            maker.types.mark(slot, componentScope: maker.componentScope)
+        }
+
+        slots.append(slot)
+        showing.append(index)
+        return slot
+    }
+
+    fn bind(_ slot: Target.Node, _ item: Int) {
+        var at = 0
+        while at < slots.count {
+            if slots[at] === slot {
+                showing[at].value = item
+                return
+            }
+
+            at += 1
+        }
+    }
 }
