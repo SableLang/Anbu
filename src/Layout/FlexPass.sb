@@ -2598,11 +2598,6 @@ struct FlexPass {
             if isNodeFlexible(child) {
                 let isRoot = tree.links[child].parent < 0
                 line.totalFlexGrowFactors += StyleResolution.resolveFlexGrow(childStyle, isRoot: isRoot)
-                // The shrink factor is scaled by the item's own size,
-                // unlike the grow factor.
-                line.totalFlexShrinkScaledFactors +=
-                    -StyleResolution.resolveFlexShrink(childStyle, isRoot: isRoot)
-                    * tree.results[child].computedFlexBasis
             }
 
             line.itemCount += 1
@@ -2610,7 +2605,6 @@ struct FlexPass {
         }
 
         line.totalFlexGrowFactors = FlexPass.flooredFactor(line.totalFlexGrowFactors)
-        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
         return line
     }
 
@@ -2782,30 +2776,7 @@ struct FlexPass {
             adopted = true
         }
 
-        if !adopted {
-            return false
-        }
-
-        // § 9.7 scales the shrink factor BY the base, so this total is a
-        // function of the numbers that just moved. Re-summed rather than
-        // adjusted, because the floor below one has already been applied
-        // to it once and a delta cannot see through that.
-        line.totalFlexShrinkScaledFactors = 0
-        var j = line.startChild
-        while j < line.endChild {
-            let child = tree.layoutChildAt(index, j)
-            j += 1
-            if !isInFlow(child) || !isNodeFlexible(child) {
-                continue
-            }
-
-            line.totalFlexShrinkScaledFactors +=
-                -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: tree.links[child].parent < 0)
-                * tree.results[child].computedFlexBasis
-        }
-
-        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
-        return true
+        return adopted
     }
 
     // ── STEP 5: the flexible lengths ────────────────────────────────────
@@ -2845,15 +2816,10 @@ struct FlexPass {
 
             if useGrow {
                 line.totalFlexGrowFactors -= StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
-            } else {
-                line.totalFlexShrinkScaledFactors -=
-                    -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
-                    * tree.results[child].computedFlexBasis
             }
         }
 
         line.totalFlexGrowFactors = FlexPass.flooredFactor(line.totalFlexGrowFactors)
-        line.totalFlexShrinkScaledFactors = FlexPass.flooredFactor(line.totalFlexShrinkScaledFactors)
         return availableInnerMainDim - consumed
     }
 
@@ -2923,14 +2889,15 @@ struct FlexPass {
         _ currentDepth: Int
     ) {
         let originalFreeSpace = line.remainingFreeSpace
-        distributeFreeSpaceFirstPass(
-            index,
-            &line,
-            direction,
-            mainAxis,
-            mainAxisOwnerSize,
-            availableInnerWidth
-        )
+        if originalFreeSpace < 0 {
+            totalShrinkFactors(&line, index, direction, mainAxis, mainAxisOwnerSize, availableInnerWidth)
+        }
+
+        let settledAt = tree.flexedSizes.count
+        if shareBreaksABound(index, line, direction, mainAxis, mainAxisOwnerSize, availableInnerWidth) {
+            settleFlexedSizes(index, line, originalFreeSpace, direction, mainAxis, mainAxisOwnerSize, availableInnerWidth)
+        }
+
         let distributed = distributeFreeSpaceSecondPass(
             index,
             &line,
@@ -2943,110 +2910,209 @@ struct FlexPass {
             childOwnerHeight,
             sizingModeCrossDim,
             performLayout,
-            currentDepth
+            currentDepth,
+            settledAt
         )
+        tree.flexedSizes.removeLast(tree.flexedSizes.count - settledAt)
         line.remainingFreeSpace = originalFreeSpace - distributed
     }
 
-    // § 9.7 step 4: the items whose share would violate their own minimum
-    // or maximum are frozen there, and what their clamp costs is taken off
-    // the pool rather than charged to the item.
-    private fn distributeFreeSpaceFirstPass(
-        _ index: Int,
+    // An item's share of the shrinking is by its factor and its flex base
+    // size (§ 9.7 step 4c).
+    @inline(always)
+    private fn scaledShrinkFactor(_ child: Int) -> F32 =>
+        StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: tree.links[child].parent < 0)
+        * tree.results[child].computedFlexBasis
+
+    // What a line that shrinks divides by, over the items step 2 has not
+    // frozen, and the pool where their factors come to less than one, which
+    // is only that much of it (§ 9.7 step 4b).
+    private fn totalShrinkFactors(
         _ line: inout FlexLine,
+        _ index: Int,
         _ direction: WritingDirection,
         _ mainAxis: FlexDirection,
         _ mainAxisOwnerSize: F32,
-        _ availableInnerWidth: F32
+        _ ownerWidth: F32
     ) {
-        var deltaFreeSpace: F32 = 0
-        // The divisor this iteration distributes by. What the freezes owe
-        // it is collected and applied once the loop is over, so that no
-        // item is sized against a sum a sibling shrank.
-        let growDivisor = line.totalFlexGrowFactors
-        let shrinkDivisor = line.totalFlexShrinkScaledFactors
-        var frozenGrowFactors: F32 = 0
-        var frozenShrinkScaledFactors: F32 = 0
+        var factors: F32 = 0
+        var scaled: F32 = 0
         var i = line.startChild
         while i < line.endChild {
             let child = tree.layoutChildAt(index, i)
             i += 1
-            if !isInFlow(child) {
+            if !isInFlow(child)
+                || isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, line.useGrow) {
                 continue
             }
 
-            let isRoot = tree.links[child].parent < 0
+            factors += StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: tree.links[child].parent < 0)
+            scaled += scaledShrinkFactor(child)
+        }
+
+        line.totalFlexShrinkScaledFactors = scaled
+        if factors < 1 {
+            line.remainingFreeSpace *= factors
+        }
+    }
+
+    // § 9.7 step 4, its first round: whether an item's share of the pool
+    // takes it past its own minimum or maximum. Where none does, which is
+    // most lines, the round is the last, and the sizes are written by
+    // `distributeFreeSpaceSecondPass` from the same totals.
+    private fn shareBreaksABound(
+        _ index: Int,
+        _ line: FlexLine,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) -> Bool {
+        if line.remainingFreeSpace.isNaN || line.remainingFreeSpace == 0 {
+            return false
+        }
+
+        var i = line.startChild
+        while i < line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
             // Already frozen by step 2, and `initialFreeSpace` has taken
             // both its size and its factor out. Handing it a share here
             // would spend room that is not in the pool.
-            if isFrozenByInflexibility(child, direction, mainAxis, availableInnerWidth, mainAxisOwnerSize, line.useGrow) {
+            if !isInFlow(child)
+                || isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, line.useGrow) {
                 continue
             }
 
-            let childFlexBasis = distributionStartSize(
-                child,
-                direction,
-                mainAxis,
-                availableInnerWidth,
-                mainAxisOwnerSize,
-                line.useGrow
-            )
-            if line.remainingFreeSpace < 0 {
-                let shrinkScaled =
-                    -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) * childFlexBasis
-                if shrinkScaled.isNaN || shrinkScaled == 0 {
-                    continue
-                }
-
-                let baseMainSize = childFlexBasis + line.remainingFreeSpace / shrinkDivisor * shrinkScaled
-                let boundMainSize = boundAxisWithAutoMin(
-                    child,
-                    mainAxis,
-                    direction,
-                    baseMainSize,
-                    mainAxisOwnerSize,
-                    availableInnerWidth
-                )
-                if !baseMainSize.isNaN && !boundMainSize.isNaN && baseMainSize != boundMainSize {
-                    // Taking this item out of the pool makes its clamp
-                    // trigger again in the second pass, so the two passes
-                    // agree on its size.
-                    deltaFreeSpace += boundMainSize - childFlexBasis
-                    frozenShrinkScaledFactors +=
-                        -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
-                        * tree.results[child].computedFlexBasis
-                }
-            } else if line.remainingFreeSpace > 0 {
-                let growFactor = StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
-                if growFactor.isNaN || growFactor == 0 {
-                    continue
-                }
-
-                let baseMainSize = childFlexBasis + line.remainingFreeSpace / growDivisor * growFactor
-                // § 9.7 step 4b clamps by the USED minimum, and for a flex
-                // item `min-width: auto` is § 4.5's automatic one — when
-                // GROWING as well as when shrinking. A growing item whose
-                // content floors it above its share is a min violation,
-                // and freezing it there is what gives the whole rest of
-                // the pool to its sibling.
-                let boundMainSize = boundAxisWithAutoMin(
-                    child,
-                    mainAxis,
-                    direction,
-                    baseMainSize,
-                    mainAxisOwnerSize,
-                    availableInnerWidth
-                )
-                if !baseMainSize.isNaN && !boundMainSize.isNaN && baseMainSize != boundMainSize {
-                    deltaFreeSpace += boundMainSize - childFlexBasis
-                    frozenGrowFactors += growFactor
-                }
+            // Step 4d clamps by the USED minimum, and for a flex item
+            // `min-width: auto` is § 4.5's automatic one — when growing as
+            // well as when shrinking.
+            let size = sharedSize(child, line)
+            if boundAxisWithAutoMin(child, mainAxis, direction, size, mainAxisOwnerSize, ownerWidth) != size {
+                return true
             }
         }
 
-        line.totalFlexGrowFactors -= frozenGrowFactors
-        line.totalFlexShrinkScaledFactors -= frozenShrinkScaledFactors
-        line.remainingFreeSpace -= deltaFreeSpace
+        return false
+    }
+
+    // An unfrozen item's flex base size and its share of the line's pool.
+    @inline(always)
+    private fn sharedSize(_ child: Int, _ line: FlexLine) -> F32 {
+        let base = tree.results[child].computedFlexBasis
+        if line.remainingFreeSpace < 0 {
+            return line.totalFlexShrinkScaledFactors > 0
+                ? base
+                + line.remainingFreeSpace / line.totalFlexShrinkScaledFactors
+                * scaledShrinkFactor(child)
+                : base
+        }
+
+        let factor = StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: tree.links[child].parent < 0)
+        return factor > 0 && line.totalFlexGrowFactors > 0
+            ? base + line.remainingFreeSpace / line.totalFlexGrowFactors * factor
+            : base
+    }
+
+    // § 9.7 step 4, round after round, for a line where a share breaks a
+    // bound: each round shares the pool among the items left, and freezes
+    // those that broke their minimum where the bounds add more than they
+    // take, those that broke their maximum where they take more, and all of
+    // them where the two are even. What is frozen leaves the totals before
+    // the next, so they are summed again and not taken off, which left a
+    // rounding's residue to divide by (#523).
+    //
+    // Writes the line's sizes to the end of `LayoutTree.flexedSizes`, one
+    // for each child: NaN for one that is not in the flow, or that step 2
+    // froze.
+    @inline(never)
+    private fn settleFlexedSizes(
+        _ index: Int,
+        _ line: FlexLine,
+        _ freeSpace: F32,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) {
+        let at = tree.flexedSizes.count
+        var unfrozen = 0
+        for i in line.startChild..<line.endChild {
+            let child = tree.layoutChildAt(index, i)
+            let flexes = isInFlow(child)
+                && !isFrozenByInflexibility(child, direction, mainAxis, ownerWidth, mainAxisOwnerSize, line.useGrow)
+            tree.flexedSizes.append((size: .nan, isFrozen: !flexes))
+            unfrozen += flexes ? 1 : 0
+        }
+
+        let shrinks = freeSpace < 0
+        var round = line
+        var taken: F32 = 0
+        while unfrozen > 0 {
+            var factors: F32 = 0
+            round.totalFlexGrowFactors = 0
+            round.totalFlexShrinkScaledFactors = 0
+            for i in line.startChild..<line.endChild {
+                if tree.flexedSizes[at + i - line.startChild].isFrozen {
+                    continue
+                }
+
+                let child = tree.layoutChildAt(index, i)
+                let isRoot = tree.links[child].parent < 0
+                if shrinks {
+                    factors += StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot)
+                    round.totalFlexShrinkScaledFactors += scaledShrinkFactor(child)
+                } else {
+                    factors += StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
+                }
+            }
+
+            round.totalFlexGrowFactors = factors
+            round.remainingFreeSpace = freeSpace - taken
+            // Factors of less than one in all take that much of the room
+            // there was, or what is left of it where that is less (4b).
+            if factors < 1 {
+                let part = freeSpace * factors
+                let left = round.remainingFreeSpace
+                round.remainingFreeSpace = shrinks ? LayoutMath.larger(part, left) : LayoutMath.smaller(part, left)
+            }
+
+            // Frozen items may have turned it round, and there is no
+            // growing where the line shrinks (§ 9.7 step 1).
+            if (round.remainingFreeSpace < 0) != shrinks {
+                round.remainingFreeSpace = 0
+            }
+
+            var violation: F32 = 0
+            for i in line.startChild..<line.endChild {
+                let slot = at + i - line.startChild
+                if tree.flexedSizes[slot].isFrozen {
+                    continue
+                }
+
+                let child = tree.layoutChildAt(index, i)
+                let size = sharedSize(child, round)
+                let bound = boundAxisWithAutoMin(child, mainAxis, direction, size, mainAxisOwnerSize, ownerWidth)
+                tree.flexedSizes[slot].size = bound
+                violation += bound - size
+            }
+
+            for i in line.startChild..<line.endChild {
+                let slot = at + i - line.startChild
+                if tree.flexedSizes[slot].isFrozen {
+                    continue
+                }
+
+                let child = tree.layoutChildAt(index, i)
+                let bound = tree.flexedSizes[slot].size
+                let size = sharedSize(child, round)
+                if violation == 0 || violation.isNaN || (violation > 0 ? bound > size : bound < size) {
+                    tree.flexedSizes[slot].isFrozen = true
+                    taken += bound - tree.results[child].computedFlexBasis
+                    unfrozen -= 1
+                }
+            }
+        }
     }
 
     // § 9.7 step 4 again, this time writing the sizes — and laying each
@@ -3070,8 +3136,10 @@ struct FlexPass {
         _ childOwnerHeight: F32,
         _ sizingModeCrossDim: SizingMode,
         _ performLayout: Bool,
-        _ currentDepth: Int
+        _ currentDepth: Int,
+        _ settledAt: Int
     ) -> F32 {
+        let isSettled = tree.flexedSizes.count > settledAt
         var deltaFreeSpace: F32 = 0
         let isMainAxisRow = mainAxis.isHorizontal
         let isNodeFlexWrap = tree.styles[index].flexWrap != .NoWrap
@@ -3084,7 +3152,6 @@ struct FlexPass {
                 continue
             }
 
-            let isRoot = tree.links[child].parent < 0
             let childFlexBasis = distributionStartSize(
                 child,
                 direction,
@@ -3108,35 +3175,10 @@ struct FlexPass {
             if frozen {
                 // Step 2 decided its size; there is nothing to hand it.
                 updatedMainSize = childFlexBasis
-            } else if !line.remainingFreeSpace.isNaN && line.remainingFreeSpace < 0 {
-                let shrinkScaled =
-                    -StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) * childFlexBasis
-                if shrinkScaled != 0 {
-                    let childSize = line.totalFlexShrinkScaledFactors == 0
-                        ? childFlexBasis + shrinkScaled
-                        : childFlexBasis
-                        + line.remainingFreeSpace / line.totalFlexShrinkScaledFactors * shrinkScaled
-                    updatedMainSize = boundAxisWithAutoMin(
-                        child,
-                        mainAxis,
-                        direction,
-                        childSize,
-                        mainAxisOwnerSize,
-                        availableInnerWidth
-                    )
-                }
-            } else if !line.remainingFreeSpace.isNaN && line.remainingFreeSpace > 0 {
-                let growFactor = StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot)
-                if !growFactor.isNaN && growFactor != 0 {
-                    updatedMainSize = boundAxisWithAutoMin(
-                        child,
-                        mainAxis,
-                        direction,
-                        childFlexBasis + line.remainingFreeSpace / line.totalFlexGrowFactors * growFactor,
-                        mainAxisOwnerSize,
-                        availableInnerWidth
-                    )
-                }
+            } else if isSettled {
+                updatedMainSize = tree.flexedSizes[settledAt + i - 1 - line.startChild].size
+            } else if !line.remainingFreeSpace.isNaN && line.remainingFreeSpace != 0 {
+                updatedMainSize = sharedSize(child, line)
             }
 
             deltaFreeSpace += updatedMainSize - childFlexBasis
@@ -5184,7 +5226,16 @@ struct FlexPass {
         _ mainAxisOwnerSize: F32,
         _ ownerWidth: F32
     ) -> F32 {
-        let bounded = boundAxisWithinMinAndMax(index, direction, mainAxis, flexBasis, mainAxisOwnerSize, ownerWidth)
+        var bounded = boundAxisWithinMinAndMax(index, direction, mainAxis, flexBasis, mainAxisOwnerSize, ownerWidth)
+        // Its base is no less than its padding and border, and a maximum
+        // that is does not make it so (CSS Sizing 3 § 3.3).
+        if bounded < flexBasis {
+            bounded = LayoutMath.larger(
+                bounded,
+                StyleResolution.paddingAndBorderForAxis(tree.styles[index], mainAxis, direction, ownerWidth)
+            )
+        }
+
         let autoMin = tree.results[index].computedAutoMinMainSize
         return !autoMin.isNaN && bounded < autoMin ? autoMin : bounded
     }
