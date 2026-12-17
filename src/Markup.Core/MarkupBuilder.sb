@@ -39,6 +39,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // can be redirected: what `dispose()` takes off again.
     var handles: MarkupHandle<Target>[>..]? = none
 
+    // What makes the rows of its '@rows': the pool's element keeps it.
+    var rowMakers: MarkupRowMaker<Target>[>..]? = none
+
     // How many of the above, the handles and the watches there may be
     // before those a piece threw away are let go of (`letGo`).
     var heldPruneAt: Int = 8
@@ -372,14 +375,27 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         types.append(root, to: parent)
     }
 
-    // How many rebinds, handles, watches and pieces it holds, those a piece
-    // threw away and not yet let go of included.
-    var heldTotal: Int => (rebinds?.count ?? 0) + (handles?.count ?? 0) + (watches?.count ?? 0) + (pieces?.count ?? 0)
+    // How many rebinds, handles, watches, pieces and makers of rows it
+    // holds, those a piece threw away and not yet let go of included.
+    var heldTotal: Int => (rebinds?.count ?? 0) + (handles?.count ?? 0) + (watches?.count ?? 0) + (pieces?.count ?? 0) + (rowMakers?.count ?? 0)
 
     override fn held() -> Int => heldTotal
 
-    // Takes the handlers it added off the elements, which outlive it.
+    // Takes the handlers it added off the elements, which outlive it, and
+    // lets go of what holds the build in turn (#413): how each element was
+    // wired, and what makes a pool's rows, whose element keeps it.
     override fn unhook() {
+        rebinds = none
+        pieces = none
+        watches = none
+        if let all = rowMakers {
+            for maker in all {
+                maker.end()
+            }
+
+            rowMakers = none
+        }
+
         if let all = handles {
             for handle in all {
                 types.stopListening(handle.id, on: handle.element)
@@ -446,6 +462,18 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
 
             live += left.count
             pieces = left
+        }
+
+        if let all = rowMakers {
+            var left: MarkupRowMaker<Target>[>..] = []
+            for maker in all {
+                if !maker.owner.isDisposed {
+                    left.append(maker)
+                }
+            }
+
+            live += left.count
+            rowMakers = left
         }
 
         heldPruneAt = live * 2 + 8
@@ -2396,52 +2424,14 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             return
         }
 
-        let row = node.children[0]
-        let graph = scheduler.graph
-        let rowsOwner = currentOwner()
-        var slots: Target.Node[>..] = []
-        var showing: Signal<Int>[>..] = []
-        let makeRow = () => {
-            let index = Signal(-1, in: graph)
-            let rowScope = MarkupScope(parent: scope)
-            if !node.index.isEmpty {
-                rowScope.set(node.index, signal: index)
-            }
-
-            var built: Target.Node? = none
-            // A row is made whole, even where the pool makes it while its
-            // '@rows' is being wired again on a kept pool.
-            let rewiring = self.rewiring
-            self.rewiring = false
-            self.within(rowsOwner.makeChild()) {
-                built = self.make(row, rowScope)
-            }
-            self.rewiring = rewiring
-            // A row binding refused is a bare element, so the pool still has
-            // a row to place.
-            let slot = built ?? self.types.make(MarkupNode(bare: row))
-            if built == none && self.componentScope != 0 {
-                self.types.mark(slot, componentScope: self.componentScope)
-            }
-
-            slots.append(slot)
-            showing.append(index)
-            return slot
+        let maker = MarkupRowMaker(self, node, scope, scheduler.graph, currentOwner())
+        if rowMakers == none {
+            rowMakers = [maker]
+        } else {
+            rowMakers!.append(maker)
         }
 
-        let bindRow = (slot: Target.Node, item: Int) => {
-            var at = 0
-            while at < slots.count {
-                if slots[at] === slot {
-                    showing[at].value = item
-                    return
-                }
-
-                at += 1
-            }
-        }
-
-        if !types.pool(element, makeRow: makeRow, bindRow: bindRow) {
+        if !types.pool(element, makeRow: { maker.make() }, bindRow: { slot, item in maker.bind(slot, item) }) {
             report(AxmlDiagnostics.notARowPool, node.span, [host.tag])
             return
         }
@@ -2595,4 +2585,86 @@ final class MarkupGiven {
     var followed: Bool = false
 
     var pending: (any Any)? = none
+}
+
+// The rows of one '@rows': makes one when the pool needs it, and says which
+// item it shows. The pool's element keeps it, and the build keeps the
+// element, so a build that is disposed takes itself out of it (#413).
+final class MarkupRowMaker<Target: MarkupTarget> {
+    // The build, until it is disposed (`end`): it holds this one, and a
+    // build that nothing but its elements holds still makes their rows.
+    @allow(reference_cycle)
+    var build: MarkupBuilder<Target>?
+
+    // What makes a row after that.
+    var types: Target? = none
+    let node: MarkupNode<Target>
+    let scope: MarkupScope
+    let graph: ReactiveGraph
+
+    // What owns the bindings of its rows.
+    let owner: Owner
+
+    // The rows made, and which item each shows.
+    var slots: Target.Node[>..] = []
+    var showing: Signal<Int>[>..] = []
+
+    init(_ build: MarkupBuilder<Target>, _ node: MarkupNode<Target>, _ scope: MarkupScope, _ graph: ReactiveGraph, _ owner: Owner) {
+        self.build = build
+        self.node = node
+        self.scope = scope
+        self.graph = graph
+        self.owner = owner
+    }
+
+    // Lets go of the build, which is disposed.
+    fn end() {
+        types = build?.types
+        build = none
+    }
+
+    // Makes a row; a bare element once the build is disposed, and where
+    // binding refused the row, so that the pool still has a row to place.
+    fn make() -> Target.Node {
+        let row = node.children[0]
+        guard let maker = build else {
+            return types!.make(MarkupNode(bare: row))
+        }
+
+        let index = Signal(-1, in: graph)
+        let rowScope = MarkupScope(parent: scope)
+        if !node.index.isEmpty {
+            rowScope.set(node.index, signal: index)
+        }
+
+        var built: Target.Node? = none
+        // A row is made whole, even where the pool makes it while its
+        // '@rows' is being wired again on a kept pool.
+        let rewiring = maker.rewiring
+        maker.rewiring = false
+        maker.within(owner.makeChild()) {
+            built = maker.make(row, rowScope)
+        }
+        maker.rewiring = rewiring
+        let slot = built ?? maker.types.make(MarkupNode(bare: row))
+        if built == none && maker.componentScope != 0 {
+            maker.types.mark(slot, componentScope: maker.componentScope)
+        }
+
+        slots.append(slot)
+        showing.append(index)
+        return slot
+    }
+
+    fn bind(_ slot: Target.Node, _ item: Int) {
+        var at = 0
+        while at < slots.count {
+            if slots[at] === slot {
+                showing[at].value = item
+                return
+            }
+
+            at += 1
+        }
+    }
 }
