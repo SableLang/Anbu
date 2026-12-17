@@ -36,7 +36,13 @@ more place to forget one. Now a key adds itself to the keys there are as it
 is made, and `Element.properties()` is every key whose `owner` the element is
 an instance of, its bases' first.
 
-### Why a list built at start-up is sound here and was not in Vixen
+#A type of a library, as Anbu's own controls are, also lists its keys in an
+override of `declareProperties(into:)`. Sable makes a library's `static let`
+the first time something reads it (Rikarin/Sable#1143), so a key that nothing
+has named would not be found by its name. A program's own types need no list:
+their keys are made as it starts (#534).
+
+## Why a list built at start-up is sound here and was not in Vixen
 
 Vixen's generator registered each key from a static initialiser, and .NET
 runs a type's static initialiser when the type is first touched. So whether
