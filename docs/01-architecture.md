@@ -73,15 +73,34 @@ import `Anbu.Charts.Geo`.
   program runs, not generated into code: a `MarkupTemplate` binds a
   document's names against an `ElementTypes` registry once and builds it
   into elements as often as wanted, which is also what hot reload needs.
-  Its `@code` is the exception: compiled with the program by Anbu's
-  generator (`@markupCode`, `generatorInputs`) and never interpreted, so a
-  document whose code was not compiled is an error (M323), and a change to
-  `@code` needs the program built again (#436). The generated file is in
-  the module of the one that declares the `@markupCode` type and has its
-  imports, beside the ones it writes itself (`Anbu`, `Anbu.Input`,
-  `Anbu.Markup`, `Anbu.Markup.Core`, `Anbu.Reactive`): a document's code
-  names the types of `Anbu.Controls` or `Sable.Time` once that file imports
-  them, and needs no import of its own (#493).
+  Its `@code` and every `@…` expression of it are the exception:
+  compiled with the program by Anbu's generators and never interpreted —
+  a document listed in the package's `generatorInputs` by `@markupCode`, one
+  written in the program by `@markup` on an empty enum — so a document
+  with code or an expression that nothing was compiled for is an error
+  (M323) that names it and says how, and a change to either needs the
+  program built again (#436). The generated file is in the module of the
+  declaration and has its imports, beside the ones it writes itself
+  (`Anbu.Markup.Core`, `Anbu.Reactive`, and `Anbu.Markup` where a document
+  is a component): a document's code names the types of `Anbu`,
+  `Anbu.Controls` or `Sable.Time` once that file imports them, and needs
+  no import of its own (#493).
+  An expression of the markup (`@…` in content and attributes, the headers
+  of `@if`, `@for` and `@switch`) — a name and a literal as much as any
+  other — is Sable (#436): the same generator writes each one as a method
+  of the document's class, a class for every document that has code or
+  an expression, which names the code's members, the document's `@param`s
+  (a page's are what the program put in the scope it builds the page in,
+  typed), the items of the `@for`s around it, typed as their lists are,
+  the `let:`s of a template, and the elements its `ref`s name
+  (`MarkupCompiledExpression`). An `@switch` is one method that chooses
+  the section by Sable's patterns, `when` guards included. The build works
+  each out as a value that follows the signals it reads, and works again
+  one that reads the code's members after the code refreshes. `on:`,
+  `bind:`, `change:` and `ref` stay paths, which name a handler, a signal
+  or an element. An expression written since the program was built, in a
+  document whose code was, is M346, which says to build again: hot reload
+  shows it, and reloads the rest.
   A document that says `@component Card` is compiled in by the same
   generator, its text and its code, and the program registers every one at
   once (`types.register(components: Views.markupComponents())`), each the
