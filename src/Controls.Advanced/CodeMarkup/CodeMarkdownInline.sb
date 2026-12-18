@@ -1,325 +1,1149 @@
 module Anbu.Controls.Advanced
 
-// Reads the text of a block of Markdown into runs: code, links, line breaks
-// and emphasis, the last by CommonMark's delimiter runs — a run of '*' or
-// '_' opens where a word starts after it and closes where one ends before
-// it, and a '_' inside a word does neither.
+// Reads the text of a block of Markdown into inlines (`CodeMarkdownNode`)
+// by CommonMark 0.31.2's rules, as its reference parser does: code spans,
+// backslash escapes, entities, autolinks, HTML, line breaks, links and
+// pictures (inline, and by the definitions of `CodeMarkdown.references`),
+// and emphasis by its delimiter runs, each run that closes matched with the
+// nearest before it that opens and is not excluded by the rule of three.
+// And GitHub's: `~struck~`, `[^footnote]` references and bare links
+// (`www.…`, `https://…`, addresses).
 final class CodeMarkdownInline {
-    var runs: CodeMarkdownRun[>..] = []
-    let source: Char[>..]
-    var at: Int = 0
-    var plain: String = ""
+    let subject: Char[>..]
+    var pos: Int = 0
+    let root: CodeMarkdownNode
+    weak var owner: CodeMarkdown? = none
 
-    // The delimiter runs met, each a run of its own in `runs`: which, how
-    // many of its characters are left, and whether it can open and close.
-    var marks: Mark[>..] = []
+    // The runs of '*', '_' and '~' met that may open or close, the newest
+    // on top; and the '[' and '![' not yet closed.
+    var delimiters: Delimiter? = none
+    var brackets: Bracket? = none
 
-    struct Mark {
-        var run: Int
-        var character: Char
+    final class Delimiter {
+        let character: Char
         var count: Int
-        let whole: Int
-        var opens: Bool
-        var closes: Bool
+        let original: Int
+        let node: CodeMarkdownNode
+        var canOpen: Bool
+        var canClose: Bool
+        var previous: Delimiter? = none
+        weak var next: Delimiter? = none
 
-        init(run: Int, character: Char, count: Int, opens: Bool, closes: Bool) {
-            self.run = run
+        init(_ character: Char, _ count: Int, _ node: CodeMarkdownNode, canOpen: Bool, canClose: Bool) {
             self.character = character
             self.count = count
-            whole = count
-            self.opens = opens
-            self.closes = closes
+            original = count
+            self.node = node
+            self.canOpen = canOpen
+            self.canClose = canClose
         }
     }
 
-    init(_ text: String) {
-        source = CodeBuffer.characters(text)
-        read()
-    }
+    final class Bracket {
+        let node: CodeMarkdownNode
+        var previous: Bracket? = none
+        let previousDelimiter: Delimiter?
+        let index: Int
+        let image: Bool
+        var active: Bool = true
+        var bracketAfter: Bool = false
 
-    fn read() {
-        while at < source.count {
-            let character = source[at]
-            if character == '\\' && at + 1 < source.count {
-                let next = source[at + 1]
-                if next == '\n' {
-                    lineBreak(after: at + 2)
-                    continue
-                }
-
-                if next.isAsciiPunctuation {
-                    plain += "\(next)"
-                    at += 2
-                    continue
-                }
-            } else if character == '\n' {
-                // Two spaces before it are a line break, or it is a space.
-                if plain.hasSuffix("  ") {
-                    plain = plain.trimmedEnd()
-                    lineBreak(after: at + 1)
-                } else {
-                    plain = plain.trimmedEnd() + " "
-                    at += 1
-                }
-
-                continue
-            } else if character == '`' && code() {
-                continue
-            } else if character == '[' && link() {
-                continue
-            } else if character == '<' && autolink() {
-                continue
-            } else if character == '&' && entity() {
-                continue
-            } else if character == '*' || character == '_' {
-                mark(character)
-                continue
-            }
-
-            plain += "\(character)"
-            at += 1
-        }
-
-        flush()
-        emphasise()
-    }
-
-    fn flush() {
-        if !plain.isEmpty {
-            runs.append(CodeMarkdownRun(plain))
-            plain = ""
+        init(_ node: CodeMarkdownNode, _ index: Int, _ image: Bool, _ previousDelimiter: Delimiter?) {
+            self.node = node
+            self.index = index
+            self.image = image
+            self.previousDelimiter = previousDelimiter
         }
     }
 
-    fn lineBreak(after next: Int) {
-        flush()
-        runs.append(CodeMarkdownRun("\n"))
-        at = next
+    // A text's inlines, the references and footnotes of a document known.
+    init(_ text: String, _ document: CodeMarkdown?) {
+        subject = CodeBuffer.characters(text)
+        root = CodeMarkdownNode(.Holder)
+        owner = document
+        while pos < subject.count {
+            parseInline()
+        }
+
+        processEmphasis(none)
+        CodeMarkdownInline.merge(root)
+        CodeMarkdownInline.autolinks(root)
     }
 
-    // Code between two runs of as many backticks: one space is taken off
-    // each side where both have one, as a backtick inside needs.
-    fn code() -> Bool {
-        let length = CodeMarkdown.run(of: '`', source, at)
-        var end = at + length
-        while end < source.count {
-            if source[end] != '`' {
-                end += 1
+    // A reader of some characters that reads nothing until asked: what a
+    // link reference definition is read with.
+    init(characters: Char[>..]) {
+        subject = characters
+        root = CodeMarkdownNode(.Holder)
+    }
+
+    fn peek() -> Char => pos < subject.count ? subject[pos] : '\u{0}'
+
+    var atEnd: Bool => pos >= subject.count
+
+    fn append(_ node: CodeMarkdownNode) {
+        root.appendChild(node)
+    }
+
+    fn text(_ words: String) {
+        append(CodeMarkdownNode(.Text, words))
+    }
+
+    fn parseInline() {
+        let character = subject[pos]
+        var done = false
+        match character {
+            case '\n'          => done = parseNewline()
+            case '\\'          => done = parseBackslash()
+            case '`'           => done = parseBackticks()
+            case '*', '_', '~' => done = handleDelimiter(character)
+            case '['           => done = parseOpenBracket()
+            case '!'           => done = parseBang()
+            case ']'           => done = parseCloseBracket()
+            case '<'           => done = parseAutolink() || parseHtml()
+            case '&'           => done = parseEntity()
+            case _             => done = parseString()
+        }
+
+        if !done {
+            pos += 1
+            text("\(character)")
+        }
+    }
+
+    static fn isSpecial(_ character: Char) -> Bool {
+        return match character {
+            case '\n', '\\', '`', '*', '_', '~', '[', ']', '!', '<', '&' => true
+            case _                                                       => false
+        }
+    }
+
+    fn parseString() -> Bool {
+        let start = pos
+        while pos < subject.count && !CodeMarkdownInline.isSpecial(subject[pos]) {
+            pos += 1
+        }
+
+        if pos == start {
+            return false
+        }
+
+        text(CodeMarkdown.string(subject, from: start, to: pos))
+        return true
+    }
+
+    fn parseNewline() -> Bool {
+        pos += 1
+        var hard = false
+        if let last = root.lastChild {
+            if last.kind == .Text && last.text.hasSuffix(" ") {
+                hard = last.text.hasSuffix("  ")
+                last.text = last.text.trimmedEnd(where: { each in each == ' ' })
+            }
+        }
+
+        append(CodeMarkdownNode(hard ? .LineBreak : .SoftBreak))
+        while pos < subject.count && (subject[pos] == ' ' || subject[pos] == '\t') {
+            pos += 1
+        }
+
+        return true
+    }
+
+    fn parseBackslash() -> Bool {
+        pos += 1
+        let next = peek()
+        if next == '\n' {
+            pos += 1
+            append(CodeMarkdownNode(.LineBreak))
+        } else if !atEnd && next.isAsciiPunctuation {
+            pos += 1
+            text("\(next)")
+        } else {
+            text("\\")
+        }
+
+        return true
+    }
+
+    fn parseBackticks() -> Bool {
+        let ticks = CodeMarkdown.run(of: '`', subject, pos)
+        let after = pos + ticks
+        var at = after
+        while at < subject.count {
+            if subject[at] != '`' {
+                at += 1
                 continue
             }
 
-            let closing = CodeMarkdown.run(of: '`', source, end)
-            if closing != length {
-                end += closing
+            let closing = CodeMarkdown.run(of: '`', subject, at)
+            if closing == ticks {
+                var words = CodeMarkdown.string(subject, from: after, to: at).replacing("\n", with: " ")
+                if words.count >= 2 && words.hasPrefix(" ") && words.hasSuffix(" ") && !words.trimmed().isEmpty {
+                    words = words.slice(from: 1, to: words.count - 1)
+                }
+
+                append(CodeMarkdownNode(.Code, words))
+                pos = at + closing
+                return true
+            }
+
+            at += closing
+        }
+
+        text("`".repeated(ticks))
+        pos = after
+        return true
+    }
+
+    // ---- Emphasis -------------------------------------------------------------------------
+
+    static fn isUnicodeWhitespace(_ character: Char) -> Bool => character == '\n' || character.isWhitespace || character.generalCategory == .SpaceSeparator
+
+    static fn isPunctuation(_ character: Char) -> Bool => character.isPunctuation || character.isSymbol
+
+    fn handleDelimiter(_ character: Char) -> Bool {
+        let start = pos
+        let count = CodeMarkdown.run(of: character, subject, pos)
+        let before = start == 0 ? '\n' : subject[start - 1]
+        let after = start + count < subject.count ? subject[start + count] : '\n'
+        let afterSpace = CodeMarkdownInline.isUnicodeWhitespace(after)
+        let afterMark = CodeMarkdownInline.isPunctuation(after)
+        let beforeSpace = CodeMarkdownInline.isUnicodeWhitespace(before)
+        let beforeMark = CodeMarkdownInline.isPunctuation(before)
+        let left = !afterSpace && (!afterMark || beforeSpace || beforeMark)
+        let right = !beforeSpace && (!beforeMark || afterSpace || afterMark)
+        var canOpen = left
+        var canClose = right
+        if character == '_' {
+            canOpen = left && (!right || beforeMark)
+            canClose = right && (!left || afterMark)
+        }
+
+        pos += count
+        let node = CodeMarkdownNode(.Text, CodeMarkdown.string(subject, from: start, to: pos))
+        append(node)
+        if (canOpen || canClose) && (character != '~' || count <= 2) {
+            let made = Delimiter(character, count, node, canOpen: canOpen, canClose: canClose)
+            made.previous = delimiters
+            if let below = delimiters {
+                below.next = made
+            }
+
+            delimiters = made
+        }
+
+        return true
+    }
+
+    fn removeDelimiter(_ gone: Delimiter) {
+        if let below = gone.previous {
+            below.next = gone.next
+        }
+
+        if let above = gone.next {
+            above.previous = gone.previous
+        } else {
+            delimiters = gone.previous
+        }
+    }
+
+    // Which of the bounds below which no opener is looked for again a
+    // closer uses: by its character, whether it can open, and its length
+    // modulo three.
+    static fn slot(_ closer: Delimiter) -> Int {
+        let character = closer.character == '*' ? 0 : (closer.character == '_' ? 1 : 2)
+        return character * 6 + (closer.canOpen ? 3 : 0) + closer.original % 3
+    }
+
+    fn processEmphasis(_ bottom: Delimiter?) {
+        var bounds: Delimiter?[>..] = []
+        var bounded: Bool[>..] = []
+        for _ in 0..<18 {
+            bounds.append(bottom)
+            bounded.append(false)
+        }
+
+        // The first delimiter above the bottom.
+        var closer = delimiters
+        while let each = closer {
+            if each.previous === bottom {
+                break
+            }
+
+            closer = each.previous
+        }
+
+        while let current = closer {
+            if !current.canClose {
+                closer = current.next
                 continue
             }
 
-            var from = at + length
-            var to = end
-            if to - from > 2 && source[from] == ' ' && source[to - 1] == ' ' {
-                from += 1
-                to -= 1
+            let slot = CodeMarkdownInline.slot(current)
+            var opener = current.previous
+            var found = false
+            while let each = opener {
+                if each === bottom || (bounded[slot] && each === bounds[slot]) {
+                    break
+                }
+
+                let odd = (current.canOpen || each.canClose) && current.original % 3 != 0 && (each.original + current.original) % 3 == 0
+                if each.character == current.character && each.canOpen && (current.character == '~' ? each.count == current.count : !odd) {
+                    found = true
+                    break
+                }
+
+                opener = each.previous
             }
 
-            flush()
-            var made = CodeMarkdownRun(CodeMarkdown.string(source, from: from, to: to).replacing("\n", with: " "))
-            made.isCode = true
-            runs.append(made)
-            at = end + length
+            if !found {
+                closer = current.next
+                bounds[slot] = current.previous
+                bounded[slot] = true
+                if !current.canOpen {
+                    removeDelimiter(current)
+                }
+
+                continue
+            }
+
+            let start = opener!
+            let used = current.character == '~' ? current.count : (current.count >= 2 && start.count >= 2 ? 2 : 1)
+            start.count -= used
+            current.count -= used
+            start.node.text = start.node.text.slice(from: 0, to: start.node.text.count - used)
+            current.node.text = current.node.text.slice(from: 0, to: current.node.text.count - used)
+            let kind: CodeMarkdownNode.Kind = current.character == '~' ? .Strikethrough : (used == 1 ? .Emphasis : .Strong)
+            let made = CodeMarkdownNode(kind)
+            var moving = start.node.next
+            while let each = moving {
+                if each === current.node {
+                    break
+                }
+
+                moving = each.next
+                made.appendChild(each)
+            }
+
+            start.node.insertAfter(made)
+            // Those between opened and closed nothing.
+            start.next = current
+            current.previous = start
+            if start.count == 0 {
+                start.node.unlink()
+                removeDelimiter(start)
+            }
+
+            if current.count == 0 {
+                current.node.unlink()
+                let after = current.next
+                removeDelimiter(current)
+                closer = after
+            }
+        }
+
+        while let top = delimiters {
+            if top === bottom {
+                break
+            }
+
+            removeDelimiter(top)
+        }
+    }
+
+    // ---- Links ----------------------------------------------------------------------------
+
+    fn addBracket(_ node: CodeMarkdownNode, _ index: Int, _ image: Bool) {
+        if let open = brackets {
+            open.bracketAfter = true
+        }
+
+        let made = Bracket(node, index, image, delimiters)
+        made.previous = brackets
+        brackets = made
+    }
+
+    fn removeBracket() {
+        if let open = brackets {
+            brackets = open.previous
+        }
+    }
+
+    fn parseOpenBracket() -> Bool {
+        let start = pos
+        pos += 1
+        let node = CodeMarkdownNode(.Text, "[")
+        append(node)
+        addBracket(node, start, false)
+        return true
+    }
+
+    fn parseBang() -> Bool {
+        let start = pos
+        pos += 1
+        if peek() == '[' {
+            pos += 1
+            let node = CodeMarkdownNode(.Text, "![")
+            append(node)
+            addBracket(node, start + 1, true)
+        } else {
+            text("!")
+        }
+
+        return true
+    }
+
+    fn parseCloseBracket() -> Bool {
+        pos += 1
+        let start = pos
+        guard let opener = brackets else {
+            text("]")
             return true
         }
 
-        // Never closed: text, all of them.
-        plain += "`".repeated(length)
-        at += length
+        if !opener.active {
+            text("]")
+            removeBracket()
+            return true
+        }
+
+        let image = opener.image
+        let saved = pos
+        var matched = false
+        var destination = ""
+        var title = ""
+        if peek() == '(' {
+            pos += 1
+            spnl()
+            if let given = parseLinkDestination() {
+                destination = given
+                spnl()
+                if pos > 0 && CodeMarkdownInline.isSpace(subject[pos - 1]) {
+                    if let named = parseLinkTitle() {
+                        title = named
+                    }
+                }
+
+                spnl()
+                if peek() == ')' && !atEnd {
+                    pos += 1
+                    matched = true
+                }
+            }
+
+            if !matched {
+                pos = saved
+            }
+        }
+
+        var label: String? = none
+        if !matched {
+            let before = pos
+            let length = parseLinkLabel()
+            if length > 2 {
+                label = CodeMarkdown.string(subject, from: before + 1, to: before + length - 1)
+            } else if !opener.bracketAfter {
+                label = CodeMarkdown.string(subject, from: opener.index + 1, to: start - 1)
+            }
+
+            if length == 0 {
+                pos = saved
+            }
+
+            if let named = label {
+                if let document = owner {
+                    if let (target, named) = document.references[CodeMarkdown.normalized(named)] {
+                        destination = target
+                        title = named
+                        matched = true
+                    }
+                }
+            }
+        }
+
+        if matched {
+            let made = CodeMarkdownNode(image ? .Image : .Link)
+            made.destination = destination
+            made.title = title
+            var moving = opener.node.next
+            while let each = moving {
+                moving = each.next
+                made.appendChild(each)
+            }
+
+            append(made)
+            processEmphasis(opener.previousDelimiter)
+            removeBracket()
+            opener.node.unlink()
+            if !image {
+                var earlier = brackets
+                while let each = earlier {
+                    if !each.image {
+                        each.active = false
+                    }
+
+                    earlier = each.previous
+                }
+            }
+
+            return true
+        }
+
+        // A footnote referred to: "[^label]" where it is defined.
+        let inside = CodeMarkdown.string(subject, from: opener.index + 1, to: start - 1)
+        if !image && inside.hasPrefix("^") && inside.count > 1 {
+            if let document = owner {
+                if let note = document.refer(inside.slice(from: 1, to: inside.count)) {
+                    var moving = opener.node.next
+                    while let each = moving {
+                        moving = each.next
+                        each.unlink()
+                    }
+
+                    let made = CodeMarkdownNode(.FootnoteReference, note.label)
+                    made.number = note.number
+                    append(made)
+                    removeBracket()
+                    opener.node.unlink()
+                    pos = start
+                    return true
+                }
+            }
+        }
+
+        removeBracket()
+        pos = start
+        text("]")
         return true
     }
 
-    // "[text](target)", perhaps with a title, which is not shown.
-    fn link() -> Bool {
-        var depth = 0
-        var end = at
-        while end < source.count {
-            if source[end] == '\\' {
-                end += 2
+    static fn isSpace(_ character: Char) -> Bool => character == ' ' || character == '\t' || character == '\n' || character == '\u{B}' || character == '\u{C}' || character == '\r'
+
+    // Spaces and tabs, at most one line break, and spaces and tabs.
+    fn spnl() {
+        while pos < subject.count && (subject[pos] == ' ' || subject[pos] == '\t') {
+            pos += 1
+        }
+
+        if pos < subject.count && subject[pos] == '\n' {
+            pos += 1
+        }
+
+        while pos < subject.count && (subject[pos] == ' ' || subject[pos] == '\t') {
+            pos += 1
+        }
+    }
+
+    // A link's destination, its escapes and entities read: in '<' and '>',
+    // or with no space and its parentheses balanced.
+    fn parseLinkDestination() -> String? {
+        if peek() == '<' && !atEnd {
+            var at = pos + 1
+            while at < subject.count {
+                let character = subject[at]
+                if character == '\\' && at + 1 < subject.count && subject[at + 1].isAsciiPunctuation {
+                    at += 2
+                    continue
+                }
+
+                if character == '>' {
+                    let found = CodeMarkdown.string(subject, from: pos + 1, to: at)
+                    pos = at + 1
+                    return CodeMarkdownInline.unescaped(found)
+                }
+
+                if character == '<' || character == '\n' {
+                    return none
+                }
+
+                at += 1
+            }
+
+            return none
+        }
+
+        let saved = pos
+        var open = 0
+        while pos < subject.count {
+            let character = subject[pos]
+            if character == '\\' && pos + 1 < subject.count && subject[pos + 1].isAsciiPunctuation {
+                pos += 2
+            } else if character == '(' {
+                pos += 1
+                open += 1
+            } else if character == ')' {
+                if open < 1 {
+                    break
+                }
+
+                pos += 1
+                open -= 1
+            } else if CodeMarkdownInline.isSpace(character) || character.isAsciiControl {
+                break
+            } else {
+                pos += 1
+            }
+        }
+
+        if (pos == saved && peek() != ')') || open != 0 {
+            pos = saved
+            return none
+        }
+
+        if pos == saved && atEnd {
+            return none
+        }
+
+        return CodeMarkdownInline.unescaped(CodeMarkdown.string(subject, from: saved, to: pos))
+    }
+
+    // A link's title in '"', '\'' or parentheses, its escapes and entities
+    // read.
+    fn parseLinkTitle() -> String? {
+        let open = peek()
+        if atEnd || !(open == '"' || open == '\'' || open == '(') {
+            return none
+        }
+
+        let close = open == '(' ? ')' : open
+        var at = pos + 1
+        while at < subject.count {
+            let character = subject[at]
+            if character == '\\' && at + 1 < subject.count {
+                at += 2
                 continue
             }
 
-            if source[end] == '[' {
-                depth += 1
-            } else if source[end] == ']' {
-                depth -= 1
-                if depth == 0 {
-                    break
-                }
+            if character == close {
+                let found = CodeMarkdown.string(subject, from: pos + 1, to: at)
+                pos = at + 1
+                return CodeMarkdownInline.unescaped(found)
             }
 
-            end += 1
+            if open == '(' && character == '(' {
+                return none
+            }
+
+            at += 1
         }
 
-        if end + 1 >= source.count || source[end + 1] != '(' {
+        return none
+    }
+
+    // A link label, "[…]" with no bracket in it not escaped and at most 999
+    // characters: how long it is, its brackets with it; 0 for none.
+    fn parseLinkLabel() -> Int {
+        if peek() != '[' || atEnd {
+            return 0
+        }
+
+        var at = pos + 1
+        while at < subject.count {
+            let character = subject[at]
+            if character == '\\' && at + 1 < subject.count {
+                at += 2
+                continue
+            }
+
+            if character == '[' {
+                return 0
+            }
+
+            if character == ']' {
+                let length = at + 1 - pos
+                if length > 1001 {
+                    return 0
+                }
+
+                pos = at + 1
+                return length
+            }
+
+            at += 1
+        }
+
+        return 0
+    }
+
+    // A link reference definition at the start of some characters, kept in
+    // a document's references where its label is new: how many characters
+    // it took, its line break with it; 0 for none.
+    static fn reference(_ text: Char[>..], _ document: CodeMarkdown) -> Int {
+        let reader = CodeMarkdownInline(characters: text)
+        let length = reader.parseLinkLabel()
+        if length == 0 {
+            return 0
+        }
+
+        let label = CodeMarkdown.string(text, from: 1, to: length - 1)
+        if reader.peek() != ':' || reader.atEnd {
+            return 0
+        }
+
+        reader.pos += 1
+        reader.spnl()
+        guard let destination = reader.parseLinkDestination() else {
+            return 0
+        }
+
+        let beforeTitle = reader.pos
+        reader.spnl()
+        var title: String? = none
+        if reader.pos != beforeTitle {
+            title = reader.parseLinkTitle()
+        }
+
+        if title == none {
+            reader.pos = beforeTitle
+        }
+
+        var atLineEnd = reader.lineEnd()
+        if !atLineEnd {
+            if title == none {
+                return 0
+            }
+
+            title = none
+            reader.pos = beforeTitle
+            atLineEnd = reader.lineEnd()
+        }
+
+        if !atLineEnd {
+            return 0
+        }
+
+        let key = CodeMarkdown.normalized(label)
+        if key.isEmpty {
+            return 0
+        }
+
+        if document.references[key] == none {
+            document.references[key] = (destination, title ?? "")
+        }
+
+        return reader.pos
+    }
+
+    // Spaces and tabs to the line's end, taken with its line break.
+    fn lineEnd() -> Bool {
+        var at = pos
+        while at < subject.count && (subject[at] == ' ' || subject[at] == '\t') {
+            at += 1
+        }
+
+        if at < subject.count && subject[at] != '\n' {
             return false
         }
 
-        var close = end + 2
-        var nested = 0
-        while close < source.count && source[close] != '\n' {
-            if source[close] == '(' {
-                nested += 1
-            } else if source[close] == ')' {
-                if nested == 0 {
-                    break
-                }
-
-                nested -= 1
-            }
-
-            close += 1
-        }
-
-        if close >= source.count || source[close] != ')' {
-            return false
-        }
-
-        let inside = CodeMarkdown.rest(CodeBuffer.characters(CodeMarkdown.string(source, from: end + 2, to: close).trimmed()), from: 0)
-        var target = CodeMarkdown.firstWord(inside, from: 0)
-        if target.hasPrefix("<") && target.hasSuffix(">") {
-            target = target.trimmingPrefix("<").trimmingSuffix(">")
-        }
-
-        flush()
-        for each in CodeMarkdownInline(CodeMarkdown.string(source, from: at + 1, to: end)).runs {
-            var made = each
-            made.link = target
-            runs.append(made)
-        }
-
-        at = close + 1
+        pos = at < subject.count ? at + 1 : at
         return true
     }
 
-    // "<https://example.com>".
-    fn autolink() -> Bool {
-        var end = at + 1
-        var schemed = false
-        while end < source.count && source[end] != '>' {
-            if source[end].isWhitespace || source[end] == '<' {
+    // "<scheme:…>" or "<address@domain>".
+    fn parseAutolink() -> Bool {
+        var at = pos + 1
+        while at < subject.count && subject[at] != '>' {
+            let character = subject[at]
+            if character == '<' || character.codePoint <= 0x20 {
                 return false
             }
 
-            schemed = schemed || (source[end] == ':' && end > at + 2)
-            end += 1
+            at += 1
         }
 
-        if end >= source.count || !schemed {
+        if at >= subject.count {
             return false
         }
 
-        flush()
-        var made = CodeMarkdownRun(CodeMarkdown.string(source, from: at + 1, to: end))
-        made.link = made.text
-        runs.append(made)
-        at = end + 1
-        return true
-    }
+        let inside = CodeMarkdown.string(subject, from: pos + 1, to: at)
+        if CodeMarkdownInline.isScheme(inside) {
+            let made = CodeMarkdownNode(.Link)
+            made.destination = inside
+            made.appendChild(CodeMarkdownNode(.Text, inside))
+            append(made)
+            pos = at + 1
+            return true
+        }
 
-    static let entities: (String, String)[>..] = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&nbsp;", "\u{A0}")]
-
-    fn entity() -> Bool {
-        for (name, meaning) in CodeMarkdownInline.entities {
-            if CodeMarkdown.string(source, from: at, to: at + name.count) == name {
-                plain += meaning
-                at += name.count
-                return true
-            }
+        if CodeMarkdownInline.isAddress(inside) {
+            let made = CodeMarkdownNode(.Link)
+            made.destination = "mailto:" + inside
+            made.appendChild(CodeMarkdownNode(.Text, inside))
+            append(made)
+            pos = at + 1
+            return true
         }
 
         return false
     }
 
-    // ---- Emphasis --------------------------------------------------------------------
+    // A scheme of 2 to 32 letters, digits, '+', '.' and '-', a letter
+    // first, then ':'.
+    static fn isScheme(_ text: String) -> Bool {
+        var length = 0
+        for character in text {
+            if character == ':' {
+                return length >= 2 && length <= 32
+            }
 
-    fn mark(_ character: Char) {
-        let length = CodeMarkdown.run(of: character, source, at)
-        let before = at > 0 ? source[at - 1] : ' '
-        let after = at + length < source.count ? source[at + length] : ' '
-        let left = !after.isWhitespace && (!CodeMarkdownInline.isMark(after) || before.isWhitespace || CodeMarkdownInline.isMark(before))
-        let right = !before.isWhitespace && (!CodeMarkdownInline.isMark(before) || after.isWhitespace || CodeMarkdownInline.isMark(after))
-        flush()
-        let wordy = character == '_'
-        marks.append(Mark(
-            run: runs.count, character: character, count: length,
-            opens: left && (!wordy || !right || CodeMarkdownInline.isMark(before)),
-            closes: right && (!wordy || !left || CodeMarkdownInline.isMark(after))
-        ))
-        runs.append(CodeMarkdownRun(CodeMarkdown.string(source, from: at, to: at + length)))
-        at += length
+            let fits = length == 0 ? character.isAsciiLetter : (character.isAsciiAlphanumeric || character == '+' || character == '.' || character == '-')
+            if !fits {
+                return false
+            }
+
+            length += 1
+        }
+
+        return false
     }
 
-    static fn isMark(_ character: Char) -> Bool => character.isPunctuation || character.generalCategory.isSymbol
+    // An e-mail address as CommonMark's autolinks take one.
+    static fn isAddress(_ text: String) -> Bool {
+        let characters = CodeBuffer.characters(text)
+        var at = 0
+        while at < characters.count && characters[at] != '@' {
+            let character = characters[at]
+            if !(character.isAsciiAlphanumeric || ".!#$%&'*+/=?^_`{|}~-".contains(character: character)) {
+                return false
+            }
 
-    // Whether one opens what the other closes: of one character, and, where
-    // either could do both, not of lengths that make a multiple of three
-    // unless each is one (CommonMark's rules 9 and 10).
-    static fn pair(_ opener: Mark, _ closer: Mark) -> Bool {
-        if !opener.opens || opener.count == 0 || opener.character != closer.character {
+            at += 1
+        }
+
+        if at == 0 || at >= characters.count {
             return false
         }
 
-        let either = opener.closes || closer.opens
-        return !either || (opener.whole + closer.whole) % 3 != 0 || (opener.whole % 3 == 0 && closer.whole % 3 == 0)
+        return CodeMarkdownInline.isDomain(CodeMarkdown.rest(characters, from: at + 1), strict: true)
     }
 
-    // Each run that closes, with the nearest before it that opens: two of
-    // them strong where both have two, one emphasis.
-    fn emphasise() {
-        var closer = 0
-        while closer < marks.count {
-            if !marks[closer].closes || marks[closer].count == 0 {
-                closer += 1
+    // Labels of letters, digits and '-' between dots, none starting or
+    // ending with '-' (`strict`), or GitHub's, which allow '_'.
+    static fn isDomain(_ text: Char[>..], strict: Bool) -> Bool {
+        if text.isEmpty {
+            return false
+        }
+
+        var label = 0
+        var previous = '.'
+        for character in text {
+            if character == '.' {
+                if label == 0 || (strict && previous == '-') {
+                    return false
+                }
+
+                label = 0
+            } else if character.isAsciiAlphanumeric || character == '-' || (!strict && character == '_') {
+                if label == 0 && strict && character == '-' {
+                    return false
+                }
+
+                label += 1
+                if label > 63 {
+                    return false
+                }
+            } else {
+                return false
+            }
+
+            previous = character
+        }
+
+        return label > 0 && !(strict && previous == '-')
+    }
+
+    fn parseHtml() -> Bool {
+        guard let end = CodeMarkdownHtml.inline(subject, pos) else {
+            return false
+        }
+
+        append(CodeMarkdownNode(.Html, CodeMarkdown.string(subject, from: pos, to: end)))
+        pos = end
+        return true
+    }
+
+    fn parseEntity() -> Bool {
+        guard let (meaning, length) = CodeMarkdownEntities.read(subject, pos) else {
+            return false
+        }
+
+        text(meaning)
+        pos += length
+        return true
+    }
+
+    // ---- After ----------------------------------------------------------------------------
+
+    // Text beside text made one.
+    static fn merge(_ node: CodeMarkdownNode) {
+        var at = node.firstChild
+        while let each = at {
+            if each.kind == .Text {
+                while let next = each.next {
+                    if next.kind != .Text {
+                        break
+                    }
+
+                    each.text += next.text
+                    next.unlink()
+                }
+            } else {
+                CodeMarkdownInline.merge(each)
+            }
+
+            at = each.next
+        }
+    }
+
+    // GitHub's bare links in text outside links: "www." and "http://" or
+    // "https://" at a word's start, and addresses.
+    static fn autolinks(_ node: CodeMarkdownNode) {
+        var at = node.firstChild
+        while let each = at {
+            at = each.next
+            if each.kind == .Text {
+                CodeMarkdownInline.link(each)
+            } else if each.kind != .Link && each.kind != .Image {
+                CodeMarkdownInline.autolinks(each)
+            }
+        }
+    }
+
+    // A text node with the bare links in it made links.
+    static fn link(_ node: CodeMarkdownNode) {
+        let text = CodeBuffer.characters(node.text)
+        var start = 0
+        var at = 0
+        var last = node
+        while at < text.count {
+            guard let (end, target) = CodeMarkdownInline.bareLink(text, at) else {
+                at += 1
                 continue
             }
 
-            var opener = closer - 1
-            while opener >= 0 && !CodeMarkdownInline.pair(marks[opener], marks[closer]) {
-                opener -= 1
+            var from = at
+            if target.hasPrefix("mailto:") {
+                from = at - (target.count - 7 - (end - at))
             }
 
-            if opener < 0 {
-                closer += 1
+            if from > start {
+                let before = CodeMarkdownNode(.Text, CodeMarkdown.string(text, from: start, to: from))
+                last.insertAfter(before)
+                last = before
+            }
+
+            let made = CodeMarkdownNode(.Link)
+            made.destination = target
+            made.appendChild(CodeMarkdownNode(.Text, CodeMarkdown.string(text, from: from, to: end)))
+            last.insertAfter(made)
+            last = made
+            start = end
+            at = end
+        }
+
+        if last === node {
+            return
+        }
+
+        if start < text.count {
+            last.insertAfter(CodeMarkdownNode(.Text, CodeMarkdown.string(text, from: start, to: text.count)))
+        }
+
+        node.unlink()
+    }
+
+    // A bare link at a place: where it ends and where it goes. An address
+    // is found at its '@', and starts where its name does.
+    static fn bareLink(_ text: Char[>..], _ at: Int) -> (Int, String)? {
+        let before = at > 0 ? text[at - 1] : ' '
+        let wordStart = at == 0 || before.isWhitespace || before == '*' || before == '_' || before == '~' || before == '('
+        if wordStart {
+            var scheme = ""
+            if CodeMarkdownHtml.at("www.", text, at) {
+                scheme = "http://"
+            } else if CodeMarkdownHtml.at("http://", text, at) || CodeMarkdownHtml.at("https://", text, at) {
+                scheme = ""
+            } else {
+                return CodeMarkdownInline.address(text, at)
+            }
+
+            let hostStart = scheme.isEmpty ? at + (text[at + 4] == 's' ? 8 : 7) : at
+            var end = at
+            while end < text.count && !text[end].isWhitespace && text[end] != '<' {
+                end += 1
+            }
+
+            end = CodeMarkdownInline.trimmed(text, at, end)
+            var hostEnd = hostStart
+            while hostEnd < end && text[hostEnd] != '/' && text[hostEnd] != '?' && text[hostEnd] != '#' && text[hostEnd] != ':' {
+                hostEnd += 1
+            }
+
+            let host = CodeMarkdown.rest(CodeBuffer.characters(CodeMarkdown.string(text, from: hostStart, to: hostEnd)), from: 0)
+            if host.isEmpty || !CodeMarkdownInline.isHost(host) {
+                return none
+            }
+
+            return (end, scheme + CodeMarkdown.string(text, from: at, to: end))
+        }
+
+        return CodeMarkdownInline.address(text, at)
+    }
+
+    // A host as GitHub links one: a dot in it, and no '_' in its last two
+    // labels.
+    static fn isHost(_ host: Char[>..]) -> Bool {
+        if !CodeMarkdownInline.isDomain(host, strict: false) {
+            return false
+        }
+
+        var dots = 0
+        for character in host {
+            if character == '.' {
+                dots += 1
+            } else if character == '_' && dots >= 0 {
+                continue
+            }
+        }
+
+        if dots == 0 {
+            return false
+        }
+
+        // The last two labels.
+        var seen = 0
+        var index = host.count - 1
+        while index >= 0 {
+            if host[index] == '.' {
+                seen += 1
+                if seen == 2 {
+                    break
+                }
+            } else if host[index] == '_' {
+                return false
+            }
+
+            index -= 1
+        }
+
+        return true
+    }
+
+    // A bare link's end with the punctuation it ends in left out: '?', '!',
+    // '.', ',', ':', '*', '_', '~', a ')' it does not open, and an entity.
+    static fn trimmed(_ text: Char[>..], _ start: Int, _ given: Int) -> Int {
+        var end = given
+        while end > start {
+            let last = text[end - 1]
+            if last == '?' || last == '!' || last == '.' || last == ',' || last == ':' || last == '*' || last == '_' || last == '~' || last == '\'' || last == '"' {
+                end -= 1
                 continue
             }
 
-            let strong = marks[opener].count >= 2 && marks[closer].count >= 2
-            for index in (marks[opener].run + 1)..<marks[closer].run {
-                if strong {
-                    runs[index].isStrong = true
-                } else {
-                    runs[index].isEmphasis = true
+            if last == ')' {
+                var opened = 0
+                var closed = 0
+                var index = start
+                while index < end {
+                    opened += text[index] == '(' ? 1 : 0
+                    closed += text[index] == ')' ? 1 : 0
+                    index += 1
+                }
+
+                if closed > opened {
+                    end -= 1
+                    continue
                 }
             }
 
-            let used = strong ? 2 : 1
-            marks[opener].count -= used
-            marks[closer].count -= used
-            // Those between opened nothing.
-            for index in (opener + 1)..<closer {
-                marks[index].opens = false
+            if last == ';' {
+                var index = end - 2
+                while index > start && text[index].isAsciiAlphanumeric {
+                    index -= 1
+                }
+
+                if index >= start && text[index] == '&' && index < end - 2 {
+                    end = index
+                    continue
+                }
             }
+
+            break
         }
 
-        // What is left of each is text.
-        for each in marks {
-            runs[each.run].text = "\(each.character)".repeated(each.count)
+        return end
+    }
+
+    // An address whose name starts at a place: where it ends, and
+    // "mailto:" and it.
+    static fn address(_ text: Char[>..], _ at: Int) -> (Int, String)? {
+        if at > 0 && (text[at - 1].isAsciiAlphanumeric || text[at - 1] == '.' || text[at - 1] == '+' || text[at - 1] == '-' || text[at - 1] == '_') {
+            return none
         }
 
-        var kept: CodeMarkdownRun[>..] = []
-        for each in runs {
-            if !each.text.isEmpty {
-                kept.append(each)
+        var index = at
+        while index < text.count && (text[index].isAsciiAlphanumeric || text[index] == '.' || text[index] == '+' || text[index] == '-' || text[index] == '_') {
+            index += 1
+        }
+
+        if index == at || index >= text.count || text[index] != '@' {
+            return none
+        }
+
+        var end = index + 1
+        while end < text.count && (text[end].isAsciiAlphanumeric || text[end] == '.' || text[end] == '-' || text[end] == '_') {
+            end += 1
+        }
+
+        while end > index + 1 && text[end - 1] == '.' {
+            end -= 1
+        }
+
+        if end < text.count && (text[end] == '-' || text[end] == '_') {
+            return none
+        }
+
+        let domain = CodeMarkdown.rest(CodeBuffer.characters(CodeMarkdown.string(text, from: index + 1, to: end)), from: 0)
+        if !CodeMarkdownInline.isHost(domain) || domain[domain.count - 1] == '-' || domain[domain.count - 1] == '_' {
+            return none
+        }
+
+        let found = CodeMarkdown.string(text, from: at, to: end)
+        return (end, "mailto:" + found)
+    }
+
+    // ---- Text -----------------------------------------------------------------------------
+
+    // Text with its backslash escapes and entities read.
+    static fn unescaped(_ text: String, backslashes: Bool = true) -> String {
+        if !text.contains("\\") && !text.contains("&") {
+            return text
+        }
+
+        let characters = CodeBuffer.characters(text)
+        var made = ""
+        var at = 0
+        while at < characters.count {
+            let character = characters[at]
+            if backslashes && character == '\\' && at + 1 < characters.count && characters[at + 1].isAsciiPunctuation {
+                made += "\(characters[at + 1])"
+                at += 2
+                continue
             }
+
+            if character == '&' {
+                if let (meaning, length) = CodeMarkdownEntities.read(characters, at) {
+                    made += meaning
+                    at += length
+                    continue
+                }
+            }
+
+            made += "\(character)"
+            at += 1
         }
 
-        runs = kept
+        return made
     }
 }

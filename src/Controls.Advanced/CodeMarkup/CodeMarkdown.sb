@@ -1,186 +1,1147 @@
 module Anbu.Controls.Advanced
 
-// Reads the Markdown of a `CodeMarkup` into blocks of runs, by CommonMark's
-// rules for what it reads of it (`CodeMarkup` says what); anything else is
-// text as it is written.
+// Reads the Markdown of a `CodeMarkup` into a tree of blocks
+// (`CodeMarkdownBlock`) holding inlines (`CodeMarkdownNode`), by
+// CommonMark 0.31.2's rules, as its reference parser (commonmark.js) reads
+// them: a line at a time, each open block it goes on being matched in
+// turn, then the blocks it starts, then what is left of it added to the
+// block it ends in; the inlines of each paragraph, heading and table cell
+// once every block is read, so that every link reference definition is
+// known. And GitHub's additions to it: tables, task list items, footnotes,
+// alerts (`> [!NOTE]`), `<details>` with its `<summary>`, strikethrough and
+// bare links (`CodeMarkdownInline`).
 final class CodeMarkdown {
-    var blocks: CodeMarkdownBlock[>..] = []
+    let document: CodeMarkdownBlock
 
-    // The paragraph or item being read, whose lines are joined.
-    var open: CodeMarkdownBlock? = none
-    var words: String = ""
+    // The deepest block still open, the one the last line ended in, and
+    // the last that the line being read matched.
+    var tip: CodeMarkdownBlock
+    var oldTip: CodeMarkdownBlock
+    var lastMatched: CodeMarkdownBlock
+    var allClosed: Bool = true
 
-    // The columns the text of the list items around starts at, outermost
-    // first.
-    var items: Int[>..] = []
+    // The line being read and where in it: offsets in characters, columns
+    // with tabs to the next multiple of four.
+    var line: Char[>..] = []
+    var lineNumber: Int = 0
+    var offset: Int = 0
+    var column: Int = 0
+    var nextNonspace: Int = 0
+    var nextNonspaceColumn: Int = 0
+    var indent: Int = 0
+    var indented: Bool = false
+    var blank: Bool = false
+    var partiallyConsumedTab: Bool = false
 
-    // A fence open: its characters, how far in it is, and its block.
-    var fence: Char = '`'
-    var fenceLength: Int = 0
-    var fenceIndent: Int = 0
+    // The link reference definitions, by their normalised label: where
+    // each goes and its title.
+    var references: [String: (String, String)] = [:]
+
+    // The footnotes defined, by their normalised label, and those referred
+    // to, in the order they were first.
+    var footnotes: [String: CodeMarkdownBlock] = [:]
+    var footnotesReferred: CodeMarkdownBlock[>..] = []
 
     init(_ source: String) {
-        let text = source.replacing("\r\n", with: "\n").replacing("\r", with: "\n")
-        for line in text.split(separator: '\n') {
-            read(CodeBuffer.characters(line))
+        document = CodeMarkdownBlock(.Document, line: 1)
+        tip = document
+        oldTip = document
+        lastMatched = document
+        var text = source.contains("\r") ? source.replacing("\r\n", with: "\n").replacing("\r", with: "\n") : source
+        if text.contains("\u{0}") {
+            text = text.replacing("\u{0}", with: "\u{FFFD}")
         }
 
-        if fenceLength > 0 {
-            closeFence()
+        var lines: String[>..] = []
+        for each in text.split(separator: '\n') {
+            lines.append(each.toString())
         }
 
-        close()
+        if text.hasSuffix("\n") && !lines.isEmpty {
+            lines.removeLast()
+        }
+
+        for each in lines {
+            incorporate(CodeBuffer.characters(each))
+        }
+
+        while true {
+            let open = tip
+            finalize(open, lineNumber)
+            if open === document {
+                break
+            }
+        }
+
+        refine(document)
+        readInlines(document)
     }
 
-    // ---- Blocks ----------------------------------------------------------------------
+    // ---- Lines -----------------------------------------------------------------------
 
-    fn read(_ given: Char[>..]) {
-        var line = given
-        if fenceLength > 0 {
-            if CodeMarkdown.run(of: fence, line, CodeMarkdown.indent(line)) >= fenceLength && CodeMarkdown.isBlank(line, after: CodeMarkdown.indent(line) + CodeMarkdown.run(of: fence, line, CodeMarkdown.indent(line))) {
-                closeFence()
+    fn incorporate(_ given: Char[>..]) {
+        var container = document
+        oldTip = tip
+        offset = 0
+        column = 0
+        blank = false
+        partiallyConsumedTab = false
+        lineNumber += 1
+        line = given
+
+        // Each open block the line goes on.
+        while let last = container.lastChild {
+            if !last.isOpen {
+                break
+            }
+
+            container = last
+            findNextNonspace()
+            let went = goesOn(container)
+            if went == 1 {
+                container = container.parent ?? document
+                break
+            }
+
+            if went == 2 {
+                return
+            }
+        }
+
+        allClosed = container === oldTip
+        lastMatched = container
+        var matchedLeaf = container.kind != .Paragraph && container.kind != .Table && container.acceptsLines
+        // The blocks it starts.
+        while !matchedLeaf {
+            findNextNonspace()
+            if !indented && !CodeMarkdown.maybeSpecial(nextNonspace < line.count ? line[nextNonspace] : ' ') {
+                advanceNextNonspace()
+                break
+            }
+
+            let started = starts(container)
+            if started == 0 {
+                advanceNextNonspace()
+                break
+            }
+
+            container = tip
+            if started == 2 {
+                matchedLeaf = true
+            }
+        }
+
+        // What is left of it: a paragraph's lazy continuation, or the text
+        // of the block it ends in, or a paragraph of its own.
+        if !allClosed && !blank && tip.kind == .Paragraph {
+            addLine()
+            return
+        }
+
+        closeUnmatchedBlocks()
+        if container.acceptsLines {
+            if container.kind == .Table && blank {
                 return
             }
 
-            let indent = CodeMarkdown.indent(line)
-            words += CodeMarkdown.string(line, from: indent < fenceIndent ? indent : fenceIndent) + "\n"
+            addLine()
+            if container.kind == .Html && container.htmlKind >= 1 && container.htmlKind <= 5 && CodeMarkdownHtml.ends(container.htmlKind, CodeMarkdown.string(line, from: offset)) {
+                finalize(container, lineNumber)
+            }
+        } else if offset < line.count && !blank {
+            _ = addChild(.Paragraph)
+            advanceNextNonspace()
+            addLine()
+        }
+    }
+
+    static fn maybeSpecial(_ character: Char) -> Bool {
+        return match character {
+            case '#', '`', '~', '*', '+', '_', '=', '<', '>', '-', '|', ':', '[' => true
+            case _                                                               => character.isAsciiDigit
+        }
+    }
+
+    fn findNextNonspace() {
+        var at = offset
+        var columns = column
+        while at < line.count {
+            let character = line[at]
+            if character == ' ' {
+                at += 1
+                columns += 1
+            } else if character == '\t' {
+                at += 1
+                columns += 4 - (columns % 4)
+            } else {
+                break
+            }
+        }
+
+        blank = at >= line.count
+        nextNonspace = at
+        nextNonspaceColumn = columns
+        indent = columns - column
+        indented = indent >= 4
+    }
+
+    fn advanceNextNonspace() {
+        offset = nextNonspace
+        column = nextNonspaceColumn
+        partiallyConsumedTab = false
+    }
+
+    // Moves on by characters, or by columns where a tab counts for the
+    // columns to its stop and may be taken in part.
+    fn advanceOffset(_ given: Int, columns: Bool) {
+        var count = given
+        while count > 0 && offset < line.count {
+            if line[offset] == '\t' {
+                let toTab = 4 - (column % 4)
+                if columns {
+                    partiallyConsumedTab = toTab > count
+                    let advance = toTab > count ? count : toTab
+                    column += advance
+                    offset += partiallyConsumedTab ? 0 : 1
+                    count -= advance
+                } else {
+                    partiallyConsumedTab = false
+                    column += toTab
+                    offset += 1
+                    count -= 1
+                }
+            } else {
+                partiallyConsumedTab = false
+                offset += 1
+                column += 1
+                count -= 1
+            }
+        }
+    }
+
+    fn peek(_ at: Int) -> Char => at < line.count ? line[at] : '\n'
+
+    static fn isSpaceOrTab(_ character: Char) -> Bool => character == ' ' || character == '\t'
+
+    fn addLine() {
+        if partiallyConsumedTab {
+            offset += 1
+            let toTab = 4 - (column % 4)
+            tip.content += " ".repeated(toTab)
+        }
+
+        tip.content += CodeMarkdown.string(line, from: offset) + "\n"
+    }
+
+    fn addChild(_ kind: CodeMarkdownBlock.Kind) -> CodeMarkdownBlock {
+        while !tip.canContain(kind) {
+            finalize(tip, lineNumber - 1)
+        }
+
+        let made = CodeMarkdownBlock(kind, line: lineNumber)
+        tip.append(made)
+        tip = made
+        return made
+    }
+
+    fn closeUnmatchedBlocks() {
+        if allClosed {
             return
         }
 
-        var quoted = false
-        var at = CodeMarkdown.indent(line)
-        while at < line.count && line[at] == '>' {
-            quoted = true
-            line = CodeMarkdown.rest(line, from: at + 1 < line.count && line[at + 1] == ' ' ? at + 2 : at + 1)
-            at = CodeMarkdown.indent(line)
+        while oldTip !== lastMatched {
+            let above = oldTip.parent ?? document
+            finalize(oldTip, lineNumber - 1)
+            oldTip = above
         }
 
-        if CodeMarkdown.isBlank(line, after: 0) {
-            close()
-            return
-        }
+        allClosed = true
+    }
 
-        // Out of the list items it is not set in as far as, unless it goes
-        // on with a paragraph's line.
-        while !items.isEmpty && at < items[items.count - 1] && (open == none || marker(line, at) != none) {
-            items.removeLast()
-        }
+    // ---- Going on -----------------------------------------------------------------------
 
-        let length = CodeMarkdown.run(of: line[at], line, at)
-        if (line[at] == '`' || line[at] == '~') && length >= 3 {
-            close()
-            var made = CodeMarkdownBlock(.Code)
-            made.depth = items.count
-            made.isQuoted = quoted
-            made.label = CodeMarkdown.firstWord(line, from: at + length)
-            open = made
-            fence = line[at]
-            fenceLength = length
-            fenceIndent = at
-            return
-        }
+    // Whether a block goes on with the line: 0 it does, 1 it does not, 2
+    // the line is used up (a fence closed).
+    fn goesOn(_ container: CodeMarkdownBlock) -> Int {
+        match container.kind {
+            case .Quote => {
+                if indented || peek(nextNonspace) != '>' {
+                    return 1
+                }
 
-        if CodeMarkdown.isRule(line, at) {
-            close()
-            var made = CodeMarkdownBlock(.Rule)
-            made.isQuoted = quoted
-            blocks.append(made)
-            return
-        }
+                advanceNextNonspace()
+                advanceOffset(1, columns: false)
+                if CodeMarkdown.isSpaceOrTab(peek(offset)) {
+                    advanceOffset(1, columns: true)
+                }
 
-        if line[at] == '#' && length <= 6 && (at + length == line.count || line[at + length] == ' ') {
-            close()
-            var end = line.count
-            while end > at + length && (line[end - 1] == '#' || line[end - 1] == ' ') {
-                end -= 1
+                return 0
             }
 
-            begin(.Heading, quoted)
-            open!.level = length
-            words = CodeMarkdown.string(line, from: at + length, to: end).trimmed()
-            close()
-            return
-        }
+            case .Item, .Footnote => {
+                if blank {
+                    if container.children.isEmpty {
+                        return 1
+                    }
 
-        if let (label, text) = marker(line, at) {
-            close()
-            items.append(text)
-            begin(.Item, quoted)
-            open!.depth = items.count
-            open!.label = label
-            words = CodeMarkdown.string(line, from: text)
-            return
-        }
+                    advanceNextNonspace()
+                } else if indent >= container.markerOffset + container.padding {
+                    advanceOffset(container.markerOffset + container.padding, columns: true)
+                } else {
+                    return 1
+                }
 
-        if open == none {
-            begin(.Paragraph, quoted)
-            words = CodeMarkdown.string(line, from: at)
-        } else {
-            words += "\n" + CodeMarkdown.string(line, from: at)
-        }
-    }
-
-    fn begin(_ kind: CodeMarkdownBlock.Kind, _ quoted: Bool) {
-        var made = CodeMarkdownBlock(kind)
-        made.depth = items.count
-        made.isQuoted = quoted
-        open = made
-        words = ""
-    }
-
-    fn close() {
-        if var made = open {
-            made.runs = CodeMarkdownInline(words).runs
-            blocks.append(made)
-        }
-
-        open = none
-        words = ""
-    }
-
-    fn closeFence() {
-        if var made = open {
-            made.runs = [CodeMarkdownRun(words.trimmingSuffix("\n"))]
-            blocks.append(made)
-        }
-
-        open = none
-        words = ""
-        fenceLength = 0
-    }
-
-    // A list item's bullet or number at a column, and the column its text
-    // starts at; none for a line that starts none.
-    fn marker(_ line: Char[>..], _ at: Int) -> (String, Int)? {
-        var end = at
-        var label = "•"
-        if line[at] == '-' || line[at] == '*' || line[at] == '+' {
-            end = at + 1
-        } else {
-            while end < line.count && line[end].isAsciiDigit && end - at < 9 {
-                end += 1
+                return 0
             }
 
-            if end == at || end >= line.count || !(line[end] == '.' || line[end] == ')') {
+            case .Heading, .Rule => return 1
+            case .Code => {
+                if container.isFenced {
+                    let length = CodeMarkdown.run(of: container.fenceCharacter, line, nextNonspace)
+                    if indent <= 3 && length >= container.fenceLength && CodeMarkdown.isBlank(line, after: nextNonspace + length) {
+                        finalize(container, lineNumber)
+                        return 2
+                    }
+
+                    var left = container.fenceOffset
+                    while left > 0 && CodeMarkdown.isSpaceOrTab(peek(offset)) {
+                        advanceOffset(1, columns: true)
+                        left -= 1
+                    }
+                } else if indent >= 4 {
+                    advanceOffset(4, columns: true)
+                } else if blank {
+                    advanceNextNonspace()
+                } else {
+                    return 1
+                }
+
+                return 0
+            }
+
+            case .Html      => return blank && (container.htmlKind == 6 || container.htmlKind == 7) ? 1 : 0
+            case .Paragraph => return blank ? 1 : 0
+            case .Table     => return blank ? 1 : 0
+            case _          => return 0
+        }
+    }
+
+    // ---- Starting -----------------------------------------------------------------------
+
+    // The block the line starts: 0 none, 1 one that holds others, 2 a leaf.
+    fn starts(_ container: CodeMarkdownBlock) -> Int {
+        let first = peek(nextNonspace)
+        if !indented && first == '>' {
+            advanceNextNonspace()
+            advanceOffset(1, columns: false)
+            if CodeMarkdown.isSpaceOrTab(peek(offset)) {
+                advanceOffset(1, columns: true)
+            }
+
+            closeUnmatchedBlocks()
+            _ = addChild(.Quote)
+            return 1
+        }
+
+        if !indented && first == '[' {
+            if let length = footnoteLabel() {
+                let label = CodeMarkdown.string(line, from: nextNonspace + 2, to: nextNonspace + length - 2)
+                closeUnmatchedBlocks()
+                let made = addChild(.Footnote)
+                made.label = label
+                made.markerOffset = 0
+                made.padding = 4
+                advanceNextNonspace()
+                advanceOffset(length, columns: false)
+                findNextNonspace()
+                advanceNextNonspace()
+                let key = CodeMarkdown.normalized(label)
+                if footnotes[key] == none {
+                    footnotes[key] = made
+                }
+
+                return 1
+            }
+        }
+
+        if !indented && first == '#' {
+            let length = CodeMarkdown.run(of: '#', line, nextNonspace)
+            let after = nextNonspace + length
+            if length <= 6 && (after >= line.count || CodeMarkdown.isSpaceOrTab(line[after])) {
+                advanceNextNonspace()
+                advanceOffset(length, columns: false)
+                closeUnmatchedBlocks()
+                let made = addChild(.Heading)
+                made.level = length
+                made.content = CodeMarkdown.headingText(CodeMarkdown.rest(line, from: offset))
+                advanceOffset(line.count - offset, columns: false)
+                return 2
+            }
+        }
+
+        if !indented && (first == '`' || first == '~') {
+            let length = CodeMarkdown.run(of: first, line, nextNonspace)
+            if length >= 3 && (first == '~' || !CodeMarkdown.contains('`', line, from: nextNonspace + length)) {
+                closeUnmatchedBlocks()
+                let made = addChild(.Code)
+                made.isFenced = true
+                made.fenceLength = length
+                made.fenceCharacter = first
+                made.fenceOffset = indent
+                advanceNextNonspace()
+                advanceOffset(length, columns: false)
+                return 2
+            }
+        }
+
+        if !indented && first == '<' {
+            let rest = CodeMarkdown.string(line, from: nextNonspace)
+            var kind = 1
+            while kind <= 7 {
+                if CodeMarkdownHtml.starts(kind, rest) && (kind < 7 || (container.kind != .Paragraph && !(!allClosed && !blank && tip.kind == .Paragraph))) {
+                    closeUnmatchedBlocks()
+                    let made = addChild(.Html)
+                    made.htmlKind = kind
+                    return 2
+                }
+
+                kind += 1
+            }
+        }
+
+        if !indented && container.kind == .Paragraph && table(container) {
+            return 2
+        }
+
+        if !indented && container.kind == .Paragraph && (first == '=' || first == '-') && CodeMarkdown.isUnderline(line, nextNonspace) {
+            closeUnmatchedBlocks()
+            references(in: container)
+            if !container.content.isEmpty {
+                let made = CodeMarkdownBlock(.Heading, line: container.startLine)
+                made.level = first == '=' ? 1 : 2
+                made.content = container.content
+                replace(container, with: made)
+                tip = made
+                advanceOffset(line.count - offset, columns: false)
+                return 2
+            }
+
+            return 0
+        }
+
+        if !indented && CodeMarkdown.isRule(line, nextNonspace) {
+            closeUnmatchedBlocks()
+            _ = addChild(.Rule)
+            advanceOffset(line.count - offset, columns: false)
+            return 2
+        }
+
+        if (!indented || container.kind == .List) && listItem(container) {
+            return 1
+        }
+
+        if indented && tip.kind != .Paragraph && !blank {
+            advanceOffset(4, columns: true)
+            closeUnmatchedBlocks()
+            _ = addChild(.Code)
+            return 2
+        }
+
+        return 0
+    }
+
+    // A block put where another was, which is closed.
+    fn replace(_ old: CodeMarkdownBlock, with made: CodeMarkdownBlock) {
+        old.isOpen = false
+        guard let holder = old.parent else {
+            return
+        }
+
+        var index = 0
+        while index < holder.children.count {
+            if holder.children[index] === old {
+                holder.children[index] = made
+                made.parent = holder
+                return
+            }
+
+            index += 1
+        }
+    }
+
+    // "[^label]:" at the line's first character: how long it is.
+    fn footnoteLabel() -> Int? {
+        let at = nextNonspace
+        if peek(at + 1) != '^' {
+            return none
+        }
+
+        var end = at + 2
+        while end < line.count && line[end] != ']' {
+            if line[end].isWhitespace || line[end] == '[' {
                 return none
             }
 
             end += 1
-            label = CodeMarkdown.string(line, from: at, to: end)
         }
 
-        if end >= line.count || line[end] != ' ' {
+        if end == at + 2 || end + 1 >= line.count || line[end + 1] != ':' {
             return none
         }
 
-        while end < line.count && line[end] == ' ' {
-            end += 1
-        }
-
-        return end < line.count ? (label, end) : none
+        return end + 2 - at
     }
 
-    // ---- Lines -----------------------------------------------------------------------
+    // A list item's marker: its list opened where it is not the list
+    // that is, and the item in it.
+    fn listItem(_ container: CodeMarkdownBlock) -> Bool {
+        if indent >= 4 {
+            return false
+        }
+
+        let at = nextNonspace
+        let first = peek(at)
+        var length = 0
+        var ordered = false
+        var start = 1
+        var label = ""
+        if first == '-' || first == '+' || first == '*' {
+            length = 1
+            label = "\(first)"
+        } else {
+            var end = at
+            while end < line.count && line[end].isAsciiDigit && end - at < 9 {
+                end += 1
+            }
+
+            let delimiter = peek(end)
+            if end == at || !(delimiter == '.' || delimiter == ')') {
+                return false
+            }
+
+            let digits = CodeMarkdown.string(line, from: at, to: end)
+            if container.kind == .Paragraph && digits != "1" {
+                return false
+            }
+
+            ordered = true
+            start = try Int.parse(digits) catch { 1 }
+            label = "\(delimiter)"
+            length = end - at + 1
+        }
+
+        let next = peek(at + length)
+        if !(next == '\n' || CodeMarkdown.isSpaceOrTab(next)) {
+            return false
+        }
+
+        if container.kind == .Paragraph && CodeMarkdown.isBlank(line, after: at + length) {
+            return false
+        }
+
+        let markerIndent = indent
+        advanceNextNonspace()
+        advanceOffset(length, columns: true)
+        let spacesColumn = column
+        let spacesOffset = offset
+        var after = peek(offset)
+        while true {
+            advanceOffset(1, columns: true)
+            after = peek(offset)
+            if !(column - spacesColumn < 5 && CodeMarkdown.isSpaceOrTab(after)) {
+                break
+            }
+        }
+
+        let blankItem = offset >= line.count
+        let spaces = column - spacesColumn
+        var padding = length + spaces
+        if spaces >= 5 || spaces < 1 || blankItem {
+            padding = length + 1
+            column = spacesColumn
+            offset = spacesOffset
+            partiallyConsumedTab = false
+            if CodeMarkdown.isSpaceOrTab(peek(offset)) {
+                advanceOffset(1, columns: true)
+            }
+        }
+
+        closeUnmatchedBlocks()
+        if tip.kind != .List || tip.isOrdered != ordered || tip.label != label {
+            let list = addChild(.List)
+            list.isOrdered = ordered
+            list.start = start
+            list.label = label
+        }
+
+        let item = addChild(.Item)
+        item.markerOffset = markerIndent
+        item.padding = padding
+        item.isOrdered = ordered
+        item.label = label
+        return true
+    }
+
+    // ---- Tables ---------------------------------------------------------------------------
+
+    // A table's delimiter row under a paragraph whose last line has as many
+    // cells: the line becomes its header, the paragraph what is left.
+    fn table(_ paragraph: CodeMarkdownBlock) -> Bool {
+        let rest = CodeMarkdown.rest(line, from: nextNonspace)
+        guard let alignments = CodeMarkdown.delimiterRow(rest) else {
+            return false
+        }
+
+        var lines = paragraph.content.trimmingSuffix("\n").split(separator: '\n')
+        if lines.isEmpty {
+            return false
+        }
+
+        let header = lines[lines.count - 1].toString()
+        let cells = CodeMarkdown.cells(CodeBuffer.characters(header))
+        if cells.count != alignments.count || (!rest.contains('|') && !header.contains("|")) {
+            return false
+        }
+
+        closeUnmatchedBlocks()
+        lines.removeLast()
+        var before = ""
+        for each in lines {
+            before += each.toString() + "\n"
+        }
+
+        let holder = paragraph.parent ?? document
+        if before.isEmpty {
+            holder.remove(paragraph)
+            paragraph.isOpen = false
+            tip = holder
+        } else {
+            paragraph.content = before
+            finalize(paragraph, lineNumber - 1)
+        }
+
+        let made = CodeMarkdownBlock(.Table, line: lineNumber - 1)
+        made.alignments = alignments
+        made.content = header + "\n"
+        holder.append(made)
+        tip = made
+        advanceOffset(line.count - offset, columns: false)
+        return true
+    }
+
+    // A delimiter row's alignments: cells of '-' with ':' at either end.
+    static fn delimiterRow(_ row: Char[>..]) -> String[>..]? {
+        var made: String[>..] = []
+        for cell in CodeMarkdown.cells(row) {
+            let text = CodeBuffer.characters(cell)
+            var at = 0
+            var end = text.count
+            let left = at < end && text[at] == ':'
+            if left {
+                at += 1
+            }
+
+            let right = end > at && text[end - 1] == ':'
+            if right {
+                end -= 1
+            }
+
+            if at >= end {
+                return none
+            }
+
+            while at < end {
+                if text[at] != '-' {
+                    return none
+                }
+
+                at += 1
+            }
+
+            made.append(left && right ? "center" : (left ? "left" : (right ? "right" : "")))
+        }
+
+        return made.isEmpty ? none : made
+    }
+
+    // A table row's cells, trimmed: split at each '|' not escaped, the
+    // pipes it begins and ends with left out. An escaped pipe is a pipe.
+    static fn cells(_ row: Char[>..]) -> String[>..] {
+        var made: String[>..] = []
+        var at = 0
+        var end = row.count
+        while at < end && row[at].isWhitespace {
+            at += 1
+        }
+
+        while end > at && row[end - 1].isWhitespace {
+            end -= 1
+        }
+
+        if at < end && row[at] == '|' {
+            at += 1
+        }
+
+        if end > at && row[end - 1] == '|' && !(end - 2 >= at && row[end - 2] == '\\') {
+            end -= 1
+        }
+
+        var cell = ""
+        while at < end {
+            let character = row[at]
+            if character == '\\' && at + 1 < end && row[at + 1] == '|' {
+                cell += "|"
+                at += 2
+                continue
+            }
+
+            if character == '|' {
+                made.append(cell.trimmed())
+                cell = ""
+            } else {
+                cell += "\(character)"
+            }
+
+            at += 1
+        }
+
+        made.append(cell.trimmed())
+        return made
+    }
+
+    // ---- Closing ------------------------------------------------------------------------
+
+    fn finalize(_ block: CodeMarkdownBlock, _ last: Int) {
+        let above = block.parent
+        block.isOpen = false
+        block.endLine = last
+        match block.kind {
+            case .Paragraph => {
+                references(in: block)
+                if CodeMarkdown.isBlankText(block.content) {
+                    if let holder = above {
+                        holder.remove(block)
+                    }
+                }
+            }
+
+            case .Code => {
+                if block.isFenced {
+                    let lines = block.content.split(separator: '\n')
+                    let info = lines.isEmpty ? "" : lines[0].toString()
+                    block.label = CodeMarkdownInline.unescaped(info.trimmed())
+                    var body = ""
+                    var index = 1
+                    while index < lines.count {
+                        body += lines[index].toString()
+                        if index + 1 < lines.count {
+                            body += "\n"
+                        }
+
+                        index += 1
+                    }
+
+                    // `split` gave an empty last piece for the text's last
+                    // line break: what is left has one after each line.
+                    block.content = body
+                } else {
+                    block.content = CodeMarkdown.trailingBlankLinesRemoved(block.content)
+                }
+            }
+
+            case .Html => block.content = CodeMarkdown.trailingBlankLinesRemoved(block.content).trimmingSuffix("\n")
+            case .List => {
+                block.isTight = CodeMarkdown.isTight(block)
+                if let last = block.lastChild {
+                    block.endLine = last.endLine
+                }
+            }
+
+            case .Item, .Footnote => {
+                if let last = block.lastChild {
+                    block.endLine = last.endLine
+                } else {
+                    block.endLine = block.startLine
+                }
+            }
+
+            case .Table => CodeMarkdown.rows(block)
+            case _      => { }
+        }
+
+        tip = above ?? document
+    }
+
+    // Whether no item of a list, nor any block in one, is followed by a
+    // blank line before the next.
+    static fn isTight(_ list: CodeMarkdownBlock) -> Bool {
+        var index = 0
+        while index < list.children.count {
+            let item = list.children[index]
+            if index + 1 < list.children.count && item.endLine != list.children[index + 1].startLine - 1 {
+                return false
+            }
+
+            var inner = 0
+            while inner + 1 < item.children.count {
+                if item.children[inner].endLine != item.children[inner + 1].startLine - 1 {
+                    return false
+                }
+
+                inner += 1
+            }
+
+            index += 1
+        }
+
+        return true
+    }
+
+    static fn trailingBlankLinesRemoved(_ text: String) -> String {
+        let lines = text.split(separator: '\n')
+        var kept: String[>..] = []
+        for each in lines {
+            kept.append(each.toString())
+        }
+
+        while !kept.isEmpty && kept[kept.count - 1].trimmed().isEmpty {
+            kept.removeLast()
+        }
+
+        return kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+    }
+
+    // A table's rows: its header and the lines after it, as many cells as
+    // it has columns each.
+    static fn rows(_ table: CodeMarkdownBlock) {
+        var first = true
+        for each in table.content.split(separator: '\n') {
+            // The rest of the delimiter row's line, which is nothing.
+            if each.isEmpty {
+                continue
+            }
+
+            let row = CodeMarkdownBlock(.Row)
+            row.isHeader = first
+            first = false
+            let cells = CodeMarkdown.cells(CodeBuffer.characters(each.toString()))
+            var index = 0
+            while index < table.alignments.count {
+                let cell = CodeMarkdownBlock(.Cell)
+                cell.content = index < cells.count ? cells[index] : ""
+                cell.label = table.alignments[index]
+                cell.isHeader = row.isHeader
+                row.append(cell)
+                index += 1
+            }
+
+            table.append(row)
+        }
+
+        table.content = ""
+    }
+
+    // The link reference definitions a paragraph starts with, taken out of
+    // it.
+    fn references(in paragraph: CodeMarkdownBlock) {
+        var text = CodeBuffer.characters(paragraph.content)
+        var taken = false
+        while !text.isEmpty && text[0] == '[' {
+            let used = CodeMarkdownInline.reference(text, self)
+            if used == 0 {
+                break
+            }
+
+            text = CodeMarkdown.rest(text, from: used)
+            taken = true
+        }
+
+        if taken {
+            paragraph.content = CodeMarkdown.string(text, from: 0)
+        }
+    }
+
+    // ---- Refining -------------------------------------------------------------------------
+
+    // GitHub's additions read from what CommonMark made: task list items,
+    // alerts, and `<details>` around the blocks between it and its end.
+    fn refine(_ block: CodeMarkdownBlock) {
+        for child in block.children {
+            refine(child)
+        }
+
+        if block.kind == .Item {
+            CodeMarkdown.task(block)
+        } else if block.kind == .Quote {
+            CodeMarkdown.alert(block)
+        }
+
+        details(in: block)
+    }
+
+    // "[ ] ", "[x] " or "[X] " at the start of an item's first paragraph.
+    static fn task(_ item: CodeMarkdownBlock) {
+        guard let first = item.children.isEmpty ? none : item.children[0] else {
+            return
+        }
+
+        if first.kind != .Paragraph || first.startLine != item.startLine {
+            return
+        }
+
+        let text = CodeBuffer.characters(first.content)
+        if text.count < 4 || text[0] != '[' || text[2] != ']' || !(text[3] == ' ' || text[3] == '\t' || text[3] == '\n') {
+            return
+        }
+
+        if text[1] == ' ' {
+            item.task = 0
+        } else if text[1] == 'x' || text[1] == 'X' {
+            item.task = 1
+        } else {
+            return
+        }
+
+        first.content = CodeMarkdown.string(text, from: 4)
+    }
+
+    static let alertKinds: String[>..] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+
+    // "[!NOTE]" alone on the first line of a quote: an alert of that kind.
+    static fn alert(_ quote: CodeMarkdownBlock) {
+        guard let first = quote.children.isEmpty ? none : quote.children[0] else {
+            return
+        }
+
+        if first.kind != .Paragraph {
+            return
+        }
+
+        let lines = first.content.split(separator: '\n')
+        let head = lines.isEmpty ? "" : lines[0].toString().trimmed()
+        if !head.hasPrefix("[!") || !head.hasSuffix("]") {
+            return
+        }
+
+        let kind = head.trimmingPrefix("[!").trimmingSuffix("]").uppercased()
+        if !CodeMarkdown.alertKinds.contains(kind) {
+            return
+        }
+
+        quote.kind = .Alert
+        quote.label = kind
+        var rest = ""
+        var index = 1
+        while index < lines.count {
+            rest += lines[index].toString() + "\n"
+            index += 1
+        }
+
+        if rest.trimmed().isEmpty {
+            quote.remove(first)
+        } else {
+            first.content = rest
+        }
+    }
+
+    // An HTML block opening `<details>`, the blocks after it up to one
+    // closing it, made one block holding them, its summary read from the
+    // `<summary>` in its first.
+    fn details(in holder: CodeMarkdownBlock) {
+        var index = 0
+        while index < holder.children.count {
+            let opening = holder.children[index]
+            if opening.kind != .Html || !opening.content.lowercased().trimmed().hasPrefix("<details") {
+                index += 1
+                continue
+            }
+
+            var end = index
+            while end < holder.children.count {
+                let each = holder.children[end]
+                if each.kind == .Html && each.content.lowercased().contains("</details>") && (end > index || CodeMarkdown.closesOwn(each.content)) {
+                    break
+                }
+
+                end += 1
+            }
+
+            if end >= holder.children.count {
+                index += 1
+                continue
+            }
+
+            let made = CodeMarkdownBlock(.Details, line: opening.startLine)
+            made.content = CodeMarkdown.summary(opening.content)
+            made.endLine = holder.children[end].endLine
+            var inner = index + 1
+            while inner < end {
+                made.append(holder.children[inner])
+                inner += 1
+            }
+
+            var kept: CodeMarkdownBlock[>..] = []
+            var each = 0
+            while each < holder.children.count {
+                if each == index {
+                    kept.append(made)
+                } else if each < index || each > end {
+                    kept.append(holder.children[each])
+                }
+
+                each += 1
+            }
+
+            holder.children = kept
+            made.parent = holder
+            index += 1
+        }
+    }
+
+    // Whether the HTML that opens details closes them too.
+    static fn closesOwn(_ html: String) -> Bool {
+        let lowered = html.lowercased()
+        return lowered.contains("<details") && lowered.contains("</details>")
+    }
+
+    // What is between `<summary>` and `</summary>`; "Details" where there
+    // is none.
+    static fn summary(_ html: String) -> String {
+        let text = CodeBuffer.characters(html)
+        let lowered = CodeBuffer.characters(html.lowercased())
+        guard let open = CodeMarkdown.find("<summary", lowered, from: 0) else {
+            return "Details"
+        }
+
+        guard let close = CodeMarkdown.find(">", lowered, from: open) else {
+            return "Details"
+        }
+
+        let end = CodeMarkdown.find("</summary>", lowered, from: close) ?? text.count
+        return CodeMarkdown.string(text, from: close + 1, to: end).trimmed()
+    }
+
+    // Where a text is first found among some characters, from a place on.
+    static fn find(_ pattern: String, _ text: Char[>..], from start: Int) -> Int? {
+        let wanted = CodeBuffer.characters(pattern)
+        var at = start
+        while at + wanted.count <= text.count {
+            var index = 0
+            while index < wanted.count && text[at + index] == wanted[index] {
+                index += 1
+            }
+
+            if index == wanted.count {
+                return at
+            }
+
+            at += 1
+        }
+
+        return none
+    }
+
+    // ---- Inlines --------------------------------------------------------------------------
+
+    fn readInlines(_ block: CodeMarkdownBlock) {
+        if block.kind == .Paragraph || block.kind == .Heading || block.kind == .Cell || block.kind == .Details {
+            block.inline = CodeMarkdownInline(block.content.trimmed(), self).root
+        }
+
+        for child in block.children {
+            readInlines(child)
+        }
+    }
+
+    // A footnote referred to: numbered the first time.
+    fn refer(_ label: String) -> CodeMarkdownBlock? {
+        guard let made = footnotes[CodeMarkdown.normalized(label)] else {
+            return none
+        }
+
+        if made.number == 0 {
+            footnotesReferred.append(made)
+            made.number = footnotesReferred.count
+        }
+
+        return made
+    }
+
+    // ---- Text ---------------------------------------------------------------------------
+
+    // A label as references compare them: case folded, its runs of
+    // whitespace one space, trimmed.
+    static fn normalized(_ label: String) -> String {
+        var made = ""
+        var space = false
+        for character in label.trimmed().caseFolded() {
+            if character.isWhitespace {
+                space = true
+                continue
+            }
+
+            if space && !made.isEmpty {
+                made += " "
+            }
+
+            space = false
+            made += "\(character)"
+        }
+
+        return made
+    }
+
+    // An ATX heading's text: its closing run of '#' left out.
+    static fn headingText(_ text: Char[>..]) -> String {
+        var end = text.count
+        while end > 0 && CodeMarkdown.isSpaceOrTab(text[end - 1]) {
+            end -= 1
+        }
+
+        var hashes = end
+        while hashes > 0 && text[hashes - 1] == '#' {
+            hashes -= 1
+        }
+
+        if hashes < end && (hashes == 0 || CodeMarkdown.isSpaceOrTab(text[hashes - 1])) {
+            end = hashes
+        }
+
+        return CodeMarkdown.string(text, from: 0, to: end).trimmed()
+    }
+
+    static fn isUnderline(_ line: Char[>..], _ start: Int) -> Bool {
+        let mark = line[start]
+        var at = start
+        while at < line.count && line[at] == mark {
+            at += 1
+        }
+
+        return CodeMarkdown.isBlank(line, after: at)
+    }
+
+    static fn isBlankText(_ text: String) -> Bool {
+        for character in text {
+            if !(character == ' ' || character == '\t' || character == '\n') {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    static fn contains(_ character: Char, _ line: Char[>..], from start: Int) -> Bool {
+        var at = start
+        while at < line.count {
+            if line[at] == character {
+                return true
+            }
+
+            at += 1
+        }
+
+        return false
+    }
 
     // Plain text as Markdown that says it: each mark escaped, each line kept.
     static fn escaped(_ text: String) -> String {
@@ -198,19 +1159,10 @@ final class CodeMarkdown {
         return made
     }
 
-    static fn indent(_ line: Char[>..]) -> Int {
-        var at = 0
-        while at < line.count && (line[at] == ' ' || line[at] == '\t') {
-            at += 1
-        }
-
-        return at
-    }
-
     static fn isBlank(_ line: Char[>..], after start: Int) -> Bool {
         var at = start
         while at < line.count {
-            if !line[at].isWhitespace {
+            if !(line[at] == ' ' || line[at] == '\t') {
                 return false
             }
 
@@ -230,8 +1182,12 @@ final class CodeMarkdown {
         return at - start
     }
 
-    // Three or more of '-', '*' or '_' and nothing else but spaces.
+    // Three or more of '-', '*' or '_' and nothing else but spaces and tabs.
     static fn isRule(_ line: Char[>..], _ start: Int) -> Bool {
+        if start >= line.count {
+            return false
+        }
+
         let mark = line[start]
         if !(mark == '-' || mark == '*' || mark == '_') {
             return false
@@ -242,7 +1198,7 @@ final class CodeMarkdown {
         while at < line.count {
             if line[at] == mark {
                 count += 1
-            } else if !line[at].isWhitespace {
+            } else if !CodeMarkdown.isSpaceOrTab(line[at]) {
                 return false
             }
 
@@ -250,20 +1206,6 @@ final class CodeMarkdown {
         }
 
         return count >= 3
-    }
-
-    static fn firstWord(_ line: Char[>..], from start: Int) -> String {
-        var from = start
-        while from < line.count && line[from].isWhitespace {
-            from += 1
-        }
-
-        var to = from
-        while to < line.count && !line[to].isWhitespace {
-            to += 1
-        }
-
-        return CodeMarkdown.string(line, from: from, to: to)
     }
 
     static fn rest(_ line: Char[>..], from start: Int) -> Char[>..] {
