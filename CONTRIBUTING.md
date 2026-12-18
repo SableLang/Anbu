@@ -88,6 +88,10 @@ python3 -I tools/conformance/scales/fetch.py
 ```
 
 ```bash
+python3 -I tools/conformance/markdown/fetch.py --run
+```
+
+```bash
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 

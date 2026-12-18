@@ -1,0 +1,736 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Sable.Time
+
+/// Two texts made from a third, and the text merged from them, as the
+/// merge editors of VS Code, Rider and Xcode show git's conflicts: tag
+/// `code-merge-editor`, holding four `CodeEditor`s — `ours` and `theirs`
+/// side by side in a `code-merge-inputs` row, read-only, the `base` they
+/// were made from between them, read-only and shown on demand
+/// (`baseShown`), and the `result` below them, or between them
+/// (`resultBetween`).
+///
+/// **What is merged** is a `CodeMerge` of the three (`load(base:ours:theirs:)`):
+/// each region changed on one side only, or alike on both, is taken by
+/// itself into the result, and each conflict starts as its base lines
+/// until it is resolved. The regions are marked on every side, as lines
+/// wearing `merge-ours`, `merge-theirs`, `merge-both` or `merge-conflict`
+/// and a mark on the overview ruler, and a conflict whose lines in the
+/// result are no longer its base's wears `merge-resolved` there.
+///
+/// **A conflict takes** ours, theirs, or both in either order
+/// (`take(_:at:)`), by the box beside it on our side and on theirs
+/// (`code-merge-take`, `code-merge-taken` once taken), as VS Code's are:
+/// one side, then the other after it, and a side pressed again taken out.
+/// Or what is typed in the result, which is an ordinary `CodeEditor`, with
+/// the language services, the tokenizer and the commands an application
+/// gives it. What a conflict became is read back from the result's lines
+/// (`resolution(at:)`), so that each choice and each keystroke is one
+/// step of the result's undo, and undoing it (`undo()`) makes it again
+/// what it was, the count of what is left with it.
+///
+/// **Rows aligned:** each region and each stretch of lines alike between
+/// two takes as many rows on every side shown, the shorter padded with rows
+/// (a `CodeViewZone` holding a `code-diff-padding`), as a `CodeDiffEditor`
+/// pads its two sides, and every side scrolls with the others. The result
+/// is aligned again at the next frame after each edit of it (`update()` at
+/// once).
+///
+/// ```sable
+/// let merge = CodeMergeEditor()
+/// merge.load(base: "a\nb\nc", ours: "A\nb\nc", theirs: "a\nb\nC")
+/// assert(merge.result.source == "A\nb\nC" && merge.conflictsLeft == 0)
+/// merge.load(base: "a\nb", ours: "a\nours", theirs: "a\ntheirs")
+/// assert(merge.conflictsLeft == 1 && merge.result.source == "a\nb")
+/// assert(merge.take(.TheirsThenOurs, at: 0) && merge.result.source == "a\ntheirs\nours")
+/// assert(merge.conflictsLeft == 0 && merge.resolution(at: 0) == .TheirsThenOurs)
+/// assert(merge.undo() && merge.conflictsLeft == 1)
+/// ```
+public final class CodeMergeEditor: Control {
+    /// Its look (`CodeMergeEditor.acss`): the rules a document loads with
+    /// the first merge editor in it (`TypeStyles`), beside the diff
+    /// editor's, whose padding it pads with.
+    public static let styles: TypeStyles = TypeStyles("code-merge-editor", #embed("CodeMergeEditor.acss"), requires: [CodeDiffEditor.styles])
+
+    public override var typeStyles: TypeStyles? => CodeMergeEditor.styles
+
+    /// Whether the common ancestor is shown, between ours and theirs.
+    public static let baseShownProperty = ElementProperty<Bool>("baseShown", on: CodeMergeEditor.self, defaultValue: false)
+
+    /// Whether the result is between ours and theirs, rather than below
+    /// them.
+    public static let resultBetweenProperty = ElementProperty<Bool>("resultBetween", on: CodeMergeEditor.self, defaultValue: false)
+
+    public override fn declareProperties(into keys: inout ElementPropertyKey[>..]) {
+        super.declareProperties(into: &keys)
+        keys.append(contentsOf: [CodeMergeEditor.baseShownProperty, CodeMergeEditor.resultBetweenProperty])
+    }
+
+    /// Our text, read-only: on the left.
+    @sideways
+    public let ours: CodeEditor
+
+    /// Their text, read-only: on the right.
+    @sideways
+    public let theirs: CodeEditor
+
+    /// The text both were made from, read-only: shown between them on
+    /// demand.
+    @sideways
+    public let base: CodeEditor
+
+    /// The text being made: an ordinary code editor.
+    @sideways
+    public let result: CodeEditor
+
+    // The row ours, the base and theirs are in.
+    @sideways
+    let inputs: Element
+
+    var merged: CodeMerge = CodeMerge(base: "", ours: "", theirs: "")
+
+    // The result's lines alike, one stretch before each region and one
+    // after the last; none where a stretch has no lines.
+    var stretches: TrackedRange?[>..] = []
+
+    // What each side shows, ours, the base, theirs and the result in that
+    // order, made again whenever it is shown.
+    var marks: CodeDecorationSet[>..] = []
+    var zones: CodeViewZone[>..][>..] = [[], [], [], []]
+
+    var resultToken: Int = 0
+    var watched: CodeBuffer
+    var shownAgain: Bool = false
+    var syncing: Bool = false
+
+    /// A merge editor of three empty texts.
+    public init(id: String = "", classes: String[:] = []) {
+        let left = CodeEditor(classes: ["ours"])
+        let right = CodeEditor(classes: ["theirs"])
+        let middle = CodeEditor(classes: ["base", "hidden"])
+        let made = CodeEditor(classes: ["result"])
+        ours = left
+        theirs = right
+        base = middle
+        result = made
+        watched = made.buffer
+        inputs = Element("code-merge-inputs")
+        super.init("code-merge-editor", id: id, classes: classes)
+        for side in [left, middle, right] {
+            side.isReadOnly = true
+            side.autoFold = false
+            inputs.append(side)
+        }
+
+        made.autoFold = false
+        marks = [left.createDecorations(), middle.createDecorations(), right.createDecorations(), made.createDecorations()]
+        append(inputs)
+        append(made)
+        watch()
+        EventRouter.addHandler(ScrollChangedEvent.self, on: self) { element, event in
+            (element as! CodeMergeEditor).scrolled(event.source)
+        }
+
+        hearTakes(left, ours: true)
+        hearTakes(right, ours: false)
+    }
+
+    /// Whether the common ancestor is shown (`baseShownProperty`).
+    public var baseShown: Bool {
+        get => CodeMergeEditor.baseShownProperty.value(of: self)
+        set => CodeMergeEditor.baseShownProperty.set(newValue, on: self)
+    }
+
+    /// Whether the result is between ours and theirs
+    /// (`resultBetweenProperty`), rather than below them.
+    public var resultBetween: Bool {
+        get => CodeMergeEditor.resultBetweenProperty.value(of: self)
+        set => CodeMergeEditor.resultBetweenProperty.set(newValue, on: self)
+    }
+
+    public override fn onPropertyChanged(_ property: ElementPropertyKey) {
+        super.onPropertyChanged(property)
+        if property === CodeMergeEditor.baseShownProperty {
+            if baseShown {
+                base.removeClass("hidden")
+            } else {
+                base.addClass("hidden")
+            }
+
+            show()
+        } else if property === CodeMergeEditor.resultBetweenProperty {
+            if resultBetween {
+                remove(result)
+                inputs.insert(result, at: 2)
+                addClass("between")
+            } else {
+                inputs.remove(result)
+                append(result)
+                removeClass("between")
+            }
+
+            show()
+        }
+    }
+
+    /// What colours all four texts: given here, it is given to each.
+    public var tokenizer: CodeTokenizer {
+        get => result.tokenizer
+        set {
+            ours.tokenizer = newValue
+            theirs.tokenizer = newValue
+            base.tokenizer = newValue
+            result.tokenizer = newValue
+        }
+    }
+
+    /// The merge shown: the three texts and their regions.
+    public var merge: CodeMerge => merged
+
+    /// Shows a merge of three texts, any of which may be missing (none):
+    /// each side's text, and the result with what each region takes by
+    /// itself. Loading is no step of the result's undo.
+    public fn load(base baseText: String?, ours oursText: String?, theirs theirsText: String?) {
+        merged = CodeMerge(base: baseText, ours: oursText, theirs: theirsText)
+        CodeMergeEditor.fill(ours, oursText)
+        CodeMergeEditor.fill(theirs, theirsText)
+        CodeMergeEditor.fill(base, baseText)
+        for each in stretches {
+            if let mark = each {
+                watched.untrack(mark)
+            }
+        }
+
+        stretches.removeAll()
+        // The result: each stretch alike, and each region as it takes itself.
+        var lines: String[>..] = []
+        var spans: (Int, Int)[>..] = []
+        var line = 0
+        for part in merged.regions {
+            spans.append((lines.count, lines.count + part.baseStart - line))
+            while line < part.baseStart {
+                lines.append(merged.base[line])
+                line += 1
+            }
+
+            lines.append(contentsOf: merged.taken(part))
+            line = part.baseEnd
+        }
+
+        spans.append((lines.count, lines.count + merged.base.count - line))
+        while line < merged.base.count {
+            lines.append(merged.base[line])
+            line += 1
+        }
+
+        if result.buffer !== watched {
+            rewatch()
+        }
+
+        result.source = lines.joined(separator: "\n")
+        for (start, end) in spans {
+            if end > start {
+                let last = end - 1
+                let range = TextRange(start: TextPosition(line: start, column: 0), end: TextPosition(line: last, column: watched.length(of: last)))
+                stretches.append(watched.track(range, stickiness: .NeverGrows))
+            } else {
+                stretches.append(none)
+            }
+        }
+
+        show()
+    }
+
+    static fn fill(_ editor: CodeEditor, _ text: String?) {
+        editor.source = text ?? ""
+        if text == none {
+            editor.addClass("missing")
+        } else {
+            editor.removeClass("missing")
+        }
+    }
+
+    /// The merged text as it is in the result, its lines ended as the merge
+    /// writes them (`CodeMerge.lineEnding`).
+    ///
+    /// ```sable
+    /// let merge = CodeMergeEditor()
+    /// merge.load(base: "a\r\nb", ours: "a\r\nB", theirs: "a\r\nb")
+    /// assert(merge.mergedText == "a\r\nB")
+    /// ```
+    public var mergedText: String => result.buffer.lines.joined(separator: merged.lineEnding)
+
+    // ---- Conflicts ----------------------------------------------------------------------
+
+    /// The result's lines of a region, from the first up to past the last:
+    /// between the lines alike before it and after it, wherever edits have
+    /// moved them.
+    public fn resultLines(at index: Int) -> (Int, Int) {
+        let count = watched.lineCount
+        var from = 0
+        if let before = stretches[index] {
+            from = before.range.end.line + 1
+        }
+
+        var to = count
+        if let after = stretches[index + 1] {
+            to = after.range.start.line
+        }
+
+        from = from > count ? count : from
+        return (from, to < from ? from : to)
+    }
+
+    // The result's lines of a region, as text. A region that is the whole
+    // of an empty result has none.
+    fn lines(at index: Int) -> String[>..] {
+        let (from, to) = resultLines(at: index)
+        if from == 0 && to == watched.lineCount && watched.lineCount == 1 && watched.length(of: 0) == 0 {
+            return []
+        }
+
+        var made: String[>..] = []
+        var line = from
+        while line < to {
+            made.append(watched.line(line))
+            line += 1
+        }
+
+        return made
+    }
+
+    /// What a region became in the result: the choice its lines are, or
+    /// typed; none while a conflict's lines are still its base's.
+    public fn resolution(at index: Int) -> CodeMergeChoice? => merged.choice(merged.regions[index], lines(at: index))
+
+    /// Whether a region is a conflict not yet resolved.
+    public fn isUnresolved(at index: Int) -> Bool => merged.regions[index].isConflict && resolution(at: index) == none
+
+    /// How many conflicts are not yet resolved.
+    public var conflictsLeft: Int {
+        get {
+            var count = 0
+            for index in 0..<merged.regions.count {
+                count += isUnresolved(at: index) ? 1 : 0
+            }
+
+            return count
+        }
+    }
+
+    /// Makes a region's lines in the result what a choice makes them, as
+    /// one step of the result's undo. False for `.Typed`, which is typed,
+    /// for a region there is not, and in a read-only result.
+    ///
+    /// ```sable
+    /// let merge = CodeMergeEditor()
+    /// merge.load(base: "x\nold\nx", ours: "x\nmine\nx", theirs: "x\nyours\nx")
+    /// assert(merge.take(.Ours, at: 0) && merge.result.source == "x\nmine\nx")
+    /// assert(merge.take(.OursThenTheirs, at: 0) && merge.result.source == "x\nmine\nyours\nx")
+    /// assert(!merge.take(.Typed, at: 0) && !merge.take(.Ours, at: 1))
+    /// ```
+    @discardable
+    public fn take(_ choice: CodeMergeChoice, at index: Int) -> Bool {
+        if index < 0 || index >= merged.regions.count {
+            return false
+        }
+
+        guard let made = merged.lines(merged.regions[index], taking: choice) else {
+            return false
+        }
+
+        return replace(index, made)
+    }
+
+    // A region's lines in the result replaced, as one edit.
+    fn replace(_ index: Int, _ given: String[>..]) -> Bool {
+        let (from, to) = resultLines(at: index)
+        let count = watched.lineCount
+        var range = TextRange(start: TextPosition(line: from, column: 0), end: TextPosition(line: to, column: 0))
+        var put = ""
+        if to < count {
+            for each in given {
+                put += each + "\n"
+            }
+        } else if from > 0 {
+            // The last lines, with what ends the line before them.
+            range = TextRange(start: TextPosition(line: from - 1, column: watched.length(of: from - 1)), end: watched.end)
+            put = given.isEmpty ? "" : "\n" + given.joined(separator: "\n")
+        } else {
+            range = TextRange(start: .start, end: watched.end)
+            put = given.joined(separator: "\n")
+        }
+
+        if !result.applyEdits([CodeTextEdit(range: range, text: put)]) {
+            return false
+        }
+
+        show()
+        return true
+    }
+
+    // A press on the box of a side: that side taken, after the other where
+    // it is taken; taken out where it was taken.
+    fn toggle(ours side: Bool, at index: Int) {
+        let now = resolution(at: index)
+        var next: CodeMergeChoice? = side ? .Ours : .Theirs
+        if let was = now {
+            next = match was {
+                case .Ours           => side ? none : .OursThenTheirs
+                case .Theirs         => side ? .TheirsThenOurs : none
+                case .OursThenTheirs => side ? .Theirs : .Ours
+                case .TheirsThenOurs => side ? .Theirs : .Ours
+                case .Typed          => side ? .Ours : .Theirs
+            }
+        }
+
+        if let chosen = next {
+            take(chosen, at: index)
+        } else {
+            _ = replace(index, merged.baseLines(merged.regions[index]))
+        }
+    }
+
+    /// Puts the result's caret at the start of the next conflict not yet
+    /// resolved after it, from the first again past the last. Whether there
+    /// was one.
+    ///
+    /// ```sable
+    /// let merge = CodeMergeEditor()
+    /// merge.load(base: "a\nk\nb\nk\nc", ours: "A\nk\nB\nk\nC", theirs: "a1\nk\nb1\nk\nc1")
+    /// assert(merge.conflictsLeft == 3 && merge.nextConflict() && merge.result.caret.line == 2)
+    /// assert(merge.take(.Ours, at: 2) && merge.nextConflict() && merge.result.caret.line == 0)
+    /// assert(merge.previousConflict() && merge.result.caret.line == 2)
+    /// ```
+    @discardable
+    public fn nextConflict() -> Bool => go(forward: true)
+
+    /// Puts the result's caret at the start of the conflict not yet
+    /// resolved before it, from the last again before the first. Whether
+    /// there was one.
+    @discardable
+    public fn previousConflict() -> Bool => go(forward: false)
+
+    fn go(forward: Bool) -> Bool {
+        let line = result.caret.line
+        var first = -1
+        var last = -1
+        var found = -1
+        for index in 0..<merged.regions.count {
+            if !isUnresolved(at: index) {
+                continue
+            }
+
+            let start = resultLines(at: index).0
+            first = first < 0 ? index : first
+            last = index
+            if forward && found < 0 && start > line {
+                found = index
+            } else if !forward && start < line {
+                found = index
+            }
+        }
+
+        if first < 0 {
+            return false
+        }
+
+        if found < 0 {
+            found = forward ? first : last
+        }
+
+        let start = resultLines(at: found).0
+        let end = watched.lineCount - 1
+        result.move(to: TextPosition(line: start > end ? end : start, column: 0))
+        result.reveal()
+        return true
+    }
+
+    /// Undoes the last edit of the result, a choice or what was typed;
+    /// whether there was one.
+    @discardable
+    public fn undo() -> Bool {
+        let done = result.undo()
+        show()
+        return done
+    }
+
+    /// Redoes the last edit of the result undone; whether there was one.
+    @discardable
+    public fn redo() -> Bool {
+        let done = result.redo()
+        show()
+        return done
+    }
+
+    /// Shows now what the result's last edits changed, rather than at the
+    /// next frame: its marks, and its rows aligned with the others'.
+    public fn update() {
+        show()
+    }
+
+    // ---- Hearing the result ---------------------------------------------------------------
+
+    fn watch() {
+        resultToken = watched.observe([weak self] (change) => {
+            if let owner = self {
+                owner.showAgain()
+            }
+        })
+    }
+
+    // The result was given another buffer: its stretches are lost, and
+    // the merge is loaded again into it.
+    fn rewatch() {
+        watched.stopObserving(resultToken)
+        for each in stretches {
+            if let mark = each {
+                watched.untrack(mark)
+            }
+        }
+
+        stretches.removeAll()
+        watched = result.buffer
+        watch()
+    }
+
+    fn showAgain() {
+        shownAgain = true
+        if let shownIn = document {
+            shownIn.requestFrames(for: self)
+        }
+    }
+
+    public override fn onAttached() {
+        super.onAttached()
+        if shownAgain {
+            if let shownIn = document {
+                shownIn.requestFrames(for: self)
+            }
+        }
+    }
+
+    /// Shows what the result's edits changed, at the frame after them.
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if shownAgain {
+            show()
+        }
+
+        return false
+    }
+
+    // ---- Scrolling ------------------------------------------------------------------------
+
+    // The sides shown, in the order they are aligned: ours, the base, theirs
+    // and the result.
+    var shown: CodeEditor[>..] => baseShown ? [ours, base, theirs, result] : [ours, theirs, result]
+
+    // One side scrolled: the others are put where it is, row for row.
+    fn scrolled(_ source: Element) {
+        if syncing {
+            return
+        }
+
+        let sides = shown
+        var from: CodeEditor? = none
+        for side in sides {
+            if side.scroller === source {
+                from = side
+            }
+        }
+
+        guard let moved = from else {
+            return
+        }
+
+        syncing = true
+        for side in sides {
+            if side !== moved {
+                side.scroller.scrollTop = moved.scroller.scrollTop
+                side.scroller.scrollLeft = moved.scroller.scrollLeft
+            }
+        }
+
+        syncing = false
+    }
+
+    // ---- Showing ------------------------------------------------------------------------
+
+    // The class a region's lines wear.
+    static fn named(_ kind: CodeMergeRegionKind) -> String {
+        return match kind {
+            case .Ours     => "merge-ours"
+            case .Theirs   => "merge-theirs"
+            case .Both     => "merge-both"
+            case .Conflict => "merge-conflict"
+        }
+    }
+
+    // The regions as decorations on every side, and the sides shown padded
+    // so that their regions are on the same rows.
+    fn show() {
+        shownAgain = false
+        if result.buffer !== watched {
+            return
+        }
+
+        let showBase = baseShown
+        var made: CodeDecoration[>..][>..] = [[], [], [], []]
+        var index = 0
+        for part in merged.regions {
+            let named = CodeMergeEditor.named(part.kind)
+            let oursChanged = part.kind != .Theirs
+            let theirsChanged = part.kind != .Ours
+            CodeMergeEditor.mark(&made[0], ours.buffer, part.oursStart, part.oursEnd, oursChanged ? named : "")
+            CodeMergeEditor.mark(&made[2], theirs.buffer, part.theirsStart, part.theirsEnd, theirsChanged ? named : "")
+            if showBase {
+                CodeMergeEditor.mark(&made[1], base.buffer, part.baseStart, part.baseEnd, named)
+            }
+
+            let (from, to) = resultLines(at: index)
+            var resultClass = named
+            if part.isConflict {
+                let now = resolution(at: index)
+                resultClass = now == none ? named : "merge-resolved"
+                let oursTaken = now == .Ours || now == .OursThenTheirs || now == .TheirsThenOurs
+                let theirsTaken = now == .Theirs || now == .OursThenTheirs || now == .TheirsThenOurs
+                CodeMergeEditor.box(&made[0], ours.buffer, part.oursStart, oursTaken)
+                CodeMergeEditor.box(&made[2], theirs.buffer, part.theirsStart, theirsTaken)
+            }
+
+            CodeMergeEditor.mark(&made[3], watched, from, to, resultClass)
+            index += 1
+        }
+
+        let sides: CodeEditor[>..] = [ours, base, theirs, result]
+        let pads = paddings(showBase)
+        var side = 0
+        while side < 4 {
+            let editor = sides[side]
+            let set = marks[side]
+            let wanted = made[side]
+            let padding = pads[side]
+            editor.changeDecorations {
+                set.set(wanted)
+                for zone in zones[side] {
+                    editor.removeZone(zone)
+                }
+
+                zones[side].removeAll()
+                for (line, rows) in padding {
+                    let zone = CodeViewZone(afterLine: line, rows: rows, element: Element("code-diff-padding"))
+                    editor.addZone(zone)
+                    zones[side].append(zone)
+                }
+            }
+
+            side += 1
+        }
+
+        syncing = true
+        for each in shown {
+            each.scroller.scrollTop = result.scroller.scrollTop
+        }
+
+        syncing = false
+    }
+
+    // A region's lines on a side marked, where it has any and they changed.
+    static fn mark(_ into: inout CodeDecoration[>..], _ buffer: CodeBuffer, _ start: Int, _ end: Int, _ named: String) {
+        if named.isEmpty || end <= start {
+            return
+        }
+
+        into.append(CodeDecoration(range: CodeDiffEditor.lines(buffer, start, end), lineClass: named, lineNumberClass: named, overviewClass: named))
+    }
+
+    // The box beside a conflict on a side, which takes that side.
+    static fn box(_ into: inout CodeDecoration[>..], _ buffer: CodeBuffer, _ start: Int, _ taken: Bool) {
+        let last = buffer.lineCount - 1
+        let line = start > last ? last : start
+        into.append(CodeDecoration(range: TextRange(at: TextPosition(line: line, column: 0)), glyphClass: taken ? "code-merge-taken" : "code-merge-take"))
+    }
+
+    // The rows each side is padded with, in the order ours, the base,
+    // theirs and the result: each stretch alike, and each region, on the
+    // same rows on every side shown. A side not shown is not padded.
+    fn paddings(_ showBase: Bool) -> (Int, Int)[>..][>..] {
+        let sides: CodeEditor[>..] = showBase ? [ours, base, theirs, result] : [ours, theirs, result]
+        var aligner = CodeRowAligner(sides)
+        var ends: Int[>..] = showBase ? [0, 0, 0, 0] : [0, 0, 0]
+        var index = 0
+        for part in merged.regions {
+            let (from, to) = resultLines(at: index)
+            CodeMergeEditor.put(&ends, showBase, part.oursStart, part.baseStart, part.theirsStart, from)
+            aligner.take(ends)
+            CodeMergeEditor.put(&ends, showBase, part.oursEnd, part.baseEnd, part.theirsEnd, to)
+            aligner.take(ends)
+            index += 1
+        }
+
+        CodeMergeEditor.put(&ends, showBase, CodeMergeEditor.count(ours), CodeMergeEditor.count(base), CodeMergeEditor.count(theirs), watched.lineCount)
+        aligner.take(ends)
+        if showBase {
+            return aligner.pads
+        }
+
+        return [aligner.pads[0], [], aligner.pads[1], aligner.pads[2]]
+    }
+
+    static fn put(_ ends: inout Int[>..], _ showBase: Bool, _ oursLine: Int, _ baseLine: Int, _ theirsLine: Int, _ resultLine: Int) {
+        ends[0] = oursLine
+        if showBase {
+            ends[1] = baseLine
+            ends[2] = theirsLine
+            ends[3] = resultLine
+        } else {
+            ends[1] = theirsLine
+            ends[2] = resultLine
+        }
+    }
+
+    // How many lines a side has to align: none where its text is missing,
+    // and its editor's one empty line is not counted.
+    static fn count(_ editor: CodeEditor) -> Int => editor.hasClass("missing") ? 0 : editor.buffer.lineCount
+
+    // A press on the box beside a conflict, before the gutter takes it for
+    // one on the line.
+    fn hearTakes(_ side: CodeEditor, ours isOurs: Bool) {
+        EventRouter.addHandler(PointerEvent.self, on: side, strategy: .Tunnel, [weak self] (element, event) => {
+            if event.args.phase != .Down || event.args.button != .Primary {
+                return
+            }
+
+            if !event.source.hasClass("code-merge-take") && !event.source.hasClass("code-merge-taken") {
+                return
+            }
+
+            if let owner = self {
+                if let row = event.source.parent as? CodeGutterRow {
+                    event.handled = true
+                    if let index = owner.conflict(at: row.index, ours: isOurs) {
+                        owner.toggle(ours: isOurs, at: index)
+                    }
+                }
+            }
+        })
+    }
+
+    // The conflict whose box is beside a line of a side.
+    fn conflict(at line: Int, ours isOurs: Bool) -> Int? {
+        let editor = isOurs ? ours : theirs
+        let last = editor.buffer.lineCount - 1
+        for index in 0..<merged.regions.count {
+            let part = merged.regions[index]
+            let start = isOurs ? part.oursStart : part.theirsStart
+            if part.isConflict && (start > last ? last : start) == line {
+                return index
+            }
+        }
+
+        return none
+    }
+}
