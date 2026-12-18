@@ -31,7 +31,9 @@ import sys
 import threading
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
-PAGES = {"measure": "InlineChromeCases.tsv", "vertical": "VerticalChromeCases.tsv"}
+# Each page's file, and the device pixel ratio it is measured at: what the
+# file says in its header, and what its tests lay the fixtures out on.
+PAGES = {"measure": ("InlineChromeCases.tsv", 2), "vertical": ("VerticalChromeCases.tsv", 1)}
 CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -68,7 +70,7 @@ def main():
     parser.add_argument("--page", choices=sorted(PAGES), default="measure", help="the page of fixtures beside this script")
     parser.add_argument("--out", help="the file to write, by default the page's own under tests/")
     args = parser.parse_args()
-    args.out = args.out or os.path.join(ROOT, "tests", PAGES[args.page])
+    args.out = args.out or os.path.join(ROOT, "tests", PAGES[args.page][0])
 
     chrome = find_chrome(args.chrome)
     if chrome is None:
@@ -82,7 +84,7 @@ def main():
         # that, and --dump-dom prints the document once it is spent.
         dom = subprocess.run(
             [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-             "--virtual-time-budget=10000", "--dump-dom", url],
+             "--force-device-scale-factor=%d" % PAGES[args.page][1], "--virtual-time-budget=10000", "--dump-dom", url],
             check=True, capture_output=True, text=True, timeout=120,
         ).stdout
     finally:
