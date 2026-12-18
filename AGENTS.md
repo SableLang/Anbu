@@ -33,12 +33,6 @@ commands; this file is what to hold to while changing things.
   `python3 -I tools/check-type-files.py`, run by CI, fails when one is
   named from another file; a use that never names it (an enum's `.Case`
   passed to a function of its file) is for the reader to catch.
-- **An element type in `src/` lists its property keys** in an override of
-  `declareProperties(into:)`: Sable makes a library's `static let` the first
-  time something reads it (Rikarin/Sable#1143, #534), and a key not listed
-  is not found by name in a program. `python3 -I
-  tools/check-declared-properties.py`, run by CI, fails when one is missing;
-  the package's own tests do not see it.
 - **Each module has an index file,** `src/<Module>/<Module>.sb`
   (`src/lib.sb` for `Anbu` itself), holding the module's own comment — what
   belongs in it, what it was ported from, what it is waiting on — and
