@@ -1,0 +1,703 @@
+module Anbu.Charts
+
+import Sable.Drawing
+import Sable.Serialize.Json
+
+// What `ChartJson` writes a chart's options with and reads them back with:
+// one walk over the options for both, each field named once, so that what
+// is written and what is read cannot drift apart. Writing, each field that
+// is given is put into the object open at the top of its stack; reading,
+// each field takes its key out of the object open there, and an object
+// left with keys no field took warns of each of them.
+//
+// In the binary form (`binary`), a list of values of a series' data or of a
+// number column of a dataset is not written as JSON numbers but as a
+// column of raw F64s after the JSON, which the JSON names by its position:
+// `{"$binary": 3}`.
+final class ChartJsonCodec {
+    let reading: Bool
+    let strict: Bool
+    let binary: Bool
+    var warnings: ChartJsonWarning[>..] = []
+    var frames: CodecFrame[>..] = []
+
+    // The binary form's columns. Writing, each column's values in one part
+    // or two (a ring's), which are copied into the bytes once, and how many
+    // values each column has; reading, each column's values.
+    var parts: F64[:][>..] = []
+    var counts: Int[>..] = []
+    var columns: F64[>..][>..] = []
+
+    // Writing a chart, the store the series being written holds its values
+    // in, written as its `data` in place of its options' (which a chart
+    // keeps none in).
+    var store: DataColumn? = none
+
+    // Writing a chart, each series' store, by its position, or none where
+    // it reads a dataset.
+    var stores: (DataColumn?)[>..] = []
+
+    // A codec that writes.
+    init(strict: Bool, binary: Bool) {
+        reading = false
+        self.strict = strict
+        self.binary = binary
+        frames.append(CodecFrame(path: ""))
+    }
+
+    // A codec that reads the object `root`, with the binary form's columns.
+    init(reading root: JsonValue, strict: Bool, columns: F64[>..][>..]) throws(ChartJsonError) {
+        reading = true
+        self.strict = strict
+        binary = !columns.isEmpty
+        self.columns = columns
+        try push(root, "")
+    }
+
+    // The JSON written: the object at the bottom of the stack.
+    var written: JsonValue => object(frames[0].members)
+
+    // ---- Paths and warnings ---------------------------------------------------
+
+    // The path of a key of the object open at the top.
+    fn path(_ key: String) -> String {
+        let base = frames[frames.count - 1].path
+        return base.isEmpty ? key : base + "." + key
+    }
+
+    // Warns of something at a path; throws it, where strict.
+    fn warn(at path: String, _ reason: String) throws(ChartJsonError) {
+        let warning = ChartJsonWarning(path: path, reason: reason)
+        if strict {
+            throw .Refused(warning)
+        }
+
+        warnings.append(warning)
+    }
+
+    // A value of the wrong type at a path.
+    fn wrong(_ path: String, _ expected: String) -> ChartJsonError {
+        return .WrongType(path: path, expected: expected)
+    }
+
+    // ---- Objects and lists ----------------------------------------------------
+
+    // Reading, opens a value as an object at a path.
+    fn push(_ value: JsonValue, _ at: String) throws(ChartJsonError) {
+        match value {
+            case .Object(let members) => {
+                var frame = CodecFrame(path: at)
+                frame.members = members
+                for _ in 0..<members.count {
+                    frame.used.append(false)
+                }
+
+                frames.append(frame)
+            }
+            case _ => throw wrong(at, "an object")
+        }
+    }
+
+    // Reading, the value of a key of the object at the top, taken; none
+    // where it is not there or is null.
+    fn take(_ key: String) -> JsonValue? {
+        let top = frames.count - 1
+        for index in 0..<frames[top].members.count {
+            if frames[top].members[index].key == key {
+                frames[top].used[index] = true
+                let value = frames[top].members[index].value
+                return isNull(value) ? none : value
+            }
+        }
+
+        return none
+    }
+
+    // Writing, puts a key into the object at the top.
+    fn put(_ key: String, _ value: JsonValue) {
+        frames[frames.count - 1].members.append(member(key, value))
+    }
+
+    // Warns of each key of a frame no field took.
+    fn closed(_ frame: CodecFrame) throws(ChartJsonError) {
+        for index in 0..<frame.members.count {
+            if !frame.used[index] {
+                let key = frame.members[index].key
+                try warn(at: frame.path.isEmpty ? key : frame.path + "." + key, "not a key this reader knows")
+            }
+        }
+    }
+
+    // Opens the object under a key: writing, where `present`; reading,
+    // where the key is there. Whether it did.
+    fn enter(_ key: String, _ present: Bool) throws(ChartJsonError) -> Bool {
+        if reading {
+            guard let value = take(key) else {
+                return false
+            }
+
+            try push(value, path(key))
+            return true
+        }
+
+        if present {
+            frames.append(CodecFrame(path: path(key)))
+        }
+
+        return present
+    }
+
+    // Closes the object `enter` opened.
+    fn leave(_ key: String) throws(ChartJsonError) {
+        let frame = frames.removeLast()
+        if reading {
+            try closed(frame)
+        } else {
+            put(key, object(frame.members))
+        }
+    }
+
+    // Opens the list under a key: writing, of `count` items where it is
+    // given; reading, where the key is there. How many items, or -1.
+    fn enterList(_ key: String, _ count: Int?) throws(ChartJsonError) -> Int {
+        if reading {
+            guard let value = take(key) else {
+                return -1
+            }
+
+            match value {
+                case .Array(let items) => {
+                    var frame = CodecFrame(path: path(key))
+                    frame.items = items
+                    frames.append(frame)
+                    return items.count
+                }
+                case _ => throw wrong(path(key), "an array")
+            }
+        }
+
+        guard let given = count else {
+            return -1
+        }
+
+        frames.append(CodecFrame(path: path(key)))
+        return given
+    }
+
+    // The path of an item of the list open at the top.
+    fn itemPath(_ index: Int) -> String => frames[frames.count - 1].path + "[\(index)]"
+
+    // Reading, an item of the list open at the top.
+    fn item(_ index: Int) -> JsonValue => frames[frames.count - 1].items[index]
+
+    // Writing, adds an item to the list open at the top.
+    fn add(_ value: JsonValue) {
+        frames[frames.count - 1].items.append(value)
+    }
+
+    // Opens an item of the list at the top as an object.
+    fn enterItem(_ index: Int) throws(ChartJsonError) {
+        let at = itemPath(index)
+        if reading {
+            try push(item(index), at)
+        } else {
+            frames.append(CodecFrame(path: at))
+        }
+    }
+
+    // Closes the item `enterItem` opened.
+    fn leaveItem() throws(ChartJsonError) {
+        let frame = frames.removeLast()
+        if reading {
+            try closed(frame)
+        } else {
+            add(object(frame.members))
+        }
+    }
+
+    // Closes the list `enterList` opened.
+    fn leaveList(_ key: String) {
+        let frame = frames.removeLast()
+        if !reading {
+            put(key, array(frame.items))
+        }
+    }
+
+    // A list of objects under a key, each read into a copy of `blank` or
+    // written from its own, by `each`.
+    fn list<T>(_ key: String, _ value: inout T[>..]?, _ blank: T, _ each: (inout T) throws(ChartJsonError) -> Void) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: T[>..] = []
+        for index in 0..<count {
+            try enterItem(index)
+            var one = reading ? blank : value![index]
+            try each(&one)
+            try leaveItem()
+            made.append(one)
+        }
+
+        leaveList(key)
+        value = made
+    }
+
+    // An object under a key, read into a copy of `blank` or written from
+    // its own, by `each`.
+    fn nested<T>(_ key: String, _ value: inout T?, _ blank: T, _ each: (inout T) throws(ChartJsonError) -> Void) throws(ChartJsonError) {
+        if !(try enter(key, value != none)) {
+            return
+        }
+
+        var one = reading ? blank : value!
+        try each(&one)
+        try leave(key)
+        value = one
+    }
+
+    // ---- Values ---------------------------------------------------------------
+
+    // A value as a number, or an error at a path.
+    fn numberOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> F64 {
+        guard let number = asNumber(value) else {
+            throw wrong(at, "a number")
+        }
+
+        return number
+    }
+
+    // A value as a whole number, or an error at a path.
+    fn integerOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> Int {
+        guard let number = asInteger(value, as: Int.self) else {
+            throw wrong(at, "a whole number")
+        }
+
+        return number
+    }
+
+    // A value as text, or an error at a path.
+    fn textOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> String {
+        guard let given = asText(value) else {
+            throw wrong(at, "a string")
+        }
+
+        return given
+    }
+
+    // A value as a colour, or an error at a path.
+    fn colorOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> Color {
+        guard let given = Color.parse(try textOf(value, at)) else {
+            throw wrong(at, "a colour")
+        }
+
+        return given
+    }
+
+    // A single-precision number as JSON: its shortest text, so that 0.1 is
+    // written 0.1 and read back as the same F32.
+    fn json(_ value: F32) -> JsonValue {
+        let shortest = try F64.parse("\(value)") catch { F64(value) }
+        return number(shortest)
+    }
+
+    // A number as JSON: null where it is not finite, which JSON has no
+    // number for (a missing value is NaN).
+    fn json(_ value: F64) -> JsonValue => value.isFinite ? number(value) : null()
+
+    // ---- Fields ---------------------------------------------------------------
+
+    // A string.
+    fn string(_ key: String, _ value: inout String?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try textOf(given, path(key))
+            }
+        } else if let given = value {
+            put(key, text(given))
+        }
+    }
+
+    // A string that is always there.
+    fn string(_ key: String, required value: inout String) throws(ChartJsonError) {
+        if reading {
+            guard let given = take(key) else {
+                throw .Missing(path: path(key))
+            }
+
+            value = try textOf(given, path(key))
+        } else {
+            put(key, text(value))
+        }
+    }
+
+    // A flag.
+    fn bool(_ key: String, _ value: inout Bool?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                guard let flag = asBool(given) else {
+                    throw wrong(path(key), "true or false")
+                }
+
+                value = flag
+            }
+        } else if let given = value {
+            put(key, boolean(given))
+        }
+    }
+
+    // A whole number.
+    fn int(_ key: String, _ value: inout Int?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try integerOf(given, path(key))
+            }
+        } else if let given = value {
+            put(key, integer(given))
+        }
+    }
+
+    // A whole number that is always there.
+    fn int(_ key: String, required value: inout Int) throws(ChartJsonError) {
+        if reading {
+            guard let given = take(key) else {
+                throw .Missing(path: path(key))
+            }
+
+            value = try integerOf(given, path(key))
+        } else {
+            put(key, integer(value))
+        }
+    }
+
+    // A number. One that is not finite is left out.
+    fn real(_ key: String, _ value: inout F64?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try numberOf(given, path(key))
+            }
+        } else if let given = value {
+            if given.isFinite {
+                put(key, number(given))
+            } else {
+                try warn(at: path(key), "\(given), which JSON has no number for: left out")
+            }
+        }
+    }
+
+    // A number that is always there, NaN where it is not given (a node's
+    // position): written where it is finite, and kept as it is where it is
+    // not read.
+    fn real(_ key: String, finite value: inout F64) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try numberOf(given, path(key))
+            }
+        } else if value.isFinite {
+            put(key, number(value))
+        }
+    }
+
+    // A number that must be there.
+    fn real(_ key: String, required value: inout F64) throws(ChartJsonError) {
+        if reading {
+            guard let given = take(key) else {
+                throw .Missing(path: path(key))
+            }
+
+            value = try numberOf(given, path(key))
+        } else {
+            put(key, json(value))
+        }
+    }
+
+    // A single-precision number.
+    fn float(_ key: String, _ value: inout F32?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = F32(try numberOf(given, path(key)))
+            }
+        } else if let given = value {
+            put(key, json(given))
+        }
+    }
+
+    // A colour, `#rrggbb` or `#rrggbbaa`, 8 bits a channel.
+    fn color(_ key: String, _ value: inout Color?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try colorOf(given, path(key))
+            }
+        } else if let given = value {
+            put(key, text(given.hex))
+        }
+    }
+
+    // A length: a number of pixels, or a percentage as `"50%"`.
+    fn length(_ key: String, _ value: inout ChartLength?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try lengthOf(given, path(key))
+            }
+        } else if let given = value {
+            put(key, json(given))
+        }
+    }
+
+    // A length as JSON.
+    fn json(_ value: ChartLength) -> JsonValue {
+        match value {
+            case .Pixels(let pixels)   => return json(pixels)
+            case .Percent(let percent) => return text(render(json(percent)) + "%")
+        }
+    }
+
+    // A value as a length.
+    fn lengthOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> ChartLength {
+        if let pixels = asNumber(value) {
+            return .Pixels(F32(pixels))
+        }
+
+        guard let given = ChartLength.parse(try textOf(value, at)) else {
+            throw wrong(at, "a length")
+        }
+
+        return given
+    }
+
+    // An enumeration, by its name. A name this reader does not know is
+    // warned of and left out.
+    fn name<T: ChartJsonName>(_ key: String, _ value: inout T?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                let written = try textOf(given, path(key))
+                if let known = T.parse(written) {
+                    value = known
+                } else {
+                    try warn(at: path(key), "'\(written)' is not a name this reader knows: left out")
+                }
+            }
+        } else if let given = value {
+            put(key, text(given.name))
+        }
+    }
+
+    // A list of strings.
+    fn strings(_ key: String, _ value: inout String[>..]?) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: String[>..] = []
+        for index in 0..<count {
+            if reading {
+                made.append(try textOf(item(index), itemPath(index)))
+            } else {
+                add(text(value![index]))
+            }
+        }
+
+        leaveList(key)
+        if reading {
+            value = made
+        }
+    }
+
+    // A list of numbers, null for a missing one.
+    fn numbers(_ key: String, _ value: inout F64[>..]?) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: F64[>..] = []
+        for index in 0..<count {
+            if reading {
+                let given = item(index)
+                made.append(isNull(given) ? .nan : try numberOf(given, itemPath(index)))
+            } else {
+                add(json(value![index]))
+            }
+        }
+
+        leaveList(key)
+        if reading {
+            value = made
+        }
+    }
+
+    // A list of single-precision numbers.
+    fn floats(_ key: String, _ value: inout F32[>..]?) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: F32[>..] = []
+        for index in 0..<count {
+            if reading {
+                made.append(F32(try numberOf(item(index), itemPath(index))))
+            } else {
+                add(json(value![index]))
+            }
+        }
+
+        leaveList(key)
+        if reading {
+            value = made
+        }
+    }
+
+    // A list of whole numbers.
+    fn ints(_ key: String, _ value: inout Int[>..]?) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: Int[>..] = []
+        for index in 0..<count {
+            if reading {
+                made.append(try integerOf(item(index), itemPath(index)))
+            } else {
+                add(integer(value![index]))
+            }
+        }
+
+        leaveList(key)
+        if reading {
+            value = made
+        }
+    }
+
+    // A list of colours.
+    fn colors(_ key: String, _ value: inout Color[>..]?) throws(ChartJsonError) {
+        let count = try enterList(key, value?.count)
+        if count < 0 {
+            return
+        }
+
+        var made: Color[>..] = []
+        for index in 0..<count {
+            if reading {
+                made.append(try colorOf(item(index), itemPath(index)))
+            } else {
+                add(text(value![index].hex))
+            }
+        }
+
+        leaveList(key)
+        if reading {
+            value = made
+        }
+    }
+
+    // ---- Columns of values ----------------------------------------------------
+
+    // Writing the binary form, a column of values in one part or two, as
+    // the reference the JSON holds in its place.
+    fn column(_ first: F64[:], _ second: F64[:]) -> JsonValue {
+        let index = counts.count
+        parts.append(first)
+        if !second.isEmpty {
+            parts.append(second)
+        }
+
+        counts.append(first.count + second.count)
+        return object([member("$binary", integer(index))])
+    }
+
+    // Reading, a column of values: a list of numbers (null for a missing
+    // one), or in the binary form a reference to one of its columns.
+    fn columnOf(_ value: JsonValue, _ at: String) throws(ChartJsonError) -> F64[>..] {
+        match value {
+            case .Array(let items) => {
+                var made: F64[>..] = []
+                made.reserveCapacity(items.count)
+                for index in 0..<items.count {
+                    let given = items[index]
+                    made.append(isNull(given) ? .nan : try numberOf(given, at + "[\(index)]"))
+                }
+
+                return made
+            }
+            case .Object(_) => {
+                guard let reference = field(value, "$binary") else {
+                    throw wrong(at, "an array")
+                }
+
+                let index = try integerOf(reference, at + ".$binary")
+                if index < 0 || index >= columns.count {
+                    throw .Corrupt(reason: "\(at) names column \(index) of \(columns.count)")
+                }
+
+                return columns[index]
+            }
+            case _ => throw wrong(at, "an array")
+        }
+    }
+
+    // Writing, the values of a column of a `ChartData`, a ring's in their
+    // order: a reference in the binary form, numbers in JSON.
+    fn json(_ column: DataColumn) -> JsonValue {
+        let held = column.count
+        let first = column.capacity > 0 && column.start + held > column.capacity ? column.capacity - column.start : held
+        let start = column.capacity > 0 ? column.start : 0
+        if binary {
+            return self.column(column.floats[start..<start + first], column.floats[0..<held - first])
+        }
+
+        var items: JsonValue[>..] = []
+        items.reserveCapacity(held)
+        for row in 0..<held {
+            items.append(json(column.number(at: row)))
+        }
+
+        return array(items)
+    }
+
+    // A series' values: from the chart's store where one is being written
+    // (`store`), else its options'.
+    fn data(_ key: String, _ value: inout F64[>..]?) throws(ChartJsonError) {
+        if reading {
+            if let given = take(key) {
+                value = try columnOf(given, path(key))
+            }
+
+            return
+        }
+
+        if let held = store {
+            put(key, json(held))
+        } else if let given = value {
+            put(key, binary ? column(given[0..<given.count], given[0..<0]) : array(numbersOf(given)))
+        }
+    }
+
+    // Numbers as JSON, null for a missing one.
+    fn numbersOf(_ values: F64[:]) -> JsonValue[>..] {
+        var items: JsonValue[>..] = []
+        items.reserveCapacity(values.count)
+        for value in values {
+            items.append(json(value))
+        }
+
+        return items
+    }
+}
+
+// An object or a list the codec has open: where it is, and, writing, what
+// has been put into it; reading, what it holds and which of its keys have
+// been taken.
+struct CodecFrame {
+    var path: String
+    var members: Member[>..] = []
+    var used: Bool[>..] = []
+    var items: JsonValue[>..] = []
+
+    init(path: String) {
+        self.path = path
+    }
+}
