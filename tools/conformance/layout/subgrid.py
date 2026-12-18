@@ -135,7 +135,7 @@ def main():
             "name": name,
             "direction": "ltr",
             "features": sorted(features),
-            "viewport": {"width": 800, "height": None},
+            "viewport": {"width": 800, "height": 600},
             "root": brief({"style": dict(root_style), "children": children}, fetch.WPT_DEFAULTS),
             "expected": {"children": [rounded(box) for box in measured["cases"][name]]},
         }

@@ -3,21 +3,21 @@ module Anbu.Styling
 /// A dense store of everything a selector can ask about an element, keyed by
 /// an index: the `StyleNodes` this module owns.
 ///
-/// Not the element tree — that is `Anbu`'s (#11) and does not exist yet. This
-/// is the arrangement `Anbu.Layout` already uses: the subsystem owns a store
-/// keyed by an integer, and the element that arrives later holds one id per
-/// store. It is what lets the matcher and the cascade be built and judged on
-/// their own.
+/// Not the element tree — that is `Anbu`'s (#11). This is the arrangement
+/// `Anbu.Layout` uses too: the subsystem owns a store keyed by an integer,
+/// and the element holds one id per store. It is what lets the matcher and
+/// the cascade be built and judged on their own.
 ///
 /// Elements are made parents before children and a removed slot is
-/// tombstoned, never handed out again. That is one invariant with three
-/// readers: a parent's index is below its children's, so the resolve pass can
-/// walk slots in order and have inheritance work, and `addClass` can reach a
-/// subtree with one ascending sweep. Filling a hole with a new child of a
-/// later parent would break all three — quietly, as a descendant selector
-/// that stops matching. Nothing reclaims the holes yet; compaction comes with
-/// the element tree, which is what owns the mapping every outside id would
-/// have to be rewritten by (#11).
+/// tombstoned, not filled again. That is one invariant with three readers: a
+/// parent's index is below its children's, so the resolve pass can walk slots
+/// in order and have inheritance work, and `addClass` can reach a subtree
+/// with one ascending sweep. Filling a hole with a new child of a later
+/// parent would break all three — quietly, as a descendant selector that
+/// stops matching. So the holes are closed instead, all at once and in order
+/// (`StyleEngine.compact`): the elements that are left move down, each still
+/// above its parent, and whoever holds a `StyleNodeId` is told where it went.
+/// What must outlive that names an element by its `number(of:)`.
 ///
 /// ```sable
 /// let tree = StyleTree()
@@ -70,6 +70,23 @@ public final class StyleTree: StyleNodes {
     var childArena: Int[>..] = []
     var dead: Int = 0
 
+    // How many elements were ever made, which is the number the next one
+    // gets; and each slot's number, ascending, once they are not the slots
+    // themselves: a tree never compacted keeps none.
+    var made: Int = 0
+    var numbers: Int[>..] = []
+    var numbered: Bool = false
+
+    // How much of the class and attribute arenas the living elements use,
+    // which is what they would be packed.
+    var liveClasses: Int = 0
+    var liveAttributes: Int = 0
+
+    // What an arena is packed into and copied back from, kept for the next
+    // time; and where the last compaction moved each slot.
+    var spare: Int[>..] = []
+    var moves: Int[>..] = []
+
     /// A store whose names are interned in a table of its own.
     public convenience init() {
         self.init(names: NameTable())
@@ -81,8 +98,8 @@ public final class StyleTree: StyleNodes {
         self.names = names
     }
 
-    /// How many slots have ever been used, the removed ones counted. The
-    /// bound for anything walking the store by index.
+    /// How many slots there are, those of elements removed since the last
+    /// compaction counted. The bound for anything walking the store by index.
     public var count: Int => tags.count
 
     /// How many elements are still in the tree.
@@ -90,6 +107,27 @@ public final class StyleTree: StyleNodes {
 
     /// How many slots removal has left behind.
     public var deadCount: Int => dead
+
+    /// Whether the slots removal left behind outnumber the elements left by
+    /// enough for `StyleEngine.compact` to be worth its one walk over them
+    /// all: paid for by the removals since the last, so never more than a few
+    /// steps for each.
+    ///
+    /// ```sable
+    /// let tree = StyleTree()
+    /// let root = tree.createElement("root")
+    /// assert(!tree.isSparse)
+    /// for _ in 0..<100 {
+    ///     tree.remove(tree.createElement("row", parent: root))
+    /// }
+    ///
+    /// assert(tree.isSparse)
+    /// ```
+    public var isSparse: Bool => dead > tags.count - dead + StyleTree.slack
+
+    // How much may be wasted before anything is packed, however little is
+    // in use: it keeps a small store from packing at every change.
+    static var slack: Int => 64
 
     /// Whether an element is still in the tree.
     public fn isAlive(_ node: StyleNodeId) -> Bool {
@@ -120,6 +158,12 @@ public final class StyleTree: StyleNodes {
         attributeLength.append(0)
         texts.append(false)
         inlines.append(-1)
+        if numbered {
+            numbers.append(made)
+        }
+
+        made += 1
+        liveClasses += classes.count
         living.append(true)
 
         classStart.append(classArena.count)
@@ -156,7 +200,7 @@ public final class StyleTree: StyleNodes {
     }
 
     /// Removes an element and everything under it. The slots are tombstoned
-    /// and never reused — see the type's own remarks for why.
+    /// until the next compaction — see the type's own remarks for why.
     ///
     /// ```sable
     /// let tree = StyleTree()
@@ -315,9 +359,8 @@ public final class StyleTree: StyleNodes {
     /// Sets an attribute, or replaces the value it already had.
     ///
     /// The run is re-pointed to the end of the arena rather than grown in
-    /// place, which leaks the old run. Attribute selectors are rare and the
-    /// arena is rebuilt when the tree is; a free list here is complexity no
-    /// measurement has asked for.
+    /// place, and the old run is wasted until the waste outgrows what is in
+    /// use and the arena is packed.
     ///
     /// ```sable
     /// let tree = StyleTree()
@@ -354,6 +397,10 @@ public final class StyleTree: StyleNodes {
         attributeValues.append(valueId)
         attributeStart[index] = moved
         attributeLength[index] = length + 1
+        liveAttributes += 1
+        if attributeNames.count > liveAttributes * 2 + StyleTree.slack {
+            packAttributes()
+        }
     }
 
     /// Takes an attribute away; whether it was there. The slots after it in
@@ -393,6 +440,7 @@ public final class StyleTree: StyleNodes {
         }
 
         attributeLength[index] = length - 1
+        liveAttributes -= 1
         return true
     }
 
@@ -431,6 +479,8 @@ public final class StyleTree: StyleNodes {
         classArena.append(classId)
         classStart[index] = moved
         classLength[index] = length + 1
+        liveClasses += 1
+        settleClasses()
 
         addToDescendantBlooms(index, classId)
         return true
@@ -465,6 +515,8 @@ public final class StyleTree: StyleNodes {
 
         classStart[index] = moved
         classLength[index] = length - 1
+        liveClasses -= 1
+        settleClasses()
         return true
     }
 
@@ -491,6 +543,49 @@ public final class StyleTree: StyleNodes {
         }
 
         return found
+    }
+
+    /// A number for the element that stays its own for as long as the store
+    /// lives: it is not moved by a compaction, as its `StyleNodeId` is, nor
+    /// given to another element after it. `element(numbered:)` turns it back.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// let gone = engine.tree.createElement("row")
+    /// let row = engine.tree.createElement("row")
+    /// let number = engine.tree.number(of: row)
+    /// engine.tree.remove(gone)
+    /// engine.compact()
+    /// assert(engine.tree.element(numbered: number) == StyleNodeId(0))
+    /// assert(!engine.tree.element(numbered: 0).isValid)
+    /// ```
+    public fn number(of node: StyleNodeId) -> Int {
+        let index = slot(node)
+        return numbered ? numbers[index] : index
+    }
+
+    /// The element `number(of:)` gave a number for, or
+    /// `StyleNodeId.invalid` where it was removed or there was none.
+    public fn element(numbered number: Int) -> StyleNodeId {
+        var found = number
+        if numbered {
+            // Ascending, as the slots are made in order and keep it.
+            var low = 0
+            var high = numbers.count
+            while low < high {
+                let middle = (low + high) / 2
+                if numbers[middle] < number {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+
+            found = low < numbers.count && numbers[low] == number ? low : -1
+        }
+
+        let node = StyleNodeId(found)
+        return isAlive(node) ? node : .invalid
     }
 
     // ---- StyleNodes -------------------------------------------------------
@@ -622,6 +717,245 @@ public final class StyleTree: StyleNodes {
         return node.index
     }
 
+    // Closes the holes: every living element moved down to the first free
+    // slot, in order, so that a parent stays below its children, and what
+    // names one here rewritten. Where each slot went, by the old one, is in
+    // `moves` after it, -1 for an element removed.
+    fn compact() {
+        moves.removeAll(keepingCapacity: true)
+        let before = tags.count
+        if !numbered {
+            numbered = true
+            numbers.reserveCapacity(before)
+            var at = 0
+            while at < before {
+                numbers.append(at)
+                at += 1
+            }
+        }
+
+        var to = 0
+        var from = 0
+        while from < before {
+            if !living[from] {
+                moves.append(-1)
+                from += 1
+                continue
+            }
+
+            moves.append(to)
+            if to != from {
+                tags[to] = tags[from]
+                identifiers[to] = identifiers[from]
+                states[to] = states[from]
+                classStart[to] = classStart[from]
+                classLength[to] = classLength[from]
+                attributeStart[to] = attributeStart[from]
+                attributeLength[to] = attributeLength[from]
+                childOffset[to] = childOffset[from]
+                childLength[to] = childLength[from]
+                childCapacity[to] = childCapacity[from]
+                positions[to] = positions[from]
+                blooms[to] = blooms[from]
+                texts[to] = texts[from]
+                inlines[to] = inlines[from]
+                surfaces[to] = surfaces[from]
+                numbers[to] = numbers[from]
+                living[to] = true
+            }
+
+            // Its parent is below it, so has been moved already.
+            let owner = parents[from]
+            parents[to] = owner < 0 ? -1 : moves[owner]
+            to += 1
+            from += 1
+        }
+
+        let gone = before - to
+        tags.removeLast(gone)
+        identifiers.removeLast(gone)
+        states.removeLast(gone)
+        classStart.removeLast(gone)
+        classLength.removeLast(gone)
+        attributeStart.removeLast(gone)
+        attributeLength.removeLast(gone)
+        parents.removeLast(gone)
+        childOffset.removeLast(gone)
+        childLength.removeLast(gone)
+        childCapacity.removeLast(gone)
+        positions.removeLast(gone)
+        blooms.removeLast(gone)
+        texts.removeLast(gone)
+        inlines.removeLast(gone)
+        surfaces.removeLast(gone)
+        numbers.removeLast(gone)
+        living.removeLast(gone)
+        dead = 0
+
+        StyleTree.rewrite(&asked, by: moves)
+        StyleTree.rewrite(&provided, by: moves)
+        StyleTree.rewrite(&components, by: moves)
+        StyleTree.rewrite(&hosts, by: moves)
+        if classArena.count > liveClasses {
+            packClasses()
+        }
+
+        if attributeNames.count > liveAttributes {
+            packAttributes()
+        }
+
+        packChildren()
+    }
+
+    // What a table keyed by slot holds, under the slots they went to. The
+    // slots only move down and are taken in order, so each is free by the
+    // time something comes to it.
+    static fn rewrite<T>(_ table: inout [Int: T], by moves: Int[:]) {
+        if table.isEmpty {
+            return
+        }
+
+        var from = 0
+        while from < moves.count {
+            let to = moves[from]
+            if to != from {
+                if let held = table.remove(from) {
+                    if to >= 0 {
+                        table[to] = held
+                    }
+                }
+            }
+
+            from += 1
+        }
+    }
+
+    // The same of a list by slot, which may hold fewer than there are. What
+    // moves is swapped with what is in the hole, so that nothing is retained.
+    static fn rewrite<T>(_ list: inout T[>..], by moves: Int[:]) {
+        var kept = 0
+        var from = 0
+        while from < list.count {
+            let to = moves[from]
+            if to >= 0 {
+                if to != from {
+                    list.swapAt(to, from)
+                }
+
+                kept = to + 1
+            }
+
+            from += 1
+        }
+
+        list.removeLast(list.count - kept)
+    }
+
+    // What was packed into `spare`, put back at the start of the arena it
+    // came from, the rest of it let go of.
+    fn unpack(_ arena: inout Int[>..]) {
+        var at = 0
+        while at < spare.count {
+            arena[at] = spare[at]
+            at += 1
+        }
+
+        arena.removeLast(arena.count - spare.count)
+    }
+
+    // Packs the class arena once more of it is wasted than in use.
+    fn settleClasses() {
+        if classArena.count > liveClasses * 2 + StyleTree.slack {
+            packClasses()
+        }
+    }
+
+    // The runs of the living elements put one after another. A dead one's
+    // is gone, so it has none.
+    fn packClasses() {
+        spare.removeAll(keepingCapacity: true)
+        var index = 0
+        while index < tags.count {
+            let from = classStart[index]
+            let length = living[index] ? classLength[index] : 0
+            classStart[index] = spare.count
+            classLength[index] = length
+            var at = 0
+            while at < length {
+                spare.append(classArena[from + at])
+                at += 1
+            }
+
+            index += 1
+        }
+
+        unpack(&classArena)
+    }
+
+    fn packAttributes() {
+        // The names, then the values by the runs' old places, then the new
+        // ones: an attribute's two halves are at one place in both.
+        spare.removeAll(keepingCapacity: true)
+        var index = 0
+        while index < tags.count {
+            if !living[index] {
+                attributeLength[index] = 0
+            }
+
+            var at = 0
+            while at < attributeLength[index] {
+                spare.append(attributeNames[attributeStart[index] + at])
+                at += 1
+            }
+
+            index += 1
+        }
+
+        unpack(&attributeNames)
+        spare.removeAll(keepingCapacity: true)
+        index = 0
+        while index < tags.count {
+            let from = attributeStart[index]
+            attributeStart[index] = spare.count
+            var at = 0
+            while at < attributeLength[index] {
+                spare.append(attributeValues[from + at])
+                at += 1
+            }
+
+            index += 1
+        }
+
+        unpack(&attributeValues)
+    }
+
+    // The children's runs, each keeping the room it has, with the slots the
+    // children went to.
+    fn packChildren() {
+        spare.removeAll(keepingCapacity: true)
+        var index = 0
+        while index < tags.count {
+            if childOffset[index] >= 0 {
+                let from = childOffset[index]
+                childOffset[index] = spare.count
+                var at = 0
+                while at < childLength[index] {
+                    spare.append(moves[childArena[from + at]])
+                    at += 1
+                }
+
+                while at < childCapacity[index] {
+                    spare.append(0)
+                    at += 1
+                }
+            }
+
+            index += 1
+        }
+
+        unpack(&childArena)
+    }
+
     fn detach(_ index: Int) {
         let owner = parents[index]
         if owner < 0 {
@@ -657,6 +991,8 @@ public final class StyleTree: StyleNodes {
             if living[index] {
                 living[index] = false
                 dead += 1
+                liveClasses -= classLength[index]
+                liveAttributes -= attributeLength[index]
                 if childLength[index] > 0 {
                     index = childArena[childOffset[index]]
                     continue
@@ -823,4 +1159,9 @@ public final class StyleTree: StyleNodes {
     /// directly whether appending is amortised, and it does not fail on a
     /// loaded machine the way a clock would.
     public var childArenaLength: Int => childArena.count
+
+    /// How many entries the class and the attribute arenas hold together, the
+    /// runs nothing uses any more counted: as `childArenaLength`, for the test
+    /// that classes coming and going do not fill them.
+    public var arenaLength: Int => classArena.count + attributeNames.count
 }
