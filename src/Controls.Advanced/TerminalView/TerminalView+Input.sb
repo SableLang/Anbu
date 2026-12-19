@@ -1,0 +1,560 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Terminal
+import Sable.Drawing
+
+// What a terminal does with keys, typed and composed text, the pointer,
+// the wheel and the focus, and its selection.
+extension TerminalView {
+    fn listen() {
+        EventRouter.addHandler(KeyEvent.self, on: self) { element, event in
+            (element as! TerminalView).keyed(event)
+        }
+
+        EventRouter.addHandler(TextInputEvent.self, on: self) { element, event in
+            (element as! TerminalView).typed(event)
+        }
+
+        EventRouter.addHandler(TextCompositionEvent.self, on: self) { element, event in
+            (element as! TerminalView).composed(event)
+        }
+
+        EventRouter.addHandler(PointerEvent.self, on: self) { element, event in
+            (element as! TerminalView).pointed(event)
+        }
+
+        EventRouter.addHandler(ScrollEvent.self, on: self) { element, event in
+            (element as! TerminalView).wheeled(event)
+        }
+
+        EventRouter.addHandler(ScrollChangedEvent.self, on: self) { element, event in
+            let shown = element as! TerminalView
+            if event.source === shown.panel.scroller {
+                shown.following = shown.atEnd
+                shown.selectionLayer.invalidate(.Draw)
+                shown.cursorLayer.invalidate(.Draw)
+            }
+        }
+
+        EventRouter.addHandler(FocusEvent.self, on: self) { element, event in
+            if event.source === element {
+                (element as! TerminalView).focused(event.args.gained)
+            }
+        }
+    }
+
+    /// Typed text is the program's, always.
+    public var acceptsTextInput: Bool => true
+
+    /// The cursor's cell, a thin box a row high at its left: where an
+    /// input method puts its window.
+    public var caretArea: RectF {
+        get {
+            let at = origin(of: cursorItem)
+            return RectF(x: at.x + F32(screen.cursorColumn) * cellWidth, y: at.y, width: 1, height: rowHeight)
+        }
+    }
+
+    // ---- Keys ---------------------------------------------------------------------------------
+
+    fn keyed(_ event: RoutedEvent<KeyEvent>) {
+        let args = event.args
+        if args.phase != .Down {
+            return
+        }
+
+        swallowing = false
+        let chord = KeyChord(args.key, args.modifiers)
+        for kept in keptChords {
+            if kept == chord {
+                return
+            }
+        }
+
+        let keymap = document?.editingKeymap ?? EditingKeymap.current
+        let mac = keymap == .MacOs
+        let copying = mac ? args.has(.Meta) && args.key == .C : args.has([.Control, .Shift]) && args.key == .C
+        let pasting = (mac ? args.has(.Meta) && args.key == .V : args.has([.Control, .Shift]) && args.key == .V) || (args.has(.Shift) && args.key == .Insert)
+        if copying {
+            if copy() {
+                event.handled = true
+            }
+
+            return
+        }
+
+        if pasting {
+            if let board = document?.clipboard {
+                paste(board.read())
+                event.handled = true
+            }
+
+            return
+        }
+
+        if args.has(.Shift) && (args.key == .PageUp || args.key == .PageDown) && !screen.isAlternate {
+            let page = panel.scroller.bounds.height
+            panel.scroller.scrollTop = panel.scroller.scrollTop + (args.key == .PageUp ? -page : page)
+            event.handled = true
+            return
+        }
+
+        let bytes = TerminalInput.key(args, modes: screen.modes, altSendsEscape: altSendsEscape)
+        if bytes.isEmpty {
+            return
+        }
+
+        // The platform may type text for the chord as well: it is not the
+        // program's.
+        swallowing = args.modifiers.contains(.Control) || args.modifiers.contains(.Alt)
+        typedBytes(bytes)
+        event.handled = true
+    }
+
+    // Bytes the keyboard made: the program's, the end brought into view and
+    // the cursor lit.
+    fn typedBytes(_ bytes: U8[>..]) {
+        send(bytes)
+        if !following {
+            following = true
+            panel.scroller.scrollTop = maxScroll
+        }
+
+        restartBlink()
+    }
+
+    fn typed(_ event: RoutedEvent<TextInputEvent>) {
+        if swallowing {
+            swallowing = false
+            event.handled = true
+            return
+        }
+
+        let text = event.args.text
+        if text.isEmpty {
+            return
+        }
+
+        composing = ""
+        placeComposition()
+        var bytes: U8[>..] = []
+        bytes.append(contentsOf: text.utf8Slice())
+        typedBytes(bytes)
+        event.handled = true
+    }
+
+    fn composed(_ event: RoutedEvent<TextCompositionEvent>) {
+        composing = event.args.text
+        placeComposition()
+        cursorLayer.invalidate(.Draw)
+        event.handled = true
+    }
+
+    /// Gives pasted text to the program as `TerminalInput.paste` makes it:
+    /// its line breaks as carriage returns, bracketed where the program
+    /// asked, the bracket's end taken out of it.
+    public fn paste(_ text: String) {
+        if text.isEmpty {
+            return
+        }
+
+        typedBytes(TerminalInput.paste(text, modes: screen.modes))
+    }
+
+    // ---- The focus ------------------------------------------------------------------------------
+
+    fn focused(_ gained: Bool) {
+        hasFocus = gained
+        let told = TerminalInput.focus(gained, modes: screen.modes)
+        if !told.isEmpty {
+            send(told)
+        }
+
+        if gained {
+            restartBlink()
+            if let document = self.document {
+                document.requestFrames(for: self)
+            }
+        } else {
+            composing = ""
+            placeComposition()
+        }
+
+        cursorChanged()
+    }
+
+    // ---- The pointer ---------------------------------------------------------------------------
+
+    /// The cell under a point of the document: its row of `panel` and its
+    /// column, both kept in range.
+    public fn cell(atX x: F32, y: F32) -> (Int, Int) {
+        let area = panel.scroller.bounds
+        let width = cellWidth
+        let height = rowHeight
+        var item = Int(((y - area.y + panel.scroller.scrollTop) / height).floor())
+        var column = Int(((x - area.x) / width).floor())
+        item = item < 0 ? 0 : (item >= screen.lineCount ? screen.lineCount - 1 : item)
+        column = column < 0 ? 0 : (column >= screen.columns ? screen.columns - 1 : column)
+        return (item, column)
+    }
+
+    fn pointed(_ event: RoutedEvent<PointerEvent>) {
+        let args = event.args
+        let (item, column) = cell(atX: args.x, y: args.y)
+        let tracking = screen.mouseTracking
+        if tracking != .None && !args.modifiers.contains(.Shift) && !selecting {
+            reportPointer(args, item, column)
+            event.handled = true
+            return
+        }
+
+        if args.phase == .Down && args.button == .Primary {
+            if let document = self.document {
+                document.focus(self)
+                document.takeSelection(for: self)
+            }
+
+            let keymap = document?.editingKeymap ?? EditingKeymap.current
+            if args.modifiers.contains(keymap.verbModifier) && openLink(item, column) {
+                event.handled = true
+                return
+            }
+
+            let near = (args.x - pressedX).abs() <= TextField.clickSlop && (args.y - pressedY).abs() <= TextField.clickSlop
+            let soon = presses > 0 && args.timestamp - pressedAt <= TextField.clickInterval
+            presses = near && soon ? (presses % 3) + 1 : 1
+            pressedAt = args.timestamp
+            pressedX = args.x
+            pressedY = args.y
+            unit = .of(presses: presses)
+            boxed = args.modifiers.contains(.Alt)
+            let row = absolute(item)
+            if args.modifiers.contains(.Shift) && anchorRow >= 0 {
+                headRow = row
+                headColumn = column
+            } else {
+                anchorRow = row
+                anchorColumn = column
+                headRow = row
+                headColumn = column
+            }
+
+            selecting = true
+            if let document = self.document {
+                document.capturePointer(self)
+            }
+
+            selectionLayer.invalidate(.Draw)
+            event.handled = true
+        } else if args.phase == .Move && selecting {
+            headRow = absolute(item)
+            headColumn = column
+            selectionLayer.invalidate(.Draw)
+            event.handled = true
+        } else if (args.phase == .Up || args.phase == .Cancel) && selecting {
+            selecting = false
+            if let document = self.document {
+                document.releasePointer()
+            }
+
+            event.handled = true
+        }
+    }
+
+    // The pointer told to the program, over the screen's rows only.
+    fn reportPointer(_ args: PointerEvent, _ item: Int, _ column: Int) {
+        let row = item - (screen.lineCount - screen.rows)
+        if row < 0 {
+            return
+        }
+
+        var button = args.button
+        if args.phase == .Down {
+            reportedButton = args.button
+            if let document = self.document {
+                document.focus(self)
+                document.capturePointer(self)
+            }
+        } else if args.phase == .Up {
+            button = button ?? reportedButton
+            reportedButton = none
+            if let document = self.document {
+                document.releasePointer()
+            }
+        } else if args.phase == .Move {
+            button = reportedButton
+        }
+
+        let bytes = TerminalInput.mouse(args.phase, button: button, column: column, row: row, modifiers: args.modifiers, tracking: screen.mouseTracking, modes: screen.modes)
+        if !bytes.isEmpty {
+            send(bytes)
+        }
+    }
+
+    // A link's cell pressed with the verb modifier: told where it leads,
+    // if its scheme is one the view opens; whether it was.
+    fn openLink(_ item: Int, _ column: Int) -> Bool {
+        let id = screen.line(at: item).cells[column].attributes.link
+        guard let target = screen.link(id) else {
+            return false
+        }
+
+        guard let (scheme, _) = target.splitOnce(":") else {
+            return false
+        }
+
+        if !linkSchemes.contains(scheme.lowercased()) {
+            return false
+        }
+
+        EventRouter.raise(TerminalLinkEvent(target: target), at: self)
+        return true
+    }
+
+    fn wheeled(_ event: RoutedEvent<ScrollEvent>) {
+        let args = event.args
+        if !screen.isAlternate || args.deltaY == 0 {
+            return
+        }
+
+        // Over the alternate screen the wheel is the program's.
+        let (item, column) = cell(atX: args.x, y: args.y)
+        let up = args.deltaY < 0
+        let notches = 3
+        var bytes: U8[>..] = []
+        for _ in 0..<notches {
+            if screen.mouseTracking != .None {
+                bytes.append(contentsOf: TerminalInput.wheel(up: up, column: column, row: item, modifiers: args.modifiers, tracking: screen.mouseTracking, modes: screen.modes))
+            } else {
+                bytes.append(contentsOf: TerminalInput.key(KeyEvent(key: up ? .Up : .Down, phase: .Down), modes: screen.modes))
+            }
+        }
+
+        send(bytes)
+        event.handled = true
+    }
+
+    // ---- The selection ---------------------------------------------------------------------------
+
+    // A row of the panel counted from the first line the screen ever had,
+    // and back.
+    fn absolute(_ item: Int) -> Int => screen.droppedLines + (screen.isAlternate ? screen.scrollbackCount : 0) + item
+
+    fn item(_ row: Int) -> Int => row - screen.droppedLines - (screen.isAlternate ? screen.scrollbackCount : 0)
+
+    /// Whether anything is selected.
+    public var hasSelection: Bool => anchorRow >= 0 && (anchorRow != headRow || anchorColumn != headColumn || unit != .Character)
+
+    /// Selects the scrollback and the screen.
+    public fn selectAll() {
+        anchorRow = absolute(0)
+        anchorColumn = 0
+        headRow = absolute(screen.lineCount - 1)
+        headColumn = screen.columns
+        unit = .Character
+        boxed = false
+        selectionLayer.invalidate(.Draw)
+    }
+
+    /// Selects nothing.
+    public fn clearSelection() {
+        anchorRow = -1
+        headRow = -1
+        selectionLayer.invalidate(.Draw)
+    }
+
+    // The selection's ends in panel rows, first to last, the last column
+    // past the end, widened to its unit; none for nothing.
+    fn span() -> (Int, Int, Int, Int)? {
+        if !hasSelection {
+            return none
+        }
+
+        var first = item(anchorRow)
+        var start = anchorColumn
+        var last = item(headRow)
+        var end = headColumn
+        if last < first || (last == first && end < start) {
+            first = item(headRow)
+            start = headColumn
+            last = item(anchorRow)
+            end = anchorColumn
+        }
+
+        let count = screen.lineCount
+        if last < 0 || first >= count {
+            return none
+        }
+
+        if first < 0 {
+            first = 0
+            start = 0
+        }
+
+        if last >= count {
+            last = count - 1
+            end = screen.columns
+        }
+
+        if boxed {
+            let low = start < end ? start : end
+            let high = start < end ? end : start
+            return (first, low, last, high + 1)
+        }
+
+        if unit == .Word {
+            start = wordStart(first, start)
+            end = wordEnd(last, end)
+        } else if unit == .Paragraph {
+            while first > 0 && screen.line(at: first - 1).isWrapped {
+                first -= 1
+            }
+
+            while last < count - 1 && screen.line(at: last).isWrapped {
+                last += 1
+            }
+
+            start = 0
+            end = screen.columns
+        } else if end < screen.columns {
+            end += 1
+        }
+
+        return (first, start, last, end)
+    }
+
+    // Where the run of one kind of character a column is in starts and
+    // ends: letters, digits and the characters of paths and addresses; white
+    // space; anything else.
+    fn wordStart(_ item: Int, _ column: Int) -> Int {
+        let cells = screen.line(at: item).cells
+        let kind = TerminalView.kind(cells[column])
+        var at = column
+        while at > 0 && TerminalView.kind(cells[at - 1]) == kind {
+            at -= 1
+        }
+
+        return at
+    }
+
+    fn wordEnd(_ item: Int, _ column: Int) -> Int {
+        let cells = screen.line(at: item).cells
+        let at0 = column >= cells.count ? cells.count - 1 : column
+        let kind = TerminalView.kind(cells[at0])
+        var at = at0 + 1
+        while at < cells.count && TerminalView.kind(cells[at]) == kind {
+            at += 1
+        }
+
+        return at
+    }
+
+    static fn kind(_ cell: TerminalCell) -> Int {
+        if cell.width == 0 {
+            return 1
+        }
+
+        let text = cell.text
+        if text == " " {
+            return 0
+        }
+
+        for character in text {
+            if character.isAlphanumeric || "-_./~:@%+#?=&".contains(character) {
+                return 1
+            }
+
+            break
+        }
+
+        return 2
+    }
+
+    /// The text selected: each line's from its first column to its last,
+    /// its blanks at the end left off, a line the text wrapped in joined to
+    /// the next; empty for nothing.
+    ///
+    /// ```sable
+    /// let terminal = TerminalView(screen: TerminalScreen(columns: 10, rows: 2))
+    /// terminal.feed("one two\r\nthree")
+    /// terminal.selectAll()
+    /// assert(terminal.selectedText == "one two\nthree")
+    /// ```
+    public var selectedText: String {
+        get {
+            guard let (first, start, last, end) = span() else {
+                return ""
+            }
+
+            var made = ""
+            var at = first
+            while at <= last {
+                let line = screen.line(at: at)
+                let from = at == first || boxed ? start : 0
+                let to = at == last || boxed ? end : line.count
+                let joins = line.isWrapped && !boxed && at != last && to >= line.count
+                var piece = line.text(from: from, to: to > line.count ? line.count : to)
+                if !joins {
+                    piece = piece.trimmedEnd()
+                }
+
+                made = made + piece
+                if at != last && !joins {
+                    made = made + "\n"
+                }
+
+                at += 1
+            }
+
+            // The empty rows under the last that has text are not copied.
+            return made.trimmedEnd()
+        }
+    }
+
+    /// Puts the selected text on the document's clipboard; whether there
+    /// was any.
+    @discardable
+    public fn copy() -> Bool {
+        let text = selectedText
+        guard let board = document?.clipboard else {
+            return false
+        }
+
+        if text.isEmpty {
+            return false
+        }
+
+        board.write(text)
+        return true
+    }
+
+    fn drawSelection(_ recorder: inout DrawRecorder, _ color: Color) {
+        guard let (first, start, last, end) = span() else {
+            return
+        }
+
+        let width = cellWidth
+        let height = rowHeight
+        let paint = Paint.Solid(color)
+        recorder.pushClip(rect: panel.scroller.bounds)
+        recorder.pushLayer(opacity: 0.5)
+        var at = first
+        while at <= last {
+            let from = at == first || boxed ? start : 0
+            let to = at == last || boxed ? end : screen.columns
+            if to > from {
+                let place = origin(of: at)
+                recorder.fill(rect: RectF(x: place.x + F32(from) * width, y: place.y, width: F32(to - from) * width, height: height), with: paint)
+            }
+
+            at += 1
+        }
+
+        recorder.popLayer()
+        recorder.popClip()
+    }
+}
