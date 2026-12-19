@@ -70,7 +70,7 @@ other than Ahem, an element that is not a `<div>`, a `<span>` or a `<br>`,
 inline content other than the above, a selector, property or external stylesheet
 it does not know, an assertion a box does not hold
 (`data-expected-scroll-height`) — is kept as an `unparsed` case whose `note`
-says why, and `ConformanceTests.wptFixture` skips it with that note. At the
+says why, and `LayoutConformanceTests.wptFixture` skips it with that note. At the
 pinned revision **23 of the 30 run**, every subgrid one among them; of the 7
 that skip, 4 are because of a `<p>` (3 of them prose above a `display: table`,
 #34), and one each of an external stylesheet, `vertical-align` and
@@ -85,7 +85,7 @@ each writing mode and direction, and a few nested ones a program made up.
 `subgrid.py` opens it in headless Chrome, reads the markup with `fetch.py`'s
 converter, and writes both with the boxes Chrome gave to
 `tests/Layout/SubgridChromeCases.json`. That file is committed, since no CI runner has
-the browser to make it, and `ConformanceTests.subgridFixture` runs it with
+the browser to make it, and `LayoutConformanceTests.subgridFixture` runs it with
 nothing fetched. What every box says unless it says otherwise is written once,
 as `defaults`. Its `grid-` fixtures are ordinary grids, kept beside them for the
 same reason.
