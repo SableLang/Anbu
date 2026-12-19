@@ -84,7 +84,7 @@ fixtures of our own: each subgrid edge, gutter, name, baseline and repetition in
 each writing mode and direction, and a few nested ones a program made up.
 `subgrid.py` opens it in headless Chrome, reads the markup with `fetch.py`'s
 converter, and writes both with the boxes Chrome gave to
-`tests/SubgridChromeCases.json`. That file is committed, since no CI runner has
+`tests/Layout/SubgridChromeCases.json`. That file is committed, since no CI runner has
 the browser to make it, and `ConformanceTests.subgridFixture` runs it with
 nothing fetched. What every box says unless it says otherwise is written once,
 as `defaults`. Its `grid-` fixtures are ordinary grids, kept beside them for the

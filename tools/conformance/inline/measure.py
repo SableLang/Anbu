@@ -5,10 +5,10 @@
 leaves, mixed directions, `unicode-bidi` values and blocks inside spans, in
 the test fonts under `tests/fonts` — and prints every box's rectangles. This
 script serves the repository's root on a loopback port, opens the page in
-headless Chrome, and writes what it printed to `tests/InlineChromeCases.tsv`
+headless Chrome, and writes what it printed to `tests/Layout/InlineChromeCases.tsv`
 (or `--out`), which `InlineConformanceTests` reads and lays out again.
 `--page vertical` measures `vertical.html` instead, the fixtures of vertical
-text (#369), into `tests/VerticalChromeCases.tsv`, for `VerticalTextConformanceTests`.
+text (#369), into `tests/Layout/VerticalChromeCases.tsv`, for `VerticalTextConformanceTests`.
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
 one on the machine (`--chrome`, `CHROME`, or the usual install paths). The
@@ -70,7 +70,7 @@ def main():
     parser.add_argument("--page", choices=sorted(PAGES), default="measure", help="the page of fixtures beside this script")
     parser.add_argument("--out", help="the file to write, by default the page's own under tests/")
     args = parser.parse_args()
-    args.out = args.out or os.path.join(ROOT, "tests", PAGES[args.page][0])
+    args.out = args.out or os.path.join(ROOT, "tests", "Layout", PAGES[args.page][0])
 
     chrome = find_chrome(args.chrome)
     if chrome is None:

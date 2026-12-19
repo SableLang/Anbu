@@ -8,7 +8,7 @@ repository's root on a loopback port, has headless Chrome print the page's
 DOM and screenshot it at ten device pixels to a CSS pixel, finds the black
 pixels of each band, and writes their left, top, right and bottom from the
 content area's top left corner, in CSS pixels to a tenth, to
-tests/VerticalInkChromeCases.tsv (or `--out`).
+tests/Text/VerticalInkChromeCases.tsv (or `--out`).
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
 one on the machine (see shadows.py for where it is looked for).
@@ -39,7 +39,7 @@ WIDTH = 120
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "VerticalInkChromeCases.tsv"))
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Text", "VerticalInkChromeCases.tsv"))
     args = parser.parse_args()
 
     chrome = find_chrome(args.chrome)

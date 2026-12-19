@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Write every CSS property's name, as the W3C's index of them has it, to
-tests/CssProperties.txt, which PropertySupportTests reads to tell a property
+tests/Styling/CssProperties.txt, which PropertySupportTests reads to tell a property
 a reader names from a keyword it interns (#412).
 
     python3 -I tools/conformance/styling/properties.py
-    python3 -I tools/conformance/styling/properties.py --out tests/CssProperties.txt
+    python3 -I tools/conformance/styling/properties.py --out tests/Styling/CssProperties.txt
 
 It downloads https://www.w3.org/Style/CSS/all-properties.en.json, the
 index the CSS Working Group keeps of every property in every module, and
@@ -24,7 +24,7 @@ SOURCE = "https://www.w3.org/Style/CSS/all-properties.en.json"
 
 def main():
     arguments = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    arguments.add_argument("--out", default="tests/CssProperties.txt")
+    arguments.add_argument("--out", default="tests/Styling/CssProperties.txt")
     options = arguments.parse_args()
     with urllib.request.urlopen(SOURCE, timeout=60) as response:
         index = json.load(response)

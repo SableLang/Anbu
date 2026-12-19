@@ -9,7 +9,7 @@ DOM (for the baselines) and screenshot it at ten device pixels to a CSS
 pixel (for the lines, so that Chrome's snapping to device pixels hides
 little of where it means them to be), finds the black rows of each band,
 and writes, for each fixture, the line's top and bottom from the baseline
-in CSS pixels to a tenth, down positive, to tests/DecorationChromeCases.tsv
+in CSS pixels to a tenth, down positive, to tests/Text/DecorationChromeCases.tsv
 (or `--out`).
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
@@ -95,7 +95,7 @@ def read_png(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "DecorationChromeCases.tsv"))
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Text", "DecorationChromeCases.tsv"))
     args = parser.parse_args()
 
     chrome = find_chrome(args.chrome)
