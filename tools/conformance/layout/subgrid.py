@@ -9,8 +9,8 @@ with Chrome found laid out otherwise (#506 to #510).
 This script opens the page in headless Chrome, reads each fixture's markup
 the way `fetch.py` reads web-platform-tests' (the same converter, so the
 same shape), takes the boxes Chrome gave it as what is expected, and writes
-both to `tests/SubgridChromeCases.json` (or `--out`), which
-`ConformanceTests` lays out.
+both to `tests/Layout/SubgridChromeCases.json` (or `--out`), which
+`LayoutConformanceTests` lays out.
 
 Nothing is downloaded: the page is ours, and Chrome is the one on the
 machine (`--chrome`, `CHROME`, or the usual install paths). The output is
@@ -93,7 +93,7 @@ def rounded(box):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "SubgridChromeCases.json"))
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Layout", "SubgridChromeCases.json"))
     args = parser.parse_args()
 
     chrome = find_chrome(args.chrome)

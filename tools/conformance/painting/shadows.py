@@ -2,7 +2,7 @@
 """Screenshot the box-shadow scenes in Chrome, as references for BoxShadowTests (#346).
 
 `shadows.html` beside this script draws each scene of `shadowScene` in
-tests/BoxShadowTests.sb with CSS's `box-shadow` (and, for the shadows CSS
+tests/Draw/BoxShadowTests.sb with CSS's `box-shadow` (and, for the shadows CSS
 has none of, the ones not cut out under their box, a blurred box). This script serves the
 repository's root on a loopback port, opens each scene in headless Chrome at
 200 by 80 and one device pixel to a CSS pixel, in sRGB, and writes the

@@ -11,7 +11,9 @@
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `src/<Module>/<Control>/` | a control's directory: its `<Control>.sb`, the types only it uses, and its look, `<Control>.acss` (`TypeStyles`) |
-| `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
+| `tests/<Type>Tests.sb` | one per type of `Anbu` itself, its module `<Type>Tests` |
+| `tests/<Module>/…/<Type>Tests.sb` | one per type of another module, in the folder mirroring the type's under `src/`, with the data and snapshots it reads beside it |
+| `tests/fonts/`, `tests/golden/` | the test fonts, and the golden images `GoldenImage` compares with |
 | `generators/` | the source generators a package using Anbu runs (Sable docs/08), and their snapshot cases under `generators/tests/` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
@@ -62,7 +64,7 @@ shared-reference checks (`SABLE_CHECK_SHARED=1`).
 2. Give each type its own file beside it, named after the type.
 3. Add the module to `modules:` in `package.sb` with its tier, `.core` or
    `.extension`. A core module may not import an extension one.
-4. Add a `tests/<Type>Tests.sb` per type, and a row to the table in
+4. Add a `tests/<Name>/<Type>Tests.sb` per type, and a row to the table in
    [README.md](README.md).
 
 ## The conformance suites

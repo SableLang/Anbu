@@ -20,7 +20,7 @@ What it writes, under <out> (default tools/conformance/data/markdown):
 
 With --run it then runs `sable test MarkdownConformanceTests` (the
 `sable` on PATH, or SABLE) and lists the examples that fail: those
-tests/MarkdownDifferences.txt does not name, and those it names that
+tests/Controls.Advanced/CodeMarkup/MarkdownDifferences.txt does not name, and those it names that
 agree now.
 
 Python 3's standard library only.
@@ -79,7 +79,7 @@ def run():
     if failed:
         print("failing:", " ".join(failed))
     else:
-        print("every example agrees, or is a difference tests/MarkdownDifferences.txt names")
+        print("every example agrees, or is a difference tests/Controls.Advanced/CodeMarkup/MarkdownDifferences.txt names")
     return result.returncode
 
 

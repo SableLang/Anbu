@@ -23,7 +23,7 @@
 # UiDocument, and writes the tree and every element's resolved style under
 # cases/, listed in INDEX. `CascadeConformanceTests` builds the same trees in
 # Anbu and compares them element by element and property by property; what
-# is known to differ is enumerated in tests/VixenCascadeDifferences.txt.
+# is known to differ is enumerated in tests/Styling/VixenCascadeDifferences.txt.
 #
 # Vixen is a checkout on this machine, not a download: nothing here fetches
 # anything. The one program this runs is Vixen's own code at the revision

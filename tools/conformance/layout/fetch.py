@@ -1920,7 +1920,7 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
                 # From an ancestor: `offsetLeft` / `offsetTop` are read as
                 # the box's place in the frame of its nearest positioned
                 # ancestor's border box, or of the root, which is the frame
-                # ConformanceTests keeps as it walks down.
+                # LayoutConformanceTests keeps as it walks down.
                 kind, edges = offset_base
                 number += edges[side] if kind == "box" else -edges[side]
                 expected["offset" + side.capitalize()] = number

@@ -81,10 +81,13 @@ sable fmt --check
 ## Tests
 
 - `expect`, `require`, `expectThrows`, cases with `@test(arguments:)`,
-  fixtures, `forAll`. One test file per type, named `<Type>Tests.sb` in
-  `tests/`, its module `<Type>Tests`. A type's tests are in that one file,
-  in sections (`// ---- ... ----`) where it has many, never split across
-  `<Type><Topic>Tests.sb` files beside it.
+  fixtures, `forAll`. One test file per type, named `<Type>Tests.sb`, its
+  module `<Type>Tests`, in the folder of `tests/` that mirrors the type's
+  folder of `src/`: `src/Controls/Select/Select.sb` is tested by
+  `tests/Controls/Select/SelectTests.sb`, and a type of `Anbu` itself
+  (`src/Document.sb`) by `tests/DocumentTests.sb`. A type's tests are in
+  that one file, in sections (`// ---- ... ----`) where it has many, never
+  split across `<Type><Topic>Tests.sb` files beside it.
 - Three kinds of suite are allowed beside that rule, each named for what
   it tests rather than for a type: a **feature** suite, for behaviour no
   one type owns, `<Feature>Tests.sb` (`AccessibilityTests`,
@@ -94,7 +97,14 @@ sable fmt --check
   `ShapingConformanceTests`); and a **protocol**'s, which is tested through
   the types that conform to it, in their files (`Window` and `WindowHost`
   in `SurfaceTests`), and has a `<Protocol>Tests.sb` only where it has
-  behaviour of its own. A concrete type still has its own file.
+  behaviour of its own. A concrete type still has its own file. A suite
+  goes in the folder of its main subject's module (`InlineConformanceTests`
+  in `tests/Layout/`), and the data it reads beside it.
+- A module name is the file's own `module` line, not its folder, so a test
+  file moves without renaming its tests; its snapshots move with it
+  (`__snapshots__/` is beside the test's file). The test fonts
+  (`tests/fonts/`) and the goldens (`tests/golden/`, where `GoldenImage`
+  looks) stay at the top of `tests/`.
 - **No test may depend on the clock, the network or scheduling.** A UI test
   says which pass to run (`Anbu.Testing`'s `TestPass`) rather than waiting
   for one. Use a `TestClock` for time and animation.
