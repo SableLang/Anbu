@@ -1,0 +1,401 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Terminal
+import Sable.Drawing
+import Sable.Time
+
+/// A terminal: tag `terminal-view`, showing a `TerminalScreen` and giving
+/// back the bytes that typing, pasting and the mouse make. It knows nothing
+/// of processes: an application feeds it what its program writes
+/// (`feed(_:)`) and writes what it routes (`TerminalInputEvent`) to the
+/// program — a pseudo-terminal, a pipe, a connection.
+///
+/// ```sable
+/// let document = Document(width: 400, height: 200)
+/// AdvancedTheme.install(in: document)
+/// let terminal = TerminalView()
+/// document.root.append(terminal)
+/// var written: U8[>..] = []
+/// EventRouter.addHandler(TerminalInputEvent.self, on: terminal) { element, event in
+///     written.append(contentsOf: event.args.bytes)
+/// }
+///
+/// terminal.feed("\u{1B}[32mready\u{1B}[0m\r\n$ ")
+/// assert(terminal.screen.line(0).text == "ready" && terminal.screen.cursorColumn == 2)
+/// terminal.feed("\u{1B}[6n")
+/// assert(written.toString() == "\u{1B}[2;3R")
+/// ```
+///
+/// **Its rows are a `VirtualizingPanel`'s** (`panel`), one a line of the
+/// scrollback and the screen (`TerminalScreen.line(at:)`), each a
+/// `TerminalRow` of `TerminalRun`s put at their cells by arithmetic: a cell
+/// is as wide as a `0` of the view's font (`cellWidth`, measured from a
+/// hidden run of them as `CodeEditor` measures its) and `--row-height`
+/// tall (`rowHeight`). A row is drawn again only where its line changed
+/// (`TerminalLine.version`). While the view is scrolled to its end it
+/// stays there as output comes; scrolled up, it stays where it is. A
+/// program's synchronised output (`?2026`) is shown when it ends.
+///
+/// **Its size is the program's:** as many columns and rows as whole cells
+/// fit, which the screen is made (`TerminalScreen.resize(columns:rows:)`)
+/// and which is routed as a `TerminalResizedEvent` when it changes.
+///
+/// **Keys:** what `TerminalInput.key` makes of them — Control-C is the
+/// program's — but the chords the application keeps (`keptChords`), which
+/// go on up unhandled, and copying and pasting: Command-C and Command-V on
+/// a Mac, Control-Shift-C and Control-Shift-V elsewhere, and Shift-Insert,
+/// through the document's clipboard (`Document.clipboard`), pasted text
+/// bracketed where the program asked. Shift with Page Up and Page Down
+/// scrolls the scrollback. Typed text goes to the program as its UTF-8;
+/// an input method's composition is shown at the cursor until it is
+/// committed.
+///
+/// **The mouse:** a press, a drag and a release select by character, a
+/// double click by word and a triple click by line, Alt dragging a box;
+/// Control (Command on a Mac) with a press on a link asks for it to be
+/// opened (`TerminalLinkEvent`). Where a program asked for the mouse
+/// (`TerminalScreen.mouseTracking`) it is the program's, unless Shift is
+/// held. The wheel scrolls the scrollback, and over the alternate screen
+/// is the program's: its mouse report, or the arrows.
+///
+/// **Its look is the theme's:** `--terminal-background`,
+/// `--terminal-foreground`, `--terminal-cursor`, `--terminal-selection`
+/// and `--terminal-color-0` to `--terminal-color-15`, each falling back
+/// to the theme's surface, text and selection colours and to xterm's
+/// palette. The cursor is a block, a line under or a bar before its cell
+/// (`TerminalScreen.cursorShape`), blinking every `cursorBlink` while the
+/// view has the focus, and a hollow box without it. The bell and the rest
+/// of what a program says besides the screen are routed as
+/// `TerminalNoticeEvent`s.
+public final class TerminalView: Control, TextInputTarget {
+    /// Its look (`TerminalView.acss`): the rules a document loads with the
+    /// first terminal in it (`TypeStyles`).
+    public static let styles: TypeStyles = TypeStyles("terminal-view", #embed("TerminalView.acss"))
+
+    public override var typeStyles: TypeStyles? => TerminalView.styles
+
+    /// The screen it shows.
+    public let screen: TerminalScreen
+
+    /// Its rows.
+    @sideways
+    public let panel: VirtualizingPanel
+
+    /// The chords that are the application's rather than the program's:
+    /// left unhandled, for a key map above to have.
+    public var keptChords: KeyChord[>..] = []
+
+    /// Whether Alt with a key sends `ESC` and the key, as a terminal's
+    /// Meta: on by default. Off, Alt types what the keyboard's layout
+    /// gives it, as Option does on a Mac.
+    public var altSendsEscape: Bool = true
+
+    /// The schemes of the links a press asks to open
+    /// (`TerminalLinkEvent`); a link of any other is not one.
+    public var linkSchemes: String[>..] = ["http", "https", "mailto", "file"]
+
+    /// How long the cursor is lit and then dark while it blinks; zero or
+    /// less for a cursor that does not blink.
+    public var cursorBlink: Duration = .milliseconds(530)
+
+    @sideways
+    let probe: Element
+
+    @sideways
+    let selectionLayer: TerminalOverlay
+
+    @sideways
+    let cursorLayer: TerminalOverlay
+
+    @sideways
+    let compositionPart: Element
+
+    // The selection, by lines counted from the first the screen ever had
+    // and columns, the unit it goes by and whether it is a box; -1 for
+    // none.
+    var anchorRow: Int = -1
+    var anchorColumn: Int = 0
+    var headRow: Int = -1
+    var headColumn: Int = 0
+    var unit: SelectionUnit = .Character
+    var boxed: Bool = false
+    var selecting: Bool = false
+    var presses: Int = 0
+    var pressedAt: Duration = .zero
+    var pressedX: F32 = 0
+    var pressedY: F32 = 0
+
+    // The button the program was told is held; text the platform types for
+    // a chord already sent; whether output keeps the end in view; the
+    // blink; the size last told; an input method's composition.
+    var reportedButton: PointerButton? = none
+    var swallowing: Bool = false
+    var following: Bool = true
+    var blinkFrom: Duration? = none
+    var lit: Bool = true
+    var toldColumns: Int = 0
+    var toldRows: Int = 0
+    var hasFocus: Bool = false
+    var composing: String = ""
+
+    /// A terminal showing a screen: a new one of 80 by 24 where none is
+    /// given, made the view's size as soon as it has one.
+    public init(screen: TerminalScreen = TerminalScreen(columns: 80, rows: 24), id: String = "", classes: String[:] = []) {
+        self.screen = screen
+        panel = VirtualizingPanel()
+        probe = Element("terminal-metrics")
+        let under = TerminalOverlay("terminal-selection", cursor: false)
+        selectionLayer = under
+        let over = TerminalOverlay("terminal-cursor", cursor: true)
+        cursorLayer = over
+        compositionPart = Element("terminal-composition", classes: ["parked"])
+        super.init("terminal-view", id: id, classes: classes)
+        under.view = self
+        over.view = self
+        probe.text = "0000000000"
+        append(probe)
+        append(panel)
+        append(selectionLayer)
+        append(cursorLayer)
+        append(compositionPart)
+        panel.makeRow = { TerminalRow() }
+        panel.bindRow = [weak self] (row, item) => {
+            if let owner = self {
+                owner.bind(row as! TerminalRow, item)
+            }
+        }
+
+        panel.rowCount = screen.lineCount
+        listen()
+    }
+
+    // ---- What it shows -----------------------------------------------------------------
+
+    /// Reads bytes its program wrote: the screen changes, its answers and
+    /// notices are routed, and the rows that changed are drawn again.
+    public fn feed(_ bytes: U8[:]) {
+        screen.feed(bytes)
+        route()
+        refresh()
+    }
+
+    /// Reads text its program wrote, as its UTF-8.
+    public fn feed(_ text: String) {
+        feed(text.utf8Slice())
+    }
+
+    /// Shows the screen as it is: the rows whose lines changed drawn again,
+    /// the end kept in view where it was, the cursor moved. What `feed`
+    /// does; a program's synchronised output waits for its end.
+    public fn refresh() {
+        if screen.modes.contains(.SynchronizedOutput) {
+            return
+        }
+
+        following = following || atEnd
+        panel.rowCount = screen.lineCount
+        if following {
+            panel.scroller.scrollTop = maxScroll
+        }
+
+        panel.realise()
+        selectionLayer.invalidate(.Draw)
+        cursorLayer.invalidate(.Draw)
+        placeComposition()
+    }
+
+    // Routes the screen's answers and notices.
+    fn route() {
+        let answers = screen.takeOutput()
+        if !answers.isEmpty {
+            send(answers)
+        }
+
+        for notice in screen.takeNotices() {
+            EventRouter.raise(TerminalNoticeEvent(notice: notice), at: self)
+        }
+    }
+
+    // Routes bytes for the program.
+    fn send(_ bytes: U8[>..]) {
+        EventRouter.raise(TerminalInputEvent(bytes: bytes), at: self)
+    }
+
+    /// How wide a cell is: the advance of a `0` in its font; 8 where none
+    /// has been laid out yet.
+    public var cellWidth: F32 {
+        get {
+            if let laid = probe.textLayout {
+                if !laid.lines.isEmpty {
+                    let advance = laid.lines[0].advance / 10
+                    if advance > 0 {
+                        return advance
+                    }
+                }
+            }
+
+            return 8
+        }
+    }
+
+    /// How tall a row is: the cascade's `--row-height`.
+    public var rowHeight: F32 => panel.rowHeight
+
+    /// The row of `panel` the cursor is on.
+    public var cursorItem: Int => screen.lineCount - screen.rows + screen.cursorRow
+
+    var maxScroll: F32 {
+        get {
+            let total = F32(screen.lineCount) * rowHeight
+            let view = panel.scroller.bounds.height
+            return total > view ? total - view : 0
+        }
+    }
+
+    var atEnd: Bool => panel.scroller.scrollTop >= maxScroll - 1
+
+    fn bind(_ row: TerminalRow, _ item: Int) {
+        if item >= screen.lineCount {
+            return
+        }
+
+        var cursor = -1
+        if item == cursorItem && screen.modes.contains(.CursorVisible) && screen.cursorShape == .Block && lit && hasFocus {
+            cursor = screen.cursorColumn
+        }
+
+        row.bind(screen.line(at: item), cursor: cursor, cellWidth: cellWidth)
+    }
+
+    // ---- Its size -----------------------------------------------------------------------
+
+    public override var observesSize: Bool => true
+
+    public override fn onResized() {
+        fit()
+    }
+
+    /// Makes the screen as many columns and rows as whole cells fit in the
+    /// view, and routes a `TerminalResizedEvent` where that changed.
+    public fn fit() {
+        let width = cellWidth
+        let height = rowHeight
+        let area = panel.scroller.bounds
+        if width <= 0 || height <= 0 || area.width <= 0 || area.height <= 0 {
+            return
+        }
+
+        let columns = Int((area.width / width).floor())
+        let rows = Int((area.height / height).floor())
+        if columns < 1 || rows < 1 || (columns == toldColumns && rows == toldRows) {
+            return
+        }
+
+        toldColumns = columns
+        toldRows = rows
+        screen.resize(columns: columns, rows: rows)
+        following = true
+        refresh()
+        EventRouter.raise(TerminalResizedEvent(columns: columns, rows: rows), at: self)
+    }
+
+    // ---- The cursor ----------------------------------------------------------------------
+
+    /// Whether the blinking cursor is lit now.
+    public var cursorLit: Bool => lit
+
+    // Where a row of the panel is drawn, its top left, in the document.
+    fn origin(of item: Int) -> PointF {
+        let area = panel.scroller.bounds
+        return PointF(x: area.x, y: area.y + F32(item) * rowHeight - panel.scroller.scrollTop)
+    }
+
+    fn drawCursor(_ recorder: inout DrawRecorder, _ color: Color) {
+        if !screen.modes.contains(.CursorVisible) || !composing.isEmpty {
+            return
+        }
+
+        let focused = hasFocus
+        if focused && (!lit || screen.cursorShape == .Block) {
+            return
+        }
+
+        let at = origin(of: cursorItem)
+        let width = cellWidth
+        let height = rowHeight
+        let x = at.x + F32(screen.cursorColumn) * width
+        let paint = Paint.Solid(color)
+        recorder.pushClip(rect: panel.scroller.bounds)
+        if !focused {
+            recorder.stroke(rect: RectF(x: x + 0.5, y: at.y + 0.5, width: width - 1, height: height - 1), Stroke(width: 1), with: paint)
+        } else if screen.cursorShape == .Underline {
+            recorder.fill(rect: RectF(x: x, y: at.y + height - 2, width: width, height: 2), with: paint)
+        } else {
+            recorder.fill(rect: RectF(x: x, y: at.y, width: 2, height: height), with: paint)
+        }
+
+        recorder.popClip()
+    }
+
+    /// The blink: lit for `cursorBlink`, then dark for as long, while it
+    /// has the focus and the program lets the cursor blink; it starts lit
+    /// again whenever something is typed or the focus comes back.
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if !hasFocus {
+            restartBlink()
+            return false
+        }
+
+        guard let from = blinkFrom else {
+            blinkFrom = now
+            show(lit: true)
+            return true
+        }
+
+        let period = cursorBlink.totalNanoseconds
+        let since = (now - from).totalNanoseconds
+        show(lit: !screen.cursorBlinks || period <= 0 || since < 0 || (since / period) % 2 == 0)
+        return true
+    }
+
+    fn restartBlink() {
+        blinkFrom = none
+        show(lit: true)
+    }
+
+    fn show(lit on: Bool) {
+        if lit == on {
+            return
+        }
+
+        lit = on
+        cursorChanged()
+    }
+
+    // The cursor drawn again: its row, for a block, and the layer.
+    fn cursorChanged() {
+        if let row = panel.row(for: cursorItem) {
+            bind(row as! TerminalRow, cursorItem)
+        }
+
+        cursorLayer.invalidate(.Draw)
+    }
+
+    // An input method's composition, at the cursor.
+    fn placeComposition() {
+        if composing.isEmpty {
+            compositionPart.addClass("parked")
+            return
+        }
+
+        compositionPart.removeClass("parked")
+        compositionPart.text = composing
+        let at = origin(of: cursorItem)
+        let area = bounds
+        compositionPart.offset = PointF(x: at.x - area.x + F32(screen.cursorColumn) * cellWidth, y: at.y - area.y)
+    }
+}

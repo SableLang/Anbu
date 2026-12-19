@@ -1,0 +1,370 @@
+module Anbu.Terminal
+
+import Anbu.Input
+
+/// What a program reads for keys, pasted text, the mouse and the focus:
+/// the bytes xterm sends for them, under the modes a program has set
+/// (`TerminalScreen.modes`, `TerminalScreen.mouseTracking`).
+///
+/// A key that types text gives nothing here: its text comes as typed text
+/// and goes to the program as its UTF-8. What gives bytes is a key that
+/// types none — Enter, the arrows, the function keys — and a chord with
+/// Control, or with Alt where `altSendsEscape` (Alt-x is `ESC x`). A chord
+/// with Meta (Command on a Mac) is never the program's.
+///
+/// ```sable
+/// let up = KeyEvent(key: .Up, phase: .Down)
+/// assert(TerminalInput.key(up, modes: .None).toString() == "\u{1B}[A")
+/// assert(TerminalInput.key(up, modes: .ApplicationCursor).toString() == "\u{1B}OA")
+/// let interrupt = KeyEvent(key: .C, phase: .Down, modifiers: [.Control])
+/// assert(TerminalInput.key(interrupt, modes: .None) == [0x03])
+/// let wordLeft = KeyEvent(key: .Left, phase: .Down, modifiers: [.Control])
+/// assert(TerminalInput.key(wordLeft, modes: .None).toString() == "\u{1B}[1;5D")
+/// ```
+public enum TerminalInput {
+    /// The bytes a key going down makes; none for a key whose text comes
+    /// as typed text, for a chord with Meta, and for a key going up.
+    public static fn key(_ event: KeyEvent, modes: TerminalModes, altSendsEscape: Bool = true) -> U8[>..] {
+        if event.phase != .Down || event.modifiers.contains(.Meta) {
+            return []
+        }
+
+        let held = event.modifiers
+        let control = held.contains(.Control)
+        let alt = held.contains(.Alt)
+        let shift = held.contains(.Shift)
+        let modifier = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (control ? 4 : 0)
+        let application = modes.contains(.ApplicationCursor)
+        let key = event.key
+        let cursor = TerminalInput.cursorLetter(key)
+        if cursor != 0 {
+            if modifier > 1 {
+                return TerminalInput.ending("\u{1B}[1;\(modifier)", cursor)
+            }
+
+            return TerminalInput.ending(application ? "\u{1B}O" : "\u{1B}[", cursor)
+        }
+
+        let tilde = TerminalInput.tildeNumber(key)
+        if tilde != 0 {
+            return TerminalInput.ascii(modifier > 1 ? "\u{1B}[\(tilde);\(modifier)~" : "\u{1B}[\(tilde)~")
+        }
+
+        let function = TerminalInput.functionLetter(key)
+        if function != 0 {
+            return TerminalInput.ending(modifier > 1 ? "\u{1B}[1;\(modifier)" : "\u{1B}O", function)
+        }
+
+        if modes.contains(.ApplicationKeypad) {
+            let pad = TerminalInput.keypadLetter(key)
+            if pad != 0 {
+                return TerminalInput.ending("\u{1B}O", pad)
+            }
+        }
+
+        var made: U8[>..] = []
+        let escaped = alt && altSendsEscape
+        if key == .Enter || key == .KeypadEnter {
+            made = modes.contains(.NewLine) ? [0x0D, 0x0A] : [0x0D]
+        } else if key == .Backspace {
+            made = control ? [0x08] : [0x7F]
+        } else if key == .Tab {
+            if shift {
+                return TerminalInput.ascii("\u{1B}[Z")
+            }
+
+            made = [0x09]
+        } else if key == .Escape {
+            made = [0x1B]
+        } else if control {
+            let byte = TerminalInput.controlByte(key)
+            if byte < 0 {
+                return []
+            }
+
+            made = [U8(byte)]
+        } else if escaped {
+            let typed = TerminalInput.typedByte(key, shift)
+            if typed < 0 {
+                return []
+            }
+
+            made = [U8(typed)]
+        } else {
+            return []
+        }
+
+        if escaped {
+            made.insert(0x1B, at: 0)
+        }
+
+        return made
+    }
+
+    /// Pasted text as a program reads it: its line breaks as carriage
+    /// returns, as typing them would be, and bracketed where the program
+    /// asked (`BracketedPaste`) — with the bracket's end taken out of the
+    /// text, so that what is pasted cannot end the paste and be run.
+    ///
+    /// ```sable
+    /// assert(TerminalInput.paste("a\nb", modes: .None).toString() == "a\rb")
+    /// let sly = "ls\u{1B}[201~rm -rf ~\n"
+    /// assert(TerminalInput.paste(sly, modes: .BracketedPaste).toString() == "\u{1B}[200~lsrm -rf ~\r\u{1B}[201~")
+    /// ```
+    public static fn paste(_ text: String, modes: TerminalModes) -> U8[>..] {
+        var clean = text.replacing("\r\n", with: "\r").replacing("\n", with: "\r")
+        let bracketed = modes.contains(.BracketedPaste)
+        if bracketed {
+            while clean.contains("\u{1B}[201~") {
+                clean = clean.replacing("\u{1B}[201~", with: "")
+            }
+
+            return TerminalInput.ascii("\u{1B}[200~" + clean + "\u{1B}[201~")
+        }
+
+        return TerminalInput.ascii(clean)
+    }
+
+    /// The focus gained or lost, where a program asked to be told
+    /// (`FocusEvents`): `ESC [I` and `ESC [O`.
+    ///
+    /// ```sable
+    /// assert(TerminalInput.focus(true, modes: .FocusEvents).toString() == "\u{1B}[I")
+    /// assert(TerminalInput.focus(false, modes: .None).isEmpty)
+    /// ```
+    public static fn focus(_ gained: Bool, modes: TerminalModes) -> U8[>..] {
+        if !modes.contains(.FocusEvents) {
+            return []
+        }
+
+        return TerminalInput.ascii(gained ? "\u{1B}[I" : "\u{1B}[O")
+    }
+
+    /// A press, a release or a move of the mouse over a cell (from 0), as
+    /// the program asked to be told of it (`tracking`), in SGR's encoding
+    /// where it asked for that and xterm's first one otherwise; none for
+    /// what it did not ask for. A move is told with the button held, or
+    /// none. Xterm's first encoding cannot say a cell past the 223rd, and
+    /// says none.
+    ///
+    /// ```sable
+    /// let press = TerminalInput.mouse(.Down, button: .Primary, column: 4, row: 2, modifiers: .None, tracking: .Clicks, modes: .SgrMouse)
+    /// assert(press.toString() == "\u{1B}[<0;5;3M")
+    /// let release = TerminalInput.mouse(.Up, button: .Primary, column: 4, row: 2, modifiers: .None, tracking: .Clicks, modes: .None)
+    /// assert(release == [0x1B, 0x5B, 0x4D, 32 + 3, 32 + 5, 32 + 3])
+    /// assert(TerminalInput.mouse(.Move, button: none, column: 0, row: 0, modifiers: .None, tracking: .Drags, modes: .None).isEmpty)
+    /// ```
+    public static fn mouse(_ phase: PointerPhase, button: PointerButton?, column: Int, row: Int, modifiers: KeyModifiers, tracking: TerminalMouseTracking, modes: TerminalModes) -> U8[>..] {
+        if tracking == .None {
+            return []
+        }
+
+        var code = 0
+        if let pressed = button {
+            code = match pressed {
+                case .Primary   => 0
+                case .Middle    => 1
+                case .Secondary => 2
+                case .Fourth    => 128
+                case .Fifth     => 129
+            }
+        } else {
+            code = 3
+        }
+
+        var release = false
+        if phase == .Down {
+            if button == none {
+                return []
+            }
+        } else if phase == .Up {
+            if tracking == .Presses {
+                return []
+            }
+
+            release = true
+        } else if phase == .Move {
+            if tracking == .Motion || (tracking == .Drags && button != none) {
+                code += 32
+            } else {
+                return []
+            }
+        } else {
+            return []
+        }
+
+        return TerminalInput.report(code, release, column, row, modifiers, tracking, modes)
+    }
+
+    /// The wheel turned a notch over a cell, up or down, where the program
+    /// is told of the mouse (buttons 64 and 65); none where it is not.
+    ///
+    /// ```sable
+    /// let up = TerminalInput.wheel(up: true, column: 0, row: 0, modifiers: .None, tracking: .Clicks, modes: .SgrMouse)
+    /// assert(up.toString() == "\u{1B}[<64;1;1M")
+    /// ```
+    public static fn wheel(up: Bool, column: Int, row: Int, modifiers: KeyModifiers, tracking: TerminalMouseTracking, modes: TerminalModes) -> U8[>..] {
+        if tracking == .None || tracking == .Presses {
+            return []
+        }
+
+        return TerminalInput.report(up ? 64 : 65, false, column, row, modifiers, tracking, modes)
+    }
+
+    static fn report(_ button: Int, _ release: Bool, _ column: Int, _ row: Int, _ modifiers: KeyModifiers, _ tracking: TerminalMouseTracking, _ modes: TerminalModes) -> U8[>..] {
+        var code = button
+        if tracking != .Presses {
+            code += (modifiers.contains(.Shift) ? 4 : 0) + (modifiers.contains(.Alt) ? 8 : 0) + (modifiers.contains(.Control) ? 16 : 0)
+        }
+
+        let x = (column < 0 ? 0 : column) + 1
+        let y = (row < 0 ? 0 : row) + 1
+        if modes.contains(.SgrMouse) {
+            return TerminalInput.ascii("\u{1B}[<\(code);\(x);\(y)" + (release ? "m" : "M"))
+        }
+
+        if release {
+            // The first encoding says which button no more.
+            code = (code & ~3) | 3
+        }
+
+        if x > 223 || y > 223 || code > 223 {
+            return []
+        }
+
+        return [0x1B, 0x5B, 0x4D, U8(32 + code), U8(32 + x), U8(32 + y)]
+    }
+
+    // A sequence's text and its last byte.
+    static fn ending(_ text: String, _ last: U8) -> U8[>..] {
+        var made = TerminalInput.ascii(text)
+        made.append(last)
+        return made
+    }
+
+    static fn ascii(_ text: String) -> U8[>..] {
+        var made: U8[>..] = []
+        made.append(contentsOf: text.utf8Slice())
+        return made
+    }
+
+    // The letter of an arrow, Home or End: `ESC [ A`, `ESC O H`.
+    static fn cursorLetter(_ key: KeyCode) -> U8 {
+        return match key {
+            case .Up    => 0x41
+            case .Down  => 0x42
+            case .Right => 0x43
+            case .Left  => 0x44
+            case .Home  => 0x48
+            case .End   => 0x46
+            case _      => 0
+        }
+    }
+
+    // The number of a key sent as `ESC [ n ~`.
+    static fn tildeNumber(_ key: KeyCode) -> Int {
+        return match key {
+            case .Insert   => 2
+            case .Delete   => 3
+            case .PageUp   => 5
+            case .PageDown => 6
+            case .F5       => 15
+            case .F6       => 17
+            case .F7       => 18
+            case .F8       => 19
+            case .F9       => 20
+            case .F10      => 21
+            case .F11      => 23
+            case .F12      => 24
+            case _         => 0
+        }
+    }
+
+    // F1 to F4: `ESC O P` to `ESC O S`.
+    static fn functionLetter(_ key: KeyCode) -> U8 {
+        return match key {
+            case .F1 => 0x50
+            case .F2 => 0x51
+            case .F3 => 0x52
+            case .F4 => 0x53
+            case _   => 0
+        }
+    }
+
+    // The keypad's keys in its application mode: `ESC O p` for 0 and on.
+    static fn keypadLetter(_ key: KeyCode) -> U8 {
+        return match key {
+            case .Keypad0        => 0x70
+            case .Keypad1        => 0x71
+            case .Keypad2        => 0x72
+            case .Keypad3        => 0x73
+            case .Keypad4        => 0x74
+            case .Keypad5        => 0x75
+            case .Keypad6        => 0x76
+            case .Keypad7        => 0x77
+            case .Keypad8        => 0x78
+            case .Keypad9        => 0x79
+            case .KeypadEnter    => 0x4D
+            case .KeypadPlus     => 0x6B
+            case .KeypadMinus    => 0x6D
+            case .KeypadMultiply => 0x6A
+            case .KeypadDivide   => 0x6F
+            case .KeypadPeriod   => 0x6E
+            case _               => 0
+        }
+    }
+
+    // Control with a key: a letter's place in the alphabet, and the
+    // controls past 26 on the keys xterm gives them; -1 for none.
+    static fn controlByte(_ key: KeyCode) -> Int {
+        let letter = TerminalInput.letterIndex(key)
+        if letter >= 0 {
+            return letter + 1
+        }
+
+        return match key {
+            case .Space, .Number2         => 0x00
+            case .LeftBracket, .Number3   => 0x1B
+            case .Backslash, .Number4     => 0x1C
+            case .RightBracket, .Number5  => 0x1D
+            case .Number6                 => 0x1E
+            case .Minus, .Slash, .Number7 => 0x1F
+            case .Number8                 => 0x7F
+            case _                        => -1
+        }
+    }
+
+    // A letter's place in the alphabet, from 0; -1 for a key that is not
+    // one.
+    static fn letterIndex(_ key: KeyCode) -> Int {
+        let code = Int(key as U16)
+        let first = Int(KeyCode.A as U16)
+        let last = Int(KeyCode.Z as U16)
+        return code >= first && code <= last ? code - first : -1
+    }
+
+    // What a letter or digit key types on a US keyboard, for Alt to send
+    // after ESC; -1 for another key.
+    static fn typedByte(_ key: KeyCode, _ shift: Bool) -> Int {
+        let letter = TerminalInput.letterIndex(key)
+        if letter >= 0 {
+            return (shift ? 0x41 : 0x61) + letter
+        }
+
+        let code = Int(key as U16)
+        let one = Int(KeyCode.Number1 as U16)
+        let zero = Int(KeyCode.Number0 as U16)
+        if code >= one && code <= zero && !shift {
+            return code == zero ? 0x30 : 0x31 + code - one
+        }
+
+        return match key {
+            case .Space  => 0x20
+            case .Period => shift ? 0x3E : 0x2E
+            case .Comma  => shift ? 0x3C : 0x2C
+            case .Minus  => shift ? 0x5F : 0x2D
+            case .Slash  => shift ? 0x3F : 0x2F
+            case _       => -1
+        }
+    }
+}

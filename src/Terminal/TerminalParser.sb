@@ -1,0 +1,402 @@
+module Anbu.Terminal
+
+/// Reads the bytes a program writes to a terminal and tells a
+/// `TerminalSink` what they are: characters, controls and sequences.
+///
+/// Paul Williams' state machine for DEC's terminals
+/// (vt100.net/emu/dec_ansi_parser), with three changes every terminal of
+/// today makes: characters are UTF-8, a colon separates sub-parameters
+/// (`38:2::255:0:0`), and `BEL` ends an operating system command as `ST`
+/// does. A byte that cannot be UTF-8 is U+FFFD.
+///
+/// **Cut anywhere.** It keeps where it is between two calls, in a sequence
+/// or in a character, so the same bytes tell the sink the same things
+/// however they are cut. **Bounded:** a sequence keeps at most
+/// `parameterLimit` parameters, each at most `valueLimit`; one of more than
+/// two intermediates is ignored; and an OSC or DCS string longer than
+/// `stringLimit` bytes is thrown away, so that no input makes it hold more.
+///
+/// ```sable
+/// let sink = TerminalSequenceRecorder()
+/// let parser = TerminalParser()
+/// parser.feed("\u{1B}[3", into: sink)
+/// parser.feed("1mé", into: sink)
+/// assert(sink.last!.parameters == [31] && sink.last!.final == 0x6D && sink.printed == "é")
+/// ```
+public final class TerminalParser {
+    /// The most parameters a sequence keeps; those after are dropped.
+    public static let parameterLimit: Int = 32
+
+    /// The largest a parameter is read as.
+    public static let valueLimit: Int = 65535
+
+    /// The longest an OSC or DCS string is kept.
+    public static let stringLimit: Int = 1 << 20
+
+    // Its state: one of the constants below.
+    var state: Int = TerminalParser.ground
+
+    var sequence: TerminalSequence = TerminalSequence()
+    var ignoring: Bool = false
+    var dropping: Bool = false
+    var collected: U8[>..] = []
+    var overflowed: Bool = false
+
+    // A UTF-8 character begun: its scalar so far, how many bytes it still
+    // wants, and the least it may be (an overlong form is not one).
+    var partial: Int = 0
+    var wanted: Int = 0
+    var least: Int = 0
+
+    static let ground: Int = 0
+    static let escape: Int = 1
+    static let escapeIntermediate: Int = 2
+    static let csiEntry: Int = 3
+    static let csiParam: Int = 4
+    static let csiIntermediate: Int = 5
+    static let csiIgnore: Int = 6
+    static let dcsEntry: Int = 7
+    static let dcsParam: Int = 8
+    static let dcsIntermediate: Int = 9
+    static let dcsPassthrough: Int = 10
+    static let dcsIgnore: Int = 11
+    static let oscString: Int = 12
+    static let sosPmApcString: Int = 13
+
+    /// A parser in its ground state.
+    public init() { }
+
+    /// Whether it is in the middle of nothing: no sequence, string or
+    /// character begun.
+    ///
+    /// ```sable
+    /// let parser = TerminalParser()
+    /// parser.feed("\u{1B}[", into: TerminalSequenceRecorder())
+    /// assert(!parser.isIdle)
+    /// ```
+    public var isIdle: Bool => state == TerminalParser.ground && wanted == 0
+
+    /// Reads text, as its UTF-8.
+    public fn feed<S: TerminalSink>(_ text: String, into sink: S) {
+        feed(text.utf8Slice(), into: sink)
+    }
+
+    /// Reads bytes, carrying on from where the last call stopped.
+    public fn feed<S: TerminalSink>(_ bytes: U8[:], into sink: S) {
+        for byte in bytes {
+            step(byte, sink)
+        }
+    }
+
+    fn step<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        if state == TerminalParser.ground && wanted == 0 && byte >= 0x20 && byte < 0x7F {
+            sink.print(Int(byte))
+            return
+        }
+
+        // Anywhere: CAN and SUB end what was begun, ESC begins again.
+        if byte == 0x18 || byte == 0x1A {
+            abandonCharacter(sink)
+            leave(sink)
+            sink.execute(byte)
+            state = TerminalParser.ground
+            return
+        }
+
+        if byte == 0x1B {
+            abandonCharacter(sink)
+            leave(sink)
+            clear()
+            state = TerminalParser.escape
+            return
+        }
+
+        let s = state
+        if s == TerminalParser.ground {
+            ground(byte, sink)
+        } else if s == TerminalParser.escape {
+            escape(byte, sink)
+        } else if s == TerminalParser.escapeIntermediate {
+            if byte < 0x20 {
+                sink.execute(byte)
+            } else if byte < 0x30 {
+                collect(byte)
+            } else if byte < 0x7F {
+                dispatchEscape(byte, sink)
+            }
+        } else if s == TerminalParser.csiEntry || s == TerminalParser.csiParam {
+            csi(byte, sink)
+        } else if s == TerminalParser.csiIntermediate {
+            if byte < 0x20 {
+                sink.execute(byte)
+            } else if byte < 0x30 {
+                collect(byte)
+            } else if byte < 0x40 {
+                state = TerminalParser.csiIgnore
+            } else if byte < 0x7F {
+                dispatchCsi(byte, sink)
+            }
+        } else if s == TerminalParser.csiIgnore {
+            if byte < 0x20 {
+                sink.execute(byte)
+            } else if byte >= 0x40 && byte < 0x7F {
+                state = TerminalParser.ground
+            }
+        } else if s == TerminalParser.dcsEntry || s == TerminalParser.dcsParam || s == TerminalParser.dcsIntermediate {
+            dcs(byte)
+        } else if s == TerminalParser.dcsPassthrough {
+            if byte != 0x7F {
+                keep(byte)
+            }
+        } else if s == TerminalParser.oscString {
+            if byte == 0x07 {
+                leave(sink)
+                state = TerminalParser.ground
+            } else if byte >= 0x20 {
+                keep(byte)
+            }
+        }
+
+        // The DCS that is ignored and SOS, PM and APC strings wait for ST.
+    }
+
+    fn ground<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        if byte >= 0x80 {
+            utf8(byte, sink)
+            return
+        }
+
+        if wanted > 0 {
+            // A character cut short by an ASCII byte.
+            abandonCharacter(sink)
+        }
+
+        if byte < 0x20 {
+            sink.execute(byte)
+        } else if byte < 0x7F {
+            sink.print(Int(byte))
+        }
+    }
+
+    fn utf8<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        let value = Int(byte)
+        if wanted > 0 {
+            if (value & 0xC0) == 0x80 {
+                partial = partial << 6 | (value & 0x3F)
+                wanted -= 1
+                if wanted == 0 {
+                    let scalar = partial
+                    if scalar < least || scalar > 0x10FFFF || (scalar >= 0xD800 && scalar <= 0xDFFF) {
+                        sink.print(0xFFFD)
+                    } else if scalar >= 0x80 && scalar < 0xA0 {
+                        // A C1 control written as UTF-8: not shown.
+                    } else {
+                        sink.print(scalar)
+                    }
+                }
+
+                return
+            }
+
+            abandonCharacter(sink)
+        }
+
+        if (value & 0xE0) == 0xC0 {
+            partial = value & 0x1F
+            wanted = 1
+            least = 0x80
+        } else if (value & 0xF0) == 0xE0 {
+            partial = value & 0x0F
+            wanted = 2
+            least = 0x800
+        } else if (value & 0xF8) == 0xF0 {
+            partial = value & 0x07
+            wanted = 3
+            least = 0x10000
+        } else {
+            sink.print(0xFFFD)
+        }
+    }
+
+    // A character begun and not finished is U+FFFD.
+    fn abandonCharacter<S: TerminalSink>(_ sink: S) {
+        if wanted > 0 {
+            wanted = 0
+            sink.print(0xFFFD)
+        }
+    }
+
+    fn escape<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        if byte < 0x20 {
+            sink.execute(byte)
+        } else if byte < 0x30 {
+            collect(byte)
+            state = TerminalParser.escapeIntermediate
+        } else if byte == 0x5B {
+            clear()
+            state = TerminalParser.csiEntry
+        } else if byte == 0x5D {
+            collected.removeAll(keepingCapacity: true)
+            overflowed = false
+            state = TerminalParser.oscString
+        } else if byte == 0x50 {
+            clear()
+            state = TerminalParser.dcsEntry
+        } else if byte == 0x58 || byte == 0x5E || byte == 0x5F {
+            state = TerminalParser.sosPmApcString
+        } else if byte < 0x7F {
+            dispatchEscape(byte, sink)
+        }
+    }
+
+    fn csi<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        if byte < 0x20 {
+            sink.execute(byte)
+        } else if byte < 0x30 {
+            collect(byte)
+            state = TerminalParser.csiIntermediate
+        } else if byte < 0x3C {
+            parameter(byte)
+            state = TerminalParser.csiParam
+        } else if byte < 0x40 {
+            if state == TerminalParser.csiEntry {
+                sequence.marker = byte
+                state = TerminalParser.csiParam
+            } else {
+                state = TerminalParser.csiIgnore
+            }
+        } else if byte < 0x7F {
+            dispatchCsi(byte, sink)
+        }
+    }
+
+    fn dcs(_ byte: U8) {
+        if byte < 0x20 {
+            return
+        }
+
+        if byte < 0x30 {
+            collect(byte)
+            state = TerminalParser.dcsIntermediate
+        } else if byte < 0x3C {
+            if state == TerminalParser.dcsIntermediate {
+                state = TerminalParser.dcsIgnore
+            } else {
+                parameter(byte)
+                state = TerminalParser.dcsParam
+            }
+        } else if byte < 0x40 {
+            if state == TerminalParser.dcsEntry {
+                sequence.marker = byte
+                state = TerminalParser.dcsParam
+            } else {
+                state = TerminalParser.dcsIgnore
+            }
+        } else if byte < 0x7F {
+            sequence.final = byte
+            collected.removeAll(keepingCapacity: true)
+            overflowed = false
+            state = ignoring ? TerminalParser.dcsIgnore : TerminalParser.dcsPassthrough
+        }
+    }
+
+    // A digit, a semicolon or a colon of a sequence's parameters.
+    fn parameter(_ byte: U8) {
+        if sequence.parameters.isEmpty {
+            sequence.parameters.append(-1)
+        }
+
+        let last = sequence.parameters.count - 1
+        if byte == 0x3B || byte == 0x3A {
+            if sequence.parameters.count < TerminalParser.parameterLimit {
+                if byte == 0x3A {
+                    sequence.colons = sequence.colons | (U64(1) << U64(sequence.parameters.count))
+                }
+
+                sequence.parameters.append(-1)
+            } else {
+                // Those past the limit are dropped, as xterm drops them.
+                dropping = true
+            }
+
+            return
+        }
+
+        if dropping {
+            return
+        }
+
+        let was = sequence.parameters[last]
+        var next = (was < 0 ? 0 : was) * 10 + Int(byte - 0x30)
+        if next > TerminalParser.valueLimit {
+            next = TerminalParser.valueLimit
+        }
+
+        sequence.parameters[last] = next
+    }
+
+    fn collect(_ byte: U8) {
+        if sequence.intermediates.count < 2 {
+            sequence.intermediates.append(byte)
+        } else {
+            ignoring = true
+        }
+    }
+
+    // A byte of a string, as long as the string is within its bound.
+    fn keep(_ byte: U8) {
+        if collected.count < TerminalParser.stringLimit {
+            collected.append(byte)
+        } else {
+            overflowed = true
+        }
+    }
+
+    fn clear() {
+        sequence.marker = 0
+        sequence.parameters.removeAll(keepingCapacity: true)
+        sequence.intermediates.removeAll(keepingCapacity: true)
+        sequence.colons = 0
+        sequence.final = 0
+        ignoring = false
+        dropping = false
+    }
+
+    fn dispatchEscape<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        state = TerminalParser.ground
+        if ignoring {
+            return
+        }
+
+        sequence.final = byte
+        sink.dispatchEscape(sequence)
+    }
+
+    fn dispatchCsi<S: TerminalSink>(_ byte: U8, _ sink: S) {
+        state = TerminalParser.ground
+        if ignoring {
+            return
+        }
+
+        sequence.final = byte
+        sink.dispatchCsi(sequence)
+    }
+
+    // What leaving a string's state does: an OSC is dispatched, a DCS
+    // unhooked.
+    fn leave<S: TerminalSink>(_ sink: S) {
+        if state == TerminalParser.oscString {
+            if !overflowed {
+                sink.dispatchOsc(collected.toString())
+            }
+
+            collected.removeAll(keepingCapacity: true)
+        } else if state == TerminalParser.dcsPassthrough {
+            if !overflowed && !ignoring {
+                sink.dispatchDcs(sequence, collected.toString())
+            }
+
+            collected.removeAll(keepingCapacity: true)
+        }
+    }
+}

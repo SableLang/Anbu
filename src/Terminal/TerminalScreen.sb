@@ -1,0 +1,722 @@
+module Anbu.Terminal
+
+import Sable.Collections
+import Sable.Text
+
+/// A terminal's screen: what the bytes a program writes make of a grid of
+/// cells, kept with no element, so that it is tested and fuzzed by itself
+/// and shown by whatever wants to (`TerminalView`).
+///
+/// It is fed bytes (`feed(_:)`), cut anywhere, and keeps the screen they
+/// make: `rows` lines of `columns` cells (`line(_:)`, `cell(row:column:)`),
+/// the cursor (`cursorRow`, `cursorColumn`, `cursorShape`), the modes
+/// (`modes`, `mouseTracking`), the scrollback (`scrollback(_:)`, at most
+/// `scrollbackLimit` lines) and a second, alternate screen a full-screen
+/// program draws on (`isAlternate`), which has none. What a program asks
+/// is answered as bytes to send it back (`takeOutput()`), and what it says
+/// besides the screen is kept as `TerminalNotice`s (`takeNotices()`).
+///
+/// What it understands is what `xterm-256color` promises: the C0 controls;
+/// cursor movement, erasing, inserting and deleting characters and lines,
+/// scroll regions, tabs, the saved cursor, the alternate screen (`?47`,
+/// `?1047`, `?1049`), DEC's line drawing (`ESC ( 0`) and the modes of
+/// `TerminalModes`; SGR's styles and its 16, 256 and true colours, with
+/// colons or semicolons; device attributes, status and cursor reports,
+/// DECRQM and XTVERSION; the title (OSC 0, 2), the working directory
+/// (OSC 7), links (OSC 8), a shell's marks (OSC 133) and the clipboard
+/// (OSC 52, written only where `allowsClipboardWrite`, never read).
+///
+/// ```sable
+/// let screen = TerminalScreen(columns: 20, rows: 3)
+/// screen.feed("ls\r\n\u{1B}[1;34mbin\u{1B}[0m  src\r\n$ ")
+/// assert(screen.text == "ls\nbin  src\n$")
+/// assert(screen.cell(row: 1, column: 0).attributes.foreground == .Indexed(4))
+/// assert(screen.cell(row: 1, column: 0).attributes.style == .Bold)
+/// assert(screen.cursorRow == 2 && screen.cursorColumn == 2)
+/// ```
+///
+/// **Its scrollback is bounded** and the lines the text wrapped in are
+/// joined again when the width changes:
+///
+/// ```sable
+/// let screen = TerminalScreen(columns: 4, rows: 2, scrollback: 10)
+/// screen.feed("abcdefgh\r\n")
+/// assert(screen.scrollbackCount == 1 && screen.scrollback(0).text == "abcd")
+/// screen.resize(columns: 8, rows: 2)
+/// assert(screen.line(0).text == "abcdefgh" && screen.scrollbackCount == 0)
+/// ```
+public final class TerminalScreen: TerminalSink {
+    /// How many columns it has.
+    public internal(set) var columns: Int
+
+    /// How many rows it has.
+    public internal(set) var rows: Int
+
+    /// The most lines the scrollback keeps; the oldest go first. Setting it
+    /// lower drops those over it at once.
+    public var scrollbackLimit: Int {
+        get => historyLimit
+        set {
+            historyLimit = newValue < 0 ? 0 : newValue
+            trimHistory()
+        }
+    }
+
+    /// Whether writing the clipboard (OSC 52) is told as a notice. Off:
+    /// what a program prints is not trusted, and a file shown with `cat`
+    /// can hold any sequence. Reading the clipboard is never answered.
+    public var allowsClipboardWrite: Bool = false
+
+    /// The column of the cursor, from 0.
+    public internal(set) var cursorColumn: Int = 0
+
+    /// The row of the cursor, from 0.
+    public internal(set) var cursorRow: Int = 0
+
+    /// How the cursor is drawn.
+    public internal(set) var cursorShape: TerminalCursorShape = .Block
+
+    /// Whether the cursor blinks.
+    public internal(set) var cursorBlinks: Bool = true
+
+    /// The modes set.
+    public internal(set) var modes: TerminalModes = [.AutoWrap, .CursorVisible]
+
+    /// What of the mouse the program is told of.
+    public internal(set) var mouseTracking: TerminalMouseTracking = .None
+
+    /// Whether the alternate screen is shown.
+    public internal(set) var isAlternate: Bool = false
+
+    /// The last title a program gave.
+    public internal(set) var title: String = ""
+
+    /// How many lines have gone from the top of the scrollback over the
+    /// limit: with `scrollbackCount`, where a line is counted from the
+    /// first the screen ever had (`absoluteRow(_:)`).
+    public internal(set) var droppedLines: Int = 0
+
+    /// How many times anything of it changed: a view that drew at this
+    /// version has nothing new to draw.
+    public internal(set) var version: Int = 0
+
+    var grid: TerminalLine[>..] = []
+    var parked: TerminalLine[>..] = []
+    var history: Deque<TerminalLine> = Deque()
+    var historyLimit: Int
+
+    var pendingWrap: Bool = false
+    var pen: TerminalAttributes = .plain
+    var top: Int = 0
+    var bottom: Int = 0
+    var tabs: Bool[>..] = []
+    var saved: TerminalSavedCursor = TerminalSavedCursor()
+    var savedAlternate: TerminalSavedCursor = TerminalSavedCursor()
+
+    // DEC's line drawing in G0 and G1, and whether G1 is shifted in (SO).
+    var graphicsG0: Bool = false
+    var graphicsG1: Bool = false
+    var shifted: Bool = false
+    var lastPrinted: Int = 0x20
+
+    var output: U8[>..] = []
+    var notices: TerminalNotice[>..] = []
+    var linkTargets: String[>..] = []
+    var linkIds: [String: Int] = [:]
+    let parser: TerminalParser = TerminalParser()
+
+    /// The most links a screen tells apart; text linked past them is not
+    /// a link.
+    public static let linkLimit: Int = 4096
+
+    /// A blank screen of so many columns and rows, keeping at most
+    /// `scrollback` lines that scroll off its top.
+    public init(columns: Int, rows: Int, scrollback: Int = 10000) {
+        self.columns = columns < 1 ? 1 : columns
+        self.rows = rows < 1 ? 1 : rows
+        historyLimit = scrollback < 0 ? 0 : scrollback
+        bottom = self.rows - 1
+        grid = TerminalScreen.blankLines(self.columns, self.rows)
+        resetTabs()
+    }
+
+    // ---- Feeding ---------------------------------------------------------------------
+
+    /// Reads bytes a program wrote, carrying on from where the last call
+    /// stopped: a sequence or a character may be cut anywhere.
+    public fn feed(_ bytes: U8[:]) {
+        parser.feed(bytes, into: self)
+        version &+= 1
+    }
+
+    /// Reads text, as its UTF-8.
+    public fn feed(_ text: String) {
+        feed(text.utf8Slice())
+    }
+
+    /// The bytes it owes the program — its answers to the program's
+    /// questions — since it was last asked, and none from now.
+    ///
+    /// ```sable
+    /// let screen = TerminalScreen(columns: 10, rows: 5)
+    /// screen.feed("\u{1B}[3;4H\u{1B}[6n")
+    /// assert(screen.takeOutput().toString() == "\u{1B}[3;4R" && screen.takeOutput().isEmpty)
+    /// ```
+    public fn takeOutput() -> U8[>..] {
+        let given = output
+        output = []
+        return given
+    }
+
+    /// What the program said besides the screen since it was last asked,
+    /// and nothing from now.
+    public fn takeNotices() -> TerminalNotice[>..] {
+        let given = notices
+        notices = []
+        return given
+    }
+
+    // ---- Reading -----------------------------------------------------------------------
+
+    /// A line of the screen, from the top.
+    public fn line(_ row: Int) -> TerminalLine => grid[TerminalScreen.within(row, 0, rows - 1)]
+
+    /// A cell of the screen.
+    public fn cell(row: Int, column: Int) -> TerminalCell => line(row).cells[TerminalScreen.within(column, 0, columns - 1)]
+
+    /// How many lines the scrollback holds.
+    public var scrollbackCount: Int => history.count
+
+    /// A line of the scrollback, 0 the oldest.
+    public fn scrollback(_ index: Int) -> TerminalLine => history[TerminalScreen.within(index, 0, history.count - 1)]
+
+    /// A line of the scrollback and the screen as one list: the scrollback
+    /// first, the screen's rows after it. The alternate screen is shown
+    /// without the scrollback, as its program draws it whole.
+    ///
+    /// ```sable
+    /// let screen = TerminalScreen(columns: 4, rows: 1)
+    /// screen.feed("one\r\ntwo")
+    /// assert(screen.lineCount == 2 && screen.line(at: 0).text == "one" && screen.line(at: 1).text == "two")
+    /// ```
+    public fn line(at index: Int) -> TerminalLine {
+        let kept = shownHistory
+        if index < kept {
+            return history[index < 0 ? 0 : index]
+        }
+
+        return line(index - kept)
+    }
+
+    /// How many lines `line(at:)` reaches.
+    public var lineCount: Int => shownHistory + rows
+
+    var shownHistory: Int => isAlternate ? 0 : history.count
+
+    /// A row of the screen counted from the first line it ever had, so
+    /// that it names the same line however much scrolls by.
+    public fn absoluteRow(_ row: Int) -> Int => droppedLines + history.count + row
+
+    /// The screen's text, a line a row, the blanks at each line's end and
+    /// the empty lines at its end left off.
+    public var text: String {
+        get {
+            var kept: String[>..] = []
+            for line in grid {
+                kept.append(line.text)
+            }
+
+            while !kept.isEmpty && kept[kept.count - 1].isEmpty {
+                kept.removeLast()
+            }
+
+            return kept.joined(separator: "\n")
+        }
+    }
+
+    /// The scrollback's text and the screen's, lines a wrap cut joined
+    /// again, a line each.
+    public var allText: String {
+        get {
+            var kept: String[>..] = []
+            var joined = ""
+            var at = 0
+            let count = lineCount
+            while at < count {
+                let shown = line(at: at)
+                if shown.isWrapped {
+                    joined = joined + shown.text(from: 0, to: shown.count)
+                } else {
+                    kept.append(joined + shown.text)
+                    joined = ""
+                }
+
+                at += 1
+            }
+
+            if !joined.isEmpty {
+                kept.append(joined)
+            }
+
+            while !kept.isEmpty && kept[kept.count - 1].isEmpty {
+                kept.removeLast()
+            }
+
+            return kept.joined(separator: "\n")
+        }
+    }
+
+    /// The address a link's cells lead to (OSC 8), by the number their
+    /// attributes hold; none for 0 or a number no link has.
+    ///
+    /// ```sable
+    /// let screen = TerminalScreen(columns: 20, rows: 1)
+    /// screen.feed("\u{1B}]8;;https://example.org\u{1B}\\site\u{1B}]8;;\u{1B}\\ x")
+    /// let link = screen.cell(row: 0, column: 0).attributes.link
+    /// assert(screen.link(link) == "https://example.org" && screen.cell(row: 0, column: 5).attributes.link == 0)
+    /// ```
+    public fn link(_ id: Int) -> String? {
+        if id < 1 || id > linkTargets.count {
+            return none
+        }
+
+        return linkTargets[id - 1]
+    }
+
+    // ---- The sink ------------------------------------------------------------------------
+
+    public fn print(_ scalar: Int) {
+        var shown = scalar
+        if shown < 0x7F {
+            if shifted ? graphicsG1 : graphicsG0 {
+                shown = TerminalScreen.lineDrawing(shown)
+            }
+        }
+
+        if shown >= 0x300 && joins(shown) {
+            return
+        }
+
+        lastPrinted = shown
+        put(shown, none, TerminalScreen.width(of: shown))
+    }
+
+    public fn execute(_ control: U8) {
+        if control == 0x07 {
+            notices.append(.Bell)
+        } else if control == 0x08 {
+            pendingWrap = false
+            if cursorColumn > 0 {
+                cursorColumn -= 1
+            }
+        } else if control == 0x09 {
+            tab(forward: 1)
+        } else if control == 0x0A || control == 0x0B || control == 0x0C {
+            index()
+            if modes.contains(.NewLine) {
+                cursorColumn = 0
+            }
+        } else if control == 0x0D {
+            pendingWrap = false
+            cursorColumn = 0
+        } else if control == 0x0E {
+            shifted = true
+        } else if control == 0x0F {
+            shifted = false
+        }
+    }
+
+    public fn dispatchEscape(_ sequence: TerminalSequence) {
+        escape(sequence)
+    }
+
+    public fn dispatchCsi(_ sequence: TerminalSequence) {
+        control(sequence)
+    }
+
+    public fn dispatchOsc(_ text: String) {
+        command(text)
+    }
+
+    public fn dispatchDcs(_ _sequence: TerminalSequence, _ _data: String) {
+        // No device control string is answered: DECRQSS and the rest are
+        // not here.
+    }
+
+    // ---- Printing --------------------------------------------------------------------------
+
+    // Puts a cluster at the cursor and moves it on, wrapping at the right
+    // edge first where the cursor waits there.
+    fn put(_ scalar: Int, _ cluster: String?, _ width: Int) {
+        if pendingWrap {
+            pendingWrap = false
+            if modes.contains(.AutoWrap) {
+                grid[cursorRow].isWrapped = true
+                grid[cursorRow].touch()
+                index()
+                cursorColumn = 0
+            }
+        }
+
+        if cursorColumn + width > columns {
+            if modes.contains(.AutoWrap) && width <= columns {
+                grid[cursorRow].isWrapped = true
+                grid[cursorRow].touch()
+                index()
+                cursorColumn = 0
+            } else {
+                cursorColumn = columns - width < 0 ? 0 : columns - width
+            }
+        }
+
+        let line = grid[cursorRow]
+        if modes.contains(.Insert) {
+            insertBlanks(width)
+        }
+
+        clearWide(line, cursorColumn)
+        if width == 2 && cursorColumn + 1 < columns {
+            clearWide(line, cursorColumn + 1)
+        }
+
+        var made = TerminalCell(attributes: pen)
+        made.scalar = scalar
+        made.cluster = cluster
+        made.width = width
+        line.cells[cursorColumn] = made
+        if width == 2 && cursorColumn + 1 < columns {
+            var rest = TerminalCell(attributes: pen)
+            rest.width = 0
+            line.cells[cursorColumn + 1] = rest
+        }
+
+        line.touch()
+        if cursorColumn + width >= columns {
+            cursorColumn = columns - 1
+            pendingWrap = true
+        } else {
+            cursorColumn += width
+        }
+    }
+
+    // Where a cell about to be written over is half of a wide character,
+    // the other half is blanked.
+    fn clearWide(_ line: TerminalLine, _ at: Int) {
+        let width = line.cells[at].width
+        if width == 2 && at + 1 < columns {
+            line.cells[at + 1] = TerminalCell(attributes: line.cells[at + 1].attributes)
+        } else if width == 0 && at > 0 {
+            line.cells[at - 1] = TerminalCell(attributes: line.cells[at - 1].attributes)
+        }
+    }
+
+    // A scalar that goes on the cluster before the cursor rather than in
+    // a cell of its own — a combining mark, a joiner, what follows one, a
+    // variation selector — is put there; whether it was.
+    fn joins(_ scalar: Int) -> Bool {
+        var row = cursorRow
+        var column = pendingWrap ? cursorColumn : cursorColumn - 1
+        if column < 0 {
+            // The cluster may have ended the line above, wrapped.
+            if row == 0 || !grid[row - 1].isWrapped {
+                return false
+            }
+
+            row -= 1
+            column = columns - 1
+        }
+
+        let line = grid[row]
+        if line.cells[column].width == 0 && column > 0 && line.cells[column - 1].width == 2 {
+            column -= 1
+        }
+
+        let before = line.cells[column]
+        if before.isBlank {
+            return false
+        }
+
+        let joined = before.text + TerminalCell.string(scalar)
+        if joined.graphemeEnd(from: joined.startIndex).utf8Offset != joined.utf8Count {
+            return false
+        }
+
+        var cell = before
+        cell.cluster = joined
+        cell.scalar = 0
+        // An emoji's presentation selector makes a narrow one wide.
+        if scalar == 0xFE0F && cell.width == 1 && column + 1 < columns && !pendingWrap {
+            cell.width = 2
+            line.cells[column] = cell
+            var rest = TerminalCell(attributes: cell.attributes)
+            rest.width = 0
+            line.cells[column + 1] = rest
+            cursorColumn = column + 2 >= columns ? columns - 1 : column + 2
+            pendingWrap = column + 2 >= columns
+        } else {
+            line.cells[column] = cell
+        }
+
+        line.touch()
+        return true
+    }
+
+    /// How many columns a scalar takes in a terminal: 2 for a wide or
+    /// fullwidth one (UAX #11), 0 for a mark or a format character that
+    /// goes on the one before it, 1 for any other.
+    ///
+    /// ```sable
+    /// assert(TerminalScreen.width(of: 0x41) == 1 && TerminalScreen.width(of: 0x65E5) == 2)
+    /// assert(TerminalScreen.width(of: 0x301) == 0 && TerminalScreen.width(of: 0x1F600) == 2)
+    /// ```
+    public static fn width(of scalar: Int) -> Int {
+        if scalar < 0x300 {
+            return 1
+        }
+
+        guard let character = Char.fromCodePoint(value: scalar) else {
+            return 1
+        }
+
+        let kind = character.eastAsianWidth
+        if kind == .Wide || kind == .Fullwidth {
+            return 2
+        }
+
+        let category = character.generalCategory
+        if category == .NonspacingMark || category == .EnclosingMark || category == .Format {
+            return 0
+        }
+
+        return 1
+    }
+
+    // A character of DEC's special graphics, as `ESC ( 0` shows it: the
+    // line drawing every full-screen program of old draws boxes with.
+    static fn lineDrawing(_ scalar: Int) -> Int {
+        if scalar < 0x5F || scalar > 0x7E {
+            return scalar
+        }
+
+        let table: Int[>..] = [
+            0x00A0, 0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0,
+            0x00B1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C,
+            0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534,
+            0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+        ]
+        return table[scalar - 0x5F]
+    }
+
+    // ---- Moving --------------------------------------------------------------------------
+
+    // A line feed: down a row, scrolling the region up at its bottom.
+    fn index() {
+        pendingWrap = false
+        if cursorRow == bottom {
+            scrollUp(1)
+        } else if cursorRow < rows - 1 {
+            cursorRow += 1
+        }
+    }
+
+    // Up a row, scrolling the region down at its top.
+    fn reverseIndex() {
+        pendingWrap = false
+        if cursorRow == top {
+            scrollDown(1)
+        } else if cursorRow > 0 {
+            cursorRow -= 1
+        }
+    }
+
+    // The region's lines move up, blank ones coming in at its bottom; a
+    // line leaving the top of the whole primary screen goes to the
+    // scrollback.
+    fn scrollUp(_ count: Int) {
+        let height = bottom - top + 1
+        let moved = count > height ? height : count
+        var step = 0
+        while step < moved {
+            let gone = grid.remove(at: top)
+            if top == 0 && !isAlternate {
+                remember(gone)
+                grid.insert(TerminalLine(columns: columns, attributes: TerminalLine.blank(pen).attributes), at: bottom)
+            } else {
+                gone.cells = TerminalCell[>..](repeating: TerminalLine.blank(pen), count: columns)
+                gone.isWrapped = false
+                gone.touch()
+                grid.insert(gone, at: bottom)
+            }
+
+            step += 1
+        }
+
+        touchRows(top, bottom)
+    }
+
+    // The region's lines move down, blank ones coming in at its top.
+    fn scrollDown(_ count: Int) {
+        let height = bottom - top + 1
+        let moved = count > height ? height : count
+        var step = 0
+        while step < moved {
+            let gone = grid.remove(at: bottom)
+            gone.cells = TerminalCell[>..](repeating: TerminalLine.blank(pen), count: columns)
+            gone.isWrapped = false
+            gone.touch()
+            grid.insert(gone, at: top)
+            step += 1
+        }
+
+        touchRows(top, bottom)
+    }
+
+    fn touchRows(_ from: Int, _ to: Int) {
+        var at = from
+        while at <= to {
+            grid[at].touch()
+            at += 1
+        }
+    }
+
+    fn remember(_ line: TerminalLine) {
+        if historyLimit == 0 {
+            droppedLines += 1
+            return
+        }
+
+        history.append(line)
+        trimHistory()
+    }
+
+    fn trimHistory() {
+        while history.count > historyLimit {
+            history.removeFirst()
+            droppedLines += 1
+        }
+    }
+
+    // To the next tab stop, or the previous where `forward` is negative,
+    // so many times.
+    fn tab(forward count: Int) {
+        pendingWrap = false
+        var left = count < 0 ? -count : count
+        while left > 0 {
+            if count > 0 {
+                var at = cursorColumn + 1
+                while at < columns - 1 && !tabs[at] {
+                    at += 1
+                }
+
+                cursorColumn = at >= columns ? columns - 1 : at
+            } else {
+                var at = cursorColumn - 1
+                while at > 0 && !tabs[at] {
+                    at -= 1
+                }
+
+                cursorColumn = at < 0 ? 0 : at
+            }
+
+            left -= 1
+        }
+    }
+
+    fn resetTabs() {
+        tabs = Bool[>..](repeating: false, count: columns)
+        var at = 8
+        while at < columns {
+            tabs[at] = true
+            at += 8
+        }
+    }
+
+    // Blanks pushed in at the cursor, what is right of it moving on and
+    // off the edge.
+    fn insertBlanks(_ count: Int) {
+        let line = grid[cursorRow]
+        let moved = count > columns - cursorColumn ? columns - cursorColumn : count
+        var at = columns - 1
+        while at >= cursorColumn + moved {
+            line.cells[at] = line.cells[at - moved]
+            at -= 1
+        }
+
+        line.erase(from: cursorColumn, to: cursorColumn + moved, pen)
+        TerminalScreen.mendWide(line)
+    }
+
+    // A wide character's halves parted by a move are blanked.
+    static fn mendWide(_ line: TerminalLine) {
+        var at = 0
+        let count = line.cells.count
+        while at < count {
+            let width = line.cells[at].width
+            if width == 2 && (at + 1 >= count || line.cells[at + 1].width != 0) {
+                line.cells[at] = TerminalCell(attributes: line.cells[at].attributes)
+            } else if width == 0 && (at == 0 || line.cells[at - 1].width != 2) {
+                line.cells[at] = TerminalCell(attributes: line.cells[at].attributes)
+            }
+
+            at += 1
+        }
+    }
+
+    // ---- Saving the cursor ----------------------------------------------------------------
+
+    fn saveCursor() {
+        var kept = TerminalSavedCursor()
+        kept.column = cursorColumn
+        kept.row = cursorRow
+        kept.pen = pen
+        kept.pendingWrap = pendingWrap
+        kept.origin = modes.contains(.Origin)
+        kept.autoWrap = modes.contains(.AutoWrap)
+        kept.graphicsG0 = graphicsG0
+        kept.graphicsG1 = graphicsG1
+        kept.shifted = shifted
+        if isAlternate {
+            savedAlternate = kept
+        } else {
+            saved = kept
+        }
+    }
+
+    fn restoreCursor() {
+        let kept = isAlternate ? savedAlternate : saved
+        cursorColumn = TerminalScreen.within(kept.column, 0, columns - 1)
+        cursorRow = TerminalScreen.within(kept.row, 0, rows - 1)
+        pen = kept.pen
+        pendingWrap = kept.pendingWrap
+        set(.Origin, kept.origin)
+        set(.AutoWrap, kept.autoWrap)
+        graphicsG0 = kept.graphicsG0
+        graphicsG1 = kept.graphicsG1
+        shifted = kept.shifted
+    }
+
+    fn set(_ mode: TerminalModes, _ on: Bool) {
+        modes = on ? modes | mode : modes & ~mode
+    }
+
+    // ---- Helpers -----------------------------------------------------------------------------
+
+    static fn within(_ value: Int, _ low: Int, _ high: Int) -> Int {
+        if value < low {
+            return low
+        }
+
+        return value > high ? high : value
+    }
+
+    static fn blankLines(_ columns: Int, _ rows: Int) -> TerminalLine[>..] {
+        var made: TerminalLine[>..] = []
+        var at = 0
+        while at < rows {
+            made.append(TerminalLine(columns: columns))
+            at += 1
+        }
+
+        return made
+    }
+}
