@@ -109,6 +109,25 @@ import `Anbu.Charts.Geo`.
   or an element. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
+  A compiled document is checked as it is compiled, where its file imports
+  Anbu or a module of Anbu's elements (#637): `sable check` and `sable
+  build` fail at the `.axml` line with the code binding would give, rather
+  than the program when it binds. A capitalised tag that is no component
+  of the package, no type of Anbu's and none `@markupCode(elements:
+  ["Gauge"])` names is M301 (a type the program registers itself is named
+  there); a capitalised attribute that is no parameter or property of a
+  known tag is M302; a child placed in a slot a plain element or a
+  component of the package has not is M403. An `@…` an attribute is given
+  whole is checked by the compiler against what it sets (`MarkupCheck`,
+  in an `if false` that costs nothing): an element's own property (M402)
+  and a component's parameter (M415) take a value of their type, a
+  subclass or an optional of it, and text or `any Any`, which binding
+  converts and checks as the program runs (`MarkupUnchecked`); an `@for`
+  over what is no sequence fails where its list is written. A control's
+  properties and slots are binding's to check, as a generator is not told
+  a type's static members (Rikarin/Sable#1409). A document that is not
+  compiled — one hot reload reads — is bound as before, and binding says
+  the same, in the same words.
   A document that says `@component Card` is compiled in by the same
   generator, its text and its code, and the program registers every one at
   once (`types.register(components: Views.markupComponents())`), each the
