@@ -98,7 +98,7 @@ import `Anbu.Charts.Geo`.
   order. `HotReloadHost.register(components:)` registers the same list,
   and reloads a component's file when it changes.
   A component's parameters are of any Sable type (`@param model: Quest`,
-  `Quest[>..]`, an enum, `(Int) -> Void`), optional with a `?`, with a
+  `Quest[]`, an enum, `(Int) -> Void`), optional with a `?`, with a
   default after `=` (#446). The generator writes each as a typed member of
   the component's code and lists the types the component names with it
   (`MarkupParameterType`), so the markup, read while the program runs,
@@ -232,7 +232,7 @@ import `Anbu.Charts.Geo`.
   `resource()`, SwiftUI's `.task(id:)`. A function of the code that takes
   an `AsyncLoad` last is one, not a handler: `fn total(_ load:
   AsyncLoad<Int>)` runs once, and `fn users(_ query: String, _ load:
-  AsyncLoad<String[>..]>)` is asked for the member its first parameter is
+  AsyncLoad<String[]>)` is asked for the member its first parameter is
   named after (`self.query`; a `var`, a `@param` or an `@inject`), and runs
   again when that changes — read after each refresh and as the signals it
   reads change, and compared by `BoxedValue.same`, so a refresh that left
