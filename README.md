@@ -51,6 +51,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
+| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
 | `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
@@ -147,8 +148,9 @@ four spaces, `name: value;`) and `AxmlFormatter` (markup indented by its
 nesting, tags' spacing; text, expressions, `@code` and `<style>` bodies left
 as written).
 
-`anbu preview` (#639) and `anbu lsp` (#640) are listed by `anbu --help` and
-not done yet. CI runs `anbu fmt --check src examples` and `anbu check
+`anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
+each component's `@preview`s to PNGs, and with `--watch` again on each save
+(#639). `anbu lsp` (#640) is listed by `anbu --help` and not done yet. CI runs `anbu fmt --check src examples` and `anbu check
 examples/markup-code/ui`.
 
 ## What is waiting on Sable

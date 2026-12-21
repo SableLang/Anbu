@@ -19,6 +19,13 @@ Programs built on the toolkit.
   types of `Anbu.Controls` and `Sable.Time`, as the file with
   `@markupCode` imports them (#493). CI runs it.
 
+- [`previews`](previews): a component that declares previews
+  (`@preview`, #639) — sample parameters, a size, a colour scheme — whose
+  values Anbu's generator compiles with the program. Run as itself it draws
+  each to a PNG under `target/previews` and checks them; run by `anbu
+  preview` (or with `ANBU_PREVIEW="--out previews"` set) it draws what it is
+  asked, and with `--watch` draws again on each save. CI runs it.
+
 The first application to write, once there is something to mount, is the one
 #359's last "Done when" item asks for: an application on Anbu and the
 platform's window host, with no engine anywhere in it.
