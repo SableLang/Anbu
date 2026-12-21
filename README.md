@@ -51,7 +51,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
-| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`) | new in this port, after SwiftUI's `#Preview` |
+| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`), or shown live in an editor (`PreviewLink`, `PreviewView`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
 | `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
@@ -189,7 +189,12 @@ with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
 
 `anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
 each component's `@preview`s to PNGs, and with `--watch` again on each save
-(#639). CI runs `anbu fmt --check src examples` and `anbu check
+(#639). An editor shows them live instead (#656): it listens with
+`PreviewLink.listen(name:)`, runs the program with the link's `request` in
+`ANBU_PREVIEW` (`anbu preview --connect <name>` says the same), and places a
+`PreviewView`, which draws what the program's component draws and sends it
+the pointer, the wheel, the keys and the text; `src/Previews/Previews.sb`
+has the messages. CI runs `anbu fmt --check src examples` and `anbu check
 examples/markup-code/ui`.
 
 ## What is waiting on Sable
