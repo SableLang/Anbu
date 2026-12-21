@@ -61,12 +61,14 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
                                           (Anbu.Terminal on Anbu.Input alone)
 ```
 
-The bottom seven are extensions: nothing in the core imports them.
+The bottom seven, and `Anbu.Symbols`, are extensions: nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
 reflection and its docking layout needs YAML.
 `Anbu.Terminal` is a terminal's screen with no element, on `Anbu.Input`
 alone, so that a terminal user interface's tests can hold one; the
 `TerminalView` of `Anbu.Controls.Advanced` shows it.
+`Anbu.Symbols` is a library of icons on `Anbu.Controls`, embedded whole in a
+program that names it, which is why nothing here imports it.
 `Anbu.Previews` draws a component's previews, on `Anbu.Testing`'s drawing
 and `Anbu.HotReload`'s reloads.
 `Anbu.Charts` is built on the controls, and `Anbu.Charts.Geo` on
