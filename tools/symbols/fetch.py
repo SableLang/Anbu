@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Write Anbu.Symbols' data from the Material Design Icons release (#661).
+
+    python3 -I tools/symbols/fetch.py
+    python3 -I tools/symbols/fetch.py --archive /some/svg-7.4.47.tgz
+    python3 -I tools/symbols/fetch.py --check
+
+It downloads @mdi/svg 7.4.47 from the npm registry, pinned by its SHA-256,
+and reads it in memory, as data: nothing in it is unpacked or run. The
+icons' licence is the release's own ("Pictogrammers Free License": Apache
+2.0, but for those redistributed under licences of their own, which it does
+not name); its text is written beside the data.
+
+What it writes, under src/Symbols:
+
+    MaterialDesignIcons.tsv      one icon a line, by name, tab-separated:
+                                 its name; its aliases and tags, lower case,
+                                 comma-separated; its path on a 24-square grid
+    MaterialDesignIcons.LICENSE  the release's licence
+
+Icons the release marks as deprecated are left out: every brand's logo, and
+those that have been renamed. With --check it writes nothing, and fails when
+the files are not what it would write.
+
+Python 3's standard library only.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import pathlib
+import re
+import sys
+import tarfile
+import urllib.request
+
+URL = "https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz"
+SHA256 = "de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef"
+OUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "Symbols"
+
+# Every file of the release is this and nothing else; one that is not stops
+# the script rather than losing what it draws.
+SVG = re.compile(
+    r'<svg xmlns="http://www\.w3\.org/2000/svg" id="[^"]*" viewBox="0 0 24 24">'
+    r'<path d="([MmLlHhVvCcSsQqTtAaZz0-9 ,.+-]+)" /></svg>'
+)
+
+
+def digest(archive: bytes) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as release:
+        files = {member.name: release.extractfile(member).read() for member in release if member.isfile()}
+
+    lines = []
+    for icon in json.loads(files["package/meta.json"]):
+        if icon["deprecated"]:
+            continue
+
+        name = icon["name"]
+        found = SVG.fullmatch(files[f"package/svg/{name}.svg"].decode().strip())
+        if not found or not re.fullmatch(r"[a-z0-9-]+", name):
+            sys.exit(f"{name}: not one path on a 24-square grid")
+
+        words = dict.fromkeys(word.strip().lower() for word in icon["aliases"] + icon["tags"])
+        if any(re.search(r"[\t\r\n,]", word) for word in words):
+            sys.exit(f"{name}: an alias or tag with a separator in it")
+
+        lines.append((name, ",".join(words), found[1]))
+
+    lines.sort()
+    return {
+        "MaterialDesignIcons.tsv": "".join("\t".join(line) + "\n" for line in lines).encode(),
+        # As git checks it out (.gitattributes): the release has CRLF.
+        "MaterialDesignIcons.LICENSE": files["package/LICENSE"].replace(b"\r\n", b"\n"),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--archive", type=pathlib.Path, help="the release, already downloaded")
+    parser.add_argument("--check", action="store_true", help="write nothing; fail when the files differ")
+    options = parser.parse_args()
+
+    if options.archive:
+        archive = options.archive.read_bytes()
+    else:
+        with urllib.request.urlopen(URL, timeout=60) as response:
+            archive = response.read()
+
+    if hashlib.sha256(archive).hexdigest() != SHA256:
+        sys.exit("the release is not the one pinned here")
+
+    for name, data in digest(archive).items():
+        path = OUT / name
+        if options.check:
+            if not path.is_file() or path.read_bytes() != data:
+                sys.exit(f"{path}: not what the release gives")
+        else:
+            path.write_bytes(data)
+        print(f"{name}: {len(data):,} bytes, {data.count(b'\n'):,} lines")
+
+
+if __name__ == "__main__":
+    main()

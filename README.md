@@ -48,6 +48,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, lists, menus, scroll views | `Vixen.Ui.Controls` (49.9k) |
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
+| `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([licence](src/Symbols/MaterialDesignIcons.LICENSE)) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
