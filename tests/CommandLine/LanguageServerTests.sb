@@ -1,0 +1,599 @@
+module LanguageServerTests
+
+// LanguageServer (Anbu.CommandLine): 'anbu lsp', the language service for
+// .axml and .acss, driven through its requests in the process — framed
+// JSON-RPC messages in, framed replies out — with no editor. Each test
+// that needs a workspace writes a folder of its own, its 'ui/' holding the
+// documents and sheets.
+
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Testing
+import Sable.Text
+import Anbu.CommandLine
+
+// ---- A client ----------------------------------------------------------------
+
+// A message's body framed as the base protocol frames one.
+fn framed(_ body: String) -> U8[] {
+    return "Content-Length: \(body.utf8Count)\r\n\r\n\(body)".utf8Bytes()
+}
+
+// The messages framed in bytes, in order.
+fn unframed(_ bytes: U8[:]) -> JsonValue[] {
+    var found: JsonValue[] = []
+    var at = 0
+    while at < bytes.count {
+        var end = at
+        while end + 3 < bytes.count && !(bytes[end] == 0x0D && bytes[end + 1] == 0x0A && bytes[end + 2] == 0x0D && bytes[end + 3] == 0x0A) {
+            end += 1
+        }
+
+        let header = bytes[at..<end].toString()
+        let length = header.trimmingPrefix("Content-Length: ").toInt()!
+        found.append(try! parse(bytes[end + 4..<end + 4 + length].toString()))
+        at = end + 4 + length
+    }
+
+    return found
+}
+
+// A string as JSON writes it, quotes and all.
+fn quoted(_ value: String) -> String {
+    return render(text(value))
+}
+
+// A file's URI, as an editor names it.
+fn uri(_ path: String) -> String {
+    if path.count > 1 && path.contains(character: ':') && !path.hasPrefix("/") {
+        return "file:///" + path.replacing("\\", with: "/")
+    }
+
+    return "file://" + path
+}
+
+// An editor talking to a server: each request numbered, its reply taken
+// from what the server wrote, and the notifications written with it kept.
+final class Client {
+    let server = LanguageServer()
+    var next = 1
+    var notifications: JsonValue[] = []
+
+    // The reply to a request: its whole message.
+    fn request(_ method: String, _ params: String = "{}") -> JsonValue {
+        let id = next
+        next += 1
+        let written = unframed(server.receive(framed(#"{"jsonrpc":"2.0","id":"# + "\(id)" + #","method":""# + "\(method)" + #"","params":"# + "\(params)" + #"}"#)[0...]))
+        var reply: JsonValue? = none
+        for message in written {
+            if field(message, "id") != none {
+                reply = message
+            } else {
+                notifications.append(message)
+            }
+        }
+
+        return reply!
+    }
+
+    // A request's result.
+    fn result(_ method: String, _ params: String = "{}") -> JsonValue {
+        return field(request(method, params), "result")!
+    }
+
+    // What the server writes for a notification.
+    fn notify(_ method: String, _ params: String = "{}") -> JsonValue[] {
+        let written = unframed(server.receive(framed(#"{"jsonrpc":"2.0","method":""# + "\(method)" + #"","params":"# + "\(params)" + #"}"#)[0...]))
+        notifications.append(contentsOf: written)
+        return written
+    }
+
+    // Initialized at a folder, or at none.
+    fn start(_ root: String? = none) {
+        let params = root.map({ #"{"capabilities":{},"rootUri":"# + "\(quoted(uri($0)))" + #"}"# }) ?? #"{"capabilities":{},"rootUri":null}"#
+        _ = request("initialize", params)
+        _ = notify("initialized")
+    }
+
+    // A document opened with its text: the diagnostics published for it.
+    fn open(_ path: String, _ text: String) -> JsonValue[] {
+        let language = path.hasSuffix(".acss") ? "acss" : "axml"
+        let said = notify("textDocument/didOpen", #"{"textDocument":{"uri":"# + "\(quoted(uri(path)))" + #","languageId":""# + "\(language)" + #"","version":1,"text":"# + "\(quoted(text))" + #"}}"#)
+        return diagnostics(of: path, in: said)
+    }
+
+    // The diagnostics a set of notifications published for a document.
+    fn diagnostics(of path: String, in said: JsonValue[]) -> JsonValue[] {
+        var found: JsonValue[] = []
+        for message in said {
+            if asText(field(message, "method")!) != "textDocument/publishDiagnostics" {
+                continue
+            }
+
+            let params = field(message, "params")!
+            if asText(field(params, "uri")!) == uri(path) {
+                found = itemsOf(field(params, "diagnostics")!)
+            }
+        }
+
+        return found
+    }
+
+    // A position's params: the document and the place.
+    fn at(_ path: String, _ line: Int, _ character: Int) -> String {
+        return #"{"textDocument":{"uri":"# + "\(quoted(uri(path)))" + #"},"position":{"line":"# + "\(line)" + #","character":"# + "\(character)" + #"}}"#
+    }
+
+    // The labels a completion offers.
+    fn labels(_ path: String, _ line: Int, _ character: Int) -> String[] {
+        let made = result("textDocument/completion", at(path, line, character))
+        return itemsOf(field(made, "items")!).map({ asText(field($0, "label")!)! })
+    }
+}
+
+// A folder holding the files, by name, removed as it goes.
+fn folder(_ files: (String, String)[:]) throws -> TempDirectory {
+    let made = try Temp.directory()
+    for (name, text) in files {
+        let path = made.path.appending(name)
+        try Directory.create(path.parent!, recursive: true)
+        try File.write(path, text)
+    }
+
+    return made
+}
+
+fn errorCode(_ reply: JsonValue) -> Int? {
+    guard let error = field(reply, "error") else {
+        return none
+    }
+
+    return asInteger(field(error, "code")!, as: Int.self)
+}
+
+fn line(_ diagnostic: JsonValue, _ end: String = "start") -> (Int, Int) {
+    let place = field(field(diagnostic, "range")!, end)!
+    return (asInteger(field(place, "line")!, as: Int.self)!, asInteger(field(place, "character")!, as: Int.self)!)
+}
+
+// ---- Lifecycle -----------------------------------------------------------------
+
+@test
+fn initializeSaysWhatTheServerOffers() {
+    let client = Client()
+    let reply = client.request("initialize", #"{"processId":null,"rootUri":null,"capabilities":{}}"#)
+    let capabilities = field(field(reply, "result")!, "capabilities")!
+    expect(asInteger(field(field(capabilities, "textDocumentSync")!, "change")!, as: Int.self) == 1)
+    expect(asBool(field(capabilities, "definitionProvider")!) == true)
+    expect(asBool(field(capabilities, "hoverProvider")!) == true)
+    expect(asBool(field(capabilities, "documentFormattingProvider")!) == true)
+    let triggers = itemsOf(field(field(capabilities, "completionProvider")!, "triggerCharacters")!).map({ asText($0)! })
+    expect(triggers.contains("<") && triggers.contains("@") && triggers.contains("."))
+    expect(asText(field(field(field(reply, "result")!, "serverInfo")!, "name")!) == "anbu")
+}
+
+@test
+fn aRequestBeforeInitializeIsRefused() {
+    let client = Client()
+    expect(errorCode(client.request("textDocument/hover", client.at("/x/page.axml", 0, 0))) == -32002)
+    // A notification before it is passed over.
+    expect(client.notify("textDocument/didOpen", #"{"textDocument":{"uri":"file:///x/a.axml","languageId":"axml","version":1,"text":"<Gague/>"}}"#).isEmpty)
+}
+
+@test
+fn anUnknownMethodIsMethodNotFound() {
+    let client = Client()
+    client.start()
+    let reply = client.request("textDocument/rename", #"{"newName":"x"}"#)
+    expect(errorCode(reply) == -32601)
+    expect(asInteger(field(reply, "id")!, as: Int.self) == 2)
+    // An unknown notification is passed over, as the protocol says.
+    expect(client.notify("$/setTrace", #"{"value":"off"}"#).isEmpty)
+    expect(client.notify("workspace/didChangeConfiguration", #"{"settings":{}}"#).isEmpty)
+}
+
+@test
+fn shutdownThenExitEndsWithZero() {
+    let client = Client()
+    client.start()
+    let reply = client.request("shutdown")
+    expect(field(reply, "result") != none && isNull(field(reply, "result")!))
+    expect(errorCode(client.request("textDocument/completion", client.at("/x/a.axml", 0, 0))) == -32600)
+    expect(!client.server.hasExited)
+    expect(client.notify("exit").isEmpty)
+    expect(client.server.hasExited && client.server.exitStatus == 0)
+    // What comes after 'exit' is not read.
+    expect(client.server.receive(framed(#"{"jsonrpc":"2.0","id":9,"method":"shutdown"}"#)[0...]).isEmpty)
+}
+
+@test
+fn exitWithoutShutdownEndsWithOne() {
+    let client = Client()
+    client.start()
+    _ = client.notify("exit")
+    expect(client.server.hasExited && client.server.exitStatus == 1)
+}
+
+@test
+fn serveReadsUntilExit() throws {
+    var bytes: U8[] = []
+    for body in [
+        #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+        #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        #"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#,
+        #"{"jsonrpc":"2.0","method":"exit"}"#,
+        #"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#,
+    ] {
+        bytes.append(contentsOf: framed(body))
+    }
+
+    var input = MemoryStream(bytes)
+    var output = MemoryStream()
+    expect(try LanguageServer().serve(&input, &output) == 0)
+    let replies = unframed(output.bytes[0...])
+    expect(replies.count == 2)
+    expect(asInteger(field(replies[1], "id")!, as: Int.self) == 2)
+
+    // An input that ends with no 'exit' ends with 1.
+    var cut = MemoryStream(framed(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#))
+    var written = MemoryStream()
+    expect(try LanguageServer().serve(&cut, &written) == 1)
+    expect(unframed(written.bytes[0...]).count == 1)
+}
+
+// ---- The base protocol -----------------------------------------------------------
+
+@test
+fn aMessageCutShortWaitsForTheRest() {
+    let server = LanguageServer()
+    let bytes = framed(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    var written: U8[] = []
+    for at in 0..<bytes.count {
+        written.append(contentsOf: server.receive(bytes[at..<at + 1]))
+        if at + 1 < bytes.count {
+            expect(written.isEmpty)
+        }
+    }
+
+    expect(unframed(written[0...]).count == 1)
+
+    // Two at once are both answered, in order.
+    var two = framed(#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#)
+    two.append(contentsOf: framed(#"{"jsonrpc":"2.0","id":"three","method":"shutdown"}"#))
+    let replies = unframed(server.receive(two[0...]))
+    expect(replies.count == 2)
+    expect(asText(field(replies[1], "id")!) == "three")
+}
+
+@test
+fn malformedInputIsAParseError() {
+    let server = LanguageServer()
+    let notJson = unframed(server.receive(framed("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\"")[0...]))
+    expect(notJson.count == 1 && errorCode(notJson[0]) == -32700)
+    expect(isNull(field(notJson[0], "id")!))
+
+    let noLength = unframed(server.receive("Content-Type: application/json\r\n\r\n".utf8Bytes()[0...]))
+    expect(noLength.count == 1 && errorCode(noLength[0]) == -32700)
+
+    // A message that is no request is an invalid one.
+    let noMethod = unframed(server.receive(framed(#"{"jsonrpc":"2.0","id":4}"#)[0...]))
+    expect(noMethod.count == 1 && errorCode(noMethod[0]) == -32600)
+    let notObject = unframed(server.receive(framed("[1, 2]")[0...]))
+    expect(notObject.count == 1 && errorCode(notObject[0]) == -32600)
+
+    // The server goes on after each.
+    let after = unframed(server.receive(framed(#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{}}"#)[0...]))
+    expect(after.count == 1 && field(after[0], "result") != none)
+}
+
+// ---- Diagnostics ---------------------------------------------------------------------
+
+@test
+fn anOpenDocumentsMistakesArePublishedAsYouType() throws {
+    let made = try folder([("ui/tally.axml", "@component Tally\n@param title: String\n<Panel><label>@title</label></Panel>\n")])
+    let root = "\(made.path)"
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start(root)
+    let found = client.open(page, "<Panel>\n    <Gague/>\n    <Tally Title=\"x\"/>\n</Panel>\n")
+    expect(found.count == 2)
+    expect(asText(field(found[0], "code")!) == "M301")
+    expect(asText(field(found[0], "message")!) == "'Gague' is not an element type")
+    expect(asInteger(field(found[0], "severity")!, as: Int.self) == 1)
+    expect(asText(field(found[0], "source")!) == "anbu")
+    expect(line(found[0]) == (1, 5) && line(found[0], "end") == (1, 10))
+    expect(asText(field(found[1], "code")!) == "M302")
+
+    // The same as 'anbu check' says, code and message.
+    let checked = CheckCommand.findings(of: [(path: page, text: "<Panel>\n    <Gague/>\n    <Tally Title=\"x\"/>\n</Panel>\n"), (path: "\(made.path.appending("ui/tally.axml"))", text: "@component Tally\n@param title: String\n<Panel><label>@title</label></Panel>\n")])
+    expect(checked.map({ $0.message }) == found.map({ asText(field($0, "message")!)! }))
+
+    // Mended, the next change publishes none.
+    let mended = client.notify("textDocument/didChange", #"{"textDocument":{"uri":"# + "\(quoted(uri(page)))" + #","version":2},"contentChanges":[{"text":"<Panel><Tally title=\"x\"/></Panel>\n"}]}"#)
+    expect(client.diagnostics(of: page, in: mended).isEmpty)
+    let params = field(mended[0], "params")!
+    expect(asInteger(field(params, "version")!, as: Int.self) == 2)
+
+    // Closed, its diagnostics are cleared.
+    let closed = client.notify("textDocument/didClose", #"{"textDocument":{"uri":"# + "\(quoted(uri(page)))" + #"}}"#)
+    expect(client.diagnostics(of: page, in: closed).isEmpty)
+}
+
+@test
+fn aSheetsMistakesAreErrorsAndWarnings() throws {
+    let made = try folder([("ui/tally.axml", "@component Tally\n<Panel/>\n")])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    let found = client.open(sheet, "Tally {\n    colr: red;\n}\nTaly { color: red }\n")
+    expect(found.count == 2)
+    expect(asText(field(found[0], "message")!) == "'colr: red' names no property Anbu reads")
+    expect(field(found[0], "code") == none && asInteger(field(found[0], "severity")!, as: Int.self) == 1)
+    expect(line(found[0]) == (1, 4))
+    expect(asText(field(found[1], "message")!) == "'Taly' names a component no document declares")
+    expect(asInteger(field(found[1], "severity")!, as: Int.self) == 2)
+}
+
+@test
+fn anEditOfAComponentReachesThePagesThatUseIt() throws {
+    let made = try folder([])
+    let component = "\(made.path.appending("ui/tally.axml"))"
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(component, "@component Tally\n@param title: String\n<Panel/>\n")
+    expect(client.open(page, "<Tally title=\"Fuel\"/>\n").isEmpty)
+    let changed = client.notify("textDocument/didChange", #"{"textDocument":{"uri":"# + "\(quoted(uri(component)))" + #","version":2},"contentChanges":[{"text":"@component Dial\n@param title: String\n<Panel/>\n"}]}"#)
+    let found = client.diagnostics(of: page, in: changed)
+    expect(found.count == 1)
+    expect(asText(field(found[0], "message")!) == "'Tally' is not an element type")
+}
+
+@test
+fn aRangeIsCountedInUtf16() throws {
+    let made = try folder([])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    // '𝄞' is four bytes and two UTF-16 code units, 'é' two bytes and one.
+    let found = client.open(page, "<Panel><label>é𝄞</label><Gague/></Panel>\n")
+    expect(found.count == 1)
+    expect(line(found[0]) == (0, 26) && line(found[0], "end") == (0, 31))
+}
+
+@test
+fn aChangeWithARangeReplacesThatPart() throws {
+    let made = try folder([])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    expect(client.open(page, "<Panel>\n<Gague/>\n</Panel>\n").count == 1)
+    let changed = client.notify("textDocument/didChange", #"{"textDocument":{"uri":"# + "\(quoted(uri(page)))" + #","version":2},"contentChanges":[{"range":{"start":{"line":1,"character":1},"end":{"line":1,"character":6}},"text":"Panel"}]}"#)
+    expect(client.diagnostics(of: page, in: changed).isEmpty)
+}
+
+@test
+fn aSaveOrAWatchedChangeReadsTheFolderAgain() throws {
+    let made = try folder([("ui/page.axml", "<Dial/>\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    expect(client.open(page, "<Dial/>\n").count == 1)
+    try File.write(made.path.appending("ui/dial.axml"), "@component Dial\n<Panel/>\n")
+    let watched = client.notify("workspace/didChangeWatchedFiles", #"{"changes":[{"uri":"# + "\(quoted(uri("\(made.path.appending("ui/dial.axml"))")))" + #","type":1}]}"#)
+    expect(client.diagnostics(of: page, in: watched).isEmpty)
+    try File.remove(made.path.appending("ui/dial.axml"))
+    let saved = client.notify("textDocument/didSave", #"{"textDocument":{"uri":"# + "\(quoted(uri(page)))" + #"}}"#)
+    expect(client.diagnostics(of: page, in: saved).count == 1)
+}
+
+// ---- Completion -------------------------------------------------------------------------
+
+@test
+fn elementNamesAfterALessThan() throws {
+    let made = try folder([("ui/tally.axml", "@component Tally\n<Panel/>\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel>\n    <Ta\n</Panel>\n")
+    let labels = client.labels(page, 1, 7)
+    expect(labels.contains("Tally") && labels.contains("Button") && labels.contains("Panel"))
+    let items = itemsOf(field(client.result("textDocument/completion", client.at(page, 1, 7)), "items")!)
+    let tally = items.first(where: { asText(field($0, "label")!) == "Tally" })!
+    expect(asText(field(tally, "detail")!) == "component")
+}
+
+@test
+fn anElementsAttributesAreItsPropertiesOrParameters() throws {
+    let made = try folder([("ui/tally.axml", "@component Tally\n@param title: String\n@param count: Int = 3\n<Panel/>\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel>\n    <Tally ti/>\n    <Button />\n</Panel>\n")
+    let parameters = client.labels(page, 1, 13)
+    expect(parameters.contains("title") && parameters.contains("count"))
+    let items = itemsOf(field(client.result("textDocument/completion", client.at(page, 1, 13)), "items")!)
+    expect(asText(field(items.first(where: { asText(field($0, "label")!) == "count" })!, "detail")!) == "Int")
+    let properties = client.labels(page, 2, 12)
+    expect(properties.contains("label") && properties.contains("isDefault"))
+    expect(!properties.contains("title"))
+}
+
+@test
+fn atNamesAreTheDocumentsParametersAndCodeMembers() throws {
+    let made = try folder([])
+    let page = "\(made.path.appending("ui/quest.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "@component QuestCard\n@param title: String\n@inject theme: Theme\n<label>@</label>\n\n@code {\n    var heading: String => title\n    private let count = \"{ var hidden }\"\n    fn choose(_ index: Int) {\n        let inner = 1\n    }\n}\n")
+    let labels = client.labels(page, 3, 8)
+    expect(labels.contains("title") && labels.contains("theme"))
+    expect(labels.contains("heading") && labels.contains("count") && labels.contains("choose"))
+    expect(!labels.contains("hidden") && !labels.contains("inner"))
+}
+
+@test
+fn classesInAClassAttribute() throws {
+    let made = try folder([("ui/card.axml", "<Panel class=\"card wide\"/>\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel class=\"wi\"/>\n")
+    let labels = client.labels(page, 0, 16)
+    expect(labels.contains("card") && labels.contains("wide"))
+}
+
+@test
+fn aSheetsPropertiesAndTheirValues() throws {
+    let made = try folder([])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(sheet, "Panel {\n    col\n    display: f\n    color: r\n}\n")
+    let properties = client.labels(sheet, 1, 7)
+    expect(properties.contains("color") && properties.contains("display") && properties.contains("margin"))
+    let display = client.labels(sheet, 2, 14)
+    expect(display.contains("flex") && display.contains("inherit") && !display.contains("red"))
+    expect(!display.contains("color"))
+    let color = client.labels(sheet, 3, 12)
+    expect(color.contains("red") && color.contains("inherit") && !color.contains("flex"))
+}
+
+@test
+fn selectorsAreTypesClassesAndIds() throws {
+    let made = try folder([
+        ("ui/tally.axml", "@component Tally\n<Panel class=\"dial\" id=\"main\"/>\n"),
+    ])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(sheet, "Ta\n.d\n#m\n")
+    let types = client.labels(sheet, 0, 2)
+    expect(types.contains("Tally") && types.contains("Button"))
+    expect(client.labels(sheet, 1, 2) == ["dial"])
+    expect(client.labels(sheet, 2, 2) == ["main"])
+}
+
+// ---- Definition ---------------------------------------------------------------------------
+
+@test
+fn aComponentsTagGoesToItsDocument() throws {
+    let made = try folder([("ui/parts/tally.axml", "@component Tally\n<Panel/>\n")])
+    let component = "\(made.path.appending("ui/parts/tally.axml"))"
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel>\n    <Tally></Tally>\n</Panel>\n")
+    for character in [5, 7, 10, 16] {
+        let found = itemsOf(client.result("textDocument/definition", client.at(page, 1, character)))
+        expect(found.count == 1)
+        expect(asText(field(found[0], "uri")!) == uri(component))
+        expect(line(found[0]) == (0, 11) && line(found[0], "end") == (0, 16))
+    }
+
+    // An element that is no component of the workspace has none.
+    expect(isNull(client.result("textDocument/definition", client.at(page, 0, 2))))
+}
+
+@test
+fn anAtNameGoesToItsParameterOrMember() throws {
+    let made = try folder([])
+    let page = "\(made.path.appending("ui/quest.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "@component QuestCard\n@param title: String\n<Button label=\"@title\" on:click=\"@choose\"/>\n<label>@heading</label>\n\n@code {\n    var heading: String => title\n    fn choose() { }\n}\n")
+    let parameter = itemsOf(client.result("textDocument/definition", client.at(page, 2, 18)))
+    expect(asText(field(parameter[0], "uri")!) == uri(page))
+    expect(line(parameter[0]) == (1, 7) && line(parameter[0], "end") == (1, 12))
+    let choose = itemsOf(client.result("textDocument/definition", client.at(page, 2, 36)))
+    expect(line(choose[0]) == (7, 7))
+    let member = itemsOf(client.result("textDocument/definition", client.at(page, 3, 10)))
+    expect(line(member[0]) == (6, 8) && line(member[0], "end") == (6, 15))
+}
+
+@test
+fn aClassGoesToTheRulesThatSelectIt() throws {
+    let made = try folder([
+        ("ui/app.acss", "Panel { color: red }\n\n.card { padding: 4px }\n\nPanel > .card.wide, .other { margin: 0 }\n"),
+        ("ui/more.acss", ".cardigan { color: blue }\n"),
+    ])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel class=\"wide card\"/>\n")
+    let found = itemsOf(client.result("textDocument/definition", client.at(page, 0, 21)))
+    expect(found.count == 2)
+    expect(asText(field(found[0], "uri")!) == uri("\(made.path.appending("ui/app.acss"))"))
+    expect(line(found[0]) == (2, 0) && line(found[1]) == (4, 0))
+}
+
+// ---- Hover ------------------------------------------------------------------------------------
+
+fn hoverText(_ client: Client, _ path: String, _ line: Int, _ character: Int) -> String? {
+    let made = client.result("textDocument/hover", client.at(path, line, character))
+    if isNull(made) {
+        return none
+    }
+
+    return asText(field(field(made, "contents")!, "value")!)
+}
+
+@test
+fn anAttributesTypeIsItsPropertysOrParameters() throws {
+    let made = try folder([("ui/tally.axml", "@component Tally\n@param title: String\n@param note: String?\n<Panel/>\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel>\n    <Tally title=\"x\" note=\"y\"/>\n    <Button isDefault=\"true\"/>\n</Panel>\n")
+    expect(hoverText(client, page, 1, 13)!.contains("@param title: String"))
+    expect(hoverText(client, page, 1, 21)!.contains("@param note: String?"))
+    let property = hoverText(client, page, 2, 15)!
+    expect(property.contains("isDefault: Bool") && property.contains("a property of `Button`"))
+    // Nothing is said of text.
+    expect(hoverText(client, page, 1, 19) == none)
+}
+
+@test
+fn anElementsHoverIsItsComputedStyle() throws {
+    let made = try folder([("ui/app.acss", ".card { color: red; padding: 4px }\n.outer { margin: 2px }\n")])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel class=\"outer\">\n    <label class=\"card\"/>\n    @if (shown) {\n        <label class=\"card\"/>\n    }\n</Panel>\n")
+    let style = hoverText(client, page, 1, 6)!
+    expect(style.contains("color: red;") && style.contains("padding"))
+    expect(hoverText(client, page, 0, 2)!.contains("margin"))
+    expect(hoverText(client, page, 3, 10)!.contains("depends on what the program draws"))
+}
+
+@test
+fn aSheetsPropertySaysWhatItReads() throws {
+    let made = try folder([])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(sheet, "Panel {\n    display: flex;\n    colr: red;\n}\n")
+    expect(hoverText(client, sheet, 1, 6)!.contains("flex"))
+    expect(hoverText(client, sheet, 2, 6)!.contains("no property Anbu reads"))
+    expect(hoverText(client, sheet, 0, 2) == none)
+}
+
+// ---- Formatting -----------------------------------------------------------------------------
+
+@test
+fn formattingLaysOutTheWholeDocument() throws {
+    let made = try folder([])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(sheet, "card { color: red }")
+    let edits = itemsOf(client.result("textDocument/formatting", #"{"textDocument":{"uri":"# + "\(quoted(uri(sheet)))" + #"},"options":{"tabSize":4,"insertSpaces":true}}"#))
+    expect(edits.count == 1)
+    expect(asText(field(edits[0], "newText")!) == "card {\n    color: red;\n}\n")
+    expect(line(edits[0]) == (0, 0) && line(edits[0], "end") == (0, 19))
+
+    // Laid out already, or with an error in it: no edit.
+    _ = client.open(page, "<Panel>\n<label>\n</Panel>\n")
+    expect(itemsOf(client.result("textDocument/formatting", #"{"textDocument":{"uri":"# + "\(quoted(uri(page)))" + #"},"options":{}}"#)).isEmpty)
+}

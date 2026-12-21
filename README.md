@@ -51,8 +51,10 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
+| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
+| `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
 
 Two things replace a dependency Vixen had rather than being ported:
 
@@ -92,6 +94,103 @@ sable fmt --check
 A library module is run in three modes, which CI does: the default,
 `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
 stores a reference.
+
+## The `anbu` command
+
+Anbu's package has a binary beside the library, `anbu`: the tooling for
+markup and sheets, kept out of `sable`, which does not know Anbu. Each
+subcommand is a thin wrapper over the library (`Anbu.CommandLine`): the
+checks and the layout are the ones the library, the generator and hot reload
+use.
+
+To install it from a checkout, build it and put it beside `sable`:
+
+```bash
+sable build --release --bin anbu
+```
+
+```bash
+cp target/release/anbu ~/.sable/bin/
+```
+
+(`target\release\anbu.exe` on Windows.) `sable install` installs only from a
+registry, and Anbu is not published yet: once `sable install` takes a
+checkout (Rikarin/Sable#1422) or Anbu is published, it is `sable install
+anbu`. From a checkout, `sable run --bin anbu -- <command>` runs it without
+installing.
+
+```bash
+anbu check [dir]
+```
+
+checks every `.axml` and `.acss` file under a folder (`ui/` unless one is
+named) as a running program does: each document bound against the
+toolkit's controls and the folder's components, each sheet loaded by a
+document that checks its sheets. It says each mistake as
+`file:line: M301: message` (a sheet's own refusals as `file:line: error:
+message`, a warning with `warning:`) and ends with 1 when there is an error.
+What only the program knows is taken on trust: the types its `@param`s
+name, and the `@code` and expressions it compiles, which `sable check`
+checks (`CheckCommand` says exactly what).
+
+```bash
+anbu fmt [--check] [paths...]
+```
+
+lays out `.axml` and `.acss` files as `sable fmt` lays out `.sb`, under the
+current folder unless paths are given (hidden folders and `target/` are
+skipped). With `--check` it changes nothing, lists the files it would change
+and ends with 1 when there is one. A file with an error in it is left as it
+is and its errors said. The layout is conservative — only white space
+changes, and a file it would read back differently is refused — and its
+rules are written in `AcssFormatter` (a declaration a line, blocks indented
+four spaces, `name: value;`) and `AxmlFormatter` (markup indented by its
+nesting, tags' spacing; text, expressions, `@code` and `<style>` bodies left
+as written).
+
+```bash
+anbu lsp
+```
+
+is the language service for `.axml` and `.acss` (`LanguageServer`): a
+Language Server Protocol server over the standard input and output, which
+any editor's LSP client can run. Its diagnostics are `anbu check`'s, made as
+you type, of the documents as the editor has them; it completes element
+names, attributes (properties and `@param`s), `@` names (`@param`s,
+`@inject`s, the `@code`'s members), classes in `class="…"`, and in sheets
+selectors, property names and the keywords a property takes; it goes from
+a component's tag to its document, from `@name` to its declaration and from
+a class to the rules that select it; its hover says an attribute's type and
+an element's computed style; and it formats a whole document as `anbu fmt`
+does. Components, classes, ids and sheets are found under the workspace
+folder's `ui/`, read again when a file is saved or changes.
+
+To wire it into VS Code, until Anbu has an extension of its own, give the
+two languages names and point a generic LSP client at it. With
+[Generic LSP Client](https://github.com/llllvvuu/vscode-glspc)
+(`llllvvuu.llllvvuu-glspc`), in the workspace's `.vscode/settings.json`:
+
+```json
+{
+    "files.associations": { "*.axml": "axml", "*.acss": "acss" },
+    "glspc.serverCommand": "anbu",
+    "glspc.serverCommandArguments": ["lsp"],
+    "glspc.languageId": "axml"
+}
+```
+
+That client serves one language: `axml` above, which is where most of the
+service is; set `glspc.languageId` to `acss` to have it for sheets instead.
+(From a checkout, without installing, the command is `sable` with the
+arguments `["run", "--bin", "anbu", "--", "lsp"]`.) In Neovim it is
+`vim.lsp.start({ name = "anbu", cmd = { "anbu", "lsp" }, root_dir =
+vim.fs.root(0, { "package.sb" }) })` from a `FileType axml,acss` autocommand,
+with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
+
+`anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
+each component's `@preview`s to PNGs, and with `--watch` again on each save
+(#639). CI runs `anbu fmt --check src examples` and `anbu check
+examples/markup-code/ui`.
 
 ## What is waiting on Sable
 

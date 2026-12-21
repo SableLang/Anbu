@@ -56,16 +56,19 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
               Anbu.Controls
                     |
               Anbu.Controls.Advanced   Anbu.Testing   Anbu.HotReload
-                    ^                                  Anbu.Charts <-- Anbu.Charts.Geo
-              Anbu.Terminal                     (on Anbu.Input alone)
+                    ^                            \          /    Anbu.Charts <-- Anbu.Charts.Geo
+              Anbu.Terminal                      Anbu.Previews
+                                          (Anbu.Terminal on Anbu.Input alone)
 ```
 
-The bottom six are extensions: nothing in the core imports them.
+The bottom seven are extensions: nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
 reflection and its docking layout needs YAML.
 `Anbu.Terminal` is a terminal's screen with no element, on `Anbu.Input`
 alone, so that a terminal user interface's tests can hold one; the
 `TerminalView` of `Anbu.Controls.Advanced` shows it.
+`Anbu.Previews` draws a component's previews, on `Anbu.Testing`'s drawing
+and `Anbu.HotReload`'s reloads.
 `Anbu.Charts` is built on the controls, and `Anbu.Charts.Geo` on
 `Anbu.Charts`; nothing in the core imports either, and only applications
 import `Anbu.Charts.Geo`.
@@ -151,6 +154,32 @@ import `Anbu.Charts.Geo`.
   Text converts only to a type the registry converts it to, or to an enum
   that derives `CaseIterable`, by a case's name (M333 otherwise), and a
   value of another type is reported where it is given (M415).
+  A component's previews are declared beside its parameters too (#639),
+  SwiftUI's `#Preview`: `@preview "Wide" (width: 240, scheme: .Dark) {
+  quest: Quest("The old map"), mode: .Wide }`, a name, what it is drawn in
+  where it says, and a value for the parameters it gives, one `name:
+  value` a line or apart by commas. Binding and hot reload pass over one;
+  the generator compiles each value as a `let` of its parameter's type into
+  `markupPreviews()` (`MarkupPreview`), so a value of the wrong type fails
+  `sable check` at its `.axml` line, and so does a name that is no
+  parameter of the component, or a preview in a document that is no
+  component. `markupPreviews()` is `#if DEBUG … #else return [] #endif`: a
+  release build compiles no value, closure or name of a preview, and the
+  component's text compiled in has each preview blanked out to its line
+  breaks.
+  `Anbu.Previews` draws them: `PreviewBoard` makes each a document of its
+  size and colour scheme, set up as the program sets up its own (its fonts,
+  its theme, its sheets), registers the program's components in it and
+  mounts the component's tag with the preview's values, draws it as a test
+  does (`TestDocument.capture`), and, watching, draws again what a save of
+  the component or a sheet reaches, through each preview's
+  `HotReloadHost`, in place. A change only a build gives (the package's
+  code, a `@code`, an expression, a preview's own values) is said, and
+  `anbu preview --watch` (#641, `PreviewCommand`) builds and runs the program again: a preview's values are the program's Sable, so the
+  program draws its previews itself, handed the request
+  (`PreviewRequest`, `ANBU_PREVIEW`) before it does anything else. A
+  preview checked as a golden image (`PreviewDrawing.verify`) is a visual
+  test.
   A component's events are declared beside its parameters (`@event
   closed`, `@event picked: Quest`, what each gives typed as a parameter
   is) and raised from its code through a function of each one's name the

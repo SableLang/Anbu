@@ -1,0 +1,553 @@
+module Anbu.Previews
+
+import Anbu
+import Anbu.HotReload
+import Anbu.Markup
+import Anbu.Markup.Core
+import Anbu.Reactive
+import Anbu.Styling
+import Anbu.Testing
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.IO
+import Sable.Syntax
+import Sable.Time
+
+/// Draws a program's previews (`MarkupPreview`, `@preview`) headless to
+/// images, and draws them again as the files they come from change.
+///
+/// Each preview is drawn as the program would draw its component: a
+/// document of the preview's size (else the board's) and colour scheme,
+/// set up by `prepare` — the fonts, the theme and the sheets the program
+/// gives its own documents — with the sheets named in `sheets` loaded, the
+/// program's components registered (`markupComponents()`), and the
+/// component's tag mounted with the preview's values (`MarkupPreview.markup`).
+/// It is drawn as a test draws one (`TestDocument.capture`), by the
+/// software back end.
+///
+/// ```sable
+/// @markup(#"""
+///     @component Badge
+///     @param count: Int
+///     @param note: String?
+///     <pill><label>@count</label></pill>
+///
+///     @preview "None" { count: 0 }
+///     @preview "Many" (width: 60, height: 24) { count: 12, note: "unread" }
+///     """#)
+/// enum BoardBadge { }
+///
+/// let board = PreviewBoard(previews: BoardBadge.markupPreviews(), components: [BoardBadge.markupComponent()], width: 80, height: 30)
+/// let drawn = board.draw()
+/// assert(drawn.count == 2 && drawn[0].image.width == 80 && drawn[1].image.width == 60)
+/// assert(board.draw(["Badge/Many"]).count == 1 && board.draw(["Card"]).isEmpty)
+/// ```
+///
+/// **Watching.** `changed(_:)` is told which files changed, and draws again
+/// each preview they reach, through each preview's `HotReloadHost`: a
+/// component's `.axml` reloads its elements in place, a sheet named in
+/// `sheets` is replaced, and a patch of the program's code, where `sable
+/// run --hot` started it (a program of one file), is applied once and every
+/// preview's elements are brought up to it. What no reload can give — code
+/// no patch came for, a component's `@code`, or a preview's own values,
+/// changed in its file — needs the program built again, which `needsBuild`
+/// says, and `anbu preview --watch` does. A test
+/// tells it what changed; `watch` reads it from a `FileChanges` until told
+/// to stop.
+///
+/// ```sable
+/// @markup(#"""
+///     @component Badge
+///     @param count: Int
+///     <pill>@count</pill>
+///
+///     @preview "One" (width: 30, height: 10) { count: 1 }
+///     """#)
+/// enum WatchedBadge { }
+///
+/// // The file as written: what was compiled in, and its preview.
+/// let preview = WatchedBadge.markupPreviews()[0]
+/// var text = WatchedBadge.markupText + "\n" + preview.source
+/// let previews = [MarkupPreview(preview.name, of: "Badge", path: "ui/badge.axml", source: preview.source, width: 30, height: 10, values: preview.values)]
+/// let components = [MarkupCompiledComponent(path: "ui/badge.axml", text: WatchedBadge.markupText, code: WatchedBadge.markupCode(), types: [])]
+/// // A reload asks for a file by its absolute path.
+/// let board = PreviewBoard(previews: previews, components: components, read: { path in
+///     path.string!.hasSuffix("badge.axml") ? text : none
+/// })
+/// let first = board.draw()[0]
+/// text = text.replacing("<pill>", with: "<pill class=\"big\">")
+/// let again = board.changed([FilePath("ui/badge.axml")])
+/// assert(again.count == 1 && again[0].message.contains("badge.axml") && !board.needsBuild)
+/// assert(again[0].document === first.document && first.document.query("pill.big").count == 1)
+///
+/// // A preview's values are compiled: a change to them needs a build.
+/// text = text.replacing("count: 1", with: "count: 2")
+/// _ = board.changed([FilePath("ui/badge.axml")])
+/// assert(board.needsBuild && board.buildReason.contains("'One'"))
+/// ```
+public final class PreviewBoard {
+    /// The previews it can draw.
+    public let previews: MarkupPreview[]
+
+    /// The components of the program, registered in each preview's
+    /// document, as the program registers them.
+    public let components: MarkupCompiledComponent[]
+
+    /// The stylesheets loaded into each preview's document, from their
+    /// files, and replaced when a file changes.
+    public let sheets: FilePath[]
+
+    /// How big a preview that does not say is drawn.
+    public let width: F32
+    public let height: F32
+
+    /// Whether a change seen since needs the program built again to be
+    /// drawn: a component's `@code` or a preview's values changed in its
+    /// file, or code changed in a program `sable run --hot` did not start.
+    public internal(set) var needsBuild: Bool = false
+
+    /// Why it does, where it does.
+    public internal(set) var buildReason: String = ""
+
+    let types: ElementTypes
+    let prepare: (Document) -> Void
+    let read: (FilePath) -> String?
+
+    // Each preview drawn, by its index in 'previews'.
+    var stages: PreviewStage[] = []
+
+    /// A board of the previews of a program (`markupPreviews()`) and its
+    /// components (`markupComponents()`), with the element types its markup
+    /// names besides them (`ControlTypes.registry()` for the controls), the
+    /// sheets to load from files, the size a preview that does not say is
+    /// drawn at, what sets each document up as the program sets its own
+    /// (its fonts, its theme), and how a file is read.
+    public init(
+        previews: MarkupPreview[:],
+        components: MarkupCompiledComponent[:],
+        types: ElementTypes = ElementTypes(),
+        sheets: FilePath[:] = [],
+        width: F32 = 320,
+        height: F32 = 200,
+        prepare: @escaping (Document) -> Void = { _ in },
+        read: @escaping (FilePath) -> String? = { path in try? File.read(path) }
+    ) {
+        self.previews = previews.toArray()
+        self.components = components.toArray()
+        self.types = types
+        self.sheets = sheets.toArray()
+        self.width = width
+        self.height = height
+        self.prepare = prepare
+        self.read = read
+    }
+
+    /// The previews `names` selects, in order: a component's name selects
+    /// all of its, `Component/Preview` one; none selects every one.
+    ///
+    /// ```sable
+    /// let previews = [MarkupPreview("A", of: "Card", path: "ui/card.axml"), MarkupPreview("B", of: "Card", path: "ui/card.axml"), MarkupPreview("A", of: "Badge", path: "ui/badge.axml")]
+    /// let board = PreviewBoard(previews: previews, components: [])
+    /// assert(board.selected([]).count == 3 && board.selected(["Card"]).count == 2)
+    /// assert(board.selected(["Badge/A", "Card/B"]).count == 2 && board.selected(["Card/C"]).isEmpty)
+    /// ```
+    public fn selected(_ names: String[:]) -> MarkupPreview[] {
+        var found: MarkupPreview[] = []
+        for preview in previews {
+            if PreviewBoard.selects(names, preview) {
+                found.append(preview)
+            }
+        }
+
+        return found
+    }
+
+    static fn selects(_ names: String[:], _ preview: MarkupPreview) -> Bool {
+        if names.isEmpty {
+            return true
+        }
+
+        for name in names {
+            if name == preview.component || name == "\(preview.component)/\(preview.name)" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Draws the previews `names` selects (`selected`), each in its own
+    /// document, made the first time it is drawn and kept for the next.
+    public fn draw(_ names: String[:] = []) -> PreviewDrawing[] {
+        var drawn: PreviewDrawing[] = []
+        var at = 0
+        while at < previews.count {
+            if PreviewBoard.selects(names, previews[at]) {
+                drawn.append(stage(at).draw("", []))
+            }
+
+            at += 1
+        }
+
+        return drawn
+    }
+
+    // The stage of the preview at an index, made where there is none.
+    fn stage(_ index: Int) -> PreviewStage {
+        for stage in stages {
+            if stage.index == index {
+                return stage
+            }
+        }
+
+        let made = PreviewStage(index, previews[index], self)
+        stages.append(made)
+        return made
+    }
+
+    // ---- Watching ---------------------------------------------------------
+
+    /// Brings every preview drawn so far up to files that changed — a
+    /// component's `.axml`, a sheet, a `.sb` file, or a directory holding
+    /// them — and to a patch of the code `sable run --hot` built, and draws
+    /// again each one that changed: what it draws, with each reload's
+    /// message. A change no reload can give sets `needsBuild`.
+    public fn changed(_ paths: FilePath[:]) -> PreviewDrawing[] {
+        if stages.isEmpty {
+            return []
+        }
+
+        var code: FilePath[] = []
+        var files: FilePath[] = []
+        for path in paths {
+            if ReloadKind.of(path) == .Code {
+                code.append(path)
+            } else {
+                files.append(path)
+            }
+        }
+
+        // A patch is the program's, applied once: the first stage applies
+        // it, and the others are brought up to it.
+        var messages: String[] = []
+        var all = false
+        if let patched = stages[0].host.applyPendingCode() {
+            messages.append(patched.message)
+            if patched.applied {
+                all = true
+                bringUp(patched.path, from: 1)
+            } else {
+                buildNeeded(patched.message)
+            }
+        }
+
+        var drawn: PreviewDrawing[] = []
+        var first = true
+        for stage in stages {
+            for path in files {
+                stage.watcher.notify(path)
+            }
+
+            if first {
+                for path in code {
+                    stage.watcher.notify(path)
+                }
+            }
+
+            var said = messages
+            var refused: Diagnostic[] = []
+            var redraw = all
+            for report in stage.watcher.poll() {
+                said.append(report.message)
+                if report.applied {
+                    redraw = true
+                    if first && report.kind == .Code {
+                        bringUp(report.path, from: 1)
+                        all = true
+                    }
+                } else {
+                    refused.append(contentsOf: report.diagnostics)
+                    if report.kind == .Code || PreviewBoard.refusesCode(report) {
+                        buildNeeded(report.message)
+                    }
+                }
+            }
+
+            first = false
+            if redraw || !refused.isEmpty {
+                drawn.append(stage.draw(said.joined(separator: "; "), refused))
+            }
+        }
+
+        checkSources(files)
+        return drawn
+    }
+
+    /// Watches: draws again what each round's changes reach (`changed`),
+    /// hands what it drew to `drawn`, and asks `until` whether to go on
+    /// before each round, until it says no or a change needs a build. What
+    /// waits between rounds is `until`'s: a program sleeps there, a test
+    /// adds the next change.
+    public fn watch(_ changes: any FileChanges, until: () -> Bool, drawn: (PreviewDrawing[]) -> Void) {
+        while !needsBuild && until() {
+            let redrawn = changed(changes.take())
+            if !redrawn.isEmpty {
+                drawn(redrawn)
+            }
+        }
+    }
+
+    // Brings the stages from an index on up to a patch the first applied.
+    fn bringUp(_ path: FilePath, from start: Int) {
+        var at = start
+        while at < stages.count {
+            let host = stages[at].host
+            var names: String[] = []
+            for type in host.types.types {
+                if type.template == none {
+                    names.append(type.name)
+                }
+            }
+
+            _ = host.reloadCode(path, remaking: names)
+            at += 1
+        }
+    }
+
+    fn buildNeeded(_ reason: String) {
+        if !needsBuild {
+            needsBuild = true
+            buildReason = reason
+        }
+    }
+
+    // Whether a reload was refused for code it cannot run: an '@code' or an
+    // expression written since the program was built (M323, M346).
+    static fn refusesCode(_ report: ReloadReport) -> Bool {
+        for diagnostic in report.diagnostics {
+            if diagnostic.code == "M323" || diagnostic.code == "M346" {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Whether the previews of each document changed are those compiled:
+    // each block, as written, found in it, and no other.
+    fn checkSources(_ paths: FilePath[:]) {
+        for path in paths {
+            if ReloadKind.of(path) != .Markup {
+                continue
+            }
+
+            let key = PreviewBoard.key(path)
+            var compiled: String[] = []
+            var named: String[] = []
+            for preview in previews {
+                if PreviewBoard.key(FilePath(preview.path)) == key && !preview.source.isEmpty {
+                    compiled.append(preview.source)
+                    named.append(preview.name)
+                }
+            }
+
+            if compiled.isEmpty {
+                continue
+            }
+
+            guard let text = read(path) else {
+                continue
+            }
+
+            let written = PreviewBoard.blocks(text)
+            var at = 0
+            while at < compiled.count {
+                if !written.contains(compiled[at]) {
+                    buildNeeded("the preview '\(named[at])' of '\(path.string ?? "")' changed: its values are compiled, and are drawn once the program is built again")
+                    return
+                }
+
+                at += 1
+            }
+
+            if written.count != compiled.count {
+                buildNeeded("'\(path.string ?? "")' has previews the program was not built with: they are drawn once it is built again")
+                return
+            }
+        }
+    }
+
+    // A path as a reload files it: absolute, '.' and '..' worked out.
+    static fn key(_ path: FilePath) -> FilePath => path.absolute().lexicallyNormalized()
+
+    // The '@preview' blocks of a document, each as written.
+    static fn blocks(_ text: String) -> String[] {
+        var found: String[] = []
+        guard let document = DocumentSyntax.cast(AxmlParser.parse(text).root) else {
+            return found
+        }
+
+        for item in document.content {
+            if let block = item.asPreviewBlock {
+                found.append(block.node.text)
+            }
+        }
+
+        return found
+    }
+
+    // ---- Serving ------------------------------------------------------------
+
+    /// Does what a request asks (`PreviewRequest`): draws the previews it
+    /// selects into its directory, a PNG each, saying where and what each
+    /// said; and with `watch`, draws them again as their files change, until
+    /// a change needs the program built again. The program's exit status:
+    /// 0 where everything was drawn, 1 where something was not, and
+    /// `PreviewRequest.rebuildStatus` where it is to be built and run again.
+    public fn serve(_ request: PreviewRequest) -> Int {
+        let directory = FilePath(request.directory)
+        let drawn = draw(request.names)
+        if drawn.isEmpty {
+            let asked = request.names.isEmpty ? "the program has no '@preview'" : "none is named \(request.names.joined(separator: ", "))"
+            print("anbu preview: nothing to draw: \(asked)")
+            return 1
+        }
+
+        var ok = PreviewBoard.write(drawn, into: directory)
+        if !request.watch {
+            return ok ? 0 : 1
+        }
+
+        var watched: FilePath[] = []
+        for path in watchedDirectories() {
+            watched.append(path)
+        }
+
+        do {
+            let changes = try FileSystemChanges.watch(watched)
+            print("anbu preview: watching \(watched.count) directories; stop with Ctrl-C")
+            watch(changes, until: {
+                Thread.sleep(.milliseconds(100))
+                return true
+            }) { redrawn in
+                ok = PreviewBoard.write(redrawn, into: directory) && ok
+            }
+        } catch {
+            print("anbu preview: the files cannot be watched: \(error)")
+            return 1
+        }
+
+        print("anbu preview: \(buildReason)")
+        return PreviewRequest.rebuildStatus
+    }
+
+    // The directories of the components and the sheets, and 'src' where
+    // there is one: what a watch reads changes from.
+    fn watchedDirectories() -> FilePath[] {
+        var found: String[] = []
+        var paths: String[] = []
+        for component in components {
+            paths.append(component.path)
+        }
+
+        for sheet in sheets {
+            paths.append(sheet.string ?? "")
+        }
+
+        for path in paths {
+            let directory = FilePath(path).parent?.string ?? "."
+            if !found.contains(directory) {
+                found.append(directory)
+            }
+        }
+
+        if Directory.exists("src") && !found.contains("src") {
+            found.append("src")
+        }
+
+        var directories: FilePath[] = []
+        for directory in found {
+            directories.append(FilePath(directory))
+        }
+
+        return directories
+    }
+
+    // Writes each drawing's PNG into a directory, saying where, and what
+    // it was drawn with; whether every one was written, and drawn with
+    // nothing wrong.
+    static fn write(_ drawn: PreviewDrawing[:], into directory: FilePath) -> Bool {
+        var ok = true
+        for drawing in drawn {
+            do {
+                let path = try drawing.write(into: directory)
+                print("\(drawing.preview.component)/\(drawing.preview.name): \(path.string ?? drawing.fileName)")
+            } catch {
+                print("\(drawing.preview.component)/\(drawing.preview.name): not written: \(error)")
+                ok = false
+            }
+
+            if !drawing.message.isEmpty {
+                print("  \(drawing.message)")
+            }
+
+            for diagnostic in drawing.diagnostics {
+                print("  \(diagnostic)")
+                ok = false
+            }
+        }
+
+        return ok
+    }
+}
+
+// A preview's document, its host and its watcher, made the first time it
+// is drawn.
+final class PreviewStage {
+    let index: Int
+    let preview: MarkupPreview
+    let test: TestDocument
+    let host: HotReloadHost
+    let watcher: HotReloadWatcher
+    var diagnostics: Diagnostic[] = []
+
+    init(_ index: Int, _ preview: MarkupPreview, _ board: PreviewBoard) {
+        self.index = index
+        self.preview = preview
+        test = TestDocument(width: preview.width > 0 ? preview.width : board.width, height: preview.height > 0 ? preview.height : board.height)
+        if preview.scheme != .NoPreference {
+            test.document.media.colorScheme = preview.scheme
+        }
+
+        if preview.scheme == .Dark {
+            test.background = .rgb(hex: 0x1C1C1E)
+        }
+
+        board.prepare(test.document)
+        // The tag's expressions, the preview's values by name, compiled
+        // as the program's are.
+        let scope = preview.scope()
+        var types = board.types
+        types.register(code: [preview.code(scope)])
+        host = HotReloadHost(document: test.document, types: types, scheduler: EffectScheduler(in: ReactiveGraph()))
+        watcher = HotReloadWatcher(host: host, read: board.read)
+        diagnostics.append(contentsOf: host.register(components: board.components))
+        for sheet in board.sheets {
+            if let text = board.read(sheet) {
+                host.loadStyleSheet(sheet, text)
+            }
+        }
+
+        let built = host.mount(FilePath(preview.tagPath), preview.markup(scope), in: test.document.root, scope: scope)
+        diagnostics.append(contentsOf: built.diagnostics)
+    }
+
+    // What it looks like now, drawn with what its reload said.
+    fn draw(_ message: String, _ refused: Diagnostic[:]) -> PreviewDrawing {
+        host.scheduler.flush()
+        test.run(.Draw)
+        var said = diagnostics
+        said.append(contentsOf: refused)
+        return PreviewDrawing(preview: preview, image: test.capture(), document: test, diagnostics: said, message: message)
+    }
+}
