@@ -109,6 +109,25 @@ import `Anbu.Charts.Geo`.
   or an element. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
+  A compiled document is checked as it is compiled, where its file imports
+  Anbu or a module of Anbu's elements (#637): `sable check` and `sable
+  build` fail at the `.axml` line with the code binding would give, rather
+  than the program when it binds. A capitalised tag that is no component
+  of the package, no type of Anbu's and none `@markupCode(elements:
+  ["Gauge"])` names is M301 (a type the program registers itself is named
+  there); a capitalised attribute that is no parameter or property of a
+  known tag is M302; a child placed in a slot a plain element or a
+  component of the package has not is M403. An `@…` an attribute is given
+  whole is checked by the compiler against what it sets (`MarkupCheck`,
+  in an `if false` that costs nothing): an element's own property (M402)
+  and a component's parameter (M415) take a value of their type, a
+  subclass or an optional of it, and text or `any Any`, which binding
+  converts and checks as the program runs (`MarkupUnchecked`); an `@for`
+  over what is no sequence fails where its list is written. A control's
+  properties and slots are binding's to check, as a generator is not told
+  a type's static members (Rikarin/Sable#1409). A document that is not
+  compiled — one hot reload reads — is bound as before, and binding says
+  the same, in the same words.
   A document that says `@component Card` is compiled in by the same
   generator, its text and its code, and the program registers every one at
   once (`types.register(components: Views.markupComponents())`), each the
@@ -387,5 +406,18 @@ import `Anbu.Charts.Geo`.
   | css-color | 4 | CRD | `oklch()`, `lab()`; Level 5 (WD) for `color-mix()` and relative colours |
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
+
+  A sheet's mistakes are reported, not passed over (#638): a property
+  nothing in Anbu reads, as a misspelt one is, and a value of plain tokens
+  its property surely does not take (`PropertySupport.knows`, `refuses`).
+  `@markupCode` fails the build at the file and line of each `.acss` among
+  the inputs that has one, from a table of what a `Document` reads
+  (`generators/AcssPropertyTable.sb`, kept equal to it by a test), and
+  warns of a selector naming a component no document declares, or a class
+  or an id none gives where the program says which classes its code sets
+  (`@markupCode(classes: […])`, `SelectorVocabulary`). At run time a
+  document with `checksStyleSheets` — a hot reload host's — reports the
+  same in `styles.diagnostics`, and a hot reload keeps the last version of
+  a sheet a save gave a mistake.
 
 Both are data, which is why hot reload of them needs no hot reload of code.
