@@ -1,0 +1,270 @@
+module Anbu.CommandLine
+
+import Anbu
+import Anbu.Charts
+import Anbu.Controls.Advanced
+import Anbu.Markup
+import Anbu.Markup.Core
+import Anbu.Styling
+import Sable.CommandLine
+import Sable.IO
+import Sable.Syntax
+
+/// `anbu check [dir]`: the checks a running program makes of its markup and
+/// its sheets, made of every `.axml` and `.acss` file under a folder (`ui/`
+/// unless one is named), for CI and for files no component compiles yet
+/// (#637, #638). Each mistake is a line, `file:line: code: message`, and
+/// the status is 1 where any is an error, 0 otherwise.
+///
+/// It runs the library's own checks and says what they say:
+///
+///   - **A document** is bound (`MarkupDocument.bind`) against the
+///     toolkit's element types (`AdvancedTypes.registry()`, with the
+///     charts), every component of the folder registered as a type
+///     (`ElementTypes.register(components:)`), as a program registers what
+///     `@markupCode` compiled in. What only the program knows is taken on
+///     trust: a type a `@param`, `@event` or `@inject` names is taken to be
+///     one the program registers, holding any value and converting from
+///     text as the program's may (`M333` and `M304` are not said of it),
+///     and a document's `@code` and expressions are left to the build that
+///     compiles them (`M323` and `M346` are not said). Element types a program registers
+///     in code are not known here, so an element of one is reported (`M301`).
+///   - **A sheet** is loaded by a document that checks its sheets
+///     (`Document.checksStyleSheets`): a property nothing reads, a value
+///     its property does not take, and anything else the engine refuses is
+///     an error, as are the parser's. A selector naming a component no
+///     document of the folder declares is a warning (`SelectorVocabulary`).
+///
+/// A line with a code is `file:line: M301: message`, a warning
+/// `file:line: warning: M326: message`; a sheet's refusals have no code:
+/// `file:line: error: message`.
+///
+/// ```sable
+/// let folder = try! Temp.directory()
+/// try! File.write(folder.path.appending("tally.axml"), "@component Tally\n<Panel><Gague/></Panel>\n")
+/// try! File.write(folder.path.appending("tally.acss"), "Tally { colr: red }\n")
+/// let result = CheckCommand.check("\(folder.path)")
+/// assert(result.status == 1)
+/// assert(result.output.contains("tally.axml:2: M301: 'Gague' is not an element type"))
+/// assert(result.output.contains("tally.acss:1: error: 'colr: red' names no property Anbu reads"))
+/// ```
+public enum CheckCommand {
+    /// Runs `anbu check` with the arguments after `check`.
+    public static fn run(_ arguments: String[]) -> CommandResult {
+        let parser = ArgumentParser("anbu check", about: "Checks the .axml and .acss files of a folder, as binding and the style engine do.")
+            .argument("dir", help: "The folder, searched with every folder in it", defaultValue: "ui", isRequired: false)
+        do {
+            let parsed = try parser.parse(arguments)
+            return CheckCommand.check(parsed.value("dir") ?? "ui")
+        } catch {
+            return .refused(error, by: parser)
+        }
+    }
+
+    /// The checks of every `.axml` and `.acss` file under the folder.
+    public static fn check(_ directory: String) -> CommandResult {
+        var result = CommandResult()
+        let files: String[]
+        do {
+            files = try CheckCommand.files(under: directory)
+        } catch {
+            result.complain("anbu check: '\(directory)' is no folder that can be read: \(error)")
+            result.status = 2
+            return result
+        }
+
+        var findings: (path: String, line: Int, text: String, isError: Bool)[] = []
+        var components: MarkupCompiledComponent[] = []
+        var names: String[] = []
+        var pages: SyntaxTree[] = []
+        var sheets: (path: String, text: String)[] = []
+        for path in files {
+            let text: String
+            do {
+                text = try File.read(path)
+            } catch {
+                findings.append((path: path, line: 0, text: "\(path): error: not read: \(error)", isError: true))
+                continue
+            }
+
+            if path.hasSuffix(".acss") {
+                sheets.append((path: path, text: text))
+                continue
+            }
+
+            let tree = AxmlParser.parse(text, path: path)
+            if let name = CheckCommand.componentName(tree) {
+                components.append(MarkupCompiledComponent(path: path, text: text))
+                names.append(name)
+            } else {
+                pages.append(tree)
+            }
+        }
+
+        for diagnostic in CheckCommand.bound(components, pages) {
+            let line = diagnostic.location.lineSpan.start.line + 1
+            let said = diagnostic.isError ? "\(diagnostic.code): " : "warning: \(diagnostic.code): "
+            findings.append((path: diagnostic.location.path, line: line, text: "\(diagnostic.location.path):\(line): " + said + diagnostic.message, isError: diagnostic.isError))
+        }
+
+        let vocabulary = SelectorVocabulary(components: names)
+        for sheet in sheets {
+            let tree = AcssParser.parse(sheet.text)
+            for diagnostic in tree.diagnostics {
+                let line = diagnostic.location.lineSpan.start.line + 1
+                let said = diagnostic.isError ? "\(diagnostic.code): " : "warning: \(diagnostic.code): "
+                findings.append((path: sheet.path, line: line, text: "\(sheet.path):\(line): " + said + diagnostic.message, isError: diagnostic.isError))
+            }
+
+            let document = Document()
+            document.checksStyleSheets = true
+            let before = document.styles.diagnostics.count
+            document.load(tree)
+            let refused = document.styles.diagnostics
+            var at = before
+            while at < refused.count {
+                let line = CheckCommand.line(of: refused[at].offset, in: tree)
+                findings.append((path: sheet.path, line: line, text: "\(sheet.path):\(line): error: " + refused[at].message, isError: true))
+                at += 1
+            }
+
+            for unmatched in vocabulary.unmatched(in: tree) {
+                let line = CheckCommand.line(of: unmatched.offset, in: tree)
+                findings.append((path: sheet.path, line: line, text: "\(sheet.path):\(line): warning: " + unmatched.message, isError: false))
+            }
+        }
+
+        // By file and line; in the order found within a line.
+        var order: Int[] = []
+        for i in 0..<findings.count {
+            order.append(i)
+        }
+
+        order.sort(by: { a, b in
+            if findings[a].path != findings[b].path {
+                return findings[a].path < findings[b].path
+            }
+
+            if findings[a].line != findings[b].line {
+                return findings[a].line < findings[b].line
+            }
+
+            return a < b
+        })
+
+        var errors = 0
+        for i in order {
+            result.say(findings[i].text)
+            if findings[i].isError {
+                errors += 1
+            }
+        }
+
+        let warnings = findings.count - errors
+        result.say("anbu check: \(files.count) \(files.count == 1 ? "file" : "files"), \(errors) \(errors == 1 ? "error" : "errors"), \(warnings) \(warnings == 1 ? "warning" : "warnings")")
+        result.status = errors > 0 ? 1 : 0
+        return result
+    }
+
+    // The diagnostics of binding the folder's components, registered
+    // together, and its pages against them, but those only the build can
+    // say. A type a document names that the registry does not have is
+    // registered as one holding anything, and it all bound again.
+    static fn bound(_ components: MarkupCompiledComponent[:], _ pages: SyntaxTree[:]) -> Diagnostic[] {
+        var trusted: String[] = []
+        var round = 0
+        while true {
+            var types = AdvancedTypes.registry()
+            ChartTypes.register(into: &types)
+            for name in trusted {
+                types.registry.register(MarkupParameterType((any Any).self, named: name))
+            }
+
+            var found = types.register(components: components)
+            for page in pages {
+                found.append(contentsOf: MarkupTemplate.bind(page, types: types).diagnostics)
+            }
+
+            var unknown: String[] = []
+            for diagnostic in found {
+                if diagnostic.descriptor == AxmlDiagnostics.unknownParameterType && !diagnostic.arguments.isEmpty {
+                    let name = diagnostic.arguments[0]
+                    if !trusted.contains(name) && !unknown.contains(name) {
+                        unknown.append(name)
+                    }
+                }
+            }
+
+            if unknown.isEmpty || round == 2 {
+                return found.filter({ !CheckCommand.isTheBuilds($0, trusted) })
+            }
+
+            trusted.append(contentsOf: unknown)
+            round += 1
+        }
+    }
+
+    // Whether only the build can say it: a document's code and
+    // expressions not compiled, and text a type taken on trust does not
+    // convert from, which the program's type may (an enum that is
+    // 'CaseIterable').
+    static fn isTheBuilds(_ diagnostic: Diagnostic, _ trusted: String[:]) -> Bool {
+        let descriptor = diagnostic.descriptor
+        if descriptor == AxmlDiagnostics.codeNotCompiled || descriptor == AxmlDiagnostics.expressionNotCompiled {
+            return true
+        }
+
+        let taking = descriptor == AxmlDiagnostics.parameterNotText || descriptor == AxmlDiagnostics.badValue
+        return taking && diagnostic.arguments.count > 1 && trusted.contains(diagnostic.arguments[1])
+    }
+
+    // The name a document's '@component' gives it, or none for a page.
+    static fn componentName(_ tree: SyntaxTree) -> String? {
+        guard let document = DocumentSyntax.cast(tree.root) else {
+            return none
+        }
+
+        for directive in document.directives {
+            if let named = directive.asComponentDirective {
+                if !named.name.isMissing && !named.name.text.isEmpty {
+                    return named.name.text
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The line, from 1, of an offset in a sheet's text; 1 for none.
+    static fn line(of offset: Int?, in tree: SyntaxTree) -> Int {
+        guard let at = offset else {
+            return 1
+        }
+
+        return tree.location(of: TextSpan(start: at, length: 0)).lineSpan.start.line + 1
+    }
+
+    // The '.axml' and '.acss' files under a folder, by path, but in a
+    // hidden folder or a 'target'.
+    static fn files(under directory: String) throws(IoError) -> String[] {
+        var options = WalkOptions()
+        options.sorted = true
+        var walk = try Directory.walk(directory, options: options).makeIterator()
+        var found: String[] = []
+        while let entry = try walk.next() {
+            if entry.isDirectory {
+                if entry.name.hasPrefix(".") || entry.name == "target" {
+                    walk.skipDescendants()
+                }
+
+                continue
+            }
+
+            if entry.name.hasSuffix(".axml") || entry.name.hasSuffix(".acss") {
+                found.append("\(entry.path)")
+            }
+        }
+
+        return found
+    }
+}

@@ -53,6 +53,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
+| `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
 
 Two things replace a dependency Vixen had rather than being ported:
 
@@ -92,6 +93,63 @@ sable fmt --check
 A library module is run in three modes, which CI does: the default,
 `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
 stores a reference.
+
+## The `anbu` command
+
+Anbu's package has a binary beside the library, `anbu`: the tooling for
+markup and sheets, kept out of `sable`, which does not know Anbu. Each
+subcommand is a thin wrapper over the library (`Anbu.CommandLine`): the
+checks and the layout are the ones the library, the generator and hot reload
+use.
+
+To install it from a checkout, build it and put it beside `sable`:
+
+```bash
+sable build --release --bin anbu
+```
+
+```bash
+cp target/release/anbu ~/.sable/bin/
+```
+
+(`target\release\anbu.exe` on Windows.) `sable install` installs only from a
+registry, and Anbu is not published yet: once `sable install` takes a
+checkout (Rikarin/Sable#1422) or Anbu is published, it is `sable install
+anbu`. From a checkout, `sable run --bin anbu -- <command>` runs it without
+installing.
+
+```bash
+anbu check [dir]
+```
+
+checks every `.axml` and `.acss` file under a folder (`ui/` unless one is
+named) as a running program does: each document bound against the
+toolkit's controls and the folder's components, each sheet loaded by a
+document that checks its sheets. It says each mistake as
+`file:line: M301: message` (a sheet's own refusals as `file:line: error:
+message`, a warning with `warning:`) and ends with 1 when there is an error.
+What only the program knows is taken on trust: the types its `@param`s
+name, and the `@code` and expressions it compiles, which `sable check`
+checks (`CheckCommand` says exactly what).
+
+```bash
+anbu fmt [--check] [paths...]
+```
+
+lays out `.axml` and `.acss` files as `sable fmt` lays out `.sb`, under the
+current folder unless paths are given (hidden folders and `target/` are
+skipped). With `--check` it changes nothing, lists the files it would change
+and ends with 1 when there is one. A file with an error in it is left as it
+is and its errors said. The layout is conservative — only white space
+changes, and a file it would read back differently is refused — and its
+rules are written in `AcssFormatter` (a declaration a line, blocks indented
+four spaces, `name: value;`) and `AxmlFormatter` (markup indented by its
+nesting, tags' spacing; text, expressions, `@code` and `<style>` bodies left
+as written).
+
+`anbu preview` (#639) and `anbu lsp` (#640) are listed by `anbu --help` and
+not done yet. CI runs `anbu fmt --check src examples` and `anbu check
+examples/markup-code/ui`.
 
 ## What is waiting on Sable
 
