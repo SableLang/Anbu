@@ -1,0 +1,513 @@
+module Anbu.CommandLine
+
+import Anbu.Markup.Core
+import Anbu.Styling
+import Sable.IO
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+/// The language service for `.axml` and `.acss`: a server of the Language
+/// Server Protocol (3.17), which an editor runs as `anbu lsp` and talks to
+/// over its standard input and output (`LspCommand`). It answers from the
+/// library's own readers, so the editor and the build agree:
+///
+///   - **Diagnostics as you type.** Each open document is checked as `anbu
+///     check` checks it (`CheckCommand.findings(of:)`), with the documents
+///     the editor has open as it has them and the rest of the workspace's
+///     `ui/` as saved: the same codes and messages, ranged from their spans.
+///   - **Completion.** In markup, an element's name after `<` (the
+///     toolkit's types, the charts and the workspace's components), an
+///     element's attributes (its type's properties, a component's
+///     `@param`s), `@…` names (the document's `@param`s, `@inject`s and its
+///     `@code`'s members), and in `class="…"` the workspace's classes. In a
+///     sheet, selectors (element types, `.class`, `#id` from the workspace's
+///     documents), property names, and the keywords the property at the
+///     cursor takes (`PropertySupport`).
+///   - **Go to definition.** A component's tag to its document, `@name` to
+///     its `@param`, `@inject` or `@code` member, a class in `class="…"` to
+///     each rule of the workspace's sheets that selects it.
+///   - **Hover.** An attribute's type, a property's or a parameter's; an
+///     element's computed style, its document built with the workspace's
+///     sheets; in a sheet, what a property reads.
+///   - **Formatting**, the whole document, by `AxmlFormatter` and
+///     `AcssFormatter`.
+///
+/// The workspace is the folder the client names (`rootUri`, or its first
+/// `workspaceFolders`): its `ui/` is read when it starts, and again when
+/// the client says a file was saved or changed (`didSave`,
+/// `workspace/didChangeWatchedFiles`). Documents are synchronised whole.
+///
+/// A server is fed bytes and gives bytes (`receive`), or messages
+/// (`handle`), so a test runs it in the process with no editor:
+///
+/// ```sable
+/// let server = LanguageServer()
+/// let replies = server.handle(try! parse(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#))
+/// assert(asText(field(field(field(replies[0], "result")!, "serverInfo")!, "name")!) == "anbu")
+/// let unknown = server.handle(try! parse(#"{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{}}"#))
+/// assert(asInteger(field(field(unknown[0], "error")!, "code")!, as: Int.self) == -32601)
+/// _ = server.handle(try! parse(#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#))
+/// _ = server.handle(try! parse(#"{"jsonrpc":"2.0","method":"exit"}"#))
+/// assert(server.hasExited && server.exitStatus == 0)
+/// ```
+public final class LanguageServer {
+    var workspace = LspWorkspace()
+    var frames = LspFrames()
+
+    // The open documents: each one's text and version, by URI.
+    var documents: [String: (text: String, version: Int)] = [:]
+    var sheet: LspSheet? = none
+    var initialized = false
+    var shutDown = false
+
+    /// Whether the client has sent `exit`: it reads nothing more.
+    public internal(set) var hasExited: Bool = false
+
+    /// A server with no workspace, waiting for `initialize`.
+    public init() { }
+
+    /// What the process ends with once it has exited: 0 when the client
+    /// asked it to shut down first, as the protocol says, 1 otherwise.
+    public var exitStatus: Int => shutDown ? 0 : 1
+
+    // ---- The base protocol ----------------------------------------------
+
+    /// Bytes from the client, as they come, and the bytes of what the
+    /// server says to them: each message framed by its `Content-Length`
+    /// header. A message cut short waits for the rest; a header without a
+    /// length, or a body that is not JSON, is answered with a parse error.
+    ///
+    /// ```sable
+    /// let server = LanguageServer()
+    /// let body = #"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#
+    /// let framed = "Content-Length: \(body.utf8Count)\r\n\r\n\(body)".utf8Bytes()
+    /// assert(server.receive(framed[0..<10]).isEmpty)
+    /// let reply = server.receive(framed[10...]).toString()
+    /// assert(reply.hasPrefix("Content-Length: ") && reply.contains(#""code":-32002"#))
+    /// ```
+    public fn receive(_ bytes: U8[:]) -> U8[] {
+        var framed: U8[] = []
+        if hasExited {
+            return framed
+        }
+
+        frames.append(bytes)
+        while let next = frames.next() {
+            var replies: JsonValue[] = []
+            if next.malformed {
+                replies.append(LanguageServer.error(null(), -32700, "not a message: " + next.body))
+            } else {
+                do {
+                    replies = handle(try parse(next.body))
+                } catch {
+                    replies.append(LanguageServer.error(null(), -32700, "not JSON: \(error)"))
+                }
+            }
+
+            for reply in replies {
+                framed.append(contentsOf: LspFrames.frame(render(reply)))
+            }
+
+            if hasExited {
+                break
+            }
+        }
+
+        return framed
+    }
+
+    /// Serves a client until it exits or its input ends: what `anbu lsp`
+    /// does with the standard input and output, and a test with a
+    /// `MemoryStream` of framed messages. What `exitStatus` says it ends
+    /// with; 1 for an input that ended with no `exit`.
+    ///
+    /// ```sable
+    /// var messages: U8[] = []
+    /// for body in [#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, #"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#, #"{"jsonrpc":"2.0","method":"exit"}"#] {
+    ///     messages.append(contentsOf: "Content-Length: \(body.utf8Count)\r\n\r\n\(body)".utf8Slice())
+    /// }
+    ///
+    /// var input = MemoryStream(messages)
+    /// var output = MemoryStream()
+    /// assert(try! LanguageServer().serve(&input, &output) == 0)
+    /// assert(output.bytes.toString().contains(#""id":2,"result":null"#))
+    /// ```
+    public fn serve<R: Reader, W: Writer>(_ input: inout R, _ output: inout W) throws(IoError) -> Int {
+        var buffer = U8[](repeating: 0, count: 65536)
+        while !hasExited {
+            let wanted = frames.wanted()
+            if buffer.count < wanted {
+                buffer = U8[](repeating: 0, count: wanted)
+            }
+
+            // No more than the message needs (LspFrames.wanted, #652).
+            let count = try input.read(into: &buffer[0..<wanted])
+            if count == 0 {
+                return 1
+            }
+
+            let framed = receive(buffer[0..<count])
+            if !framed.isEmpty {
+                try output.write(framed)
+                try output.flush()
+            }
+        }
+
+        return exitStatus
+    }
+
+    // ---- Messages ---------------------------------------------------------
+
+    /// What the server says to one message: the reply to a request, and any
+    /// notifications it sends with it (`textDocument/publishDiagnostics`
+    /// after a document changes). A notification it has no use for is
+    /// passed over; a request for a method it does not have is answered
+    /// with `MethodNotFound` (-32601), and before `initialize` with
+    /// `ServerNotInitialized` (-32002).
+    public fn handle(_ message: JsonValue) -> JsonValue[] {
+        if hasExited {
+            return []
+        }
+
+        guard let method = field(message, "method").flatMap({ asText($0) }) else {
+            // A reply to a request of the server's, which sends none, or
+            // no message at all.
+            if field(message, "id") != none && (field(message, "result") != none || field(message, "error") != none) {
+                return []
+            }
+
+            return [LanguageServer.error(field(message, "id") ?? null(), -32600, "not a request or a notification")]
+        }
+
+        let id = field(message, "id")
+        let params = field(message, "params") ?? object([])
+        if method == "exit" {
+            hasExited = true
+            return []
+        }
+
+        if !initialized && method != "initialize" {
+            guard let asked = id else {
+                return []
+            }
+
+            return [LanguageServer.error(asked, -32002, "the server is not initialized")]
+        }
+
+        if shutDown {
+            guard let asked = id else {
+                return []
+            }
+
+            return [LanguageServer.error(asked, -32600, "the server is shut down")]
+        }
+
+        guard let asked = id else {
+            return notified(method, params)
+        }
+
+        return match method {
+            case "initialize"              => [LanguageServer.result(asked, initialize(params))]
+            case "shutdown"                => [LanguageServer.result(asked, shutdown())]
+            case "textDocument/completion" => [LanguageServer.result(asked, completion(params))]
+            case "textDocument/definition" => [LanguageServer.result(asked, definition(params))]
+            case "textDocument/hover"      => [LanguageServer.result(asked, hover(params))]
+            case "textDocument/formatting" => [LanguageServer.result(asked, formatting(params))]
+            default                        => [LanguageServer.error(asked, -32601, "no method '\(method)'")]
+        }
+    }
+
+    // A notification, and what it makes the server say.
+    fn notified(_ method: String, _ params: JsonValue) -> JsonValue[] {
+        let document = field(params, "textDocument")
+        let uri = document.flatMap({ field($0, "uri") }).flatMap({ asText($0) }) ?? ""
+        if method == "textDocument/didOpen" {
+            let written = document.flatMap({ field($0, "text") }).flatMap({ asText($0) }) ?? ""
+            open(uri, written, LspText.int(document.flatMap({ field($0, "version") })) ?? 0)
+            return publish()
+        }
+
+        if method == "textDocument/didChange" {
+            guard let held = documents[uri] else {
+                return []
+            }
+
+            var whole = held.text
+            for change in itemsOf(field(params, "contentChanges") ?? array([])) {
+                guard let written = field(change, "text").flatMap({ asText($0) }) else {
+                    continue
+                }
+
+                // A range is a part replaced; none, the whole.
+                if let range = field(change, "range") {
+                    let lines = LspText(whole)
+                    let start = lines.offset(field(range, "start")) ?? 0
+                    let end = lines.offset(field(range, "end")) ?? start
+                    whole = lines.slice(0, start) + written + lines.slice(end < start ? start : end, lines.bytes.count)
+                } else {
+                    whole = written
+                }
+            }
+
+            open(uri, whole, LspText.int(document.flatMap({ field($0, "version") })) ?? held.version + 1)
+            return publish()
+        }
+
+        if method == "textDocument/didClose" {
+            documents[uri] = none
+            workspace.set(LspUri.path(of: uri), none)
+            var said = [LanguageServer.diagnostics(uri, [], none)]
+            said.append(contentsOf: publish())
+            return said
+        }
+
+        if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
+            workspace.refresh()
+            return publish()
+        }
+
+        return []
+    }
+
+    fn open(_ uri: String, _ text: String, _ version: Int) {
+        documents[uri] = (text: text, version: version)
+        workspace.set(LspUri.path(of: uri), text)
+    }
+
+    // ---- Requests ---------------------------------------------------------
+
+    fn initialize(_ params: JsonValue) -> JsonValue {
+        initialized = true
+        var root = field(params, "rootUri").flatMap({ asText($0) })
+        if let folders = field(params, "workspaceFolders") {
+            if let first = element(folders, 0) {
+                root = root ?? field(first, "uri").flatMap({ asText($0) })
+            }
+        }
+
+        if let uri = root {
+            workspace.root = LspUri.path(of: uri)
+        } else if let path = field(params, "rootPath").flatMap({ asText($0) }) {
+            workspace.root = path
+        }
+
+        workspace.refresh()
+        let sync = object([
+            member("openClose", boolean(true)),
+            member("change", integer(1)),
+            member("save", object([member("includeText", boolean(false))])),
+        ])
+        let triggers = array(["<", "@", ".", "#", ":", " ", "\""].map({ text($0) }))
+        let capabilities = object([
+            member("positionEncoding", text("utf-16")),
+            member("textDocumentSync", sync),
+            member("completionProvider", object([member("triggerCharacters", triggers)])),
+            member("definitionProvider", boolean(true)),
+            member("hoverProvider", boolean(true)),
+            member("documentFormattingProvider", boolean(true)),
+        ])
+        return object([
+            member("capabilities", capabilities),
+            member("serverInfo", object([member("name", text("anbu")), member("version", text("0.1.0"))])),
+        ])
+    }
+
+    fn shutdown() -> JsonValue {
+        shutDown = true
+        return null()
+    }
+
+    fn completion(_ params: JsonValue) -> JsonValue {
+        guard let at = place(params) else {
+            return null()
+        }
+
+        let uri = at.uri
+        let lines = at.lines
+        let offset = at.offset
+
+        let analysis = workspace.analysis()
+        let items = uri.hasSuffix(".acss") ? sheets().complete(lines, offset, analysis) : LspMarkup.complete(lines, offset, analysis)
+        return object([member("isIncomplete", boolean(false)), member("items", array(items))])
+    }
+
+    fn definition(_ params: JsonValue) -> JsonValue {
+        guard let at = place(params) else {
+            return null()
+        }
+
+        let uri = at.uri
+        let lines = at.lines
+        let offset = at.offset
+
+        if uri.hasSuffix(".acss") {
+            return null()
+        }
+
+        let found = LspMarkup.define(lines, offset, path: LspUri.path(of: uri), workspace.analysis())
+        if found.isEmpty {
+            return null()
+        }
+
+        var locations: JsonValue[] = []
+        for each in found {
+            let target = LspUri.uri(of: each.path)
+            let there = documents[target]?.text ?? (workspace.saved[each.path] ?? "")
+            locations.append(object([member("uri", text(target)), member("range", LspText(there).range(each.span))]))
+        }
+
+        return array(locations)
+    }
+
+    fn hover(_ params: JsonValue) -> JsonValue {
+        guard let at = place(params) else {
+            return null()
+        }
+
+        let uri = at.uri
+        let lines = at.lines
+        let offset = at.offset
+
+        let found = uri.hasSuffix(".acss") ? sheets().hover(lines, offset) : LspMarkup.hover(lines, offset, workspace.analysis())
+        guard let said = found else {
+            return null()
+        }
+
+        return object([
+            member("contents", object([member("kind", text("markdown")), member("value", text(said.text))])),
+            member("range", lines.range(said.span)),
+        ])
+    }
+
+    fn formatting(_ params: JsonValue) -> JsonValue {
+        let uri = field(params, "textDocument").flatMap({ field($0, "uri") }).flatMap({ asText($0) }) ?? ""
+        guard let held = documents[uri] else {
+            return null()
+        }
+
+        let made = uri.hasSuffix(".acss") ? AcssFormatter.format(held.text) : AxmlFormatter.format(held.text)
+        guard let laidOut = made else {
+            // It has errors, which its diagnostics say: left as it is.
+            return array([])
+        }
+
+        if laidOut == held.text {
+            return array([])
+        }
+
+        let lines = LspText(held.text)
+        let whole = TextSpan(start: 0, length: lines.bytes.count)
+        return array([object([member("range", lines.range(whole)), member("newText", text(laidOut))])])
+    }
+
+    // The document and offset a request's 'textDocument' and 'position'
+    // name: an open document as the editor has it, else as saved.
+    fn place(_ params: JsonValue) -> (uri: String, lines: LspText, offset: Int)? {
+        guard let uri = field(params, "textDocument").flatMap({ field($0, "uri") }).flatMap({ asText($0) }) else {
+            return none
+        }
+
+        var written = documents[uri]?.text
+        if written == none {
+            written = try? File.read(LspUri.path(of: uri))
+        }
+
+        guard let held = written else {
+            return none
+        }
+
+        let lines = LspText(held)
+        guard let offset = lines.offset(field(params, "position")) else {
+            return none
+        }
+
+        return (uri: uri, lines: lines, offset: offset)
+    }
+
+    fn sheets() -> LspSheet {
+        if let made = sheet {
+            return made
+        }
+
+        let made = LspSheet()
+        sheet = made
+        return made
+    }
+
+    // ---- Diagnostics ------------------------------------------------------
+
+    // A 'textDocument/publishDiagnostics' for each open document: what
+    // checking the workspace found in it.
+    fn publish() -> JsonValue[] {
+        let analysis = workspace.analysis()
+        var uris: String[] = []
+        for (uri, _) in documents {
+            uris.append(uri)
+        }
+
+        uris.sort()
+        var said: JsonValue[] = []
+        for uri in uris {
+            let held = documents[uri]!
+            let path = LspUri.path(of: uri)
+            if !path.hasSuffix(".axml") && !path.hasSuffix(".acss") {
+                continue
+            }
+
+            let lines = LspText(held.text)
+            var found: JsonValue[] = []
+            for finding in analysis.findings {
+                if finding.path != path {
+                    continue
+                }
+
+                var fields = [
+                    member("range", lines.range(finding.span)),
+                    member("severity", integer(finding.isError ? 1 : 2)),
+                    member("source", text("anbu")),
+                    member("message", text(finding.message)),
+                ]
+                if !finding.code.isEmpty {
+                    fields.append(member("code", text(finding.code)))
+                }
+
+                found.append(object(fields))
+            }
+
+            said.append(LanguageServer.diagnostics(uri, found, held.version))
+        }
+
+        return said
+    }
+
+    static fn diagnostics(_ uri: String, _ found: JsonValue[], _ version: Int?) -> JsonValue {
+        var params = [member("uri", text(uri)), member("diagnostics", array(found))]
+        if let numbered = version {
+            params.append(member("version", integer(numbered)))
+        }
+
+        return object([member("jsonrpc", text("2.0")), member("method", text("textDocument/publishDiagnostics")), member("params", object(params))])
+    }
+
+    // ---- Writing ----------------------------------------------------------
+
+    static fn result(_ id: JsonValue, _ value: JsonValue) -> JsonValue {
+        return object([member("jsonrpc", text("2.0")), member("id", id), member("result", value)])
+    }
+
+    static fn error(_ id: JsonValue, _ code: Int, _ message: String) -> JsonValue {
+        return object([
+            member("jsonrpc", text("2.0")),
+            member("id", id),
+            member("error", object([member("code", integer(code)), member("message", text(message))])),
+        ])
+    }
+
+    // A completion item: its label, its kind (the protocol's numbers: 3 a
+    // function, 5 a field, 6 a variable, 7 a class, 10 a property, 12 a
+    // value, 14 a keyword, 16 a colour), and a word on what it is.
+    static fn item(_ label: String, kind: Int, detail: String) -> JsonValue {
+        return object([member("label", text(label)), member("kind", integer(kind)), member("detail", text(detail))])
+    }
+}

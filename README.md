@@ -148,9 +148,48 @@ four spaces, `name: value;`) and `AxmlFormatter` (markup indented by its
 nesting, tags' spacing; text, expressions, `@code` and `<style>` bodies left
 as written).
 
+```bash
+anbu lsp
+```
+
+is the language service for `.axml` and `.acss` (`LanguageServer`): a
+Language Server Protocol server over the standard input and output, which
+any editor's LSP client can run. Its diagnostics are `anbu check`'s, made as
+you type, of the documents as the editor has them; it completes element
+names, attributes (properties and `@param`s), `@` names (`@param`s,
+`@inject`s, the `@code`'s members), classes in `class="…"`, and in sheets
+selectors, property names and the keywords a property takes; it goes from
+a component's tag to its document, from `@name` to its declaration and from
+a class to the rules that select it; its hover says an attribute's type and
+an element's computed style; and it formats a whole document as `anbu fmt`
+does. Components, classes, ids and sheets are found under the workspace
+folder's `ui/`, read again when a file is saved or changes.
+
+To wire it into VS Code, until Anbu has an extension of its own, give the
+two languages names and point a generic LSP client at it. With
+[Generic LSP Client](https://github.com/llllvvuu/vscode-glspc)
+(`llllvvuu.llllvvuu-glspc`), in the workspace's `.vscode/settings.json`:
+
+```json
+{
+    "files.associations": { "*.axml": "axml", "*.acss": "acss" },
+    "glspc.serverCommand": "anbu",
+    "glspc.serverCommandArguments": ["lsp"],
+    "glspc.languageId": "axml"
+}
+```
+
+That client serves one language: `axml` above, which is where most of the
+service is; set `glspc.languageId` to `acss` to have it for sheets instead.
+(From a checkout, without installing, the command is `sable` with the
+arguments `["run", "--bin", "anbu", "--", "lsp"]`.) In Neovim it is
+`vim.lsp.start({ name = "anbu", cmd = { "anbu", "lsp" }, root_dir =
+vim.fs.root(0, { "package.sb" }) })` from a `FileType axml,acss` autocommand,
+with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
+
 `anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
 each component's `@preview`s to PNGs, and with `--watch` again on each save
-(#639). `anbu lsp` (#640) is listed by `anbu --help` and not done yet. CI runs `anbu fmt --check src examples` and `anbu check
+(#639). CI runs `anbu fmt --check src examples` and `anbu check
 examples/markup-code/ui`.
 
 ## What is waiting on Sable
