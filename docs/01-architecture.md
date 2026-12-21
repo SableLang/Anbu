@@ -407,4 +407,17 @@ import `Anbu.Charts.Geo`.
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
 
+  A sheet's mistakes are reported, not passed over (#638): a property
+  nothing in Anbu reads, as a misspelt one is, and a value of plain tokens
+  its property surely does not take (`PropertySupport.knows`, `refuses`).
+  `@markupCode` fails the build at the file and line of each `.acss` among
+  the inputs that has one, from a table of what a `Document` reads
+  (`generators/AcssPropertyTable.sb`, kept equal to it by a test), and
+  warns of a selector naming a component no document declares, or a class
+  or an id none gives where the program says which classes its code sets
+  (`@markupCode(classes: […])`, `SelectorVocabulary`). At run time a
+  document with `checksStyleSheets` — a hot reload host's — reports the
+  same in `styles.diagnostics`, and a hot reload keeps the last version of
+  a sheet a save gave a mistake.
+
 Both are data, which is why hot reload of them needs no hot reload of code.
