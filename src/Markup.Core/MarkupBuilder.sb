@@ -1669,8 +1669,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // ---- Events and the way back -------------------------------------------
 
     // The handler a path names, checked against what it will be given.
-    fn lookUp(_ expression: MarkupInterpolation, for written: String, given payload: Type, _ scope: MarkupScope) -> MarkupHandler? {
-        var reads = false
+    // `reads` says whether the path goes through a signal, so that it may
+    // name another one later (`called(at:given:_:)`).
+    fn lookUp(_ expression: MarkupInterpolation, for written: String, given payload: Type, _ scope: MarkupScope, _ reads: inout Bool) -> MarkupHandler? {
         guard let value = evaluate(expression, scope, &reads) else {
             return none
         }
@@ -1690,8 +1691,22 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         return action
     }
 
+    // The handler a path names now, where there is one that takes what it
+    // will be given: `lookUp` said what is wrong with it.
+    static fn called(at expression: MarkupInterpolation, given payload: Type, _ scope: MarkupScope) -> MarkupHandler? {
+        var reads = false
+        var outside = false
+        guard let action = scope.resolve(expression.path, expression.subscripts, reads: &reads, outside: &outside) as? MarkupHandler else {
+            return none
+        }
+
+        return action.takes(payload) ? action : none
+    }
+
     fn listen(_ listener: MarkupListener<Target>, on element: Target.Node, _ scope: MarkupScope) {
-        guard let action = lookUp(listener.action, for: listener.written, given: listener.payload, scope) else {
+        var reads = false
+        let action = lookUp(listener.action, for: listener.written, given: listener.payload, scope, &reads)
+        if action == none && !reads {
             return
         }
 
@@ -1705,6 +1720,11 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             target = part
         }
 
+        // One found through a signal — a row's item — is found again each
+        // time, as what the row shows may be another item by then.
+        let graph = scheduler.graph
+        let path = listener.action
+        let payload = listener.payload
         var spent = false
         // The element hearing it is given, not captured: the element keeps
         // its handlers, and a handler that held the element would keep it
@@ -1715,7 +1735,12 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             }
 
             spent = listener.once
-            action.call(event)
+            if !reads {
+                action?.call?(event)
+            } else if let now = graph.untracked({ MarkupBuilder<Target>.called(at: path, given: payload, scope) }) {
+                now.call(event)
+            }
+
             return listener.stop
         }) { id in
             self.held(id, on: target)
@@ -1745,32 +1770,57 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     }
 
     fn writeBack(_ twoWay: MarkupTwoWay<Target>, on element: Target.Node, _ scope: MarkupScope) {
-        guard let signal = scope.signal(at: twoWay.source.path, twoWay.source.subscripts) else {
-            var reads = false
-            if let value = evaluate(twoWay.source, scope, &reads) {
-                report(AxmlDiagnostics.notASignal, twoWay.source.span, [twoWay.source.text, twoWay.written, type(of: value).name])
+        let source = twoWay.source
+        var reads = false
+        let first = scope.signal(at: source.path, source.subscripts, reads: &reads)
+        if let signal = first {
+            if signal.write == none {
+                report(AxmlDiagnostics.notASignal, source.span, [source.text, twoWay.written, "computed value"])
+                return
             }
 
-            return
+            // A parameter that names no type holds any value.
+            if signal.valueType != twoWay.valueType && signal.valueType != MarkupSignal.anyType {
+                report(AxmlDiagnostics.wrongValue, source.span, [source.text, signal.valueType.name, twoWay.written])
+                return
+            }
+        } else {
+            if let value = evaluate(source, scope, &reads) {
+                report(AxmlDiagnostics.notASignal, source.span, [source.text, twoWay.written, type(of: value).name])
+                return
+            }
+
+            if !reads {
+                return
+            }
+
+            // Nothing there yet — a row not yet told its item: found once
+            // there is.
         }
 
-        guard let write = signal.write else {
-            report(AxmlDiagnostics.notASignal, twoWay.source.span, [twoWay.source.text, twoWay.written, "computed value"])
-            return
+        // The signal of what the element shows: one found through another —
+        // a row's item — is found again as that changes, in the flush that
+        // shows the new item, so that an edit made before it is still
+        // written to the item it was made to.
+        let shown = MarkupShown(first)
+        if reads {
+            followChanges {
+                var again = false
+                shown.value = scope.signal(at: source.path, source.subscripts, reads: &again)
+            }
         }
 
-        // A parameter that names no type holds any value.
-        if signal.valueType != twoWay.valueType && signal.valueType != MarkupSignal.anyType {
-            report(AxmlDiagnostics.wrongValue, twoWay.source.span, [twoWay.source.text, signal.valueType.name, twoWay.written])
-            return
+        let write = (value: any Any) => {
+            if let signal = shown.value {
+                if let set = signal.write {
+                    _ = set(value)
+                }
+            }
         }
 
         let key = twoWay.key
         if twoWay.commits.isEmpty {
-            watching(key, twoWay.name, on: element) { now in
-                write(now)
-            }
-
+            watching(key, twoWay.name, on: element, write)
             return
         }
 
@@ -1787,12 +1837,25 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     }
 
     fn watch(_ change: MarkupChange<Target>, on element: Target.Node, _ scope: MarkupScope) {
-        guard let action = lookUp(change.action, for: change.written, given: change.valueType, scope) else {
+        var reads = false
+        let first = lookUp(change.action, for: change.written, given: change.valueType, scope, &reads)
+        if first == none && !reads {
             return
         }
 
+        // Found again as what the element shows changes, as a 'bind:''s
+        // signal is (`writeBack`).
+        let shown = MarkupShown(first)
+        if reads {
+            let path = change.action
+            let payload = change.valueType
+            followChanges {
+                shown.value = MarkupBuilder<Target>.called(at: path, given: payload, scope)
+            }
+        }
+
         watching(change.key, change.name, on: element) { now in
-            action.call(now)
+            shown.value?.call?(now)
         }
     }
 
@@ -2761,6 +2824,16 @@ final class MarkupWatch<Target: MarkupTarget> {
         self.name = name
         self.seen = seen
         self.owner = owner
+    }
+}
+
+// What a path names for what an element shows now: the signal of a 'bind:',
+// the handler of a 'change:'; none while it names none.
+final class MarkupShown<Value> {
+    var value: Value?
+
+    init(_ value: Value?) {
+        self.value = value
     }
 }
 
