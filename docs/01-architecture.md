@@ -101,7 +101,8 @@ import `Anbu.Charts.Geo`.
   an expression, which names the code's members, the document's `@param`s
   (a page's are what the program put in the scope it builds the page in,
   typed), the items of the `@for`s around it, typed as their lists are,
-  the `let:`s of a template, and the elements its `ref`s name
+  the `let:`s of a template, and the elements its `ref`s name (a `ref`
+  also sets a `var` of the `@code` of its name, before `appeared` runs)
   (`MarkupCompiledExpression`). Each method gives a `MarkupOutcome`, text,
   a number and a truth as themselves, so that what markup shows is not
   boxed each time it is worked out; and a keyed `@for`'s row whose new
