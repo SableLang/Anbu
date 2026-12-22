@@ -104,7 +104,8 @@ import `Anbu.Charts.Geo`.
   an expression, which names the code's members, the document's `@param`s
   (a page's are what the program put in the scope it builds the page in,
   typed), the items of the `@for`s around it, typed as their lists are,
-  the `let:`s of a template, and the elements its `ref`s name
+  the `let:`s of a template, and the elements its `ref`s name (a `ref`
+  also sets a `var` of the `@code` of its name, before `appeared` runs)
   (`MarkupCompiledExpression`). Each method gives a `MarkupOutcome`, text,
   a number and a truth as themselves, so that what markup shows is not
   boxed each time it is worked out; and a keyed `@for`'s row whose new
@@ -114,9 +115,14 @@ import `Anbu.Charts.Geo`.
   its subject and its patterns, so that each over one subject chooses its
   own and a pattern changed since the build is M346. The build works
   each out as a value that follows the signals it reads, and works again
-  one that reads the code's members after the code refreshes. `on:`,
-  `bind:`, `change:` and `ref` stay paths, which name a handler, a signal
-  or an element. An expression written since the program was built, in a
+  one that reads the code's members after the code refreshes. What
+  `on:`, `bind:` and `change:` name, a handler or a signal, is compiled
+  the same way where it is a member of a typed value (#643):
+  `on:click="@debug.stepOver"` calls the method and `bind:value=
+  "@debug.entry"` binds the `Signal` of a `@param debug: Debugger`, of a
+  member of the code, or of an `@for`'s item, so a page is given one store
+  and reads, calls and binds it by one name. Any other name is a path into
+  the scope, as a `ref`'s is. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
   A compiled document is checked as it is compiled, where its file imports
@@ -144,7 +150,12 @@ import `Anbu.Charts.Geo`.
   element type its `@component` names: a component is found because it
   exists, and no program parses a component or names it to register it
   (#444). A document without `@component` is a page or a view, which the
-  program builds or mounts. A component's name is capitalised, as a type's
+  program builds or mounts. The generator compiles each in too, and each
+  `.acss` among the inputs, by its path (`Views.markupFiles()`,
+  `MarkupCompiledFiles`, #628), and `HotReloadHost.mount` and
+  `loadStyleSheet` take one as they take a path and a text: a release build
+  reads no file of its own, and the same program run with a
+  `HotReloadWatcher` over its `ui/` takes a save of each. A component's name is capitalised, as a type's
   is (M327), is declared by one document of a package, and is not one a
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
@@ -447,7 +458,8 @@ import `Anbu.Charts.Geo`.
   nothing in Anbu reads, as a misspelt one is, and a value of plain tokens
   its property surely does not take (`PropertySupport.knows`, `refuses`).
   `@markupCode` fails the build at the file and line of each `.acss` among
-  the inputs that has one, from a table of what a `Document` reads
+  the inputs, and each `<style>` of a document bound against Anbu's
+  elements, that has one (`@markup` too, for its own), from a table of what a `Document` reads
   (`generators/AcssPropertyTable.sb`, kept equal to it by a test), and
   warns of a selector naming a component no document declares, or a class
   or an id none gives where the program says which classes its code sets
