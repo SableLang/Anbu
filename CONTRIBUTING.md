@@ -17,6 +17,7 @@
 | `generators/` | the source generators a package using Anbu runs (Sable docs/08), and their snapshot cases under `generators/tests/` |
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
+| `tools/terminal/` | the script that records the terminal's test sessions |
 | `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |

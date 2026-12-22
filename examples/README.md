@@ -26,6 +26,11 @@ Programs built on the toolkit.
   preview` (or with `ANBU_PREVIEW="--out previews"` set) it draws what it is
   asked, and with `--watch` draws again on each save. CI runs it.
 
+- [`terminal`](terminal): a `TerminalView` fed from recordings of zsh, vim,
+  less, htop and tmux (#550), those the terminal's tests are held to, and
+  drawn to a PNG under `target/terminal` at each place marked in them. CI
+  runs it.
+
 The first application to write, once there is something to mount, is the one
 #359's last "Done when" item asks for: an application on Anbu and the
 platform's window host, with no engine anywhere in it.
