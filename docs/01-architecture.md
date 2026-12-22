@@ -108,13 +108,16 @@ import `Anbu.Charts.Geo`.
   also sets a `var` of the `@code` of its name, before `appeared` runs)
   (`MarkupCompiledExpression`). Each method gives a `MarkupOutcome`, text,
   a number and a truth as themselves, so that what markup shows is not
-  boxed each time it is worked out; and a keyed `@for`'s row whose new
-  item is the same — `==` where its type is `Equatable`, the same object
-  where it is a class — reads nothing again. An `@switch` is one method that chooses
-  the section by Sable's patterns, `when` guards included, and is found by
-  its subject and its patterns, so that each over one subject chooses its
-  own and a pattern changed since the build is M346. The build works
-  each out as a value that follows the signals it reads, and works again
+  boxed each time it is worked out. An `@for`'s list is kept as the
+  program's own type (`MarkupItems`), and compared with the one before it
+  in place: a keyed row whose new item is the same — `==` where its type is
+  `Equatable`, the same object where it is a class — reads nothing again,
+  and a run of them at either end of the list is not touched at all, their
+  keys not worked out again unless the keys read a signal (#624). An
+  `@switch` is one method that chooses the section by Sable's patterns,
+  `when` guards included, and is found by its subject and its patterns, so
+  that each over one subject chooses its own and a pattern changed since
+  the build is M346. The build works each out as a value that follows the signals it reads, and works again
   one that reads the code's members after the code refreshes. What
   `on:`, `bind:` and `change:` name, a handler or a signal, is compiled
   the same way where it is a member of a typed value (#643):
