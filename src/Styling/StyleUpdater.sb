@@ -76,6 +76,15 @@ public final class StyleUpdater {
     // Made when the first slot is, so a store never styled makes none.
     var blank: ComputedStyle? = none
 
+    // The one style a slot holds between a reload of the sheets and its
+    // next resolution, where it was resolved before the reload: blank too,
+    // but not an element styled for the first time. Made by a reload.
+    var reloaded: ComputedStyle? = none
+
+    // How many passing values (`ValueTable.intern(passing:)`) are held
+    // before those no longer shown are dropped.
+    var passingLimit: Int = 256
+
     /// A pass over one store and one rule set.
     public init(tree: StyleTree, rules: StyleRuleSet, resolver: StyleResolver, animator: Animator) {
         self.tree = tree
@@ -259,6 +268,10 @@ public final class StyleUpdater {
         now = time
         let ended = animator.advance(to: time)
         grow()
+        if rules.values.passingCount >= passingLimit {
+            dropPassed()
+        }
+
         var at = 0
         while at < tree.count {
             if tree.isAlive(StyleNodeId(at)) {
@@ -275,6 +288,78 @@ public final class StyleUpdater {
         }
 
         return ended
+    }
+
+    // Drops the values animations showed and show no more (#826), keeping
+    // what is shown now: the frame before the one being made, which whoever
+    // builds on the styles has read. The limit grows with what is moving, so
+    // that this is a small part of the frames it is paid for in.
+    @inline(never)
+    fn dropPassed() {
+        var held: [Int: Bool] = [:]
+        var at = 0
+        while at < shown.count {
+            // One showing what the cascade settled shows nothing passing.
+            if !(shown[at] === cascaded[at]) {
+                StyleUpdater.notePassing(shown[at], &held)
+                if let custom = shown[at].custom {
+                    StyleUpdater.notePassing(custom, &held)
+                }
+            }
+
+            at += 1
+        }
+
+        rules.values.keepPassing(held)
+        passingLimit = held.count < 128 ? 256 : held.count * 2
+    }
+
+    static fn notePassing(_ style: ComputedStyle, _ held: inout [Int: Bool]) {
+        var at = 0
+        while at < style.count {
+            if ValueTable.isPassing(style.value(at: at)) {
+                held[style.value(at: at)] = true
+            }
+
+            at += 1
+        }
+    }
+
+    // Takes from the pass a reload replaces which elements it had styled:
+    // they are styled again, and not for the first time.
+    fn carry(from old: StyleUpdater) {
+        let empty = blankStyle()
+        let again = ComputedStyle.empty
+        reloaded = again
+        for style in old.cascaded {
+            var isNew = false
+            if let blank = old.blank {
+                isNew = style === blank
+            }
+
+            cascaded.append(isNew ? empty : again)
+            shown.append(empty)
+            wanted.append(false)
+        }
+    }
+
+    // What an element was before it is resolved: none where it was never
+    // resolved, or not since the sheets were reloaded.
+    fn before(_ slot: Int) -> ComputedStyle? {
+        let held = cascaded[slot]
+        if let empty = blank {
+            if held === empty {
+                return none
+            }
+        }
+
+        if let again = reloaded {
+            if held === again {
+                return none
+            }
+        }
+
+        return held
     }
 
     fn update(_ element: StyleNodeId, stateChanged: Bool) -> Int {
@@ -347,11 +432,16 @@ public final class StyleUpdater {
             inherited = cascaded[parent.index]
         }
 
-        let before = cascaded[slot]
         let pseudo = tree.pseudoElement(of: element)
         if pseudo != .None {
             resolveGenerated(slot, pseudo, parent, inherited)
             return
+        }
+
+        var was = before(slot)
+        var first = false
+        if let empty = blank {
+            first = cascaded[slot] === empty
         }
 
         let style = resolver.resolve(tree, element, parent: inherited, inline: tree.inlineStyle(of: element))
@@ -361,29 +451,26 @@ public final class StyleUpdater {
         // An element styled for the first time moved from nothing, unless
         // an '@starting-style' rule gives it a style to start from (CSS
         // Transitions 2 § 3.1), its parent's style as it is: asked only
-        // where the sheets wrote one. One shown again after 'display: none'
-        // is styled for the first time too (§ 3.1 again): the animator
+        // where the sheets wrote one. One styled before the sheets were
+        // reloaded moved from nothing too, and has entered already. One
+        // shown again after 'display: none' is styled for the first time too (§ 3.1 again): the animator
         // starts nothing from what it was while hidden
         // (`Animator.showsAgain`), and here it is given its starting style.
-        var was: ComputedStyle? = before
-        if let empty = blank {
-            var first = before === empty
-            if !first && rules.conditions.hasStartingStyleGroups && !(before === style) && animator.showsAgain(element, before, style) {
-                first = true
+        if rules.conditions.hasStartingStyleGroups {
+            if let before = was {
+                if !(before === style) && animator.showsAgain(element, before, style) {
+                    animator.forgetAnimations(element)
+                    first = true
+                }
             }
 
             if first {
-                was = none
-                if rules.conditions.hasStartingStyleGroups {
-                    let start = resolver.resolveStarting(tree, element, parent: inherited, inline: tree.inlineStyle(of: element))
-                    if !(start === style) {
-                        was = start
-                    }
-                }
+                let start = resolver.resolveStarting(tree, element, parent: inherited, inline: tree.inlineStyle(of: element))
+                was = start === style ? none : start
             }
         }
 
-        animator.observe(element, before: was, after: style, now: now)
+        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: element))
         shown[slot] = animator.apply(element, style, now: now)
     }
 
@@ -394,17 +481,10 @@ public final class StyleUpdater {
     @inline(never)
     fn resolveGenerated(_ slot: Int, _ pseudo: PseudoElement, _ owner: StyleNodeId, _ inherited: ComputedStyle?) {
         let element = StyleNodeId(slot)
-        let before = cascaded[slot]
+        let was = before(slot)
         let style = resolver.cascade(tree, owner, inherited, none, pseudo)
         cascaded[slot] = style
-        var was: ComputedStyle? = before
-        if let empty = blank {
-            if before === empty {
-                was = none
-            }
-        }
-
-        animator.observe(element, before: was, after: style, now: now)
+        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: owner))
         shown[slot] = animator.apply(element, style, now: now)
     }
 

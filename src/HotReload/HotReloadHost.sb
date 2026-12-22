@@ -267,6 +267,10 @@ public final class HotReloadHost {
     var remakeKinds: Type[] = []
     var remakeTags: String[] = []
 
+    // The slots the documents reloaded name, which is how the parts of an
+    // element their children are in are known (`home(of:under:nested:)`).
+    var slotNames: String[] = []
+
     /// A host over a document, with the element types its markup names and
     /// the scheduler its bindings run on; with `utilities`, one that writes
     /// out the utilities its documents' classes name and reads `@theme` and
@@ -920,24 +924,32 @@ public final class HotReloadHost {
 
     // What is in the second list that the first did not already account for:
     // a multiset difference, so that a save that doubles a refused rule is
-    // not let through for the first copy.
+    // not let through for the first copy. Where in the sheet each is does not
+    // count: an edit before a refusal moves it, and it is the same one.
     static fn introduced(_ before: StyleDiagnostic[:], _ after: StyleDiagnostic[:]) -> StyleDiagnostic[] {
         var remaining: [StyleDiagnostic: Int] = [:]
         for diagnostic in before {
-            remaining[diagnostic] = (remaining[diagnostic] ?? 0) + 1
+            let said = HotReloadHost.unplaced(diagnostic)
+            remaining[said] = (remaining[said] ?? 0) + 1
         }
 
         var found: StyleDiagnostic[] = []
         for diagnostic in after {
-            let left = remaining[diagnostic] ?? 0
+            let said = HotReloadHost.unplaced(diagnostic)
+            let left = remaining[said] ?? 0
             if left > 0 {
-                remaining[diagnostic] = left - 1
+                remaining[said] = left - 1
             } else {
                 found.append(diagnostic)
             }
         }
 
         return found
+    }
+
+    // What a refusal says, wherever it is.
+    static fn unplaced(_ diagnostic: StyleDiagnostic) -> StyleDiagnostic {
+        return StyleDiagnostic(message: diagnostic.message, source: diagnostic.source)
     }
 
     fn reloadDocument(_ bound: BoundDocument, _ text: String, _ path: FilePath) -> ReloadReport {
@@ -998,6 +1010,7 @@ public final class HotReloadHost {
         }
 
         template.keepsExpressionClasses = utilities
+        noteSlots(of: bound.template)
         bound.template = template
         bound.applied = text
         var diagnostics = template.diagnostics.toArray()
@@ -1045,11 +1058,30 @@ public final class HotReloadHost {
             live.append(entry)
             element.declare(template)
             let mount = MarkupMount(parent: element, scope: element.scope, records: entry.records, built: element.content)
+            // What its slots hold of its own document, before and after:
+            // the rest is what was written into them.
+            var own: Element[] = []
+            entry.records.refresh(under: element)
+            HotReloadHost.slotContent(entry.records.roots, &own)
             reconcile(mount, template, &diagnostics, &tally, templates: element.templates)
-            element.adopt(template, mount.built)
+            HotReloadHost.slotContent(entry.records.roots, &own)
+            element.adopt(template, mount.built, own: own)
         }
 
         bound.components = live
+    }
+
+    // Adds the elements a component's document put in its slots itself.
+    static fn slotContent(_ records: MarkupRecord[:], _ found: inout Element[]) {
+        for record in records {
+            if record.tag == "slot" {
+                for child in record.children {
+                    found.append(child.element)
+                }
+            }
+
+            slotContent(record.children, &found)
+        }
     }
 
     // The document's '<style>' blocks. A component's are its type's
@@ -1320,7 +1352,8 @@ public final class HotReloadHost {
         }
 
         var replaced: MarkupRecord[] = []
-        mount.records.roots = pair(mount.records.roots, fresh, under: mount.parent, &tally, &replaced)
+        noteSlots(of: template)
+        mount.records.roots = pair(mount.records.roots, fresh, under: mount.parent, madeUnder: none, &tally, &replaced)
         mount.records.follow(built)
         // A ref names the element that was kept, not the one the build made.
         for name in mount.scope.elementNames {
@@ -1412,16 +1445,41 @@ public final class HotReloadHost {
     // Matches the old records of one parent's children to the new, keeps
     // and changes the old elements that match, puts the new ones in and takes
     // the old ones out; the records of the children as they are now.
-    fn pair(_ old: MarkupRecord[:], _ new: MarkupRecord[], under parent: Element, _ tally: inout ReloadTally, _ replaced: inout MarkupRecord[]) -> MarkupRecord[] {
-        // Where the document's children begin among the parent's: where its
-        // first old one still is, else after everything.
-        var anchor = parent.childCount
+    //
+    // `made` is the element the new build made in place of the parent, which
+    // the new children are in now, and none at the top. A child is not always
+    // the parent's own: a component's or a control's are in its content host,
+    // or in the part a slot names, and each goes where a build puts it.
+    fn pair(_ old: MarkupRecord[:], _ new: MarkupRecord[], under parent: Element, madeUnder made: Element?, _ tally: inout ReloadTally, _ replaced: inout MarkupRecord[]) -> MarkupRecord[] {
+        // Where each old one is, none where the program took it out; and
+        // where the document's children begin there: where its first old one
+        // still is.
+        var homes: Element?[] = []
+        var hosts: Element[] = []
+        var cursors: Int[] = []
         for record in old {
-            if record.isChild(of: parent) && record.element.indexInParent < anchor {
-                anchor = record.element.indexInParent
+            let home = home(of: record.element, under: parent, nested: made != none)
+            homes.append(home)
+            if let host = home {
+                let place = record.element.indexInParent
+                let at = HotReloadHost.index(of: host, in: hosts)
+                if at < 0 {
+                    hosts.append(host)
+                    cursors.append(place)
+                } else if place < cursors[at] {
+                    cursors[at] = place
+                }
             }
         }
 
+        // Where each new one goes, read before any is taken out of what the
+        // build made; and where the old one it matched was.
+        var targets: Element[] = []
+        for record in new {
+            targets.append(target(of: record.element, madeUnder: made, under: parent))
+        }
+
+        var came: Element?[] = []
         for record in new {
             var found = -1
             var at = 0
@@ -1436,18 +1494,21 @@ public final class HotReloadHost {
             }
 
             if found < 0 {
+                came.append(none)
                 tally.made += record.count
                 continue
             }
 
             let kept = old[found]
+            let home = homes[found]
+            came.append(home)
             kept.taken = true
             if remakes(kept) {
                 // The new build's element takes the old one's place, with
                 // what the program gave the old one.
                 remake(kept, record, &tally, &replaced)
-                if kept.isChild(of: parent) {
-                    parent.remove(kept.element)
+                if let host = home {
+                    host.remove(kept.element)
                 } else {
                     record.dropped = true
                 }
@@ -1456,55 +1517,169 @@ public final class HotReloadHost {
             }
 
             kept.patch(to: record)
-            let made = record.element
-            record.made = made
+            let fresh = record.element
+            record.made = fresh
             record.element = kept.element
             replaced.append(record)
             tally.kept += 1
-            record.children = pair(kept.children, record.children, under: kept.element, &tally, &replaced)
+            record.children = pair(kept.children, record.children, under: kept.element, madeUnder: fresh, &tally, &replaced)
         }
 
         var at = 0
         while at < old.count {
             if !old[at].taken {
                 tally.removed += old[at].count
-                if old[at].isChild(of: parent) {
-                    parent.remove(old[at].element)
+                if let host = homes[at] {
+                    host.remove(old[at].element)
                 }
             }
 
             at += 1
         }
 
-        if anchor > parent.childCount {
-            anchor = parent.childCount
+        at = 0
+        while at < hosts.count {
+            if cursors[at] > hosts[at].childCount {
+                cursors[at] = hosts[at].childCount
+            }
+
+            at += 1
         }
 
-        // In the new order, from the anchor on; what the program took out
-        // stays out.
-        var cursor = anchor
+        // In the new order, from where they begin on — after everything,
+        // where none was there; what the program took out stays out.
+        var next = 0
         for record in new {
             let element = record.element
-            if record.dropped {
-                // Remade in place of an element the program took out.
+            let host = targets[next]
+            let was = came[next]
+            next += 1
+            if record.dropped || (record.made != none && was == none) {
+                // Remade in place of an element the program took out, or
+                // that element itself.
                 continue
             }
 
-            if record.made == none {
-                // Made by this build, and still inside what the build made
-                // around it, or at its top.
-                parent.insert(element, at: cursor)
-                cursor += 1
-            } else if record.isChild(of: parent) {
-                if element.indexInParent != cursor {
-                    parent.move(element, to: cursor)
-                }
-
-                cursor += 1
+            var place = HotReloadHost.index(of: host, in: hosts)
+            if place < 0 {
+                place = hosts.count
+                hosts.append(host)
+                cursors.append(host.childCount)
             }
+
+            if record.made == none || was! !== host {
+                // Made by this build, and still inside what the build made
+                // around it, or at its top; or written into another slot now.
+                host.insert(element, at: cursors[place])
+            } else if element.indexInParent != cursors[place] {
+                host.move(element, to: cursors[place])
+            }
+
+            cursors[place] += 1
         }
 
         return new
+    }
+
+    static fn index(of host: Element, in hosts: Element[:]) -> Int {
+        var at = 0
+        while at < hosts.count {
+            if hosts[at] === host {
+                return at
+            }
+
+            at += 1
+        }
+
+        return -1
+    }
+
+    // What a document's child is in, where that is where its parent keeps
+    // such children — itself, its content host or a part a slot names; none
+    // where the program took it out or put it elsewhere.
+    fn home(of child: Element, under parent: Element, nested: Bool) -> Element? {
+        guard let holder = child.parent else {
+            return none
+        }
+
+        if holder === parent {
+            return holder
+        }
+
+        if !nested {
+            return none
+        }
+
+        if holder === parent.contentHost {
+            return holder
+        }
+
+        for name in slotNames {
+            if let part = parent.namedHost(name) {
+                if part === holder {
+                    return holder
+                }
+            }
+        }
+
+        return none
+    }
+
+    // Where a child the new build put in `made` goes in the element kept in
+    // its place: the same part of it.
+    fn target(of child: Element, madeUnder made: Element?, under parent: Element) -> Element {
+        guard let around = made else {
+            return parent
+        }
+
+        guard let holder = child.parent else {
+            return parent.contentHost
+        }
+
+        if holder === around.contentHost {
+            return parent.contentHost
+        }
+
+        if holder !== around {
+            for name in slotNames {
+                if let part = around.namedHost(name) {
+                    if part === holder {
+                        return parent.namedHost(name) ?? parent.contentHost
+                    }
+                }
+            }
+        }
+
+        return parent
+    }
+
+    // Keeps the slots a document's elements name ('slot="header"').
+    fn noteSlots(of template: MarkupTemplate) {
+        for node in template.tree.root.descendantNodes() {
+            guard let attribute = AttributeSyntax.cast(node) else {
+                continue
+            }
+
+            if attribute.name.text != "slot" {
+                continue
+            }
+
+            guard let value = attribute.value?.asQuotedAttributeValue else {
+                continue
+            }
+
+            var name = ""
+            for part in value.content {
+                if let text = part.asText {
+                    name += text.token.text
+                }
+            }
+
+            name = name.trimmed()
+            if !name.isEmpty && !slotNames.contains(name) {
+                slotNames.append(name)
+            }
+        }
     }
 
     // Remakes an element: the new record's element, which the new build made,
@@ -1562,7 +1737,7 @@ public final class HotReloadHost {
             record.element = kept.element
             replaced.append(record)
             tally.kept += 1
-            record.children = pair(kept.children, record.children, under: kept.element, &tally, &replaced)
+            record.children = pair(kept.children, record.children, under: kept.element, madeUnder: made, &tally, &replaced)
         }
 
         var at = 0

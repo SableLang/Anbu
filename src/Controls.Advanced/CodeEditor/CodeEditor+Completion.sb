@@ -32,7 +32,7 @@ extension CodeEditor {
             if let state = suggest {
                 if state.isOpen {
                     for index in state.shown {
-                        made.append(state.items[index])
+                        made.append(currentItem(state, index))
                     }
                 }
             }
@@ -160,6 +160,57 @@ extension CodeEditor {
         filterCompletion(state)
     }
 
+    // The services could not say: nothing is awaited any more, and a list
+    // that was to be asked for again stays as it is.
+    fn completionFailed() {
+        guard let state = suggest else {
+            return
+        }
+
+        if !state.waiting {
+            return
+        }
+
+        state.waiting = false
+        if !state.isOpen {
+            hideCompletion()
+        }
+    }
+
+    // An item as the text is now: its ranges, which are of the text it was
+    // answered for, moved through every edit since.
+    fn currentItem(_ state: CodeCompletionState, _ index: Int) -> CompletionItem {
+        var item = state.items[index]
+        var at = state.movedThrough[index]
+        if at == state.changes.count {
+            return item
+        }
+
+        while at < state.changes.count {
+            let (change, own) = state.changes[at]
+            // What is typed of the word goes in at their edges; what comes
+            // from elsewhere at their start is not of it.
+            let edges = own ? .AlwaysGrows : TrackedRangeStickiness.GrowsAfter
+            if let range = item.insertRange {
+                item.insertRange = TrackedRange.moved(range, change, edges)
+            }
+
+            if let range = item.replaceRange {
+                item.replaceRange = TrackedRange.moved(range, change, edges)
+            }
+
+            for each in 0..<item.additionalEdits.count {
+                item.additionalEdits[each].range = TrackedRange.moved(item.additionalEdits[each].range, change, .NeverGrows)
+            }
+
+            at += 1
+        }
+
+        state.items[index] = item
+        state.movedThrough[index] = at
+        return item
+    }
+
     // What is known of each item, kept beside the items: what it is
     // matched by, and its place in the order of what it is sorted by.
     fn loadItems(_ state: CodeCompletionState) {
@@ -176,9 +227,11 @@ extension CodeEditor {
         order.sort(by: { a, b in sorts[a] != sorts[b] ? sorts[a] < sorts[b] : a < b })
         var ranks: Int[] = []
         var resolved: Bool[] = []
+        var through: Int[] = []
         for _ in order {
             ranks.append(0)
             resolved.append(false)
+            through.append(0)
         }
 
         var at = 0
@@ -190,6 +243,8 @@ extension CodeEditor {
         state.filterKeys = keys
         state.ranks = ranks
         state.resolved = resolved
+        state.changes = []
+        state.movedThrough = through
         state.scores = ranks
         state.resolving = -1
         state.hasFiltered = false
@@ -221,7 +276,8 @@ extension CodeEditor {
     }
 
     // Filters the list by what has been typed of the word, and shows it;
-    // takes it down where the caret has left the word or nothing matches.
+    // takes it down where the caret has left the word or nothing matches,
+    // though it goes on awaiting an answer it has asked for.
     fn filterCompletion(_ state: CodeCompletionState) {
         guard let typed = completionPrefix(state) else {
             hideCompletion()
@@ -256,7 +312,7 @@ extension CodeEditor {
         }
 
         if state.shown.isEmpty {
-            hideCompletion()
+            closeCompletionList(state)
             return
         }
 
@@ -304,6 +360,47 @@ extension CodeEditor {
 
         if state.isOpen {
             filterCompletion(state)
+        }
+
+        // Edited where what is typed of the word stays the same.
+        if state.isOpen {
+            fillIn(state)
+        }
+    }
+
+    // An edit of the buffer while the list is shown or awaited: kept for
+    // the items' ranges; one that is not this editor's moves the start of
+    // the word too.
+    @inline(never)
+    fn completionEdited(_ change: CodeChange) {
+        guard let state = suggest else {
+            return
+        }
+
+        if state.isOpen {
+            state.changes.append((change, editing))
+        }
+
+        if !editing {
+            // With none of the word typed, it starts at the caret.
+            let start = TrackedRange.moved(state.start, change, sticks: false)
+            state.start = start < place ? start : place
+        }
+    }
+
+    // After an edit that is not this editor's, which moves its caret without
+    // saying so: what is awaited is asked for again, and the list goes
+    // with its word.
+    @inline(never)
+    fn completionEditedElsewhere() {
+        suggestMoved()
+        guard let state = suggest else {
+            return
+        }
+
+        if state.isOpen {
+            anchorCompletion(state)
+            state.widget?.reposition()
         }
     }
 
@@ -360,12 +457,20 @@ extension CodeEditor {
             completionSpoken(state)
         }
 
+        fillIn(state)
+    }
+
+    // Asks the services to fill in the item chosen, where they can and have
+    // not: again once the text is edited, since an answer about the text as
+    // it was is dropped.
+    fn fillIn(_ state: CodeCompletionState) {
         if let held = serving {
             if held.services.has({ services in services.resolveCompletion != none }) && !state.choosing && state.chosen < state.shown.count {
                 let index = state.shown[state.chosen]
-                if !state.resolved[index] && state.resolving != index {
+                if !state.resolved[index] && (state.resolving != index || state.resolvingVersion != store.version) {
                     state.resolving = index
-                    resolveChannel(held).ask(CodeQuery(version: store.version, position: place, item: state.items[index]))
+                    state.resolvingVersion = store.version
+                    resolveChannel(held).ask(CodeQuery(version: store.version, position: place, item: currentItem(state, index)))
                 }
             }
         }
@@ -391,6 +496,7 @@ extension CodeEditor {
         }
 
         state.items[index] = answer.value
+        state.movedThrough[index] = state.changes.count
         state.resolved[index] = true
         if let widget = state.widget {
             widget.list.realise()
@@ -465,8 +571,16 @@ extension CodeEditor {
             return
         }
 
-        state.isOpen = false
         state.waiting = false
+        closeCompletionList(state)
+    }
+
+    // Closes the list; an answer awaited still is, and shows it again.
+    fn closeCompletionList(_ state: CodeCompletionState) {
+        // Not a press elsewhere, which would stop awaiting it
+        // (`completionDismissed`).
+        completing = false
+        state.isOpen = false
         state.choosing = false
         state.chosen = 0
         state.resolving = -1
@@ -476,6 +590,8 @@ extension CodeEditor {
                 widget.close()
             }
         }
+
+        completing = state.waiting
     }
 
     // The list was closed by a press elsewhere.
@@ -492,14 +608,22 @@ extension CodeEditor {
             return
         }
 
+        if anchorCompletion(state) {
+            widget.show(at: completionAnchorOf(state))
+        }
+    }
+
+    // Puts what the list is beside at the start of the word; not where that
+    // is folded away.
+    @discardable
+    fn anchorCompletion(_ state: CodeCompletionState) -> Bool {
         let row = rowAt(state.start)
         if row < 0 {
-            return
+            return false
         }
 
-        let anchor = completionAnchorOf(state)
-        anchor.offset = PointF(x: F32(cellsAcross(row, state.start.line, state.start.column)) * characterWidth, y: F32(row) * rowHeight)
-        widget.show(at: anchor)
+        completionAnchorOf(state).offset = PointF(x: F32(cellsAcross(row, state.start.line, state.start.column)) * characterWidth, y: F32(row) * rowHeight)
+        return true
     }
 
     // The lines scrolled under the list: it goes with them.
@@ -551,7 +675,7 @@ extension CodeEditor {
             return false
         }
 
-        let item = state.items[state.shown[state.chosen]]
+        let item = currentItem(state, state.shown[state.chosen])
         let wide = replacing ?? completionReplaces
         let span = selection
         var range = TextRange(start: state.start, end: span.end)
@@ -607,7 +731,7 @@ extension CodeEditor {
 
     /// Puts a snippet in (`CodeSnippet`) in place of every caret's
     /// selection, as one step of undo: each line after its first indented
-    /// as the caret's line is, and each tab an indent of the editor's
+    /// as the caret's line is before the caret, and each tab an indent of the editor's
     /// (`insertSpaces`). Its first stop is then selected — every mirror of
     /// it, a caret each — and Tab and Shift-Tab go to the next and the
     /// previous, a choice's options offered in the completion list, until
@@ -740,14 +864,16 @@ extension CodeEditor {
             var end = hole
             if isSnippet {
                 let snippet = parsed[index + 1]
-                let (shaped, offsets) = shape(snippet, on: hole.line)
+                let (shaped, offsets) = shape(snippet, at: hole)
                 end = shaped.isEmpty ? hole : put(shaped, at: hole)
                 if let held = session {
                     var hasLast = false
+                    var each = 0
                     for stop in snippet.stops {
                         let start = CodeEditor.position(in: shaped, offsets[stop.start], from: hole)
                         let finish = CodeEditor.position(in: shaped, offsets[stop.end], from: hole)
-                        held.add(stop.index, TextRange(start: start, end: finish), choices: stop.choices, transform: stop.transform)
+                        held.add(stop.index, TextRange(start: start, end: finish), choices: stop.choices, transform: stop.transform, holding: snippet.held[each])
+                        each += 1
                         hasLast = hasLast || stop.index == 0
                     }
 
@@ -893,11 +1019,11 @@ extension CodeEditor {
         }
     }
 
-    // A snippet's text as it goes in on a line: each line after its first
-    // indented as that line is, each tab an indent of the editor's; and
-    // where each character of the snippet's text went in it.
-    fn shape(_ snippet: CodeSnippet, on line: Int) -> (String, Int[]) {
-        let indent = store.line(line).slice(from: 0, to: store.indent(of: line))
+    // A snippet's text as it goes in at a place: each line after its first
+    // indented as the place's line is before it, each tab an indent of the
+    // editor's; and where each character of the snippet's text went in it.
+    fn shape(_ snippet: CodeSnippet, at place: TextPosition) -> (String, Int[]) {
+        let indent = indentBefore(place)
         var unit = "\t"
         if insertSpaces {
             unit = ""
@@ -1146,7 +1272,7 @@ extension CodeEditor {
             return made
         }
 
-        let made = channel(held, { services, query in query.text.isEmpty || services.completionTriggerCharacters.contains(query.text) ? services.completion : none }, { answers in CodeEditor.lists(answers) }, { editor, answer in editor.completionAnswered(answer) })
+        let made = channel(held, { services, query in query.text.isEmpty || services.completionTriggerCharacters.contains(query.text) ? services.completion : none }, { answers in CodeEditor.lists(answers) }, { editor, answer in editor.completionAnswered(answer) }, failed: { editor, query, error in editor.completionFailed() })
         held.completion = made
         return made
     }

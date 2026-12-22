@@ -107,7 +107,9 @@ import `Anbu.Charts.Geo`.
   boxed each time it is worked out; and a keyed `@for`'s row whose new
   item is the same — `==` where its type is `Equatable`, the same object
   where it is a class — reads nothing again. An `@switch` is one method that chooses
-  the section by Sable's patterns, `when` guards included. The build works
+  the section by Sable's patterns, `when` guards included, and is found by
+  its subject and its patterns, so that each over one subject chooses its
+  own and a pattern changed since the build is M346. The build works
   each out as a value that follows the signals it reads, and works again
   one that reads the code's members after the code refreshes. `on:`,
   `bind:`, `change:` and `ref` stay paths, which name a handler, a signal

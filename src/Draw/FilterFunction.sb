@@ -97,6 +97,44 @@ public union FilterFunction: Sendable {
         }
     }
 
+    /// How far past what is drawn it can put anything on the surface, where
+    /// the filter is recorded under the transform: a drop shadow's offset
+    /// goes where the transform takes it, further than its scale in the one
+    /// direction and less far in the other where they differ, and a blur is
+    /// taken to spread as far as the transform stretches anything.
+    ///
+    /// ```sable
+    /// let shadow = FilterFunction.DropShadow(offsetX: 20, offsetY: 0, sigma: 0, colour: Color.black)
+    /// assert(shadow.reach(under: Matrix3x2.identity) == 20)
+    /// assert(shadow.reach(under: Matrix3x2(scale: Vector2(3, 1))) == 60)
+    /// assert(FilterFunction.Blur(sigma: 2).reach(under: Matrix3x2(scale: Vector2(1, 2))) == 12)
+    /// ```
+    public fn reach(under transform: Matrix3x2) -> F32 {
+        match self {
+            case .Blur(_) => return reach * FilterFunction.stretch(transform)
+            case .DropShadow(let x, let y, let sigma, _) => {
+                let blur = sigma > 0 ? (3 * sigma).ceiling() * FilterFunction.stretch(transform) : 0
+                let across = (x * transform.m11 + y * transform.m21).abs()
+                let down = (x * transform.m12 + y * transform.m22).abs()
+                return blur + (across > down ? across : down).ceiling()
+            }
+            case _ => return 0
+        }
+    }
+
+    // The most a transform stretches a length in any direction: its larger
+    // singular value. In F64, which a square of any F32 fits in.
+    static fn stretch(_ matrix: Matrix3x2) -> F32 {
+        let a = F64(matrix.m11)
+        let b = F64(matrix.m12)
+        let c = F64(matrix.m21)
+        let d = F64(matrix.m22)
+        let half = (a * a + b * b + c * c + d * d) / 2
+        let apart = (a * a + b * b - c * c - d * d) / 2
+        let skew = a * c + b * d
+        return F32((half + (apart * apart + skew * skew).squareRoot()).squareRoot())
+    }
+
     /// The colour matrix of a colour function, as Filter Effects 1 § 10.1
     /// gives its SVG equivalent: four rows (red, green, blue, alpha) of
     /// five (the four channels' weights and an offset), applied to straight
@@ -174,8 +212,9 @@ public union FilterFunction: Sendable {
     /// The function applied to premultiplied pixels, as the software back
     /// end draws it: `scale` is how much the filter's units grow on the
     /// surface, `linear` the transform's turn and scale, which a drop
-    /// shadow's offset is moved by. What is past the image's edges is taken
-    /// to be clear, so the image must have room for the reach.
+    /// shadow's offset is moved by. The image must have room for the reach:
+    /// a blur takes the pixel at its edge again past it, and a drop shadow
+    /// has nothing there.
     ///
     /// ```sable
     /// let red = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0), alphaMode: .Premultiplied)
@@ -183,26 +222,129 @@ public union FilterFunction: Sendable {
     /// assert(grey[0, 0] == Rgba8(r: 54, g: 54, b: 54))
     /// ```
     public fn applied(to image: Image<Rgba8>, scale: F32, linear: Matrix3x2) -> Image<Rgba8> {
+        let whole = image.bounds
+        if whole.isEmpty {
+            return image
+        }
+
+        let made = applied(to: FilterPixels(image: image, place: whole, edge: whole), onto: whole, within: whole, scale: scale, linear: linear)
+        if made.place == whole {
+            return made.image
+        }
+
+        // It drew on less than all of it.
+        var all = Image(width: image.width, height: image.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+        for y in 0..<made.place.height {
+            for x in 0..<made.place.width {
+                all[made.place.x + x, made.place.y + y] = made.image[x, y]
+            }
+        }
+
+        return all
+    }
+
+    // The function applied to pixels that are a part of what there is, for
+    // the pixels of `target`, which are all that is asked for after it;
+    // `extent` is where on the surface the filter may draw at all. What a
+    // blur makes is no bigger than what it reaches of the target.
+    fn applied(to pixels: FilterPixels, onto target: Rect, within extent: Rect, scale: F32, linear: Matrix3x2) -> FilterPixels {
+        if pixels.place.isEmpty {
+            return pixels
+        }
+
         match self {
             case .Blur(let sigma) => {
-                if !(sigma > 0) {
-                    return image
+                let spread = sigma * scale
+                if !(spread > 0) {
+                    return pixels
                 }
 
-                return image.gaussianBlurred(sigma: sigma * scale, space: .Srgb)
+                let place = FilterPixels.spread(pixels.place, pixels.edge, spread, target)
+                if place.isEmpty {
+                    return FilterPixels(image: pixels.image.cropped(.zero), place: .zero, edge: target)
+                }
+
+                let image = BlurGrid.blur(pixels.image, at: pixels.place, within: pixels.edge, onto: place, sigma: spread)
+                return FilterPixels(image: image, place: place, edge: target)
             }
-            case .DropShadow(let x, let y, let sigma, let colour) => {
-                let moved = linear.transform(PointF(x: x, y: y))
-                return FilterFunction.dropShadow(image, moved.x, moved.y, sigma * scale, colour)
+            case .DropShadow(_, _, let sigma, let colour) => {
+                return FilterFunction.dropShadow(pixels, shift(linear), sigma * scale, colour, target, extent)
             }
             case _ => {
                 guard let matrix = colorMatrix else {
-                    return image
+                    return pixels
                 }
 
-                return FilterFunction.matrixed(image, matrix)
+                var made = pixels
+                made.image = FilterFunction.matrixed(pixels.image, matrix)
+                return made
             }
         }
+    }
+
+    // How far a drop shadow is moved on the surface, in whole pixels.
+    fn shift(_ linear: Matrix3x2) -> (x: Int, y: Int) {
+        guard case .DropShadow(let x, let y, _, _) = self else {
+            return (x: 0, y: 0)
+        }
+
+        let moved = linear.transform(PointF(x: x, y: y))
+        return (x: FilterFunction.wholePixels(moved.x), y: FilterFunction.wholePixels(moved.y))
+    }
+
+    static fn wholePixels(_ length: F32) -> Int {
+        let most = 2 * PixelBounds.limit
+        return length < most ? (length > -most ? Int(length.rounded()) : -Int(most)) : (length >= most ? Int(most) : 0)
+    }
+
+    // What of the surface it reads to make the pixels of `target`, where
+    // what it is given is all inside `content`. A blur reads no more than
+    // `farthest` past what it makes: past that, what is there is taken to be
+    // as the pixels it does read end. A drop shadow reads the place its
+    // shadow is thrown from too; not where that and the target are so far
+    // apart, with content all the way between, that no image could hold it.
+    fn source(of target: Rect, content: Rect, scale: F32, linear: Matrix3x2) -> Rect {
+        match self {
+            case .Blur(let sigma) => return PixelBounds.grown(target, by: FilterFunction.room(sigma * scale))
+            case .DropShadow(_, _, let sigma, _) => {
+                if target.isEmpty {
+                    return target
+                }
+
+                let moved = shift(linear)
+                let near = PixelBounds.shared(target, content)
+                let thrown = PixelBounds.grown(target, by: FilterFunction.room(sigma * scale))
+                let from = PixelBounds.shared(Rect(x: thrown.x - moved.x, y: thrown.y - moved.y, width: thrown.width, height: thrown.height), content)
+                let both = near.union(from)
+                let most = near.width * near.height + from.width * from.height + 16_777_216
+                return both.width * both.height > most ? near : both
+            }
+            case _ => return target
+        }
+    }
+
+    // Where it puts anything, given what is all inside `content`.
+    fn spread(of content: Rect, scale: F32, linear: Matrix3x2) -> Rect {
+        match self {
+            case .Blur(let sigma) => return PixelBounds.grown(content, by: BlurGrid.reach(sigma * scale))
+            case .DropShadow(_, _, let sigma, _) => {
+                if content.isEmpty {
+                    return content
+                }
+
+                let moved = shift(linear)
+                let thrown = PixelBounds.grown(content, by: BlurGrid.reach(sigma * scale))
+                return content.union(Rect(x: thrown.x + moved.x, y: thrown.y + moved.y, width: thrown.width, height: thrown.height))
+            }
+            case _ => return content
+        }
+    }
+
+    static let farthest: Int = 2048
+
+    static fn room(_ sigma: F32) -> Int {
+        let reach = BlurGrid.reach(sigma)
+        return reach < farthest ? reach : farthest
     }
 
     // Each pixel's straight colour put through the matrix and clamped.
@@ -231,53 +373,70 @@ public union FilterFunction: Sendable {
 
     static fn byte(_ unit: F32) -> U8 => U8((unit * 255 + 0.5).clamped(to: F32(0)...F32(255)))
 
-    // The image over its shadow: its alpha moved by the offset, in whole
-    // pixels, blurred, in the colour.
-    static fn dropShadow(_ image: Image<Rgba8>, _ dx: F32, _ dy: F32, _ sigma: F32, _ colour: Color) -> Image<Rgba8> {
-        let width = image.width
-        let height = image.height
-        let shiftX = Int(dx.rounded())
-        let shiftY = Int(dy.rounded())
-        var coverage = Image<L8>(width: width, height: height) { x, y in
-            let sx = x - shiftX
-            let sy = y - shiftY
-            if sx < 0 || sy < 0 || sx >= width || sy >= height {
-                return L8(value: 0)
+    // The pixels over their shadow: their alpha moved by the offset, in
+    // whole pixels, blurred, in the colour.
+    static fn dropShadow(_ pixels: FilterPixels, _ moved: (x: Int, y: Int), _ sigma: F32, _ colour: Color, _ target: Rect, _ extent: Rect) -> FilterPixels {
+        let source = pixels.image
+        let from = pixels.place
+        // As much of the moved alpha as the blur of the target reads, and
+        // nowhere the filter may not draw.
+        let edge = PixelBounds.shared(PixelBounds.grown(target, by: FilterFunction.room(sigma)), extent)
+        let thrown = PixelBounds.shared(Rect(x: from.x + moved.x, y: from.y + moved.y, width: from.width, height: from.height), edge)
+        var shadow = Rect.zero
+        var coverage = Image(width: 0, height: 0, fill: L8(value: 0))
+        if !thrown.isEmpty {
+            let left = thrown.x - moved.x - from.x
+            let top = thrown.y - moved.y - from.y
+            coverage = Image(width: thrown.width, height: thrown.height) { x, y in L8(value: source[left + x, top + y].a) }
+            if sigma > 0 {
+                shadow = FilterPixels.spread(thrown, edge, sigma, target)
+                if !shadow.isEmpty {
+                    coverage = BlurGrid.blur(coverage, at: thrown, within: edge, onto: shadow, sigma: sigma)
+                }
+            } else {
+                shadow = PixelBounds.shared(thrown, target)
+                if !shadow.isEmpty {
+                    coverage = coverage.cropped(Rect(x: shadow.x - thrown.x, y: shadow.y - thrown.y, width: shadow.width, height: shadow.height))
+                }
             }
-
-            return L8(value: image[sx, sy].a)
         }
 
-        if sigma > 0 {
-            coverage = coverage.gaussianBlurred(sigma: sigma, space: .Srgb)
+        let top = PixelBounds.shared(from, target)
+        let place = top.union(shadow)
+        var made = Image(width: place.width, height: place.height, fill: Rgba8(r: 0, g: 0, b: 0, a: 0), alphaMode: .Premultiplied)
+        for y in 0..<top.height {
+            for x in 0..<top.width {
+                made[top.x - place.x + x, top.y - place.y + y] = source[top.x - from.x + x, top.y - from.y + y]
+            }
         }
 
         let ink = colour.rgba8.premultiplied()
-        var made = image
-        for y in 0..<height {
-            for x in 0..<width {
-                let c = U32(coverage[x, y].value)
+        for row in 0..<shadow.height {
+            for column in 0..<shadow.width {
+                let c = U32(coverage[column, row].value)
                 if c == 0 {
                     continue
                 }
 
-                let shadow = Rgba8(
-                    r: U8((U32(ink.r) * c + 127) / 255),
-                    g: U8((U32(ink.g) * c + 127) / 255),
-                    b: U8((U32(ink.b) * c + 127) / 255),
-                    a: U8((U32(ink.a) * c + 127) / 255)
-                )
-                let top = image[x, y]
-                let under = U32(255 - top.a)
+                let x = shadow.x - place.x + column
+                let y = shadow.y - place.y + row
+                let over = made[x, y]
+                let under = U32(255 - over.a)
                 made[x, y] = Rgba8(
-                    r: U8(U32(top.r) + (U32(shadow.r) * under + 127) / 255),
-                    g: U8(U32(top.g) + (U32(shadow.g) * under + 127) / 255),
-                    b: U8(U32(top.b) + (U32(shadow.b) * under + 127) / 255),
-                    a: U8(U32(top.a) + (U32(shadow.a) * under + 127) / 255)
+                    r: FilterFunction.under(over.r, ink.r, c, under),
+                    g: FilterFunction.under(over.g, ink.g, c, under),
+                    b: FilterFunction.under(over.b, ink.b, c, under),
+                    a: FilterFunction.under(over.a, ink.a, c, under)
                 )
             }
         }
 
-        return made
+        return FilterPixels(image: made, place: place, edge: target)
+    }
+
+    // A channel over the shadow's, which is as much of the ink as it covers.
+    static fn under(_ top: U8, _ ink: U8, _ covered: U32, _ clear: U32) -> U8 {
+        let shadow = (U32(ink) * covered + 127) / 255
+        return U8(U32(top) + (shadow * clear + 127) / 255)
     }
 }
