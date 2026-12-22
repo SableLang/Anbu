@@ -50,7 +50,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([licence](src/Symbols/MaterialDesignIcons.LICENSE)) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
-| `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
+| `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison, a trace of a failed test | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
 | `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`), or shown live in an editor (`PreviewLink`, `PreviewView`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
