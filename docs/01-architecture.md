@@ -449,7 +449,8 @@ import `Anbu.Charts.Geo`.
   nothing in Anbu reads, as a misspelt one is, and a value of plain tokens
   its property surely does not take (`PropertySupport.knows`, `refuses`).
   `@markupCode` fails the build at the file and line of each `.acss` among
-  the inputs that has one, from a table of what a `Document` reads
+  the inputs, and each `<style>` of a document bound against Anbu's
+  elements, that has one (`@markup` too, for its own), from a table of what a `Document` reads
   (`generators/AcssPropertyTable.sb`, kept equal to it by a test), and
   warns of a selector naming a component no document declares, or a class
   or an id none gives where the program says which classes its code sets
