@@ -141,7 +141,12 @@ import `Anbu.Charts.Geo`.
   element type its `@component` names: a component is found because it
   exists, and no program parses a component or names it to register it
   (#444). A document without `@component` is a page or a view, which the
-  program builds or mounts. A component's name is capitalised, as a type's
+  program builds or mounts. The generator compiles each in too, and each
+  `.acss` among the inputs, by its path (`Views.markupFiles()`,
+  `MarkupCompiledFiles`, #628), and `HotReloadHost.mount` and
+  `loadStyleSheet` take one as they take a path and a text: a release build
+  reads no file of its own, and the same program run with a
+  `HotReloadWatcher` over its `ui/` takes a save of each. A component's name is capitalised, as a type's
   is (M327), is declared by one document of a package, and is not one a
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
