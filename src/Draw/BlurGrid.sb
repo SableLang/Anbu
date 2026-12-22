@@ -1,0 +1,243 @@
+module Anbu.Draw
+
+import Sable.Drawing
+
+// What a Gaussian blur is worked out on: the pixels themselves for a narrow
+// one, and for a wide one a grid of cells of so many pixels a side, so that
+// however wide a blur is its kernel is short and there are few cells to
+// weigh. A blur of so many pixels leaves nothing finer than its cells to be
+// seen: they are at most an eighth of its sigma.
+//
+// A blur of a sigma under 16 is the Gaussian of the pixels, exactly. Past
+// that each cell is the mean of its pixels, the cells are blurred by what
+// the mean and the way back leave of the sigma, and each pixel is read
+// between the four cells about it.
+//
+// What it costs follows the pixels read and written and not the sigma: the
+// grid holds the pixels written and three sigmas about them, which is never
+// more than fifty cells a side.
+struct BlurGrid {
+    // How many pixels of the surface a cell is, across and down: a power of
+    // two.
+    let step: Int
+
+    // The sigma of the blur, in pixels.
+    let sigma: F32
+
+    // The cells: the first one's corner on the surface, a whole number of
+    // cells from its origin, and how many there are.
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+
+    // The widest blur there is. All that a surface shows is one colour long
+    // before.
+    static let widest: F32 = 500_000
+
+    // The grid of a blur that writes the pixels of `target`, with room about
+    // them for all it reads.
+    init(sigma given: F32, onto target: Rect) {
+        sigma = BlurGrid.held(given)
+        var cell = 1
+        while sigma / F32(cell) >= 16 {
+            cell *= 2
+        }
+
+        step = cell
+        // One more, for the cell a pixel at the edge is read between.
+        let room = Int((3 * sigma / F32(cell)).ceiling()) + 1
+        let left = BlurGrid.cell(of: target.x, cell) - room
+        let top = BlurGrid.cell(of: target.y, cell) - room
+        x = left * cell
+        y = top * cell
+        width = target.isEmpty ? 0 : BlurGrid.cell(of: target.maxX - 1, cell) + room + 1 - left
+        height = target.isEmpty ? 0 : BlurGrid.cell(of: target.maxY - 1, cell) + room + 1 - top
+    }
+
+    // The sigma, no wider than the widest and a number.
+    static fn held(_ sigma: F32) -> F32 => sigma < widest ? (sigma > 0 ? sigma : 0) : widest
+
+    // How far past what it blurs a blur reaches, in whole pixels.
+    static fn reach(_ sigma: F32) -> Int => Int((3 * BlurGrid.held(sigma)).ceiling())
+
+    // The cell that holds the pixel, rounding down on both sides of 0.
+    static fn cell(of pixel: Int, _ step: Int) -> Int => pixel >= 0 ? pixel / step : -((step - 1 - pixel) / step)
+
+    // The sigma left to blur the cells by, in cells: the mean of a cell and
+    // the reading between cells are a small blur themselves, of the variance
+    // (step² - 1) / 12 and, on average, step² / 6.
+    var cellSigma: F32 {
+        get {
+            if step == 1 {
+                return sigma
+            }
+
+            let size = F32(step)
+            return (sigma * sigma / (size * size) - (1 - 1 / (size * size)) / 12 - 1 / 6 as F32).squareRoot()
+        }
+    }
+
+    // ---- The passes ---------------------------------------------------------
+
+    // The pixels of `target` of a blurred image. The image is at `place` of
+    // the surface and clear about it, as far as `edge`; past that the pixel
+    // at the edge is taken again.
+    static fn blur<P: Pixel>(_ image: Image<P>, at place: Rect, within edge: Rect, onto target: Rect, sigma: F32) -> Image<P> {
+        let grid = BlurGrid(sigma: sigma, onto: target)
+        if grid.step == 1 {
+            let room = grid.window(image, place, edge)
+            BlurWork.add(gaussian: grid.sigma, over: grid.width, grid.height)
+            return room.gaussianBlurred(sigma: grid.sigma, space: .Srgb).cropped(Rect(x: target.x - grid.x, y: target.y - grid.y, width: target.width, height: target.height))
+        }
+
+        return grid.spread(grid.blurred(grid.gathered(image, place, edge)), onto: target, as: image.alphaMode)
+    }
+
+    // The pixels of the grid's own rectangle, a cell being one pixel.
+    fn window<P: Pixel>(_ image: Image<P>, _ place: Rect, _ edge: Rect) -> Image<P> {
+        BlurWork.add(width * height)
+        let clear = P(rgba8: Rgba8(r: 0, g: 0, b: 0, a: 0))
+        var made = Image(width: width, height: height, fill: clear, alphaMode: image.alphaMode)
+        let columns = (0..<width).map { BlurGrid.source(x + $0, edge.x, edge.maxX, place.x, place.maxX) }
+        for row in 0..<height {
+            let from = BlurGrid.source(y + row, edge.y, edge.maxY, place.y, place.maxY)
+            if from < 0 {
+                continue
+            }
+
+            for column in 0..<width {
+                let at = columns[column]
+                if at >= 0 {
+                    made[column, row] = image[at, from]
+                }
+            }
+        }
+
+        return made
+    }
+
+    // Which of the image's pixels is at the place, taken from the edge past
+    // it, or -1 where it has none there.
+    static fn source(_ at: Int, _ low: Int, _ high: Int, _ start: Int, _ end: Int) -> Int {
+        let held = at < low ? low : at >= high ? high - 1 : at
+        return held < start || held >= end ? -1 : held - start
+    }
+
+    // The mean of each cell's pixels, premultiplied: every pixel of the
+    // image is read once.
+    fn gathered<P: Pixel>(_ image: Image<P>, _ place: Rect, _ edge: Rect) -> Image<RgbaF32> {
+        BlurWork.add(place.width * place.height + place.height * width + width * height)
+        var sums: SIMD<F32, 4>[] = .init(repeating: SIMD(), count: width * height)
+        var line: SIMD<F32, 4>[] = .init(repeating: SIMD(), count: width)
+        for row in 0..<image.height {
+            for k in 0..<width {
+                line[k] = SIMD()
+            }
+
+            for column in 0..<image.width {
+                let cell = BlurGrid.cell(of: place.x + column - x, step)
+                if cell >= 0 && cell < width {
+                    line[cell] += BlurGrid.channels(image[column, row])
+                }
+            }
+
+            // Past the edge, the pixel at it again.
+            if place.x == edge.x {
+                repeated(&line, BlurGrid.channels(image[0, row]), x, edge.x, before: true)
+            }
+
+            if place.maxX == edge.maxX {
+                repeated(&line, BlurGrid.channels(image[image.width - 1, row]), x, edge.maxX, before: false)
+            }
+
+            let at = place.y + row
+            let own = BlurGrid.cell(of: at - y, step)
+            for cell in 0..<height {
+                var times = cell == own ? 1 : 0
+                if at == edge.y {
+                    times += overlap(y + cell * step, before: edge.y)
+                }
+
+                if at == edge.maxY - 1 {
+                    times += step - overlap(y + cell * step, before: edge.maxY)
+                }
+
+                if times > 0 {
+                    for k in 0..<width {
+                        sums[cell * width + k] += line[k] * F32(times)
+                    }
+                }
+            }
+        }
+
+        let share = 1 / (F32(step) * F32(step))
+        var cells: RgbaF32[] = []
+        cells.reserveCapacity(sums.count)
+        for sum in sums {
+            let mean = sum * share
+            cells.append(RgbaF32(r: mean[0], g: mean[1], b: mean[2], a: mean[3]))
+        }
+
+        return Image(width: width, height: height, pixels: cells, alphaMode: .Premultiplied)
+    }
+
+    // The pixel added to each cell of a line for every place in the cell
+    // that is past the edge: before it, or from it on.
+    fn repeated(_ line: inout SIMD<F32, 4>[], _ pixel: SIMD<F32, 4>, _ start: Int, _ edge: Int, before: Bool) {
+        for cell in 0..<line.count {
+            let from = start + cell * step
+            let times = before ? overlap(from, before: edge) : step - overlap(from, before: edge)
+            if times > 0 {
+                line[cell] += pixel * F32(times)
+            }
+        }
+    }
+
+    // How many pixels of the cell that starts at `from` are before the edge.
+    fn overlap(_ from: Int, before edge: Int) -> Int => edge <= from ? 0 : edge >= from + step ? step : edge - from
+
+    static fn channels<P: Pixel>(_ pixel: P) -> SIMD<F32, 4> {
+        let colour = pixel.rgbaF32
+        var made = SIMD<F32, 4>()
+        made[0] = colour.r
+        made[1] = colour.g
+        made[2] = colour.b
+        made[3] = colour.a
+        return made
+    }
+
+    // The cells blurred.
+    fn blurred(_ cells: Image<RgbaF32>) -> Image<RgbaF32> {
+        BlurWork.add(gaussian: cellSigma, over: width, height)
+        return cells.gaussianBlurred(sigma: cellSigma, space: .Srgb)
+    }
+
+    // The pixels of the target, each read between the centres of the four
+    // cells about it.
+    fn spread<P: Pixel>(_ cells: Image<RgbaF32>, onto target: Rect, as mode: AlphaMode) -> Image<P> {
+        BlurWork.add(target.width * target.height)
+        let columns = (0..<target.width).map { between(target.x + $0 - x) }
+        var pixels: P[] = []
+        pixels.reserveCapacity(target.width * target.height)
+        for row in 0..<target.height {
+            let (above, down) = between(target.y + row - y)
+            for (left, across) in columns {
+                let top = BlurGrid.channels(cells[left, above]) * (1 - across) + BlurGrid.channels(cells[left + 1, above]) * across
+                let bottom = BlurGrid.channels(cells[left, above + 1]) * (1 - across) + BlurGrid.channels(cells[left + 1, above + 1]) * across
+                let mixed = top * (1 - down) + bottom * down
+                pixels.append(P(rgbaF32: RgbaF32(r: mixed[0], g: mixed[1], b: mixed[2], a: mixed[3])))
+            }
+        }
+
+        return Image(width: target.width, height: target.height, pixels: pixels, alphaMode: mode)
+    }
+
+    // The cell whose centre is at or before the middle of a pixel so far
+    // into the grid, and how far on to the next one's it is.
+    fn between(_ pixel: Int) -> (Int, F32) {
+        let at = (F32(pixel) + 0.5) / F32(step) - 0.5
+        let first = at.floor()
+        return (Int(first), at - first)
+    }
+}
