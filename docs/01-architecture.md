@@ -37,7 +37,10 @@ at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
    `Document.advance(to:)` is told, which a host keeps on one clock; the
    thresholds are the application's (`GestureSettings`). A control that
    raises a `ClickEvent` is tapped as well, and markup's `click` hears the
-   one and not the other (`ControlTypes`).
+   one and not the other (`ControlTypes`). Text dragged from one element to
+   another (`Document.startDrag`) has the pointer until it is let go: what it
+   is over hears `DragOverEvent` and then `DropEvent`, as for a drag from
+   outside the window.
 
 `Anbu.Reactive` sits under all four: an element reads state through it, and a
 change marks what read it as needing the passes again.
