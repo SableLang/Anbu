@@ -68,6 +68,16 @@ public final class Animator {
     var running: [Int: TransitionsOf] = [:]
     var playing: [Int: AnimationsOf] = [:]
 
+    // The animations that have run out, by element, while 'animation-name'
+    // still names them: what keeps a restyle from playing them again (CSS
+    // Animations 1 § 4). Apart from 'playing', so that a frame asks nothing
+    // of them.
+    var finished: [Int: AnimationsOf] = [:]
+
+    // The timing function a keyframe's 'animation-timing-function' is, by
+    // value, read once each; none for a value that is not one.
+    var easings: [Int: TimingFunction?] = [:]
+
     // Whether a keyframe's value holds a 'var()', by value, asked once each.
     var holdsVar: [Int: Bool] = [:]
 
@@ -96,8 +106,8 @@ public final class Animator {
     public static var hasStarted: Bool => started
     let transition: Int
     let animation: Int
+    let keyframeTiming: Int
 
-    /// An animator over one rule set.
     /// Whether a property's values have midpoints: every property but a
     /// custom one, which has them only once an `@property` gives it a type
     /// other than `*` (CSS Properties and Values API 1 § 2.4, #51).
@@ -117,6 +127,7 @@ public final class Animator {
         return !registration.syntax.isUniversal
     }
 
+    /// An animator over one rule set.
     public init(rules: StyleRuleSet) {
         self.rules = rules
         parser = StyleValueParser(values: rules.values, keywords: rules.properties)
@@ -124,6 +135,7 @@ public final class Animator {
         animations = AnimationParser(properties: rules.properties, values: rules.values, parser: parser)
         transition = rules.properties.intern("transition")
         animation = rules.properties.intern("animation")
+        keyframeTiming = rules.properties.intern("animation-timing-function")
     }
 
     // Whether a property's two values have a midpoint.
@@ -222,13 +234,16 @@ public final class Animator {
     fn compacted(_ moves: Int[:]) {
         StyleTree.rewrite(&running, by: moves)
         StyleTree.rewrite(&playing, by: moves)
+        StyleTree.rewrite(&finished, by: moves)
     }
 
     // Takes over what another animator over the same tables had running and
-    // playing: what a reload of the sheets keeps (StyleEngine.reload).
+    // playing, and what had finished: what a reload of the sheets keeps
+    // (StyleEngine.reload).
     fn carry(from old: Animator) {
         running = old.running
         playing = old.playing
+        finished = old.finished
         reduceMotion = old.reduceMotion
     }
 
@@ -265,9 +280,24 @@ public final class Animator {
     ///
     /// `before` is none for an element being styled for the first time, which
     /// starts no transition: CSS Transitions 1 § 3 says a transition needs a
-    /// change, and an element appearing is not one.
-    public fn observe(_ element: StyleNodeId, before: ComputedStyle?, after: ComputedStyle, now: F64) {
-        startAnimations(element, after, now)
+    /// change, and an element appearing is not one. `surface` is the one it
+    /// is shown on, which decides the `@keyframes` inside an `@media`.
+    public fn observe(
+        _ element: StyleNodeId,
+        before: ComputedStyle?,
+        after: ComputedStyle,
+        now: F64,
+        on surface: Int = ConditionGroups.document
+    ) {
+        if let was = before {
+            // Shown again after 'display: none', which ends an element's
+            // animations (CSS Animations 1 § 4): they start again.
+            if animates(element) && showsAgain(element, was, after) {
+                forgetAnimations(element)
+            }
+        }
+
+        startAnimations(element, after, now, surface)
         guard let was = before else {
             return
         }
@@ -348,16 +378,14 @@ public final class Animator {
         _ now: F64
     ) {
         guard let spec = transitions.spec(for: property, in: specs) else {
+            // Nothing says it transitions, so one that is running stops (CSS
+            // Transitions 1 § 3).
+            forget(element, property)
             return
         }
 
-        if rules.shorthands.sets(transition, property) || rules.shorthands.sets(animation, property) {
-            // Not animatable (CSS Transitions 1 § 2, CSS Animations 1 § 3):
+        if setsMotion(property) {
             // 'transition: all 1s' does not move its own duration.
-            return
-        }
-
-        if spec.runningTime() <= 0 {
             return
         }
 
@@ -367,31 +395,28 @@ public final class Animator {
             current = list.byProperty[property]
         }
 
+        if spec.runningTime() <= 0 {
+            // It changes at once: one that is running stops, unless it goes
+            // where the property is now (CSS Transitions 1 § 3).
+            if let found = current {
+                if found.to != settled(property, after) {
+                    forget(element, property)
+                }
+            }
+
+            return
+        }
+
         // What is on the screen now, which for a transition already running is
         // where it has got to rather than where it started.
         var displayed = StyleValue.Unknown
         if let found = current {
             displayed = found.valueAt(now, self)
-        } else if let value = before.anyValue(of: property) {
-            displayed = parser.parse(value)
+        } else {
+            displayed = settled(property, before)
         }
 
-        var destination = StyleValue.Unknown
-        if let value = after.anyValue(of: property) {
-            destination = parser.parse(value)
-        }
-
-        if isTransform(property) {
-            // Unset, a transform property is its initial `none`, which
-            // has a midpoint with any of its values.
-            if displayed.isUnknown && current == none && before.anyValue(of: property) == none {
-                displayed = .Keyword(rules.properties.intern("none"))
-            }
-
-            if destination.isUnknown && after.anyValue(of: property) == none {
-                destination = .Keyword(rules.properties.intern("none"))
-            }
-        }
+        let destination = settled(property, after)
 
         if displayed.isUnknown || destination.isUnknown || displayed == destination {
             forget(element, property)
@@ -409,6 +434,9 @@ public final class Animator {
         }
 
         var duration = spec.runningTime()
+        var delay = spec.delay
+        var reversingFrom = displayed
+        var shortening: F32 = 1
         if let found = current {
             if found.to == destination {
                 // Already going there: leave it alone rather than restarting
@@ -417,13 +445,20 @@ public final class Animator {
                 return
             }
 
-            if found.from == destination {
-                // Reversed before it finished. CSS Transitions 1 § 3's
-                // reversing shortening factor: it comes back from where it got
-                // to, in proportion.
+            if found.reversingFrom == destination {
+                // Reversed before it finished (CSS Transitions 1 § 3.1): it
+                // comes back from where it got to, in proportion. Reversed
+                // again, 'from' is where it was turned round and not an end,
+                // so what is compared is the reversing-adjusted start value,
+                // and the shortening it had already counts in the next.
                 let reached = found.timing.evaluate(found.progress(now))
-                let fraction = reached.abs()
-                duration = duration * (fraction < 0.001 ? 0.001 : fraction)
+                let part = (reached * found.shortening + 1 - found.shortening).abs()
+                shortening = part < 0.001 ? 0.001 : (part > 1 ? 1 : part)
+                reversingFrom = found.to
+                duration *= shortening
+                if delay < 0 {
+                    delay *= shortening
+                }
             }
         }
 
@@ -438,11 +473,30 @@ public final class Animator {
             to: destination,
             startedAt: now,
             duration: duration,
-            delay: spec.delay,
+            delay: delay,
             timing: spec.timing,
+            reversingFrom: reversingFrom,
+            shortening: shortening,
             discrete: !interpolable,
             shows: shows
         )
+    }
+
+    // Whether a property is one of those that say how things move, which
+    // nothing moves (CSS Transitions 1 § 2, CSS Animations 1 § 3).
+    fn setsMotion(_ property: Int) -> Bool {
+        return rules.shorthands.sets(transition, property) || rules.shorthands.sets(animation, property)
+    }
+
+    // What a style settles a property to, as a transition compares it:
+    // unset, a transform property is its initial `none`, which has a
+    // midpoint with any of its values.
+    fn settled(_ property: Int, _ style: ComputedStyle) -> StyleValue {
+        if let value = style.anyValue(of: property) {
+            return parser.parse(value)
+        }
+
+        return isTransform(property) ? .Keyword(rules.properties.intern("none")) : .Unknown
     }
 
     /// Whether a change shows an element that was not shown: from
@@ -513,65 +567,125 @@ public final class Animator {
         return 0
     }
 
-    fn startAnimations(_ element: StyleNodeId, _ style: ComputedStyle, _ now: F64) {
+    fn startAnimations(_ element: StyleNodeId, _ style: ComputedStyle, _ now: F64, _ surface: Int) {
         let specs = animations.read(style)
         if specs.isEmpty {
-            playing.remove(element.index)
+            forgetAnimations(element)
             return
         }
 
-        let held = playing[element.index]
-        var started: RunningAnimation[] = []
-        for spec in specs {
-            if !spec.runs || !rules.keyframes.holds(spec.name) {
+        // An animation of a name the element had already is the same
+        // animation, playing or run out: it keeps the time it started at, so
+        // a restyle that leaves 'animation' alone does not start it again
+        // (CSS Animations 1 § 4). The last of a name first, each taken once,
+        // where a list names one twice.
+        var had: RunningAnimation[] = []
+        if let list = playing[element.index] {
+            had = list.specs
+        }
+
+        if let list = finished[element.index] {
+            for each in list.specs {
+                had.append(each)
+            }
+        }
+
+        var alive: RunningAnimation[] = []
+        var over: RunningAnimation[] = []
+        for spec in specs.reversed() {
+            if !rules.keyframes.holds(spec.name, in: rules.conditions, on: surface) {
                 continue
             }
 
-            // An animation of a name that was already playing keeps the time
-            // it started at, so a restyle that leaves 'animation' alone does
-            // not start it again. CSS Animations 1 § 4: the animation is the
-            // same animation.
-            var startedAt = now
-            if let list = held {
-                for was in list.specs {
-                    if was.spec.name == spec.name && was.spec.duration == spec.duration {
-                        startedAt = was.startedAt
-                    }
+            var made = RunningAnimation(spec: spec, startedAt: now)
+            var isNew = true
+            var at = had.count - 1
+            while at >= 0 {
+                if had[at].spec.name == spec.name {
+                    made.startedAt = had[at].startedAt
+                    isNew = false
+                    had.remove(at: at)
+                    break
                 }
+
+                at -= 1
             }
 
-            started.append(RunningAnimation(spec: spec, startedAt: startedAt))
+            if !spec.runs {
+                if !isNew {
+                    over.append(made)
+                }
+            } else if !isNew && made.isFinished(now) {
+                over.append(made)
+            } else {
+                alive.append(made)
+            }
         }
 
-        if started.isEmpty {
-            playing.remove(element.index)
+        hold(alive, &playing, element, surface)
+        hold(over, &finished, element, surface)
+        if !alive.isEmpty {
+            Animator.started = true
+        }
+    }
+
+    // An element's animations, given last first, or none held where there
+    // are none.
+    fn hold(_ animations: RunningAnimation[], _ into: inout [Int: AnimationsOf], _ element: StyleNodeId, _ surface: Int) {
+        if animations.isEmpty {
+            if !into.isEmpty {
+                into.remove(element.index)
+            }
+
             return
         }
 
         let list = AnimationsOf()
-        list.specs = started
-        playing[element.index] = list
-        Animator.started = true
+        list.surface = surface
+        for each in animations.reversed() {
+            list.specs.append(each)
+        }
+
+        into[element.index] = list
+    }
+
+    // Whether an element has any animation, playing or run out.
+    fn animates(_ element: StyleNodeId) -> Bool {
+        return playing[element.index] != none || finished[element.index] != none
+    }
+
+    // Forgets an element's animations, those that ran out too, so that
+    // what its style names starts anew.
+    fn forgetAnimations(_ element: StyleNodeId) {
+        if !playing.isEmpty {
+            playing.remove(element.index)
+        }
+
+        if !finished.isEmpty {
+            finished.remove(element.index)
+        }
     }
 
     /// Finishes whatever has run out at `now`; how many ended.
     ///
     /// A host calls this once a frame and stops asking for frames when
     /// `isIdle`. An animation ends only when it has run its iterations out and
-    /// nothing holds its last frame — one with `infinite` never does.
+    /// nothing holds its last frame — one with `infinite` never does. It is
+    /// remembered while the element's `animation-name` still names it, so
+    /// that a restyle does not play it again.
     @discardable
     public fn advance(to now: F64) -> Int {
         var ended = 0
         var emptied: Int[] = []
         for (element, held) in running {
-            var finished: Int[] = []
+            var done: Int[] = []
             for (property, transition) in held.byProperty {
                 if transition.isFinished(now) {
-                    finished.append(property)
+                    done.append(property)
                 }
             }
 
-            for property in finished {
+            for property in done {
                 held.byProperty.remove(property)
                 ended += 1
             }
@@ -591,6 +705,11 @@ public final class Animator {
             for animation in held.specs {
                 if animation.isFinished(now) {
                     ended += 1
+                    if finished[element] == none {
+                        finished[element] = AnimationsOf()
+                    }
+
+                    finished[element]!.specs.append(animation)
                     continue
                 }
 
@@ -627,7 +746,7 @@ public final class Animator {
         var overlaid: [Int: Int] = [:]
         if let held = playing[element.index] {
             for animation in held.specs {
-                overlayAnimation(animation, style, now, &overlaid)
+                overlayAnimation(animation, held.surface, style, now, &overlaid)
             }
         }
 
@@ -638,7 +757,7 @@ public final class Animator {
                     continue
                 }
 
-                overlaid[property] = rules.values.intern(text: written(property, value))
+                overlaid[property] = shown(property, value, passing: !transition.discrete)
             }
         }
 
@@ -679,6 +798,14 @@ public final class Animator {
         }
 
         return .of(pairs, custom: custom)
+    }
+
+    // A value being shown, interned. One between two others is held only
+    // while it is shown (`ValueTable.intern(passing:)`): a frame has one of
+    // its own, and an animation has frames without end (#826).
+    fn shown(_ property: Int, _ value: StyleValue, passing: Bool) -> Int {
+        let text = written(property, value)
+        return passing ? rules.values.intern(passing: text) : rules.values.intern(text: text)
     }
 
     // A style's pairs with the values overlaid written over them, each
@@ -727,8 +854,13 @@ public final class Animator {
     /// none (`InitialValues`). A keyframe's `var()` is the element's custom
     /// property: substituted against the style animated, and where it is
     /// invalid at computed-value time, as though that stop did not set it.
+    ///
+    /// The step from one stop to the next is eased by the timing function the
+    /// first of them declares, or by the animation's own where it declares
+    /// none (CSS Animations 1 § 4.3): never the iteration as a whole.
     fn overlayAnimation(
         _ animation: RunningAnimation,
+        _ surface: Int,
         _ style: ComputedStyle,
         _ now: F64,
         _ overlaid: inout [Int: Int]
@@ -737,7 +869,7 @@ public final class Animator {
             return
         }
 
-        let stops = rules.keyframes.stops(of: animation.spec.name)
+        let stops = rules.keyframes.stops(of: animation.spec.name, in: rules.conditions, on: surface)
         if stops.isEmpty {
             return
         }
@@ -746,7 +878,9 @@ public final class Animator {
         var mentioned: [Int: Bool] = [:]
         for stop in stops {
             for declaration in rules.keyframes.declarations(of: stop) {
-                mentioned[declaration.property] = true
+                if !setsMotion(declaration.property) {
+                    mentioned[declaration.property] = true
+                }
             }
         }
 
@@ -757,6 +891,7 @@ public final class Animator {
             var toOffset: F32 = 1
             var from: Int? = none
             var to: Int? = none
+            var timing = animation.spec.timing
             for stop in stops {
                 guard var value = Animator.valueOf(rules, stop, property) else {
                     continue
@@ -774,12 +909,14 @@ public final class Animator {
                     value = substituted
                 }
 
-                if stop.offset <= offset {
+                // The last stop reached and the first one not: at the very
+                // end the one still being gone to. Of two at one offset the
+                // later wins, as two declarations of a property do.
+                if stop.offset <= offset && stop.offset < 1 {
                     from = value
                     fromOffset = stop.offset
-                }
-
-                if stop.offset >= offset && to == none {
+                    timing = easing(stop, &substitution, style) ?? animation.spec.timing
+                } else if to == none || stop.offset == toOffset {
                     to = value
                     toOffset = stop.offset
                 }
@@ -820,8 +957,15 @@ public final class Animator {
                 fraction = (offset - fromOffset) / (toOffset - fromOffset)
             }
 
+            fraction = timing.evaluate(fraction)
             if !interpolates(property) {
                 overlaid[property] = fraction < 0.5 ? start : end
+                continue
+            }
+
+            if fraction == 0 || fraction == 1 {
+                // One of the two as it is written.
+                overlaid[property] = fraction == 0 ? start : end
                 continue
             }
 
@@ -830,8 +974,39 @@ public final class Animator {
                 continue
             }
 
-            overlaid[property] = rules.values.intern(text: written(property, value))
+            overlaid[property] = shown(property, value, passing: true)
         }
+    }
+
+    // The timing function a stop declares for the step after it, or none.
+    fn easing(_ stop: Keyframe, _ substitution: inout VarSubstitution?, _ style: ComputedStyle) -> TimingFunction? {
+        guard var value = Animator.valueOf(rules, stop, keyframeTiming) else {
+            return none
+        }
+
+        if mentionsVar(value) {
+            if substitution == none {
+                substitution = Animator.substitution(of: style, rules)
+            }
+
+            guard let substituted = substitution!.substitute(value) else {
+                return none
+            }
+
+            value = substituted
+        }
+
+        if let held = easings[value] {
+            return held
+        }
+
+        var read: TimingFunction? = none
+        if rules.values.count(of: value) == 1 {
+            read = TransitionParser.timing(rules.values.component(of: value, at: 0), parser)
+        }
+
+        easings[value] = read
+        return read
     }
 
     /// Whether anything of an element is still moving at `now`: a transition
@@ -934,7 +1109,8 @@ public final class Animator {
             startedAt: now,
             duration: spec.runningTime(),
             delay: spec.delay,
-            timing: spec.timing
+            timing: spec.timing,
+            reversingFrom: from
         )
         return true
     }
@@ -1043,9 +1219,7 @@ public final class Animator {
             running.remove(element.index)
         }
 
-        if !playing.isEmpty {
-            playing.remove(element.index)
-        }
+        forgetAnimations(element)
     }
 
     /// Forgets everything, which a sheet being reloaded asks for: the values
@@ -1053,6 +1227,7 @@ public final class Animator {
     public fn clear() {
         running = [:]
         playing = [:]
+        finished = [:]
     }
 
     fn forget(_ element: StyleNodeId, _ property: Int) {
@@ -1113,14 +1288,17 @@ public final class Animator {
         return VarSubstitution(values: rules.values, custom: custom, properties: rules.properties)
     }
 
+    // What a stop sets a property to: its last declaration of it, as in any
+    // block (CSS Animations 1 § 3), a shorthand taken apart among them.
     static fn valueOf(_ rules: StyleRuleSet, _ stop: Keyframe, _ property: Int) -> Int? {
+        var found: Int? = none
         for declaration in rules.keyframes.declarations(of: stop) {
             if declaration.property == property {
-                return declaration.value
+                found = declaration.value
             }
         }
 
-        return none
+        return found
     }
 
     /// One transition being run: where it came from, where it is going, and
@@ -1133,6 +1311,13 @@ public final class Animator {
         var duration: F32
         var delay: F32
         var timing: TimingFunction
+
+        // The *reversing-adjusted start value* and the *reversing shortening
+        // factor* of CSS Transitions 1 § 3.1: the end this would come back
+        // to if it were reversed, which is not where it started for one that
+        // is itself a reversal, and how much of its duration it was given.
+        var reversingFrom: StyleValue
+        var shortening: F32 = 1
         var discrete: Bool = false
 
         // For a discrete one, the end shown the whole way, 1 the one it
@@ -1210,6 +1395,10 @@ public final class Animator {
     /// An element's animations, in the order they were declared.
     final class AnimationsOf {
         var specs: RunningAnimation[] = []
+
+        // The surface the element is shown on, whose conditions decide which
+        // '@keyframes' of a name it plays.
+        var surface: Int = ConditionGroups.document
 
         init() { }
     }
