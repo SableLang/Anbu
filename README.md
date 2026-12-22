@@ -190,7 +190,9 @@ with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
 
 `anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
 each component's `@preview`s to PNGs, and with `--watch` again on each save
-(#639). An editor shows them live instead (#656): it listens with
+(#639). The program's `PreviewBoard` gives each the fonts, sheets and
+components the program has, and with `utilities: true` its utility classes
+over the sheets' `@theme`, one added in a saved file as well. An editor shows them live instead (#656): it listens with
 `PreviewLink.listen(name:)`, runs the program with the link's `request` in
 `ANBU_PREVIEW` (`anbu preview --connect <name>` says the same), and places a
 `PreviewView`, which draws what the program's component draws and sends it
