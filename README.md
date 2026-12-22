@@ -192,7 +192,17 @@ with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
 each component's `@preview`s to PNGs, and with `--watch` again on each save
 (#639). The program's `PreviewBoard` gives each the fonts, sheets and
 components the program has, and with `utilities: true` its utility classes
-over the sheets' `@theme`, one added in a saved file as well.
+over the sheets' `@theme`, one added in a saved file as well. `--scheme dark`,
+`--size 400x300` and `--text-scale 1.3`, each as often as wanted, draw every
+preview in each setting they make together, to files such as
+`Card-wide@dark-400x300-text1.3.png`.
+
+An editor that shows the PNGs adds `--json`: each line of standard output that
+starts with `{` is one drawing, with its file, its message, its problems
+(file, line and column) and its elements, each with its box and the place in
+the `.axml` that made it, so a press on the picture finds the markup and the
+caret finds the element. Text it has not saved it gives over the channel
+below, with everything else here.
 
 An editor shows previews live instead (#656): it listens with
 `PreviewLink.listen(name:)`, runs the program with the link's `request` in
