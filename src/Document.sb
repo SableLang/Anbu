@@ -177,6 +177,15 @@ public final class Document: ContainerBoxes {
     // `fixed` background is placed in.
     var drawnSurface: RectF = .zero
 
+    // The same in its window's pixels, which it is recorded in
+    // (`DrawRecorder.misses`).
+    package var drawnBounds: RectF => toWindow(drawnSurface)
+
+    // How much larger the document is drawn (`zoom`), and what the layout's
+    // grid was before it was (`followZoom`).
+    var zoomed: F32 = 1
+    var unzoomedGrid: F32 = 1
+
     // What each element the draw pass is inside passes down and undoes,
     // where the tree is too deep to recurse over (`recordListed`): a stack
     // kept between passes.
@@ -231,6 +240,7 @@ public final class Document: ContainerBoxes {
     var probing: Bool = false
     var contentProperty: Int = -1
     var listStyleType: Int = -1
+    var listStyleImage: Int = -1
     var listStylePosition: Int = -1
     var counterProperties: Int[] = []
 
@@ -250,6 +260,14 @@ public final class Document: ContainerBoxes {
     // pointer was captured: whose capture it is (`cancelCapture`).
     var pointing: PointerEvent? = none
     var capturedWith: PointerEvent? = none
+
+    // The surface the last was dispatched on; none for the primary.
+    weak var pointedOn: Surface? = none
+
+    // What is being dragged within it (`Document+Dragging.sb`), and what a
+    // drag, within it or from outside, was last over.
+    var dragging: DragSession? = none
+    weak var draggedOver: Element? = none
 
     // What makes gestures of its pointer events, made at the first press or
     // when asked for, and whether a pointer is down that one could be made
@@ -367,6 +385,9 @@ public final class Document: ContainerBoxes {
 
         builder.markPaint(paintIds.borderStartColor, PaintProperties.logicalBorderMark)
         builder.markPaint(paintIds.borderEndColor, PaintProperties.logicalBorderMark)
+        // A writing-relative side's style may be over a width that is not.
+        builder.markPaint(builder.borderStyles[4], LayoutStyleBuilder.borderStyleMark)
+        builder.markPaint(builder.borderStyles[5], LayoutStyleBuilder.borderStyleMark)
 
         StackingProperties(styles.properties).mark(builder, PaintProperties.filterMark)
 
@@ -377,7 +398,8 @@ public final class Document: ContainerBoxes {
         register(root)
     }
 
-    /// The width of the surface it is shown on.
+    /// The width of the surface it is shown on, in the document's own pixels:
+    /// the window's, but where it is zoomed (`zoom`).
     public var width: F32 => surfaceWidth
 
     /// The height of the surface it is shown on.
@@ -402,14 +424,142 @@ public final class Document: ContainerBoxes {
     /// assert(document.media.colorScheme == .Dark && document.media.resolution == 2)
     /// ```
     public fn resize(width: F32, height: F32, resolution: F32? = none) {
-        var next = styles.media()
-        next.width = width
-        next.height = height
-        if let scale = resolution {
-            next.resolution = scale
+        primary.resize(width: width, height: height, resolution: resolution)
+    }
+
+    /// How much larger than the design's everything in the document is, 1 at
+    /// first: a browser's page zoom, for an application's own View ▸ Zoom.
+    /// Every length is multiplied by it, layout's, text's, borders', shadows'
+    /// and an icon's art alike, and what is drawn is as sharp as it was: a
+    /// line lies on the window's pixels, and a letter is drawn at the size it
+    /// is shown at.
+    ///
+    /// A document that is zoomed has **pixels of its own**, each `zoom` of the
+    /// window's device-independent ones. Everything about an element is in
+    /// them — its `bounds`, its styles, the positions of the events it is
+    /// told, where a popup is put, `width` and `height`, and what `@media`
+    /// and container queries are asked — so that nothing in the document
+    /// knows it is zoomed: a window 800 wide is 400 of them at a zoom of 2.
+    /// What passes between the document and its host is in the window's, and
+    /// is turned from one to the other as it does: the size a surface is
+    /// given (`resize`, `createSurface`, `Surface.windowSize`), what is
+    /// dispatched into the document, a surface's `drawing` and the caret's
+    /// place (`caretArea`). A host that reads anything else of an element,
+    /// as an accessibility bridge does its `bounds`, asks `toWindow`.
+    ///
+    /// Setting it lays the document out and draws it once, at the next
+    /// `update`. It is above zero.
+    ///
+    /// ```sable
+    /// let document = Document(width: 800, height: 600)
+    /// document.load("root { align-items: flex-start } box { width: 100px; height: 40px } @media (max-width: 500px) { box { height: 60px } }")
+    /// let box = Element("box")
+    /// document.root.append(box)
+    /// document.update()
+    /// document.zoom = 2
+    /// document.update()
+    /// // 400 of its own pixels wide now.
+    /// assert(document.width == 400 && box.bounds.width == 100 && box.bounds.height == 60)
+    /// assert(document.toWindow(box.bounds) == RectF(x: 0, y: 0, width: 200, height: 120))
+    /// // The host says where the pointer is in the window's.
+    /// assert(document.dispatch(PointerEvent(phase: .Move, x: 190, y: 110))! === box)
+    /// ```
+    public var zoom: F32 {
+        get => zoomed
+        set {
+            precondition(newValue > 0 && newValue.isFinite, "a zoom above zero")
+            if newValue == zoomed {
+                return
+            }
+
+            // Made while its size is still the window's.
+            let first = primary
+            if zoomed == 1 {
+                unzoomedGrid = layout.pointScaleFactor
+            }
+
+            zoomed = newValue
+            fit(first, first.hostSize, first.hostResolution)
+            for surface in others {
+                fit(surface, surface.hostSize, surface.hostResolution)
+            }
+
+            followZoom()
+            reapplyAll = true
+            root.invalidate(.Measure)
+            for surface in others {
+                surface.root.invalidate(.Measure)
+            }
+
+            // What is open beside something goes where that now is, whether or
+            // not its own size changes.
+            for open in openOverlays where open.observesSize {
+                resizedLast.append(open)
+            }
+        }
+    }
+
+    /// A rectangle of the document's own pixels, such as an element's
+    /// `bounds`, in the device-independent pixels of the window it is shown
+    /// in: the same but where the document is zoomed (`zoom`).
+    public fn toWindow(_ rect: RectF) -> RectF {
+        if zoomed == 1 {
+            return rect
         }
 
-        media = next
+        return RectF(x: rect.x * zoomed, y: rect.y * zoomed, width: rect.width * zoomed, height: rect.height * zoomed)
+    }
+
+    /// A point of the window the document is shown in, in the document's own
+    /// pixels, which `hitTest` takes: the same but where it is zoomed
+    /// (`zoom`). What a host dispatches needs none of it, being turned as it
+    /// comes in.
+    ///
+    /// ```sable
+    /// let document = Document(width: 800, height: 600)
+    /// document.zoom = 2
+    /// assert(document.fromWindow(PointF(x: 700, y: 30)) == PointF(x: 350, y: 15))
+    /// ```
+    public fn fromWindow(_ point: PointF) -> PointF {
+        if zoomed == 1 {
+            return point
+        }
+
+        return PointF(x: point.x / zoomed, y: point.y / zoomed)
+    }
+
+    // Gives a surface the size and scale its window has.
+    fn fit(_ surface: Surface, _ size: SizeF, _ resolution: F32) {
+        let rescaled = resolution != surface.hostResolution
+        surface.hostSize = size
+        surface.hostResolution = resolution
+        var next = styles.media(on: surface.slot)
+        next.width = size.width / zoomed
+        next.height = size.height / zoomed
+        next.resolution = resolution * zoomed
+        change(next, on: surface)
+        if rescaled && zoomed != 1 && surface.isPrimary {
+            followZoom()
+            reapplyAll = true
+            root.invalidate(.Measure)
+        }
+    }
+
+    // The grid layout, the fonts' metrics and the borders' widths are on in
+    // a document that is zoomed: the device's pixels, which are no whole
+    // part of its own; what the layout's was where it is not.
+    fn followZoom() {
+        if zoomed == 1 {
+            layout.pointScaleFactor = unzoomedGrid
+            builder.borderGrid = 0
+            return
+        }
+
+        if unzoomedGrid > 0 {
+            let scale = primary.hostResolution > unzoomedGrid ? primary.hostResolution : unzoomedGrid
+            layout.pointScaleFactor = zoomed * scale
+            builder.borderGrid = zoomed * scale
+        }
     }
 
     /// What the surface the document is shown on is, which `@media` is asked
@@ -442,6 +592,19 @@ public final class Document: ContainerBoxes {
     // pass, which resolves everything, so the engine does not resolve it
     // first; a new size owes a measure.
     fn setMedia(_ next: MediaContext, on surface: Surface) {
+        let before = styles.media(on: surface.slot)
+        if next.width != before.width || next.height != before.height {
+            surface.hostSize = SizeF(width: next.width * zoomed, height: next.height * zoomed)
+        }
+
+        if next.resolution != before.resolution {
+            fit(surface, surface.hostSize, next.resolution / zoomed)
+        }
+
+        change(next, on: surface)
+    }
+
+    fn change(_ next: MediaContext, on surface: Surface) {
         let before = styles.media(on: surface.slot)
         let sized = next.width != before.width || next.height != before.height
         if surface.isPrimary {
@@ -534,8 +697,7 @@ public final class Document: ContainerBoxes {
 
     // Every text is shaped and measured again, in fonts that changed.
     fn refont() {
-        var at = 0
-        while at < bySlot.count {
+        for at in 0..<bySlot.count {
             if let element = bySlot[at] {
                 if element.layoutId.isValid {
                     layout.setStrut(element.layoutId, strutOf(element.computedFontSize, element.computedParagraph.lineHeight, element.computedParagraph.dominantBaseline))
@@ -549,8 +711,6 @@ public final class Document: ContainerBoxes {
                     element.invalidate(.Measure)
                 }
             }
-
-            at += 1
         }
     }
 
@@ -592,12 +752,13 @@ public final class Document: ContainerBoxes {
         // the parent's last style pass left them: the value plus one above
         // the weight's ten bits, by the parent's node.
         var parentWeight = 400
-        var parentValue = -1
+        var parentValue: Int? = none
         if let parent = element.parentLink {
             let at = parent.node.index
             if at >= 0 && at < fontWeights.count {
                 parentWeight = fontWeights[at] & 0x3FF
-                parentValue = (fontWeights[at] >> 10) - 1
+                let read = fontWeights[at] >> 10
+                parentValue = read == 0 ? none : read - 1
             }
         }
 
@@ -607,18 +768,18 @@ public final class Document: ContainerBoxes {
             fontWeights.append(400)
         }
 
-        fontWeights[at] = (resolved.weightValue + 1) << 10 | resolved.traits.weight
-        if resolved.families < 0 {
+        fontWeights[at] = ((resolved.weightValue ?? -1) + 1) << 10 | resolved.traits.weight
+        guard let families = resolved.families else {
             return -1
         }
 
-        let key = FontResolution.key(resolved.families, resolved.traits)
+        let key = FontResolution.key(families, resolved.traits)
         if let found = familyOf[key] {
             return found
         }
 
         var found = -1
-        let names = reader.families(of: resolved.families)
+        let names = reader.families(of: families)
         if let matched = fonts.chain(names, resolved.traits) {
             var all = matched.fonts
             var weights: Int[] = []
@@ -974,14 +1135,11 @@ public final class Document: ContainerBoxes {
         while at + 8 < bytes.count {
             if bytes[at] == 64 {
                 var matched = true
-                var k = 0
-                while k < 8 {
+                for k in 0..<8 {
                     if (bytes[at + 1 + k] | 32) != word[k] {
                         matched = false
                         break
                     }
-
-                    k += 1
                 }
 
                 if matched {
@@ -1158,10 +1316,8 @@ public final class Document: ContainerBoxes {
         }
 
         if old.requires.count == new.requires.count {
-            var at = 0
-            while at < old.requires.count {
+            for at in 0..<old.requires.count {
                 replace(old.requires[at], with: new.requires[at])
-                at += 1
             }
         }
 
@@ -1253,7 +1409,7 @@ public final class Document: ContainerBoxes {
                 return made
             }
 
-            let made = Surface(id: 0, root: root, slot: ConditionGroups.document, document: self)
+            let made = Surface(id: 0, root: root, slot: ConditionGroups.document, document: self, size: SizeF(width: surfaceWidth, height: surfaceHeight), resolution: styles.media().resolution)
             primaryLink = made
             return made
         }
@@ -1301,9 +1457,9 @@ public final class Document: ContainerBoxes {
         let parent = owner ?? root
         precondition(holds(parent), "an owner in this document")
         var context = styles.media()
-        context.width = width
-        context.height = height
-        context.resolution = resolution
+        context.width = width / zoomed
+        context.height = height / zoomed
+        context.resolution = resolution * zoomed
         context.gamut = .Srgb
         var slot = 0
         if freeSlots.isEmpty {
@@ -1313,7 +1469,7 @@ public final class Document: ContainerBoxes {
             styles.setMedia(context, on: slot, resolving: false)
         }
 
-        let made = Surface(id: nextSurface, root: Element("surface"), slot: slot, document: self)
+        let made = Surface(id: nextSurface, root: Element("surface"), slot: slot, document: self, size: SizeF(width: width, height: height), resolution: resolution)
         nextSurface += 1
         made.root.surfaceLink = made
         while bySurfaceSlot.count <= slot {
@@ -1489,6 +1645,9 @@ public final class Document: ContainerBoxes {
 
     /// Asks the host for a window showing a new surface of this document
     /// (`WindowHost.open`); the window, or none where nothing can open one.
+    /// How big the request says it is is in the document's own pixels, as
+    /// what goes in it was measured, and is made the window's for the host
+    /// (`zoom`); where it goes is a place on the desktop, and is kept.
     public fn openWindow(_ request: WindowRequest) -> (any Window)? {
         guard let host = windowHost else {
             return none
@@ -1498,7 +1657,10 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        return host.open(request, in: self)
+        var asked = request
+        asked.bounds.width *= zoomed
+        asked.bounds.height *= zoomed
+        return host.open(asked, in: self)
     }
 
     /// What hands the document to the platform's assistive technology, set
@@ -1802,9 +1964,10 @@ public final class Document: ContainerBoxes {
         return CloseRequestEvent.request(at: target, reason: reason)
     }
 
-    /// Where the focused element's caret is, in the space of the surface it
-    /// is shown on (`surface(of:)`), for the input method's candidate
-    /// window; none where the focus takes no text (`TextInputTarget`).
+    /// Where the focused element's caret is, in the pixels of the window of
+    /// the surface it is shown on (`surface(of:)`, `Surface.windowSize`), for
+    /// the input method's candidate window; none where the focus takes no
+    /// text (`TextInputTarget`).
     ///
     /// ```sable
     /// let document = Document()
@@ -2076,8 +2239,7 @@ public final class Document: ContainerBoxes {
         let moves = styles.compact()
         var kept = 0
         var weights = 0
-        var from = 0
-        while from < bySlot.count {
+        for from in 0..<bySlot.count {
             let to = moves[from]
             if to >= 0 {
                 kept = to + 1
@@ -2091,8 +2253,6 @@ public final class Document: ContainerBoxes {
                     weights = to + 1
                 }
             }
-
-            from += 1
         }
 
         bySlot.removeLast(bySlot.count - kept)
@@ -2165,8 +2325,7 @@ public final class Document: ContainerBoxes {
 
         var ran = layOut()
         if hasContainers {
-            var rounds = 0
-            while rounds < 3 {
+            for _ in 0..<3 {
                 styles.updater.tracksResolved = true
                 if styles.contain(self) == 0 {
                     styles.updater.forgetResolved()
@@ -2177,8 +2336,6 @@ public final class Document: ContainerBoxes {
                 if layOut() {
                     ran = true
                 }
-
-                rounds += 1
             }
         }
 
@@ -2877,6 +3034,16 @@ public final class Document: ContainerBoxes {
     /// How many elements the last draw pass recorded anything for.
     public var elementsDrawn: Int => drawnLast
 
+    /// How many draw passes have run: moved where `drawing` was recorded
+    /// again, whoever ran the pass.
+    public var drawVersion: Int => drawsRun
+
+    // The draw passes run, and what a tool asked for (`outlined`,
+    // `marksLayers`).
+    var drawsRun: Int = 0
+    weak var outlinedLink: Element? = none
+    var layersMarked: Bool = false
+
     /// Records the tree into a draw list (`Anbu.Draw`), parents under
     /// children and siblings in order; how many elements it drew.
     ///
@@ -2918,6 +3085,7 @@ public final class Document: ContainerBoxes {
             held.settle()
         }
 
+        drawsRun += 1
         drawnSurface = RectF(x: 0, y: 0, width: width, height: height)
         let ordered = ordersPaint
         if deepest >= Document.walkDepth && !ordered {
@@ -2930,10 +3098,22 @@ public final class Document: ContainerBoxes {
             resetDecorations()
         }
 
+        if zoomed != 1 {
+            recorder.pushTransform(zoomTransform)
+        }
+
         if ordered {
             recordOrdered(root, Element.visibilityProperty.defaultValue, 0, context: true)
         } else {
             record(root, Element.visibilityProperty.defaultValue)
+        }
+
+        if zoomed != 1 {
+            recorder.popTransform()
+        }
+
+        if outlinedLink != none {
+            recordOutlined(root)
         }
 
         if !others.isEmpty {
@@ -2953,7 +3133,19 @@ public final class Document: ContainerBoxes {
             resetDecorations()
         }
 
+        if zoomed != 1 {
+            recorder.pushTransform(zoomTransform)
+        }
+
         recordListed(root, Element.visibilityProperty.defaultValue)
+        if zoomed != 1 {
+            recorder.popTransform()
+        }
+
+        if outlinedLink != none {
+            recordOutlined(root)
+        }
+
         if !others.isEmpty {
             drawOthers(listed: true)
         }
@@ -2961,6 +3153,10 @@ public final class Document: ContainerBoxes {
         settle(.Draw)
         return drawnLast
     }
+
+    // What a surface is drawn through where the document is zoomed: from the
+    // document's pixels to the window's.
+    var zoomTransform: Matrix3x2 => Matrix3x2(scale: Vector2(zoomed, zoomed))
 
     // Every surface but the primary, each recorded into its own list, taken
     // from it while it is, so that neither list is shared and copied.
@@ -2973,12 +3169,24 @@ public final class Document: ContainerBoxes {
             surface.recorder = none
             recorder.restart()
             drawnSurface = RectF(x: 0, y: 0, width: surface.width, height: surface.height)
+            if zoomed != 1 {
+                recorder.pushTransform(zoomTransform)
+            }
+
             if listed {
                 recordListed(surface.root, Element.visibilityProperty.defaultValue)
             } else if ordersPaint {
                 recordOrdered(surface.root, Element.visibilityProperty.defaultValue, 0, context: true)
             } else {
                 record(surface.root, Element.visibilityProperty.defaultValue)
+            }
+
+            if zoomed != 1 {
+                recorder.popTransform()
+            }
+
+            if outlinedLink != none {
+                recordOutlined(surface.root)
             }
 
             surface.recorder = recorder
@@ -3139,8 +3347,9 @@ public final class Document: ContainerBoxes {
 
     // Whether the draw pass and hit testing take the ordered walks
     // (`recordOrdered`, `hitOrdered`): some element has a `z-index` other
-    // than 0, or an overlay is open, which is drawn in the top layer.
-    var ordersPaint: Bool => zIndexedCount > 0 || !overlayStack.isEmpty
+    // than 0, or an overlay is open, which is drawn in the top layer; or
+    // each context is marked (`marksLayers`).
+    var ordersPaint: Bool => zIndexedCount > 0 || !overlayStack.isEmpty || layersMarked
 
     // The draw pass where some element has a `z-index` other than 0 or an
     // overlay is open, out of `record`'s line. Each stacking context (CSS 2
@@ -3162,7 +3371,16 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        let marks = layersMarked && (context || formsContext(element))
+        if marks {
+            recorder.pushMarker(styles.tree.number(of: element.node))
+        }
+
         guard let level = enter(element, inherited) else {
+            if marks {
+                recorder.popMarker()
+            }
+
             return
         }
 
@@ -3176,6 +3394,10 @@ public final class Document: ContainerBoxes {
         }
 
         leave(level, element)
+        if marks {
+            recorder.popMarker()
+        }
+
         if depth == 0 && !overlayStack.isEmpty {
             recordTopLayer(element, level.visibility)
         }
@@ -3797,12 +4019,12 @@ public final class Document: ContainerBoxes {
             height: padding.height - padTop - layout.resolvedPadding(of: id, .Bottom)
         )
         // What can be seen, in the element's coordinates: the clip, where
-        // nothing turns or scales them.
+        // nothing turns or scales them but the document's zoom.
         var visible = RectF(x: -F32.greatestFiniteMagnitude / 4, y: -F32.greatestFiniteMagnitude / 4, width: F32.greatestFiniteMagnitude / 2, height: F32.greatestFiniteMagnitude / 2)
-        if recorder.currentTransform == .identity {
+        if recorder.currentTransform == (zoomed == 1 ? .identity : zoomTransform) {
             visible = drawnSurface
             if let clip = recorder.currentClip {
-                visible = BackgroundLayer.meet(visible, clip)
+                visible = BackgroundLayer.meet(visible, RectF(x: clip.x / zoomed, y: clip.y / zoomed, width: clip.width / zoomed, height: clip.height / zoomed))
             }
         }
 
@@ -3882,8 +4104,7 @@ public final class Document: ContainerBoxes {
         if count > 1 && !(fragment.carriesStart && fragment.carriesEnd) {
             total = 0
             var seen = false
-            var k = 0
-            while k < count {
+            for k in 0..<count {
                 let each = layout.fragment(of: id, at: k)
                 if each.left == fragment.left && each.top == fragment.top {
                     seen = true
@@ -3894,7 +4115,6 @@ public final class Document: ContainerBoxes {
                 }
 
                 total += each.width
-                k += 1
             }
         }
 
@@ -3987,8 +4207,7 @@ public final class Document: ContainerBoxes {
     @inline(never)
     fn renamedImages() {
         imagesSeen = ImageTable.namesChanged
-        var at = 0
-        while at < bySlot.count {
+        for at in 0..<bySlot.count {
             if let element = bySlot[at] {
                 if element.paint.hasBackgroundImage {
                     element.invalidate(.Draw)
@@ -3997,9 +4216,13 @@ public final class Document: ContainerBoxes {
                 if element.childCount == 0 && element.text.isEmpty {
                     element.invalidate(.Measure)
                 }
-            }
 
-            at += 1
+                if listStyleImage >= 0 && element.node.isValid && styles.updater.style(of: element.node).value(of: listStyleImage) != none {
+                    // A list item's marker is the image only while there is
+                    // one of the name (`generateMarker`).
+                    element.invalidate(.Style)
+                }
+            }
         }
     }
 
@@ -4046,10 +4269,8 @@ public final class Document: ContainerBoxes {
         if layout.hasFragments {
             let fragments = layout.fragmentCount(of: id)
             if fragments > 1 {
-                var k = 0
-                while k < fragments {
+                for k in 0..<fragments {
                     paintFragment(element, id, box, layout.fragment(of: id, at: k))
-                    k += 1
                 }
 
                 return
@@ -4097,6 +4318,11 @@ public final class Document: ContainerBoxes {
             fragmentShadows(paint, rect, carriesLeft, carriesRight, left, top, right, bottom, true)
         }
 
+        if paint.borderStyled {
+            styledBorder(paint, rect, .zero, left, top, right, bottom)
+            return
+        }
+
         if left > 0 {
             recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: left, height: rect.height), with: .Solid(paint.borderLeft))
         }
@@ -4137,8 +4363,8 @@ public final class Document: ContainerBoxes {
     // in its outline, and its border as the ring between that outline and
     // the padding edge inside it, whose corners are the outline's less the
     // border's width (CSS Backgrounds 3 § 5.2). The ring is one shape, so
-    // it is drawn in one colour where the sides it shows agree, and as the
-    // bands of a square box where they do not.
+    // it is drawn in one colour where the sides it shows agree, and as
+    // `StyledBorder` draws them where they do not.
     @inline(never)
     fn paintRoundedFragment(
         _ element: Element,
@@ -4185,24 +4411,8 @@ public final class Document: ContainerBoxes {
         let colour = top > 0 ? paint.borderTop : bottom > 0 ? paint.borderBottom : left > 0 ? paint.borderLeft : paint.borderRight
         let agrees = (top == 0 || paint.borderTop == colour) && (bottom == 0 || paint.borderBottom == colour)
             && (left == 0 || paint.borderLeft == colour) && (right == 0 || paint.borderRight == colour)
-        if !agrees {
-            // Square bands, as a box whose sides differ is drawn.
-            if left > 0 {
-                recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: left, height: rect.height), with: .Solid(paint.borderLeft))
-            }
-
-            if top > 0 {
-                recorder.fill(rect: RectF(x: rect.x, y: rect.y, width: rect.width, height: top), with: .Solid(paint.borderTop))
-            }
-
-            if right > 0 {
-                recorder.fill(rect: RectF(x: rect.x + rect.width - right, y: rect.y, width: right, height: rect.height), with: .Solid(paint.borderRight))
-            }
-
-            if bottom > 0 {
-                recorder.fill(rect: RectF(x: rect.x, y: rect.y + rect.height - bottom, width: rect.width, height: bottom), with: .Solid(paint.borderBottom))
-            }
-
+        if paint.borderStyled || !agrees {
+            styledBorder(paint, rect, Document.carried(paint.radii, roundsLeft, roundsRight), left, top, right, bottom)
             return
         }
 
@@ -4277,6 +4487,11 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        if element.paint.borderStyled {
+            styledBorder(element.paint, box, element.paint.radii, left, top, right, bottom)
+            return
+        }
+
         if element.paint.radius > 0 && !element.paint.cornered && left > 0 && left == top && left == right && left == bottom
             && element.paint.borderLeft == element.paint.borderTop && element.paint.borderLeft == element.paint.borderRight && element.paint.borderLeft == element.paint.borderBottom {
             // A rounded box with one border all round is stroked along its
@@ -4290,7 +4505,7 @@ public final class Document: ContainerBoxes {
         }
 
         if element.paint.radius > 0 && (left > 0 || top > 0 || right > 0 || bottom > 0) {
-            roundedBorder(element.paint, box, left, top, right, bottom)
+            styledBorder(element.paint, box, element.paint.radii, left, top, right, bottom)
             return
         }
 
@@ -4311,100 +4526,19 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // A rounded box's border whose sides or corners differ: the ring between
-    // its border edge, rounded by its radii, and its padding edge, rounded by
-    // those less the sides beside each corner (CSS Backgrounds 3 § 5.2). It
-    // is one shape in the colour most of its sides have, and a side of
-    // another colour is the ring again over it, cut to that side's part of
-    // the box, from each outer corner to the inner one.
+    // The border of a box, or of a fragment of one, that is not one stroke or
+    // a rectangle a side: rounded, with sides or corners that differ, or some
+    // side of it not `solid` (`StyledBorder`).
     @inline(never)
-    fn roundedBorder(_ paint: PaintStyle, _ box: RectF, _ left: F32, _ top: F32, _ right: F32, _ bottom: F32) {
-        if box.width <= 0 || box.height <= 0 {
-            return
-        }
-
-        let outer = paint.radii.fitted(to: box)
-        let inner = RectF(x: box.x + left, y: box.y + top, width: box.width - left - right, height: box.height - top - bottom)
-        let innerRadii = outer.inset(left: left, top: top, right: right, bottom: bottom)
-        // The colour of most sides drawn, top, right, bottom, left.
-        var colour = paint.borderTop
-        var most = 0
-        var side = 0
-        while side < 4 {
-            let candidate = Document.side(paint, side)
-            if Document.width(side, top, right, bottom, left) > 0 {
-                var count = 0
-                var other = 0
-                while other < 4 {
-                    if Document.width(other, top, right, bottom, left) > 0 && Document.side(paint, other) == candidate {
-                        count += 1
-                    }
-
-                    other += 1
-                }
-
-                if count > most {
-                    most = count
-                    colour = candidate
-                }
-            }
-
-            side += 1
-        }
-
-        recorder.fill(ring: box, radii: outer, inner: inner, innerRadii: innerRadii, with: .Solid(colour))
-        if most == (top > 0 ? 1 : 0) + (right > 0 ? 1 : 0) + (bottom > 0 ? 1 : 0) + (left > 0 ? 1 : 0) {
-            return
-        }
-
-        let l = box.minX
-        let t = box.minY
-        let r = box.maxX
-        let b = box.maxY
-        let il = l + left
-        let it = t + top
-        let ir = r - right
-        let ib = b - bottom
-        side = 0
-        while side < 4 {
-            let painted = Document.side(paint, side)
-            if Document.width(side, top, right, bottom, left) > 0 && painted != colour {
-                recorder.beginShape()
-                if side == 0 {
-                    Document.quad(&recorder, l, t, r, t, ir, it, il, it)
-                } else if side == 1 {
-                    Document.quad(&recorder, r, t, r, b, ir, ib, ir, it)
-                } else if side == 2 {
-                    Document.quad(&recorder, r, b, l, b, il, ib, ir, ib)
-                } else {
-                    Document.quad(&recorder, l, b, l, t, il, it, il, ib)
-                }
-
-                recorder.pushClip(recorder.endShape())
-                recorder.fill(ring: box, radii: outer, inner: inner, innerRadii: innerRadii, with: .Solid(painted))
-                recorder.popClip()
-            }
-
-            side += 1
-        }
-    }
-
-    // A side's colour and width, top, right, bottom, left.
-    static fn side(_ paint: PaintStyle, _ side: Int) -> Color {
-        return side == 0 ? paint.borderTop : side == 1 ? paint.borderRight : side == 2 ? paint.borderBottom : paint.borderLeft
-    }
-
-    static fn width(_ side: Int, _ top: F32, _ right: F32, _ bottom: F32, _ left: F32) -> F32 {
-        return side == 0 ? top : side == 1 ? right : side == 2 ? bottom : left
-    }
-
-    // A four-sided contour into the shape being built.
-    static fn quad(_ recorder: inout DrawRecorder, _ x0: F32, _ y0: F32, _ x1: F32, _ y1: F32, _ x2: F32, _ y2: F32, _ x3: F32, _ y3: F32) {
-        recorder.moveTo(PointF(x: x0, y: y0))
-        recorder.lineTo(PointF(x: x1, y: y1))
-        recorder.lineTo(PointF(x: x2, y: y2))
-        recorder.lineTo(PointF(x: x3, y: y3))
-        recorder.closeShape()
+    fn styledBorder(_ paint: PaintStyle, _ box: RectF, _ radii: CornerRadii, _ left: F32, _ top: F32, _ right: F32, _ bottom: F32) {
+        StyledBorder(
+            box: box,
+            radii: radii,
+            widths: [top, right, bottom, left],
+            colours: [paint.borderTop, paint.borderRight, paint.borderBottom, paint.borderLeft],
+            styles: paint.extras?.borderStyles ?? [.Solid, .Solid, .Solid, .Solid],
+            grid: layout.pointScaleFactor
+        ).draw(into: &recorder)
     }
 
     // Cuts what is in an element whose overflow is not visible to its
@@ -4429,16 +4563,30 @@ public final class Document: ContainerBoxes {
 
     // An element's outline (CSS UI 4 § 3, `StyleOutline`): each band
     // stroked along its middle, around its border box's corners, or square
-    // where they are. Drawn after everything in the element, so over its
+    // where they are, or as a border of its style is (`StyledBorder`). Drawn after everything in the element, so over its
     // children, and before what follows it, which may cover it: CSS has
     // every outline of a stacking context drawn after all its content.
     @inline(never)
     fn drawOutline(_ element: Element, _ outline: StyleOutline) {
-        for (rect, round, thick, colour) in outline.bands(around: element.box, radius: element.paint.radius) {
+        for (outward, thick, style, colour) in outline.bands {
+            if style != .Solid || element.paint.cornered {
+                StyledBorder(
+                    box: StyleOutline.grown(element.box, by: outward + thick),
+                    radii: StyleOutline.grown(element.paint.radii, by: outward + thick),
+                    widths: [thick, thick, thick, thick],
+                    colours: [colour, colour, colour, colour],
+                    styles: [style, style, style, style],
+                    grid: layout.pointScaleFactor
+                ).draw(into: &recorder)
+                continue
+            }
+
+            let rect = StyleOutline.grown(element.box, by: outward + thick / 2)
             if rect.width <= 0 || rect.height <= 0 {
                 continue
             }
 
+            let round = StyleOutline.grown(element.paint.radius, by: outward + thick / 2)
             if round > 0 {
                 recorder.stroke(roundedRect: rect, radiusX: round, radiusY: round, Stroke(width: thick), with: .Solid(colour))
             } else {
@@ -4613,6 +4761,14 @@ public final class Document: ContainerBoxes {
             controlPaintOf(style, context, ink, into: &made)
         }
 
+        if (marks & LayoutStyleBuilder.borderStyleMark) != 0 {
+            let lines = builder.borderLineStyles(style, rightToLeft ? .Rtl : .Ltr)
+            if lines[0] != .Solid || lines[1] != .Solid || lines[2] != .Solid || lines[3] != .Solid {
+                made.madeExtras().borderStyles = lines
+                made.borderStyled = true
+            }
+        }
+
         if (marks & PaintProperties.outlineMark) != 0 {
             outlineOf(style, context, ink, into: &made)
         }
@@ -4642,13 +4798,10 @@ public final class Document: ContainerBoxes {
         // end-start.
         let places: Int[4] = rightToLeft ? [1, 0, 3, 2] : [0, 1, 2, 3]
         var corners: SizeF[4] = [corner(style, physical[0]), corner(style, physical[1]), corner(style, physical[2]), corner(style, physical[3])]
-        var at = 0
-        while at < 4 {
+        for at in 0..<4 {
             if style.holds(logical[at]) {
                 corners[places[at]] = corner(style, logical[at])
             }
-
-            at += 1
         }
 
         roundCorners(corners[0], corners[1], corners[2], corners[3], into: &made)
@@ -4756,11 +4909,12 @@ public final class Document: ContainerBoxes {
         }
 
         let spelled = styles.properties.nameOf(word)
-        if !StyleOutline.isDrawn(spelled) {
+        let ring = spelled == "auto"
+        let line = BorderLineStyle.parse(spelled)
+        if !ring && line == none {
             return
         }
 
-        let ring = spelled == "auto"
         var width = ring ? StyleOutline.ringWidth : StyleOutline.mediumWidth
         if let value = paintValue(style, paintIds.outlineWidth) {
             if let keyword = value.keyword {
@@ -4779,6 +4933,7 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        width = builder.snapped(width)
         var offset: F32 = 0
         if let value = paintValue(style, paintIds.outlineOffset) {
             let length = context.length(value)
@@ -4792,7 +4947,7 @@ public final class Document: ContainerBoxes {
             width: width,
             offset: offset,
             colour: tint,
-            double: spelled == "double",
+            style: line ?? .Solid,
             ring: ring,
             halo: palette[.Canvas]
         )
@@ -5065,8 +5220,7 @@ public final class Document: ContainerBoxes {
         let origins = backgroundList(style, paintIds.backgroundOrigin)
         let clips = backgroundList(style, paintIds.backgroundClip)
         var made: BackgroundLayer[] = []
-        var at = 0
-        while at < images.count {
+        for at in 0..<images.count {
             if var layer = images[at] {
                 if !positions.isEmpty {
                     if let position = StylePosition.read(positions[at % positions.count], parser: styles.parser, context: context, threeValues: true) {
@@ -5102,8 +5256,6 @@ public final class Document: ContainerBoxes {
 
                 made.append(layer)
             }
-
-            at += 1
         }
 
         return made
@@ -5338,9 +5490,8 @@ public final class Document: ContainerBoxes {
         let size = laid.shaped.size
         let base = element.family < 0 ? 0 : fontBase(element.family)
         let decorated = decorationFloor < decorating.count
-        var line = 0
         let withText = textRecorded
-        while line < laid.lines.count {
+        for line in 0..<laid.lines.count {
             if decorated {
                 decorate(laid.lines[line], x, y, [.Underline, .Overline], ink)
             }
@@ -5371,8 +5522,6 @@ public final class Document: ContainerBoxes {
             if decorated {
                 decorate(laid.lines[line], x, y, .LineThrough, ink)
             }
-
-            line += 1
         }
     }
 
@@ -5456,10 +5605,8 @@ public final class Document: ContainerBoxes {
     // own colour or the text's.
     @inline(never)
     fn decorate(_ line: TextLine, _ x: F32, _ y: F32, _ lines: TextDecorationLine, _ ink: Color, central: Bool = false) {
-        var at = decorationFloor
-        while at < decorating.count {
+        for at in decorationFloor..<decorating.count {
             let entry = decorating[at]
-            at += 1
             decorationPath.removeAll(keepingCapacity: true)
             (central ? entry.decoration.central : entry.decoration).append(
                 lines,
@@ -5539,13 +5686,10 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        var at = 0
-        while at < systemIds.count {
+        for at in 0..<systemIds.count {
             if systemIds[at] == word {
                 return SystemColor.all[at]
             }
-
-            at += 1
         }
 
         return none
@@ -6126,13 +6270,10 @@ public final class Document: ContainerBoxes {
 
         var current = -1
         if let now = focusedElement {
-            var at = 0
-            while at < order.count {
+            for at in 0..<order.count {
                 if order[at] === now {
                     current = at
                 }
-
-                at += 1
             }
         }
 
@@ -6243,6 +6384,23 @@ public final class Document: ContainerBoxes {
     /// The element the pointer is over, as the last pointer event found it.
     public var hovered: Element? => hoveredElement
 
+    /// The surface the last pointer event was dispatched on, whose space its
+    /// position is in; the primary before any, or once that one is gone.
+    /// While the pointer is captured it is the window it was pressed in,
+    /// wherever the pointer is, which is how a drag from one window to
+    /// another is followed (`WindowHost.locate`).
+    public var pointerSurface: Surface {
+        get {
+            if let last = pointedOn {
+                if last.belongs(to: self) {
+                    return last
+                }
+            }
+
+            return primary
+        }
+    }
+
     /// The element that has the pointer captured, or none.
     public var captured: Element? => capturedElement
 
@@ -6262,7 +6420,8 @@ public final class Document: ContainerBoxes {
     /// Takes the pointer from the element that has it captured, which hears
     /// a `PointerPhase.Cancel` first, so that the drag it held the pointer
     /// for ends with nothing carried out: what a control disabled during a
-    /// drag does. Nothing where the pointer is not captured.
+    /// drag does. Nothing where the pointer is not captured. A drag within
+    /// the document (`startDrag`) is given up as well.
     ///
     /// ```sable
     /// let document = Document()
@@ -6275,6 +6434,7 @@ public final class Document: ContainerBoxes {
     /// assert(last! == PointerPhase.Cancel && document.captured == none)
     /// ```
     public fn cancelCapture() {
+        dragging?.cancel()
         guard let holder = capturedElement else {
             return
         }
@@ -6380,7 +6540,26 @@ public final class Document: ContainerBoxes {
     /// ```
     @discardable
     public fn dispatch(_ event: PointerEvent, on surface: Surface? = none) -> Element? {
+        if zoomed != 1 {
+            var ours = event
+            ours.x = event.x / zoomed
+            ours.y = event.y / zoomed
+            return route(ours, on: surface)
+        }
+
+        return route(event, on: surface)
+    }
+
+    // The same, its position in the document's pixels.
+    fn route(_ event: PointerEvent, on surface: Surface?) -> Element? {
         pointing = event
+        pointedOn = surface
+        if let held = dragging {
+            if held.latest.pointer == event.pointer {
+                return dragged(held, event, surface ?? primary)
+            }
+        }
+
         let under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y, on: surface ?? primary)
         hover(under, event)
         var target = under
@@ -6453,6 +6632,16 @@ public final class Document: ContainerBoxes {
         // a handler of this key, is shown.
         if event.phase == .Down {
             keyboardMode = true
+            if let held = dragging {
+                if event.key == .Escape {
+                    // It gives the drag up and nothing else: a dialog the
+                    // drag is out of stays open.
+                    held.cancel()
+                    let taken = RoutedEvent(event, source: keyTarget)
+                    taken.handled = true
+                    return taken
+                }
+            }
         }
 
         let routed = EventRouter.raise(event, at: keyTarget)
@@ -6493,9 +6682,20 @@ public final class Document: ContainerBoxes {
     /// ```
     @discardable
     public fn dispatch(_ event: ScrollEvent, on surface: Surface? = none) -> Element? {
-        let target = hitTest(x: event.x, y: event.y, on: surface ?? primary)
+        var ours = event
+        if zoomed != 1 {
+            ours.x = event.x / zoomed
+            ours.y = event.y / zoomed
+            if event.unit == .Pixel {
+                // The content goes as far as the fingers did.
+                ours.deltaX = event.deltaX / zoomed
+                ours.deltaY = event.deltaY / zoomed
+            }
+        }
+
+        let target = hitTest(x: ours.x, y: ours.y, on: surface ?? primary)
         if let receiving = target {
-            EventRouter.raise(event, at: receiving)
+            EventRouter.raise(ours, at: receiving)
         }
 
         return target
@@ -6544,9 +6744,19 @@ public final class Document: ContainerBoxes {
     /// ```
     @discardable
     public fn dispatch(_ event: DropEvent, on surface: Surface? = none) -> Element? {
-        let target = hitTest(x: event.x, y: event.y, on: surface ?? primary)
+        var ours = event
+        if zoomed != 1 {
+            ours.x = event.x / zoomed
+            ours.y = event.y / zoomed
+        }
+
+        // What showed where it would go shows it no more.
+        var over = DragOverEvent(x: ours.x, y: ours.y)
+        over.text = event.text
+        leaveDragged(over)
+        let target = hitTest(x: ours.x, y: ours.y, on: surface ?? primary)
         if let receiving = target {
-            EventRouter.raise(event, at: receiving)
+            EventRouter.raise(ours, at: receiving)
         }
 
         return target
@@ -6817,8 +7027,7 @@ public final class Document: ContainerBoxes {
         let now = styles.updater.now
         var done: Element[] = []
         var kept = 0
-        var at = 0
-        while at < held.leaving.count {
+        for at in 0..<held.leaving.count {
             let element = held.leaving[at]
             if holds(element) && element.parentLink != none && moving(element, now) {
                 held.leaving[kept] = element
@@ -6826,8 +7035,6 @@ public final class Document: ContainerBoxes {
             } else {
                 done.append(element)
             }
-
-            at += 1
         }
 
         while held.leaving.count > kept {
@@ -6929,8 +7136,7 @@ public final class Document: ContainerBoxes {
         let now = styles.updater.now
         var done: Element[] = []
         var kept = 0
-        var at = 0
-        while at < held.moving.count {
+        for at in 0..<held.moving.count {
             let element = held.moving[at]
             if holds(element) && styles.animator.isMoving(element.node, at: now) {
                 held.moving[kept] = element
@@ -6938,8 +7144,6 @@ public final class Document: ContainerBoxes {
             } else {
                 done.append(element)
             }
-
-            at += 1
         }
 
         while held.moving.count > kept {
@@ -7901,8 +8105,9 @@ public final class Document: ContainerBoxes {
 
     // ---- Generated boxes ----------------------------------------------------
 
-    /// The box an element's `::before` or `::after` generates, as the last
-    /// style pass left it; none where it generates none.
+    /// The box an element's `::before` or `::after` generates, or a list
+    /// item's `::marker`, as the last style pass left it; none where it
+    /// generates none.
     ///
     /// An element generates one where the pseudo-element's `content` is a
     /// list of strings, `attr()`s of the element, `counter()`s,
@@ -7913,6 +8118,13 @@ public final class Document: ContainerBoxes {
     /// `counter-set`) and the quotes' depth are counted over the document in
     /// order, as CSS Lists 3 § 4 has them; `quotes` gives the quotes. A
     /// `url()` is an image of the size the document's `images` give it.
+    ///
+    /// An element of `display: list-item` generates a `::marker` (CSS Lists
+    /// 3 § 3): the image its `list-style-image` names, or else its
+    /// `list-style-type` over the `list-item` counter, unless a `::marker`
+    /// rule's `content` says what. A rule sets of it what
+    /// `PseudoElement.takes(_:)` says. Its `accessibleName` is how the
+    /// counter style has it said (`CounterStyleTable.spoken(_:in:)`).
     ///
     /// The box is its element's first or last child where it is laid out
     /// and drawn, styled by the rules that name the pseudo-element and
@@ -7966,6 +8178,7 @@ public final class Document: ContainerBoxes {
         if contentProperty < 0 {
             contentProperty = styles.properties.intern("content")
             listStyleType = styles.properties.intern("list-style-type")
+            listStyleImage = styles.properties.intern("list-style-image")
         }
 
         let outer = sweeping
@@ -8121,8 +8334,8 @@ public final class Document: ContainerBoxes {
 
     // A box's text from the counters and quotes where it is; whether its
     // content counts at all.
-    fn reword(_ box: Element, _ owner: Element, _ counters: GeneratedCounters, _ depth: Int) -> Bool {
-        guard let content = (box as! GeneratedBox).content else {
+    fn reword(_ box: GeneratedBox, _ owner: Element, _ counters: GeneratedCounters, _ depth: Int) -> Bool {
+        guard let content = box.content else {
             return false
         }
 
@@ -8136,12 +8349,13 @@ public final class Document: ContainerBoxes {
         }
 
         let text = counters.text(content, owner, quotes, depth)
+        box.spoken = counters.spoken
         if box.text != text {
             box.text = text
             refresh(box, force: false)
             box.invalidate(.Measure)
             rehouseText(owner)
-            if (box as! GeneratedBox).pseudo == .Marker {
+            if box.pseudo == .Marker {
                 placeMarker(box)
             }
         }
@@ -8189,9 +8403,10 @@ public final class Document: ContainerBoxes {
     // its element's first line; where it is `outside`, an atomic box on
     // that line with as wide a margin before it the other way as it is
     // wide, so that it ends where the line begins and takes no room on it,
-    // on the line's baseline. What `list-style-position` says, which it
-    // inherits.
-    fn marker(_ box: Element, _ style: ComputedStyle, _ built: inout LayoutStyle) {
+    // on the line's baseline; layout puts it beside the first line in a
+    // block its element starts with (`LayoutTree.setOutsideMarker`). What
+    // `list-style-position` says, which it inherits.
+    fn marker(_ box: GeneratedBox, _ style: ComputedStyle, _ built: inout LayoutStyle) {
         if listStylePosition < 0 {
             listStylePosition = styles.properties.intern("list-style-position")
         }
@@ -8202,14 +8417,24 @@ public final class Document: ContainerBoxes {
         }
 
         built.display = outside ? .InlineBlock : .Inline
+        layout.setOutsideMarker(box.layoutId, outside)
+        var wide = box.naturalSize?.width ?? box.shapeText()?.advance ?? 0
+        if box.content?.spaced ?? false {
+            // The space after a `list-style-image`.
+            if let fonts = chain(for: box.family) {
+                let space = ShapedText(" ", fonts: fonts, size: box.computedFontSize).advance
+                built.setMargin(.End, .points(space))
+                wide += space
+            }
+        }
+
         if outside {
-            let wide = box.shapeText()?.advance ?? 0
             built.setMargin(.Start, .points(-wide))
         }
     }
 
     // A marker whose text moved, its margin with it.
-    fn placeMarker(_ box: Element) {
+    fn placeMarker(_ box: GeneratedBox) {
         if !box.layoutId.isValid || !box.node.isValid {
             return
         }
@@ -8222,7 +8447,8 @@ public final class Document: ContainerBoxes {
     }
 
     // A list item's marker (CSS Lists 3 § 3): its '::marker's `content`
-    // where that is not `normal`, or else what `list-style-type` makes of
+    // where that is not `normal`, or else the image `list-style-image`
+    // names, where the document has it, or what `list-style-type` makes of
     // the `list-item` counter — a counter style's marker, a string, or
     // nothing for `none`. One for an element that is not a list item, or
     // whose marker makes nothing, goes. 1 where it applied a style to it.
@@ -8260,6 +8486,13 @@ public final class Document: ContainerBoxes {
                 }
 
                 read = GeneratedContent.marker(type)
+                if let value = own.value(of: listStyleImage) {
+                    if let drawn = GeneratedContent.markerImage(styles.values.text(of: value)) {
+                        if images.handle(named: drawn.image!) != none {
+                            read = drawn
+                        }
+                    }
+                }
             }
         }
 
@@ -8271,12 +8504,18 @@ public final class Document: ContainerBoxes {
             return 0
         }
 
-        return fill(element, .Marker, existing, content)
+        let applied = fill(element, .Marker, existing, content)
+        if let box = existing {
+            // Its margin is as wide as what it holds now.
+            placeMarker(box)
+        }
+
+        return applied
     }
 
     // A box given its content: made where its element has none of the
     // kind, or given what moved. 1 where it applied a style to it.
-    fn fill(_ element: Element, _ pseudo: PseudoElement, _ existing: Element?, _ read: GeneratedContent) -> Int {
+    fn fill(_ element: Element, _ pseudo: PseudoElement, _ existing: GeneratedBox?, _ read: GeneratedContent) -> Int {
         // What counts is given its text by the walk after this pass.
         var text = read.counts ? (existing?.text ?? "") : read.text(element)
         if read.image != none {
@@ -8290,7 +8529,8 @@ public final class Document: ContainerBoxes {
         }
 
         if let box = existing {
-            (box as! GeneratedBox).content = read
+            box.content = read
+            box.spoken = none
             if box.text != text {
                 box.text = text
             }
@@ -8315,36 +8555,34 @@ public final class Document: ContainerBoxes {
             element.paragraph = none
         }
 
-        // Held as an `Element`, as `GeneratedPair` says why.
-        let generatedBox = GeneratedBox(pseudo, of: element)
-        generatedBox.content = read
-        let plain: Element = generatedBox
-        plain.text = text
-        plain.node = styles.tree.createPseudo(pseudo, of: element.node)
-        plain.documentLink = self
-        register(plain)
-        plain.layoutId = layout.createNode()
+        let made = GeneratedBox(pseudo, of: element)
+        made.content = read
+        made.text = text
+        made.node = styles.tree.createPseudo(pseudo, of: element.node)
+        made.documentLink = self
+        register(made)
+        made.layoutId = layout.createNode()
         if pseudo == .After {
-            layout.addChild(element.layoutId, plain.layoutId)
+            layout.addChild(element.layoutId, made.layoutId)
         } else {
             // A marker first, then a '::before' (CSS Lists 3 § 3).
             let first = pseudo == .Before && generated?.pair(of: element)?.marker != none
-            layout.insertChild(element.layoutId, plain.layoutId, at: first ? 1 : 0)
+            layout.insertChild(element.layoutId, made.layoutId, at: first ? 1 : 0)
         }
 
         let boxes = generated ?? GeneratedBoxes()
         generated = boxes
         var pair = boxes.pair(of: element)
         if pair == none {
-            let made = GeneratedPair()
-            boxes.pairs[element.layoutId.index] = made
-            pair = made
+            let fresh = GeneratedPair()
+            boxes.pairs[element.layoutId.index] = fresh
+            pair = fresh
         }
 
-        pair!.set(pseudo, plain)
-        styles.updater.resolve(plain.node)
-        refresh(plain, force: true)
-        plain.invalidate(.Measure)
+        pair!.set(pseudo, made)
+        styles.updater.resolve(made.node)
+        refresh(made, force: true)
+        made.invalidate(.Measure)
         // Its element's own text goes between its boxes.
         rehouseText(element)
         return 1
@@ -8367,8 +8605,8 @@ public final class Document: ContainerBoxes {
     }
 
     // A box its element generates no more.
-    fn drop(_ box: Element) {
-        let pseudo = (box as! GeneratedBox).pseudo
+    fn drop(_ box: GeneratedBox) {
+        let pseudo = box.pseudo
         let element = box.parentLink!
         unhouse(box)
         if element.layoutId.isValid {
@@ -8540,10 +8778,8 @@ public final class Document: ContainerBoxes {
                     next.invalidate(.Style)
                 } else {
                     let handle = inlineBlock(next, held)
-                    var at = 0
-                    while at < held.properties.count {
+                    for at in 0..<held.properties.count {
                         styles.inlineStyles.put(handle, property: at, readInline(held, at))
-                        at += 1
                     }
 
                     next.invalidate(.Style)
@@ -8553,10 +8789,8 @@ public final class Document: ContainerBoxes {
             next.measuring = false
             next.sizing = false
             next.gridded = false
-            var at = 0
-            while at < next.attributeKeys.count {
+            for at in 0..<next.attributeKeys.count {
                 styles.tree.setAttribute(next.node, next.attributeKeys[at], next.attributeValues[at])
-                at += 1
             }
 
             if (next.currentState | next.heldStates) != .None {
@@ -8870,7 +9104,6 @@ public final class Document: ContainerBoxes {
         }
 
         while true {
-            var at = 0
             // A surface's root is laid out on its own (`createSurface`): it
             // has a node and no place among its parent's. A `::before` is
             // before them all.
@@ -8879,7 +9112,7 @@ public final class Document: ContainerBoxes {
                 laid = generated!.offset(of: element)
             }
 
-            while at < element.childCount {
+            for at in 0..<element.childCount {
                 let child = element.child(at: at)
                 let own = child.surfaceLink != none
                 if !child.layoutId.isValid {
@@ -8892,8 +9125,6 @@ public final class Document: ContainerBoxes {
                 if !own {
                     laid += 1
                 }
-
-                at += 1
             }
 
             if element.childCount > 0 {
@@ -8942,14 +9173,11 @@ public final class Document: ContainerBoxes {
             index = generated!.offset(of: owner)
         }
 
-        var at = 0
-        while at < element.position {
+        for at in 0..<element.position {
             let sibling = owner.child(at: at)
             if sibling.layoutId.isValid && sibling.surfaceLink == none {
                 index += 1
             }
-
-            at += 1
         }
 
         return index
@@ -9088,13 +9316,10 @@ public final class Document: ContainerBoxes {
     // Whether an element is among those that keep their place in the frame
     // under way.
     fn keepsFrames(_ element: Element) -> Bool {
-        var at = 0
-        while at < framesKept {
+        for at in 0..<framesKept {
             if Document.same(framing[at].element, element) {
                 return true
             }
-
-            at += 1
         }
 
         return false
@@ -9424,11 +9649,11 @@ struct PaintProperties {
             support.declare(property, reads: { values, id in PaintProperties.isRadius(values.text(of: id)) })
         }
 
-        // The draw pass draws a band of any style but `none` and `hidden`
-        // (which layout reads) as `solid`, and no other.
-        let solid = [names.intern("solid")] as Int[]
+        // Every line style but `none` and `hidden`, which layout reads and
+        // declares.
+        let lines = PaintProperties.words(names, BorderLineStyle.words)
         for property in ["border-left-style", "border-top-style", "border-right-style", "border-bottom-style", "border-inline-start-style", "border-inline-end-style"] as String[] {
-            support.declare(names.intern(property), keywords: solid)
+            support.declare(names.intern(property), keywords: lines)
         }
 
         support.declare(opacity, percentages: true, numbers: true)
@@ -9466,8 +9691,10 @@ struct PaintProperties {
         support.declare(decorationThickness, keywords: [names.intern("auto"), names.intern("from-font")], lengths: true, percentages: true)
         support.declare(underlineOffset, keywords: [names.intern("auto")], lengths: true, percentages: true)
         support.declare(underlinePosition, keywords: [names.intern("auto"), names.intern("from-font"), names.intern("under")])
-        // As `outlineOf` reads them: the styles `StyleOutline` draws.
-        support.declare(outlineStyle, keywords: PaintProperties.words(names, ["none", "solid", "double", "auto"]))
+        // As `outlineOf` reads them: a border's styles but `hidden`, and
+        // `auto` (CSS UI 4 § 3.2).
+        support.declare(outlineStyle, keywords: lines)
+        support.declare(outlineStyle, keywords: PaintProperties.words(names, ["none", "auto"]))
         support.declare(outlineWidth, keywords: PaintProperties.words(names, ["thin", "medium", "thick"]), lengths: true)
         support.declare(outlineColor, keywords: [currentColor, names.intern("auto")], colours: true)
         support.declare(outlineOffset, lengths: true)

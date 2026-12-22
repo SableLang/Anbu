@@ -73,7 +73,7 @@ key is made. `ElementPropertyKey.find(_:on:)` is called when markup is bound
 | An attribute of Anbu's own that something reads at run time | In docs/05 §5.4's list: "an attribute of its own" still makes the library fall back to source. |
 | `willSet`/`didSet` on a stored property | An observed property is in the same list, still. It would also put a field on every element for every property its type declares, which the sparse values exist to avoid (#117: an element is already ~4× Vixen's bytes). |
 | A stored property with `field` accessors | Same per-element cost, and no inheritance through the tree, no lookup by name. |
-| A generic `Element.value(of:)`/`set(_:_:)` | Sable 0.6.0 could not call a generic method of a class with subclasses; 0.7.0 can (Rikarin/Sable#446). The accessor would be the same four lines with the receiver moved, so it is a choice of spelling, not a gap, and #106 weighs it. |
+| A generic `Element.value(of:)`/`set(_:_:)` | The accessor would be the same four lines with the receiver moved: a second spelling of `value(of:)`/`set(_:on:)` that says nothing more. |
 | A subscript on the key, `Gauge.levelProperty[self]` | Saves a few characters, adds a second spelling of `value(of:)`/`set(_:on:)`. |
 | Deriving the list by reflection | `Sable.Core`'s reflection (`TypeInfo`, `Mirror`) sees stored fields and methods, not static members, and needs `@reflectable` on the type. |
 

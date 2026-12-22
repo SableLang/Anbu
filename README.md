@@ -50,9 +50,9 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([licence](src/Symbols/MaterialDesignIcons.LICENSE)) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
-| `Anbu.Testing` | extension | mounting, querying by selector, raising input, image comparison | `Vixen.Ui.Testing` (4.9k) |
+| `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison, a trace of a failed test | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
-| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`), or shown live in an editor (`PreviewLink`, `PreviewView`) | new in this port, after SwiftUI's `#Preview` |
+| `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`), or shown live in an editor (`PreviewLink`, `PreviewView`), and a running program's window inspected (`WindowInspector`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
 | `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
@@ -190,12 +190,52 @@ with `vim.filetype.add({ extension = { axml = "axml", acss = "acss" } })`.
 
 `anbu preview [--watch] [--out <dir>] [<Component>[/<Preview>]…]` draws
 each component's `@preview`s to PNGs, and with `--watch` again on each save
-(#639). An editor shows them live instead (#656): it listens with
+(#639). The program's `PreviewBoard` gives each the fonts, sheets and
+components the program has, and with `utilities: true` its utility classes
+over the sheets' `@theme`, one added in a saved file as well. `--scheme dark`,
+`--size 400x300` and `--text-scale 1.3`, each as often as wanted, draw every
+preview in each setting they make together, to files such as
+`Card-wide@dark-400x300-text1.3.png`.
+
+An editor that shows the PNGs adds `--json`: each line of standard output that
+starts with `{` is one drawing, with its file, its message, its problems
+(file, line and column) and its elements, each with its box and the place in
+the `.axml` that made it, so a press on the picture finds the markup and the
+caret finds the element. Text it has not saved it gives over the channel
+below, with everything else here.
+
+An editor shows previews live instead (#656): it listens with
 `PreviewLink.listen(name:)`, runs the program with the link's `request` in
 `ANBU_PREVIEW` (`anbu preview --connect <name>` says the same), and places a
 `PreviewView`, which draws what the program's component draws and sends it
-the pointer, the wheel, the keys and the text; `src/Previews/Previews.sb`
-has the messages. CI runs `anbu fmt --check src examples` and `anbu check
+the pointer, the wheel, the keys and the text. `PreviewClient.edited` gives a
+file's text as it is typed, and `PreviewSession.show(in:)` another size,
+scheme or text scale. The same session tells of the elements with their boxes
+and markup (`followsTree`, `pick`, `outline`), of one element's styles with
+the rules that won and lost (`styled`, `hold`, `attempt`), and of the layers
+(`followsLayers`).
+
+A running program's window is inspected the same way, in any build, and only
+where its environment asks: with `ANBU_INSPECT` set to the name an editor
+listens by, a program that calls
+
+```sable
+types.keepsOrigins = WindowInspector.isAsked
+let inspector = WindowInspector.fromEnvironment(document, wake: { host.wake() })
+// … and once a frame, after the document's passes:
+inspector?.poll()
+```
+
+connects to it, and the editor opens its window with
+`PreviewClient.inspect("main")`. Nothing listens in the program and no network
+port is used. An editor's messages are Open, Show, Attach, Close, Pointer,
+Scroll, Key, Typed, Composed, Blurred, Hold, HoldOn, Text, Inspect, Pick,
+Outline, Styles and Attempt; a program's are Hello, FontFile, Font, Image,
+Drawn, Problems, NeedsBuild, Tree, Picked, Styled and Layers. Each is a frame
+of a length, a kind and its values; `src/Previews/Previews.sb` says what each
+is for.
+
+CI runs `anbu fmt --check src examples` and `anbu check
 examples/markup-code/ui`.
 
 ## What is waiting on Sable

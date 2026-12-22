@@ -39,7 +39,9 @@ import Sable.Time
 /// (`TerminalLine.version`). While the view is scrolled to its end it
 /// stays there as output comes; scrolled up, it stays on the text it
 /// shows, for as long as the scrollback keeps it. A program's synchronised
-/// output (`?2026`) is shown when it ends.
+/// output (`?2026`) is shown when it ends, or after
+/// `synchronizedOutputLimit` where it does not. Box drawing and block
+/// characters are drawn as shapes that join, not as the font's glyphs.
 ///
 /// **Its size is the program's:** as many columns and rows as whole cells
 /// fit, which the screen is made (`TerminalScreen.resize(columns:rows:)`)
@@ -63,11 +65,18 @@ import Sable.Time
 /// held. The wheel scrolls the scrollback, and over the alternate screen
 /// is the program's: its mouse report, or the arrows.
 ///
+/// **Finding:** `showFind()` — Control-Shift-F, Command-F on a Mac — shows
+/// the find widget of a `CodeEditor` (`CodeFindWidget`), which looks through
+/// the scrollback and the screen, the lines a wrap cut joined, and selects
+/// what it finds.
+///
 /// **Its look is the theme's:** `--terminal-background`,
 /// `--terminal-foreground`, `--terminal-cursor`, `--terminal-selection`
 /// and `--terminal-color-0` to `--terminal-color-15`, each falling back
 /// to the theme's surface, text and selection colours and to xterm's
-/// palette. The cursor is a block, a line under or a bar before its cell
+/// palette; a program that asks what they are (OSC 4, 10 and 11) is told,
+/// and one that reverses the screen (`?5`) has the two first change places
+/// (the class `reverse`). The cursor is a block, a line under or a bar before its cell
 /// (`TerminalScreen.cursorShape`), blinking every `cursorBlink` while the
 /// view has the focus, and a hollow box without it. The bell and the rest
 /// of what a program says besides the screen are routed as
@@ -103,6 +112,12 @@ public final class TerminalView: Control, TextInputTarget {
     /// less for a cursor that does not blink.
     public var cursorBlink: Duration = .milliseconds(530)
 
+    /// How long a program's synchronised output (`?2026`) may go on before
+    /// what it has drawn is shown and the mode ended for it, by the
+    /// document's clock: a program that stopped in the middle of a frame
+    /// does not leave its terminal still.
+    public var synchronizedOutputLimit: Duration = .milliseconds(1000)
+
     @sideways
     let probe: Element
 
@@ -125,6 +140,10 @@ public final class TerminalView: Control, TextInputTarget {
     var unit: SelectionUnit = .Character
     var boxed: Bool = false
     var selecting: Bool = false
+
+    // Whether the selection is a match found, which one cell may be, as a
+    // press that has not moved may not.
+    var picked: Bool = false
     var presses: Int = 0
     var pressedAt: Duration = .zero
     var pressedX: F32 = 0
@@ -142,6 +161,15 @@ public final class TerminalView: Control, TextInputTarget {
     var toldRows: Int = 0
     var hasFocus: Bool = false
     var composing: String = ""
+
+    // Whether output is held until a program's synchronised output ends,
+    // and the time of the first frame since it was.
+    var holding: Bool = false
+    var heldFrom: Duration? = none
+
+    // Its find widget, once it was shown, and what that looks through.
+    var finder: CodeFindWidget? = none
+    var finding: TerminalFindHost? = none
 
     // The lines gone from the top of the scrollback when it was last drawn.
     var droppedShown: Int = 0
@@ -175,6 +203,7 @@ public final class TerminalView: Control, TextInputTarget {
 
         panel.rowCount = screen.lineCount
         droppedShown = screen.droppedLines
+        screen.themeColor = [weak self] (color, isBackground) => self?.themed(color, isBackground: isBackground)
         listen()
     }
 
@@ -198,7 +227,23 @@ public final class TerminalView: Control, TextInputTarget {
     /// does; a program's synchronised output waits for its end.
     public fn refresh() {
         if screen.modes.contains(.SynchronizedOutput) {
+            if !holding {
+                holding = true
+                heldFrom = none
+                document?.requestFrames(for: self)
+            }
+
             return
+        }
+
+        holding = false
+        let reversed = screen.modes.contains(.ReverseVideo)
+        if reversed != hasClass("reverse") {
+            if reversed {
+                addClass("reverse")
+            } else {
+                removeClass("reverse")
+            }
         }
 
         following = following || atEnd
@@ -217,6 +262,35 @@ public final class TerminalView: Control, TextInputTarget {
         selectionLayer.invalidate(.Draw)
         cursorLayer.invalidate(.Draw)
         placeComposition()
+        textChanged()
+    }
+
+    // What the theme shows one of the 16 colours or a default one as, for
+    // a program that asks: as of the last style pass, which may not have
+    // seen the screen reversed yet, or back.
+    fn themed(_ color: TerminalColor, isBackground: Bool) -> TerminalColor? {
+        guard let shownIn = document else {
+            return none
+        }
+
+        var name = ""
+        if let index = color.index {
+            name = "--terminal-palette-\(index)"
+        } else {
+            let behind = screen.modes.contains(.ReverseVideo) != hasClass("reverse")
+            name = isBackground != behind ? "--terminal-back" : "--terminal-fore"
+        }
+
+        guard let written = shownIn.styleText(of: self, name) else {
+            return none
+        }
+
+        guard let shown = Color.parse(written.trimmed()) else {
+            return none
+        }
+
+        let pixel = shown.rgba8
+        return .Rgb(pixel.r, pixel.g, pixel.b)
     }
 
     // Routes the screen's answers and notices.
@@ -359,8 +433,42 @@ public final class TerminalView: Control, TextInputTarget {
 
     /// The blink: lit for `cursorBlink`, then dark for as long, while it
     /// has the focus and the program lets the cursor blink; it starts lit
-    /// again whenever something is typed or the focus comes back.
+    /// again whenever something is typed or the focus comes back. And the
+    /// end of synchronised output that has gone on for too long
+    /// (`synchronizedOutputLimit`).
     public override fn onFrame(_ now: Duration) -> Bool {
+        let waits = awaitOutput(now)
+        return blink(now) || waits
+    }
+
+    public override fn onAttached() {
+        super.onAttached()
+        if holding {
+            document?.requestFrames(for: self)
+        }
+    }
+
+    // Whether output is held still, once what was held too long is shown.
+    fn awaitOutput(_ now: Duration) -> Bool {
+        if !holding {
+            return false
+        }
+
+        guard let from = heldFrom else {
+            heldFrom = now
+            return true
+        }
+
+        if now - from < synchronizedOutputLimit {
+            return true
+        }
+
+        screen.endSynchronizedOutput()
+        refresh()
+        return false
+    }
+
+    fn blink(_ now: Duration) -> Bool {
         if !hasFocus {
             restartBlink()
             return false
@@ -392,8 +500,14 @@ public final class TerminalView: Control, TextInputTarget {
         cursorChanged()
     }
 
-    // The cursor drawn again: its row, for a block, and the layer.
+    // The cursor drawn again: its row, for a block, and the layer. Not
+    // while output is held, whose half-made row that would show: `refresh`
+    // does it then.
     fn cursorChanged() {
+        if holding {
+            return
+        }
+
         if let row = panel.row(for: cursorItem) {
             bind(row as! TerminalRow, cursorItem)
         }
