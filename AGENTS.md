@@ -131,6 +131,10 @@ sable fmt --check
 
 ## Language habits
 
+[Sable's best practices](https://github.com/Rikarin/Sable/blob/master/docs/10-best-practices.md)
+say which construct to reach for, what each costs, and what to write in place
+of a habit from C#. On top of it:
+
 - `_ = expr` discards a value; `let _ = expr` is a lint warning.
 - An `if let`/`while let` binding ends with the statement or the loop turn.
 - A computed property is `var x: T => expr`, or `var x: T { get { ... } }`.
