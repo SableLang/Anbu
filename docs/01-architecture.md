@@ -112,9 +112,14 @@ import `Anbu.Charts.Geo`.
   its subject and its patterns, so that each over one subject chooses its
   own and a pattern changed since the build is M346. The build works
   each out as a value that follows the signals it reads, and works again
-  one that reads the code's members after the code refreshes. `on:`,
-  `bind:`, `change:` and `ref` stay paths, which name a handler, a signal
-  or an element. An expression written since the program was built, in a
+  one that reads the code's members after the code refreshes. What
+  `on:`, `bind:` and `change:` name, a handler or a signal, is compiled
+  the same way where it is a member of a typed value (#643):
+  `on:click="@debug.stepOver"` calls the method and `bind:value=
+  "@debug.entry"` binds the `Signal` of a `@param debug: Debugger`, of a
+  member of the code, or of an `@for`'s item, so a page is given one store
+  and reads, calls and binds it by one name. Any other name is a path into
+  the scope, as a `ref`'s is. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
   A compiled document is checked as it is compiled, where its file imports
