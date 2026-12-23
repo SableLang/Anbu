@@ -22,10 +22,11 @@ import Sable.Text
 /// **Every edit is reported, and what is anchored to the text moves with
 /// it.** Each insertion, deletion or new text is a `CodeChange` — the range
 /// replaced, the text put in, and the buffer's `version` after it — which
-/// every observer hears (`observe`); and before they hear it, the buffer
-/// moves each range tracked in it (`track`), so a diagnostic, a fold, a
-/// caret of another view on the same buffer, are where their text went.
-/// With nothing tracked, an edit moves nothing.
+/// every observer hears (`observe`), each of them in the order of their
+/// versions; and before they hear it, the buffer moves each range tracked
+/// in it (`track`), so a diagnostic, a fold, a caret of another view on the
+/// same buffer, are where their text went. With nothing tracked, an edit
+/// moves nothing.
 ///
 /// **No undo of its own.** Undo belongs to the application, which has to
 /// interleave it with everything else it does (a rename across three files,
@@ -48,8 +49,13 @@ import Sable.Text
 public final class CodeBuffer {
     let rows: CodeLineList<String> = CodeLineList(chunks: [[""]])
     var plain: Bool = true
-    var watchers: (Int, (CodeChange) -> Void)[] = []
+    var watchers: CodeWatcher[] = []
     var lastWatcher: Int = 0
+
+    // The changes being told to the observers, and how many edits are
+    // telling them: one, but where an observer edits as it hears one.
+    var telling: CodeChange[] = []
+    var tellers: Int = 0
     var marks: TrackedRange[] = []
 
     /// How many edits it has had: one more with each change its observers
@@ -129,15 +135,22 @@ public final class CodeBuffer {
             return rows[from.line].slice(from: from.column, to: to.column)
         }
 
+        // Gathered and joined once: adding a line at a time copies all
+        // there is so far for each.
         let first = rows[from.line]
-        var built = first.slice(from: from.column, to: first.count)
+        var pieces: String[] = []
+        pieces.reserveCapacity(to.line - from.line + 1)
+        pieces.append(first.slice(from: from.column, to: first.count))
         var at = from.line + 1
         while at < to.line {
-            built = built + "\n" + rows[at]
+            pieces.append(rows[at])
             at += 1
         }
 
-        return built + "\n" + rows[to.line].slice(from: 0, to: to.column)
+        pieces.append(rows[to.line].slice(from: 0, to: to.column))
+        let made = pieces.joined(separator: "\n")
+        CodeWork.add(made.utf8Count)
+        return made
     }
 
     /// Puts text in at a place; `\n` (or `\r\n`) in it splits the line.
@@ -299,15 +312,19 @@ public final class CodeBuffer {
     /// is then divided where UAX #29 says,** so that `編集するためのボタン`,
     /// a language with no spaces between its words, is not jumped whole;
     /// `fooBar`, `foo_bar` and `abc123` are one word to it as well.
+    ///
+    /// A mark is of the class of the letter it is on, as all of a grapheme
+    /// cluster is of its first character's: `e` and U+0301 are not come
+    /// between.
     public fn wordStart(_ position: TextPosition) -> TextPosition {
         let at = clamp(position)
         if at.column == 0 {
             return back(at)
         }
 
-        let line = CodeBuffer.characters(rows[at.line])
+        let line = CodeBuffer.classes(rows[at.line])
         var index = at.column
-        while index > 0 && line[index - 1].isWhitespace {
+        while index > 0 && line[index - 1] == .Space {
             index -= 1
         }
 
@@ -315,26 +332,26 @@ public final class CodeBuffer {
             return at.at(column: 0)
         }
 
-        let word = CodeBuffer.isWord(line[index - 1])
+        let kind = line[index - 1]
         let end = index
-        while index > 0 && !line[index - 1].isWhitespace && CodeBuffer.isWord(line[index - 1]) == word {
+        while index > 0 && line[index - 1] == kind {
             index -= 1
         }
 
-        return at.at(column: word ? lastBreak(rows[at.line], index, end) : index)
+        return at.at(column: kind == .Word ? lastBreak(rows[at.line], index, end) : index)
     }
 
     /// Where Ctrl-Right goes: the end of the word a place is in or just
     /// before, by the rule `wordStart` reads backwards.
     public fn wordEnd(_ position: TextPosition) -> TextPosition {
         let at = clamp(position)
-        let line = CodeBuffer.characters(rows[at.line])
+        let line = CodeBuffer.classes(rows[at.line])
         if at.column >= line.count {
             return forward(at)
         }
 
         var index = at.column
-        while index < line.count && line[index].isWhitespace {
+        while index < line.count && line[index] == .Space {
             index += 1
         }
 
@@ -342,13 +359,13 @@ public final class CodeBuffer {
             return at.at(column: index)
         }
 
-        let word = CodeBuffer.isWord(line[index])
+        let kind = line[index]
         let start = index
-        while index < line.count && !line[index].isWhitespace && CodeBuffer.isWord(line[index]) == word {
+        while index < line.count && line[index] == kind {
             index += 1
         }
 
-        return at.at(column: word ? firstBreak(rows[at.line], start, index) : index)
+        return at.at(column: kind == .Word ? firstBreak(rows[at.line], start, index) : index)
     }
 
     /// How many characters of whitespace a line starts with: its length if
@@ -373,9 +390,9 @@ public final class CodeBuffer {
     /// empty where there is none.
     public fn word(before position: TextPosition) -> String {
         let at = clamp(position)
-        let line = CodeBuffer.characters(rows[at.line])
+        let line = CodeBuffer.classes(rows[at.line])
         var index = at.column
-        while index > 0 && CodeBuffer.isWord(line[index - 1]) {
+        while index > 0 && line[index - 1] == .Word {
             index -= 1
         }
 
@@ -398,19 +415,41 @@ public final class CodeBuffer {
     /// Hears every edit from now on, made by an editor or by anyone else,
     /// as what it replaced and with what (`CodeChange`), after the ranges
     /// tracked in it have moved; a token to stop with.
+    ///
+    /// **In the order of the versions, whoever edits.** One that edits the
+    /// buffer as it hears a change has the observers after it hear that
+    /// change first, then its own: a copy kept by the changes stays a copy.
+    /// The text is then already newer than the change they are told of
+    /// first, which `CodeChange.version` beside `version` shows.
+    ///
+    /// ```sable
+    /// let buffer = CodeBuffer("xy")
+    /// buffer.observe((change: CodeChange) -> Void => {
+    ///     if change.text == "(" {
+    ///         buffer.insert(")", at: change.end)
+    ///     }
+    /// })
+    /// var heard: String[] = []
+    /// buffer.observe((change: CodeChange) -> Void => { heard.append(change.text) })
+    /// buffer.insert("(", at: TextPosition(line: 0, column: 1))
+    /// assert(buffer.text == "x()y" && heard == ["(", ")"])
+    /// ```
     @discardable
     public fn observe(_ listener: @escaping (CodeChange) -> Void) -> Int {
         lastWatcher += 1
-        watchers.append((lastWatcher, listener))
+        watchers.append(CodeWatcher(lastWatcher, listener, heard: version))
         return lastWatcher
     }
 
     /// Stops hearing edits through what `observe` gave.
     public fn stopObserving(_ token: Int) {
-        var kept: (Int, (CodeChange) -> Void)[] = []
+        var kept: CodeWatcher[] = []
         for watcher in watchers {
-            if watcher.0 != token {
+            if watcher.token != token {
                 kept.append(watcher)
+            } else {
+                // One being told a change hears no other.
+                watcher.heard = .max
             }
         }
 
@@ -478,16 +517,97 @@ public final class CodeBuffer {
         report(change)
     }
 
+    // Tells the observers of a change, each every change it has not heard,
+    // in order: where one edits as it hears a change, the edit is told from
+    // inside that, to observers that have yet to hear the one before it.
     fn report(_ change: CodeChange) {
+        telling.append(change)
+        tellers += 1
         for watcher in watchers {
-            let listener = watcher.1
-            listener(change)
+            var index = 0
+            while index < telling.count {
+                let each = telling[index]
+                if each.version > watcher.heard {
+                    watcher.heard = each.version
+                    let listener = watcher.listener
+                    listener(each)
+                }
+
+                index += 1
+            }
+        }
+
+        tellers -= 1
+        if tellers == 0 {
+            telling.removeAll(keepingCapacity: true)
         }
     }
 
     /// Whether a character is of the word class, which the moves and a
     /// double click agree on: a letter, a digit or `_`.
     static fn isWord(_ character: Char) -> Bool => character.isAlphanumeric || character == '_'
+
+    // The class of each character of a line: of a grapheme cluster, that of
+    // its first character, so that nothing that goes by classes stops
+    // between a letter and its accent.
+    static fn classes(_ text: String) -> CodeCharacterClass[] {
+        var made: CodeCharacterClass[] = []
+        made.reserveCapacity(text.count)
+        if text.isAscii {
+            for character in text {
+                made.append(CodeCharacterClass(character))
+            }
+
+            return made
+        }
+
+        for cluster in text.graphemes {
+            var kind = CodeCharacterClass.Other
+            var isFirst = true
+            for character in cluster {
+                if isFirst {
+                    kind = CodeCharacterClass(character)
+                    isFirst = false
+                }
+
+                made.append(kind)
+            }
+        }
+
+        return made
+    }
+
+    // Whether the characters on both sides of a UTF-8 offset are of one
+    // word: a mark after it is of the word of its letter, if that is of one.
+    static fn joins(_ text: String, at offset: Int) -> Bool {
+        if offset <= 0 || offset >= text.utf8Count {
+            return false
+        }
+
+        let place = String.Index(utf8Offset: offset)
+        let after = text[place]
+        if !CodeBuffer.isWord(after) && !CodeBuffer.isMark(after) {
+            return false
+        }
+
+        var before = text.index(before: place)
+        while before > text.startIndex && CodeBuffer.isMark(text[before]) {
+            before = text.index(before: before)
+        }
+
+        return CodeBuffer.isWord(text[before])
+    }
+
+    // Whether a character goes with the one before it: a combining mark or
+    // a joiner.
+    static fn isMark(_ character: Char) -> Bool {
+        if character.codePoint < 0x300 {
+            return false
+        }
+
+        let kind = character.generalCategory
+        return kind == .NonspacingMark || kind == .SpacingMark || kind == .EnclosingMark || character == '\u{200C}' || character == '\u{200D}'
+    }
 
     // Whether a text is drawn a cell a scalar: ASCII with no tab. What a
     // buffer keeps of all its lines (`plain`) as a shortcut: true from a
@@ -624,6 +744,17 @@ public final class CodeBuffer {
         return made
     }
 
+    static fn string(_ characters: Char[]) -> String {
+        var bytes: U8[] = []
+        bytes.reserveCapacity(characters.count)
+        for character in characters {
+            character.encodeUtf8(into: &bytes)
+        }
+
+        CodeWork.add(bytes.count)
+        return .fromUtf8Lossy(bytes)
+    }
+
     // The last UAX #29 word boundary inside a run of word characters that
     // ends at the caret, walking back; the run's start where there is none.
     // The breaker reads the run alone, which agrees with reading the line:
@@ -663,8 +794,11 @@ public final class CodeBuffer {
         rows.replace(index, removing: count, with: made)
     }
 
+    // A text with `\n` for each of its line breaks.
+    static fn broken(_ text: String) -> String => text.contains("\r") ? text.replacing("\r\n", with: "\n").replacing("\r", with: "\n") : text
+
     static fn split(_ text: String) -> String[] {
-        let lines = text.contains("\r") ? text.replacing("\r\n", with: "\n").replacing("\r", with: "\n").split("\n") : text.split("\n")
+        let lines = CodeBuffer.broken(text).split("\n")
         if lines.isEmpty {
             return [""]
         }
@@ -676,7 +810,7 @@ public final class CodeBuffer {
     // of `lineChunkFilled` for a `CodeLineList`: no array of every line is
     // made and then copied into them (#431).
     static fn chunks(_ text: String) -> String[][] {
-        let whole = text.contains("\r") ? text.replacing("\r\n", with: "\n").replacing("\r", with: "\n") : text
+        let whole = CodeBuffer.broken(text)
         let searched = Substring(whole)
         // A Substring, which a search makes no string of; a Char is made
         // one at every search.
@@ -703,4 +837,18 @@ public final class CodeBuffer {
     static fn within(_ value: Int, _ low: Int, _ high: Int) -> Int => value < low ? low : (value > high ? high : value)
 
     static fn ordered(_ a: TextPosition, _ b: TextPosition) -> (TextPosition, TextPosition) => a > b ? (b, a) : (a, b)
+}
+
+// An observer of a buffer, and the version of the last change it was told
+// of, or that there was when it came.
+final class CodeWatcher {
+    let token: Int
+    let listener: (CodeChange) -> Void
+    var heard: Int
+
+    init(_ token: Int, _ listener: @escaping (CodeChange) -> Void, heard: Int) {
+        self.token = token
+        self.listener = listener
+        self.heard = heard
+    }
 }

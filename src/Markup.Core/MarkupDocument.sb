@@ -506,7 +506,8 @@ public final class MarkupDocument<Target: MarkupTarget> {
                     text.append(" ")
                 }
 
-                line = place.end.line
+                // Its lines from here on, wherever this one began.
+                line += place.end.line - place.start.line
             }
 
             text.append(bodies[at])
@@ -593,6 +594,51 @@ public final class MarkupDocument<Target: MarkupTarget> {
             gatherClasses(of: node.otherwise, &seen, &found)
             for section in node.sections {
                 gatherClasses(of: section.nodes, &seen, &found)
+            }
+        }
+    }
+
+    // Its '<style>' blocks, in the order written: the text of each, where it
+    // starts in the document, and whether it is a '<style global>'.
+    package var styleBlocks: (text: String, start: Int, isGlobal: Bool)[] {
+        get {
+            var blocks: (text: String, start: Int, isGlobal: Bool)[] = []
+            for at in 0..<styleSheets.count {
+                blocks.append((text: styleSheets[at], start: styleSpans[at].start, isGlobal: false))
+            }
+
+            for at in 0..<globalStyleSheets.count {
+                blocks.append((text: globalStyleSheets[at], start: globalStyleSpans[at].start, isGlobal: true))
+            }
+
+            return blocks
+        }
+    }
+
+    // The names its 'ref's give in the scope it is built in: not those in a
+    // '<template>', whose instance has a scope of its own.
+    package var refNames: String[] {
+        get {
+            var found: String[] = []
+            MarkupDocument.gatherRefs(of: nodes, &found)
+            return found
+        }
+    }
+
+    static fn gatherRefs(of nodes: MarkupNode<Target>[:], _ found: inout String[]) {
+        for node in nodes {
+            if node.kind == .Template {
+                continue
+            }
+
+            if !node.refName.isEmpty {
+                found.append(node.refName)
+            }
+
+            gatherRefs(of: node.children, &found)
+            gatherRefs(of: node.otherwise, &found)
+            for section in node.sections {
+                gatherRefs(of: section.nodes, &found)
             }
         }
     }
@@ -723,6 +769,12 @@ public final class MarkupDocument<Target: MarkupTarget> {
             builder.keepsClasses = keepsExpressionClasses
         }
 
+        // Its code reads each parameter as its type, and has nothing to
+        // read where one that must be given was not.
+        if compiled != none && !parameters.isEmpty && !isGiven(scope, builder) {
+            return builder
+        }
+
         if let made = compiled {
             made.declare(in: scope, for: builder, events: events, at: codeSpan)
         }
@@ -733,6 +785,71 @@ public final class MarkupDocument<Target: MarkupTarget> {
         builder.recording = false
         builder.appear()
         return builder
+    }
+
+    // Whether the scope gives each parameter that has no value of its own;
+    // one it does not is said. A default that no zero of the type stands in
+    // for is put in the scope, where the code reads it.
+    fn isGiven(_ scope: MarkupScope, _ builder: MarkupBuilder<Target>) -> Bool {
+        var all = true
+        for parameter in parameters {
+            if parameter.isOptional || parameter.type?.zero != none {
+                continue
+            }
+
+            guard var held = scope.value(named: parameter.name) else {
+                if let value = parameter.defaultValue {
+                    scope.set(parameter.name, value)
+                } else {
+                    all = false
+                    builder.report(AxmlDiagnostics.notInScope, span(of: parameter), [parameter.name])
+                }
+
+                continue
+            }
+
+            if parameter.type == none {
+                // It takes anything.
+                continue
+            }
+
+            if let signal = held as? MarkupSignal {
+                builder.scheduler.graph.untracked({
+                    held = signal.read()
+                })
+            }
+
+            // The code takes a value out of an optional.
+            var isNone = held is MarkupNoValue
+            if case .Nothing = MarkupOutcome.classified(held) {
+                isNone = true
+            }
+
+            if isNone {
+                all = false
+                builder.report(AxmlDiagnostics.notInScope, span(of: parameter), [parameter.name])
+            } else if !parameter.accepts(held) && type(of: held).kind != .Optional {
+                all = false
+                builder.report(AxmlDiagnostics.wrongValue, span(of: parameter), [parameter.name, type(of: held).name, parameter.typeName])
+            }
+        }
+
+        return all
+    }
+
+    // Where a parameter is declared.
+    fn span(of parameter: MarkupParameter) -> TextSpan {
+        if let document = DocumentSyntax.cast(tree.root) {
+            for directive in document.directives {
+                if let declared = directive.asParamDirective {
+                    if declared.name.text == parameter.name {
+                        return declared.name.span
+                    }
+                }
+            }
+        }
+
+        return codeSpan
     }
 }
 
@@ -759,6 +876,10 @@ struct MarkupBinder<Target: MarkupTarget> {
     // How many elements the content being bound is inside: a '<template>'
     // is written directly inside one, or at the top.
     var inside: Int = 0
+
+    // How many '@if', '@for' and '@switch' it is inside of the element: a
+    // '<template>' in one is at no top.
+    var directives: Int = 0
 
     // The '@code' bodies, in order, and where the first block is: looked
     // up once every body is known, in the code compiled with the program.
@@ -952,6 +1073,11 @@ struct MarkupBinder<Target: MarkupTarget> {
             return
         }
 
+        if MarkupBinder<Target>.isElementOwn(name) {
+            report(AxmlDiagnostics.parameterNameTaken, syntax.name.span, [name])
+            return
+        }
+
         var type: MarkupParameterType? = none
         var optional = false
         if let written = syntax.type {
@@ -1100,7 +1226,7 @@ struct MarkupBinder<Target: MarkupTarget> {
         var nodes: MarkupNode<Target>[] = []
         for item in list {
             if let element = item.asElement {
-                if let node = self.element(element, placed: inElement || inside == 0) {
+                if let node = self.element(element, placed: inElement || (inside == 0 && directives == 0)) {
                     nodes.append(node)
                 }
             } else if let text = item.asText {
@@ -1381,6 +1507,10 @@ struct MarkupBinder<Target: MarkupTarget> {
 
             let name = attribute.name.text
             let value = self.value(attribute)
+            if value.dropped {
+                continue
+            }
+
             if name == "slot" {
                 if !value.isConstant {
                     report(AxmlDiagnostics.slotNotText, value.span, [value.single?.text ?? ""])
@@ -1530,6 +1660,12 @@ struct MarkupBinder<Target: MarkupTarget> {
         return name == "refs" || name == "tag" || name == "style"
     }
 
+    // The attributes that say something of the element itself, whatever
+    // its type: no parameter can be given under one.
+    static fn isElementOwn(_ name: String) -> Bool {
+        return name == "class" || name == "ref" || name == "key" || name == "slot"
+    }
+
     // 'marksSlot' says the element is a '<slot>', whose attributes are
     // the context of the template made there.
     mutating fn attribute(_ syntax: AttributeSyntax, of node: MarkupNode<Target>, _ kind: Target.NodeType?, marksSlot: Bool) {
@@ -1539,6 +1675,11 @@ struct MarkupBinder<Target: MarkupTarget> {
         }
 
         let value = self.value(syntax)
+        if value.dropped {
+            // The parser said what is missing, and nothing is set.
+            return
+        }
+
         if name == "class" {
             if value.isConstant {
                 for word in value.constantText.splitWhitespace() {
@@ -1612,18 +1753,18 @@ struct MarkupBinder<Target: MarkupTarget> {
             return
         }
 
-        if MarkupBinder<Target>.needsCode(name) {
-            report(AxmlDiagnostics.notApplied, syntax.name.span, [name])
-            return
-        }
-
         // A parameter its document declares comes before a property of the
-        // same name: the document said so.
+        // same name, and before what only code can do: the document said so.
         if let type = kind {
             if let parameter = types.parameter(named: name, of: type) {
                 argument(parameter, syntax, value, of: node)
                 return
             }
+        }
+
+        if MarkupBinder<Target>.needsCode(name) {
+            report(AxmlDiagnostics.notApplied, syntax.name.span, [name])
+            return
         }
 
         if let key = types.property(named: name, of: kind, tag: node.tag) {
@@ -1702,11 +1843,6 @@ struct MarkupBinder<Target: MarkupTarget> {
             return
         }
 
-        if value.dropped {
-            // An expression the parser could not read: it said what is missing.
-            return
-        }
-
         let parameter = MarkupParameter(written, type: directive.argument)
         var argument = MarkupArgument<Target>(parameter: parameter, constant: none, value: value, span: value.span)
         if syntax.value == none || value.isConstant {
@@ -1751,7 +1887,8 @@ struct MarkupBinder<Target: MarkupTarget> {
     // A component's tag that does not write a parameter it must give,
     // plainly or with 'bind:': an error, and the element is not made, so
     // that its code never reads a parameter that holds nothing. One written
-    // with a value that is wrong is the value's error, not this one.
+    // with a value that is wrong is the value's error, not this one, and
+    // the element is not made either.
     mutating fn requireParameters(of syntax: ElementSyntax, _ node: MarkupNode<Target>, _ type: Target.NodeType) {
         for parameter in types.parameters(of: type) {
             if !parameter.isRequired {
@@ -1771,6 +1908,18 @@ struct MarkupBinder<Target: MarkupTarget> {
             if !given {
                 report(AxmlDiagnostics.missingParameter, syntax.startTag.name.span, [node.tag, parameter.name, parameter.typeName])
                 node.refused = true
+                continue
+            }
+
+            var taken = false
+            for argument in node.wiring?.arguments ?? [] {
+                if argument.parameter.name == parameter.name {
+                    taken = true
+                }
+            }
+
+            if !taken {
+                node.refused = true
             }
         }
     }
@@ -1778,11 +1927,6 @@ struct MarkupBinder<Target: MarkupTarget> {
     // What a handler or a 'bind:' names: a path, or a member of something;
     // none with a diagnostic otherwise.
     mutating fn path(_ value: MarkupValue, for name: String) -> MarkupInterpolation? {
-        if value.dropped {
-            // The parser said what is missing.
-            return none
-        }
-
         guard let single = value.single else {
             report(AxmlDiagnostics.notAPath, value.span, [value.constantText, name])
             return none
@@ -2038,6 +2182,8 @@ struct MarkupBinder<Target: MarkupTarget> {
         var value = MarkupValue()
         guard let written = syntax.value else {
             value.span = syntax.name.span
+            // An '=' with no value after it, which the parser said.
+            value.dropped = syntax.equals != none
             return value
         }
 
@@ -2085,6 +2231,11 @@ struct MarkupBinder<Target: MarkupTarget> {
 
         let node = MarkupNode<Target>(.If, syntax.node.span)
         node.expression = condition
+        directives += 1
+        defer {
+            directives -= 1
+        }
+
         node.children = content(syntax.body.content)
         if let clause = syntax.elseClause {
             if let nested = clause.body.asIf {
@@ -2111,6 +2262,11 @@ struct MarkupBinder<Target: MarkupTarget> {
             if !index.isMissing {
                 node.index = index.text
             }
+        }
+
+        directives += 1
+        defer {
+            directives -= 1
         }
 
         loops += 1
@@ -2142,6 +2298,11 @@ struct MarkupBinder<Target: MarkupTarget> {
 
         let node = MarkupNode<Target>(.Switch, syntax.node.span)
         node.expression = subject
+        directives += 1
+        defer {
+            directives -= 1
+        }
+
         for section in syntax.sections {
             node.sections.append(MarkupSection(nodes: content(section.content)))
         }

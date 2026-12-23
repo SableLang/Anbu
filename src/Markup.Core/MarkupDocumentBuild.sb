@@ -61,8 +61,11 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
     /// the top that builds again changes them.
     public internal(set) var roots: Target.Node[]
 
-    /// What could not be built as written, in the order it was met — while
-    /// building, and afterwards as bindings ran.
+    /// What could not be built as written, in the order it was first met —
+    /// while building, and afterwards as bindings ran. A mistake met again
+    /// at the same place is held once, and says what was wrong the last
+    /// time; it stays when the value is right again, so `succeeded` says
+    /// whether everything went well so far.
     public internal(set) var diagnostics: Diagnostic[]
 
     /// Every node a `recording` build made, in document order — each
@@ -82,6 +85,11 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
     /// the element out. None for one in no piece; empty where none is in
     /// one.
     public var elementOwners: Owner?[] => owners()
+
+    // What the bindings of each of `elements` write, at the same index: none
+    // where they write nothing, and no longer than the last that do. While
+    // `rebuilt` is called, that of the nodes it is given.
+    package var elementBindings: MarkupBound?[] => bindings()
 
     /// Called when an `@if`, `@for` or `@switch` of a recording build has
     /// built again, with what it made: each node before what is inside it,
@@ -151,6 +159,8 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
     // What `elementOwners` and `rebuilt` are of a template's build.
     fn owners() -> Owner?[] => []
 
+    fn bindings() -> MarkupBound?[] => []
+
     fn following() -> ((Target.Node[:], (any Any)?[:], Owner?[:]) -> Void)? => none
 
     fn tell(_ _rebuilt: ((Target.Node[:], (any Any)?[:], Owner?[:]) -> Void)?) { }
@@ -187,6 +197,115 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
     // What the lifecycle of its code needs, made only where it has hooks or
     // holds a component's build that has (`MarkupLifetime`).
     var lifetime: MarkupLifetime<Target>? = none
+
+    // The '<slot>' elements it made that no piece has taken out, in the
+    // order they were made; who is told before a piece takes one out that
+    // shows a tag's content, and who once a piece that built again changed
+    // them.
+    package internal(set) var outlets: MarkupOutlet<Target>[] = []
+    package var outletLeaving: ((MarkupOutlet<Target>) -> Void)? = none
+    package var outletsChanged: (() -> Void)? = none
+
+    // Whether one was made since that was told, and how many pieces are
+    // being built again: it is told once, after the last.
+    var outletsMoved: Bool = false
+    var outletsWait: Int = 0
+
+    // Whether its document is not built yet, as a component's that waits
+    // for a parameter it needs: another build takes this one's place.
+    package var isPending: Bool = false
+
+    // The build a template's instance tells what it meets, and what it
+    // makes in a '<slot>', of: the one the template was written in.
+    weak var teller: MarkupDocumentBuild<Target>? = none
+
+    // Notes a mistake: in place of what the same one said before, where it
+    // is told again, so that a binding that fails at every change holds
+    // one diagnostic, of the value it met last.
+    fn note(_ diagnostic: Diagnostic) {
+        if let told = teller {
+            told.note(diagnostic)
+        }
+
+        var at = 0
+        while at < diagnostics.count {
+            if MarkupDocumentBuild<Target>.isSameMistake(diagnostics[at], diagnostic) {
+                diagnostics[at] = diagnostic
+                return
+            }
+
+            at += 1
+        }
+
+        diagnostics.append(diagnostic)
+    }
+
+    // Whether two diagnostics are one mistake: of a kind and at a place.
+    // What the code raised has the place of the whole code, so there they
+    // say the same as well: an event and types, and no value.
+    static fn isSameMistake(_ a: Diagnostic, _ b: Diagnostic) -> Bool {
+        let (here, there) = (a.location, b.location)
+        let isHere = here.path == there.path && here.span.start == there.span.start && here.span.length == there.span.length
+        if a.descriptor != b.descriptor || !isHere {
+            return false
+        }
+
+        if a.descriptor == AxmlDiagnostics.undeclaredEvent || a.descriptor == AxmlDiagnostics.wrongEventPayload {
+            return a.arguments == b.arguments
+        }
+
+        return true
+    }
+
+    // Keeps a '<slot>' it made.
+    fn add(_ outlet: MarkupOutlet<Target>) {
+        if let told = teller {
+            told.add(outlet)
+            return
+        }
+
+        outlets.append(outlet)
+        outletsMoved = true
+    }
+
+    // The build whose document wrote what this one builds: itself, or for a
+    // template's instance the one it was written in, and so on out.
+    var outermost: MarkupDocumentBuild<Target> => teller?.outermost ?? self
+
+    // Around a piece that builds again.
+    fn beginOutlets() {
+        outermost.outletsWait += 1
+    }
+
+    fn endOutlets() {
+        outermost.outletsWait -= 1
+        settleOutlets()
+    }
+
+    // Lets go of the slots taken out, and says so where they changed.
+    fn settleOutlets() {
+        if let told = teller {
+            told.settleOutlets()
+            return
+        }
+
+        if outletsWait > 0 {
+            return
+        }
+
+        var changed = outletsMoved
+        if outlets.contains(where: { $0.isOver }) {
+            changed = true
+            outlets = outlets.filter { !$0.isOver }
+        }
+
+        outletsMoved = false
+        if changed {
+            if let tell = outletsChanged {
+                tell()
+            }
+        }
+    }
 
     // The effects it made, for `bindingCount`.
     var effects: Effect[]? = none
@@ -326,42 +445,26 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
         effects = all
     }
 
-    // Takes an element out of the roots, where it is one.
-    fn removeRoot(_ element: Target.Node) {
-        var kept: Target.Node[] = []
-        for root in roots {
-            if root !== element {
-                kept.append(root)
+    // How many roots were looked at or put in by `replaceRoots`, all told:
+    // what a test counts.
+    package var rootSteps: Int = 0
+
+    // Puts `made` in place of a run of `count` roots that starts at
+    // `first`; where the run is empty, before `next`, or at the end where
+    // that is none. One time for all a piece changed, as the roots are one
+    // array.
+    fn replaceRoots(from first: Target.Node?, count: Int, before next: Target.Node?, with made: Target.Node[]) {
+        var at = roots.count
+        if let start = first ?? next {
+            at = 0
+            while at < roots.count && roots[at] !== start {
+                at += 1
             }
         }
 
-        roots = kept
-    }
-
-    // Puts an element among the roots before another, or at the end where
-    // the other is none or not one.
-    fn insertRoot(_ element: Target.Node, before next: Target.Node?) {
-        guard let anchor = next else {
-            roots.append(element)
-            return
-        }
-
-        var placed: Target.Node[] = []
-        var done = false
-        for root in roots {
-            if !done && root === anchor {
-                placed.append(element)
-                done = true
-            }
-
-            placed.append(root)
-        }
-
-        if !done {
-            placed.append(element)
-        }
-
-        roots = placed
+        rootSteps += at + made.count
+        let end = (at + (first == none ? 0 : count)).min(roots.count)
+        roots.replaceSubrange(at..<end, with: made)
     }
 
     /// Ends every binding: nothing the build made follows the scope again.
@@ -390,6 +493,9 @@ public class MarkupDocumentBuild<Target: MarkupTarget> {
         // Each effect's closure holds the build, so the build would hold
         // itself for as long as it held them (#413).
         effects = none
+        outlets = []
+        outletLeaving = none
+        outletsChanged = none
         unhook()
     }
 
