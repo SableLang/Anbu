@@ -166,7 +166,9 @@ import `Anbu.Charts.Geo`.
   and reloads a component's file when it changes.
   A component's parameters are of any Sable type (`@param model: Quest`,
   `Quest[]`, an enum, `(Int) -> Void`), optional with a `?`, with a
-  default after `=` (#446). The generator writes each as a typed member of
+  default after `=` (#446). As in Sable, the `?` of `(Int) -> String?` is of
+  what the function gives, and `((Int) -> String)?` is an optional function.
+  A parameter a class is written for is not named by a keyword of Sable's. The generator writes each as a typed member of
   the component's code and lists the types the component names with it
   (`MarkupParameterType`), so the markup, read while the program runs,
   finds the program's types by the names it writes, and a reload does too.
