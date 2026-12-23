@@ -14,6 +14,15 @@ import Sable.Time
 /// (`isSorted`), so a look-up by value on a sorted column — the visible
 /// window of a time series — is a binary search (`lowerBound(of:)`).
 ///
+/// A number its type cannot hold is a missing value: an infinite or a very
+/// large one in a column of whole numbers or instants, one below zero in a
+/// column of categories.
+///
+/// A category column keeps the names of the rows it holds. Those of rows
+/// that are gone are let go of from time to time, before there are twice as
+/// many names as a ring has rows; the codes are then others, in the same
+/// order, and the data says it was reset (`ChartData.resetCount`).
+///
 /// ```sable
 /// let data = ChartData()
 /// let x = data.addColumn("x", type: .Number)
@@ -37,14 +46,26 @@ public final class DataColumn {
     var names: String[] = []
     var codeOf: [String: U32] = [:]
 
+    // Whether the names were given other codes since its data last told of a
+    // change (`dropNames`).
+    var renumbered = false
+
     // The ring: a fixed capacity, or 0 for a column that grows, and where
     // row 0 is in the buffer.
     var capacity: Int
     var start = 0
     var held = 0
 
-    // The last value appended that was not missing, for `isSorted`.
+    // The last value that is not missing, for `isSorted`.
     var lastValue: F64 = .nan
+
+    // Which slots hold a value, once a write in place had to know what lies
+    // past a missing one (`keepOrder`).
+    var present: PresentRows? = none
+
+    /// How many times every row was read to learn which are missing, for a
+    /// write in place beside a missing value.
+    public private(set) var scanCount = 0
 
     /// Whether no value is less than the one before it (missing values
     /// aside), as tracked by every write.
@@ -101,12 +122,12 @@ public final class DataColumn {
     }
 
     /// A row's whole number, or an instant's nanoseconds; `I64.min` for a
-    /// missing one, and a float truncated.
+    /// missing one, and a float truncated, or `I64.min` where no `I64`
+    /// holds it.
     public fn integer(at row: Int) -> I64 {
         let slot = self.slot(row)
         if type == .Number {
-            let value = floats[slot]
-            return value.isNaN ? .min : I64(value)
+            return DataColumn.whole(floats[slot])
         }
 
         if type == .Category {
@@ -136,8 +157,8 @@ public final class DataColumn {
         return moment
     }
 
-    /// A row's name, for a category column; none for a missing one, and
-    /// the value written out for another column.
+    /// A row's name, for a category column; none for a missing one or a code
+    /// of no name, and the value written out for another column.
     public fn category(at row: Int) -> String? {
         if type != .Category {
             let value = number(at: row)
@@ -145,7 +166,7 @@ public final class DataColumn {
         }
 
         let code = codes[slot(row)]
-        return code == .max ? none : names[Int(code)]
+        return Int(code) < names.count ? names[Int(code)] : none
     }
 
     /// Whether a row has no value.
@@ -158,7 +179,8 @@ public final class DataColumn {
         }
     }
 
-    /// The names a category column has codes for, by code.
+    /// The names a category column has codes for, by code; none once every
+    /// row is taken out (`ChartData.removeAll`).
     public var categories: String[] => names
 
     /// The code of a name, or none where the column has none for it.
@@ -291,6 +313,24 @@ public final class DataColumn {
         lastValue = value
     }
 
+    // A number as a whole one: `I64.min`, a missing one, for one that is no
+    // number or that no `I64` holds.
+    static fn whole(_ value: F64) -> I64 {
+        // 2^63, the first number past every I64, is what `I64.max` rounds to.
+        return value > F64(I64.min) && value < F64(I64.max) ? I64(value) : .min
+    }
+
+    // A number as a category's code: `U32.max`, a missing one, for one that
+    // is no code.
+    static fn code(_ value: F64) -> U32 => value >= 0 && value < F64(U32.max) ? U32(value) : .max
+
+    // A value was put in a slot, the last row's where it is below 0.
+    fn note(_ at: Int, _ isPresent: Bool) {
+        if present != none {
+            present!.set(at < 0 ? held - 1 : at, isPresent)
+        }
+    }
+
     fn appendNumber(_ value: F64) {
         match type {
             case .Number => {
@@ -301,9 +341,11 @@ public final class DataColumn {
                 } else {
                     floats[at] = value
                 }
+
+                note(at, !value.isNaN)
             }
-            case .Category => appendCode(value.isNaN ? .max : U32(value))
-            case _         => appendInteger(value.isNaN ? .min : I64(value))
+            case .Category => appendCode(DataColumn.code(value))
+            case _         => appendInteger(DataColumn.whole(value))
         }
     }
 
@@ -314,7 +356,7 @@ public final class DataColumn {
         }
 
         if type == .Category {
-            appendCode(value == .min ? .max : U32(value))
+            appendCode(value >= 0 && value < I64(U32.max) ? U32(value) : .max)
             return
         }
 
@@ -326,6 +368,8 @@ public final class DataColumn {
         } else {
             integers[at] = value
         }
+
+        note(at, value != .min)
     }
 
     fn appendCode(_ code: U32) {
@@ -341,6 +385,8 @@ public final class DataColumn {
         } else {
             codes[at] = code
         }
+
+        note(at, code != .max)
     }
 
     // A name's code, made the first time it is seen.
@@ -349,10 +395,60 @@ public final class DataColumn {
             return known
         }
 
-        let code = U32(names.count)
-        names.append(name)
-        codeOf[name] = code
-        return code
+        if names.count >= 2 * (capacity > 0 ? capacity : held + 8) {
+            dropNames()
+        }
+
+        declare(name)
+        return U32(names.count - 1)
+    }
+
+    // Gives a name the next code, whether or not a row has it; one that has
+    // a code keeps it.
+    fn declare(_ name: String) {
+        if codeOf[name] == none {
+            codeOf[name] = U32(names.count)
+            names.append(name)
+        }
+    }
+
+    // Lets go of the names no row has any more. Those left keep their order,
+    // so a column in order stays so, and have other codes.
+    fn dropNames() {
+        var used = Bool[](repeating: false, count: names.count)
+        for row in 0..<held {
+            let code = Int(codes[slot(row)])
+            if code < used.count {
+                used[code] = true
+            }
+        }
+
+        var kept: String[] = []
+        var codeNow = U32[](repeating: .max, count: names.count)
+        codeOf = [:]
+        for (code, name) in names.enumerated() {
+            if used[code] {
+                codeNow[code] = U32(kept.count)
+                codeOf[name] = U32(kept.count)
+                kept.append(name)
+            }
+        }
+
+        // A code past the names, which a number gave it, stays.
+        for at in 0..<codes.count {
+            let code = Int(codes[at])
+            if code < codeNow.count {
+                codes[at] = codeNow[code]
+            }
+        }
+
+        if !lastValue.isNaN && Int(lastValue) < codeNow.count {
+            let code = codeNow[Int(lastValue)]
+            lastValue = code == .max ? .nan : F64(code)
+        }
+
+        names = kept
+        renumbered = true
     }
 
     fn appendValue(_ value: DataValue) {
@@ -360,7 +456,7 @@ public final class DataColumn {
             case .Missing          => appendNumber(.nan)
             case .Number(let n)    => appendNumber(n)
             case .Integer(let n)   => appendInteger(n)
-            case .Time(let moment) => appendInteger(DataValue.nanoseconds(moment))
+            case .Time(let moment) => appendInteger(DataValue.nanoseconds(moment) ?? .min)
             case .Text(let text) => {
                 if type == .Category {
                     appendCode(intern(text))
@@ -376,9 +472,9 @@ public final class DataColumn {
         if type == .Number {
             floats[at] = value
         } else if type == .Category {
-            codes[at] = value.isNaN ? .max : U32(value)
+            codes[at] = DataColumn.code(value)
         } else {
-            integers[at] = value.isNaN ? .min : I64(value)
+            integers[at] = DataColumn.whole(value)
         }
 
         keepOrder(at: row)
@@ -396,8 +492,8 @@ public final class DataColumn {
         let from = source.slot(other)
         let at = slot(row)
         if type == .Category {
-            let code = source.codes[from]
-            codes[at] = code == .max ? .max : intern(source.names[Int(code)])
+            let code = copied(source.codes[from], of: source)
+            codes[at] = code
         } else {
             integers[at] = source.integers[from]
         }
@@ -405,26 +501,100 @@ public final class DataColumn {
         keepOrder(at: row)
     }
 
+    // Another category column's code as this one's: its name's here, or
+    // itself where it has none.
+    fn copied(_ code: U32, of source: DataColumn) -> U32 {
+        return Int(code) < source.names.count ? intern(source.names[Int(code)]) : code
+    }
+
     // Keeps `isSorted` as a row is written in place.
     fn keepOrder(at row: Int) {
         let value = number(at: row)
-        // Still in order when it sits between its neighbours: the common
-        // case, a live chart rewriting its last point, costs nothing more.
-        if !isSorted || value.isNaN {
+        if !isSorted {
+            present = none
             return
         }
 
-        let before = row > 0 ? number(at: row - 1) : -F64.infinity
-        let after = row + 1 < held ? number(at: row + 1) : .infinity
-        if before.isNaN || after.isNaN {
-            recheckSorted()
-        } else if value < before || value > after {
-            isSorted = false
+        note(slot(row), !value.isNaN)
+        // Still in order when it sits between the nearest rows that have a
+        // value: those beside it in the common case, a live chart rewriting
+        // its last point, which costs nothing more.
+        let after = self.value(after: row)
+        if value.isNaN {
+            if after == none {
+                lastValue = self.value(before: row) ?? .nan
+            }
+
+            return
         }
 
-        if row == held - 1 && isSorted {
+        if value < (self.value(before: row) ?? -F64.infinity) || value > (after ?? F64.infinity) {
+            isSorted = false
+            present = none
+        } else if after == none {
             lastValue = value
         }
+    }
+
+    // The nearest value before a row, past any missing ones.
+    fn value(before row: Int) -> F64? {
+        if row == 0 {
+            return none
+        }
+
+        let beside = number(at: row - 1)
+        if !beside.isNaN {
+            return beside
+        }
+
+        notePresent()
+        let end = slot(row - 1)
+        var found = present!.last(upTo: end)
+        if end < start {
+            // The rows go round the ring's end between the first and this.
+            found = found ?? present!.last(upTo: capacity - 1)
+            return found != none && (found! <= end || found! >= start) ? number(slot: found!) : none
+        }
+
+        return found != none && found! >= start ? number(slot: found!) : none
+    }
+
+    // The nearest value after a row, past any missing ones.
+    fn value(after row: Int) -> F64? {
+        if row + 1 >= held {
+            return none
+        }
+
+        let beside = number(at: row + 1)
+        if !beside.isNaN {
+            return beside
+        }
+
+        notePresent()
+        let from = slot(row + 1)
+        let end = slot(held - 1)
+        var found = present!.first(from: from)
+        if end < from {
+            found = found ?? present!.first(from: 0)
+            return found != none && (found! >= from || found! <= end) ? number(slot: found!) : none
+        }
+
+        return found != none && found! <= end ? number(slot: found!) : none
+    }
+
+    // Works out which slots hold a value, where that is not kept yet.
+    fn notePresent() {
+        if present != none {
+            return
+        }
+
+        var made = PresentRows()
+        for row in 0..<held {
+            made.set(slot(row), !number(at: row).isNaN)
+        }
+
+        present = made
+        scanCount += 1
     }
 
     fn recheckSorted() {
@@ -460,6 +630,7 @@ public final class DataColumn {
             return
         }
 
+        present = none
         let kept = held - dropped
         match type {
             case .Number => {
@@ -502,8 +673,7 @@ public final class DataColumn {
             case .Number => appendNumber(source.type == .Number ? source.floats[slot] : source.number(at: row))
             case .Category => {
                 if source.type == .Category {
-                    let code = source.codes[slot]
-                    appendCode(code == .max ? .max : intern(source.names[Int(code)]))
+                    appendCode(copied(source.codes[slot], of: source))
                 } else {
                     appendNumber(source.number(at: row))
                 }
@@ -517,6 +687,9 @@ public final class DataColumn {
         start = 0
         isSorted = true
         lastValue = .nan
+        present = none
+        names = []
+        codeOf = [:]
         if capacity == 0 {
             floats.removeAll(keepingCapacity: true)
             integers.removeAll(keepingCapacity: true)
