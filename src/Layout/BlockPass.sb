@@ -551,14 +551,18 @@ struct BlockPass {
         let blockAxis = AlignmentAxis(FlexAxis.resolve(.Column, direction), direction)
         // `baseline` and `last baseline` are their fallbacks, `safe
         // start` and `safe end` (§ 4.2): a block box is in no shared
-        // alignment context.
-        let keeps = style.alignContent.isBaseline
-            ? freeSpace >= 0
-            : style.alignContentOverflow.keepsAlignment(whenFreeSpaceIs: freeSpace)
+        // alignment context. A bare keyword is as good as `safe`, so that
+        // what does not fit can be read from its top (§ 4.4).
+        let keeps = freeSpace >= 0 || (style.alignContentOverflow == .Unsafe && !style.alignContent.isBaseline)
         let keyword = keeps ? style.alignContent.contentFallback : .Start
         let offset = BlockPass.singleSubjectOffset(blockAxis.resolve(keyword), freeSpace)
         if offset == 0 || !performLayout {
             return offset
+        }
+
+        // The ellipsis the container draws on one of the lines goes along.
+        if !tree.lineBoxStyles.isEmpty && !tree.lineBoxStyles[index].ellipsisX.isNaN {
+            tree.lineBoxStyles[index].ellipsisBaseline += offset
         }
 
         let childCount = tree.layoutChildCount(index)
@@ -827,21 +831,41 @@ struct BlockPass {
     }
 
     // Whether a box whose height its ratio gives is as tall as its content
-    // at the least (CSS Sizing 4 § 5.1.1): where its minimum height is
+    // at the least (CSS Sizing 4 § 5.1.1), and one whose width it gives as
+    // wide, which is the other `dimension`: where its minimum there is
     // `auto`, written or not, and it is not a scroll container. Nor a
     // picture: a leaf that measures itself and has no baseline of its own
     // has a size of its own rather than content, and the ratio stands in
     // for that one's. A content keyword is no such minimum: with a ratio
-    // it is the ratio's height, as in Chrome.
+    // down the page it is the ratio's height, as in Chrome.
     @inline(never)
-    fn contentFloorsRatio(_ child: Int) -> Bool {
+    fn contentFloorsRatio(_ child: Int, _ dimension: Dimension = .Height) -> Bool {
         let style = tree.styles[child]
-        let minimum = style.minimumSize(.Height)
+        let minimum = style.minimumSize(dimension)
         let flags = tree.flags[child]
         return (!minimum.isDefined || minimum.isAuto)
             && style.overflowX == .Visible
             && style.overflowY == .Visible
             && (!flags.contains(.HasMeasureFunction) || flags.contains(.HasBaselineFunction))
+    }
+
+    // The least border-box width of a box whose ratio gives it one across
+    // its height: its min-content width, but no more than the maximum width
+    // it states, `limit`, or NaN where the content is no floor.
+    @inline(never)
+    fn contentFloorAcross(
+        _ child: Int,
+        _ limit: F32,
+        _ direction: WritingDirection,
+        _ innerWidth: F32,
+        _ innerHeight: F32
+    ) -> F32 {
+        if !contentFloorsRatio(child, .Width) {
+            return .nan
+        }
+
+        let own = tree.styles[child].writingDirection.resolved(against: direction)
+        return ContentSizing(pass).minContentWidth(child, innerWidth, innerHeight, own).min(other: limit)
     }
 
     // The border-box height the ratio gives a box of that border-box
@@ -1265,8 +1289,10 @@ struct BlockPass {
         _ insetRight: F32,
         _ top: F32,
         _ performLayout: Bool,
-        _ currentDepth: Int
-    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32, end: Int) {
+        _ currentDepth: Int,
+        startsContainer: Bool,
+        linesBefore: Int
+    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32, end: Int, lines: Int, isClamped: Bool) {
         let end = InlinePass.anonymousRunEnd(tree, index, start)
         let walk = InlinePass(pass).walkLines(
             index,
@@ -1281,9 +1307,18 @@ struct BlockPass {
             top,
             false,
             performLayout,
-            currentDepth
+            currentDepth,
+            startsContainer: startsContainer,
+            linesBefore: linesBefore
         )
-        return (contentHeight: walk.contentHeight, firstBaseline: walk.firstBaseline, lastBaseline: walk.lastBaseline, end: end)
+        return (
+            contentHeight: walk.contentHeight,
+            firstBaseline: walk.firstBaseline,
+            lastBaseline: walk.lastBaseline,
+            end: end,
+            lines: walk.lines,
+            isClamped: walk.isClamped
+        )
     }
 
     // The width a run of inline-level children wants, and where it ends.
@@ -1295,7 +1330,8 @@ struct BlockPass {
         _ widthSizingMode: SizingMode,
         _ availableInnerWidth: F32,
         _ ownerHeight: F32,
-        _ currentDepth: Int
+        _ currentDepth: Int,
+        startsContainer: Bool
     ) -> (width: F32, end: Int) {
         let end = InlinePass.anonymousRunEnd(tree, index, start)
         let width = InlinePass(pass).contentWidth(
@@ -1306,7 +1342,8 @@ struct BlockPass {
             widthSizingMode,
             availableInnerWidth,
             ownerHeight,
-            currentDepth
+            currentDepth,
+            startsContainer: startsContainer
         )
         return (width: width, end: end)
     }
@@ -1519,6 +1556,13 @@ struct BlockPass {
         var lastLineBaseline = F32.nan
         // An outside marker with a block after it.
         var hanging = -1
+        // How many lines the runs so far had, which `line-clamp` counts
+        // together, and where the last of them it shows ends, with its
+        // baseline and how many floats were placed by then.
+        var lines = 0
+        var clampedEnd = F32.nan
+        var clampedBaseline = F32.nan
+        var clampedMark = 0
         let childCount = tree.layoutChildCount(index)
         var position = 0
         while position < childCount {
@@ -1553,9 +1597,18 @@ struct BlockPass {
                     insetRight,
                     committed + runAdvance,
                     performLayout,
-                    currentDepth
+                    currentDepth,
+                    startsContainer: inFlowCount == 1,
+                    linesBefore: lines
                 )
                 let runEnd = run.end
+                lines = run.lines
+                if run.isClamped {
+                    clampedEnd = run.contentHeight
+                    clampedBaseline = run.lastBaseline
+                    clampedMark = context.mark
+                }
+
                 allCollapseThrough = false
                 stillCollapsingWithFirst = false
                 committed = run.contentHeight
@@ -1586,7 +1639,7 @@ struct BlockPass {
 
             if tree.styles[child].float != .None {
                 let spent = stillCollapsingWithFirst && collapseWithFirstChild ? 0 : active.collapsed
-                placeFloat(
+                _ = placeFloat(
                     child,
                     direction,
                     innerWidth,
@@ -1870,6 +1923,17 @@ struct BlockPass {
             }
         }
 
+        if !clampedEnd.isNaN {
+            // The container ends below the last line its clamp shows: what
+            // is after it neither makes it taller, nor has a margin that
+            // goes out through its bottom edge, nor shortens the lines of
+            // what follows it.
+            committed = clampedEnd
+            active = .zero
+            lastLineBaseline = clampedBaseline
+            context.rollBack(to: clampedMark)
+        }
+
         let lastChildBottomMargin = active
         let trailing = collapseWithLastChild ? 0 : lastChildBottomMargin.collapsed
         var walk = BlockWalk(
@@ -1911,9 +1975,10 @@ struct BlockPass {
         // As wide and tall as its content, or as it says.
         let style = tree.styles[child]
         let box = resolveChildBox(child, direction, innerWidth, .nan)
-        let width = box.width + StyleResolution.marginForAxis(style, .Row, innerWidth)
-        let ownHeight = box.height.isNaN && !box.width.isNaN && style.aspectRatio > 0
-            ? heightOfRatio(child, box, box.width, direction, innerWidth, .nan, currentDepth)
+        let ownWidth = LayoutMath.clamped(box.width, minimum: box.minWidth, maximum: box.maxWidth)
+        let width = ownWidth + StyleResolution.marginForAxis(style, .Row, innerWidth)
+        let ownHeight = box.height.isNaN && !ownWidth.isNaN && style.aspectRatio > 0
+            ? heightOfRatio(child, box, ownWidth, direction, innerWidth, .nan, currentDepth)
             : box.height
         let height = ownHeight + StyleResolution.marginForAxis(style, .Column, innerWidth)
         _ = pass.layoutInternal(
@@ -2046,6 +2111,11 @@ struct BlockPass {
     // against its own `clear` first and its width second: § 9.5.2 applies
     // to floats as much as to in-flow boxes, so clearance raises the floor
     // before rule 3 and the search for a band ever run.
+    //
+    // One written after content on a line is given how wide that is,
+    // `beside`, and how tall the line, `lineHeight`: where it would be on
+    // the line and there is no room for both it is not placed, and the
+    // answer is false.
     fn placeFloat(
         _ child: Int,
         _ direction: WritingDirection,
@@ -2054,8 +2124,10 @@ struct BlockPass {
         _ flowTop: F32,
         _ insetLeft: F32,
         _ performLayout: Bool,
-        _ currentDepth: Int
-    ) {
+        _ currentDepth: Int,
+        beside: F32 = 0,
+        lineHeight: F32 = 0
+    ) -> Bool {
         let style = tree.styles[child]
         let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
         let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
@@ -2119,6 +2191,13 @@ struct BlockPass {
         let clampLeft = context.originX + insetLeft
         let clampRight = clampLeft + innerWidth
         let slice = LayoutMath.larger(marginHeight, FloatContext.leastHeight)
+        if beside > 0 && top < context.originY + flowTop + lineHeight {
+            let free = context.clampedBand(top, slice, clampLeft, clampRight)
+            if beside + LayoutMath.larger(0, marginWidth) > free.right - free.left + InlinePass.lineFitTolerance {
+                return false
+            }
+        }
+
         top = context.firstBandFitting(top, marginWidth, slice, clampLeft, clampRight)
         let free = context.clampedBand(top, slice, clampLeft, clampRight)
         let side = style.float.resolved(direction)
@@ -2131,7 +2210,7 @@ struct BlockPass {
             bottom: top + marginHeight
         ))
         if !performLayout {
-            return
+            return true
         }
 
         let relative = pass.relativePosition(child, .Row, direction, innerWidth)
@@ -2141,6 +2220,7 @@ struct BlockPass {
         tree.results[child].position[Edge.Top.slot] = top + marginTop - context.originY + relativeY
         tree.results[child].margin[Edge.Left.slot] = usedLeftMargin
         tree.results[child].margin[Edge.Right.slot] = usedRightMargin
+        return true
     }
 
     // ── A child's six lengths ───────────────────────────────────────────
@@ -2171,11 +2251,15 @@ struct BlockPass {
         var minHeight = style.minimumSize(.Height).resolve(against: innerHeight)
         var maxWidth = style.maximumSize(.Width).resolve(against: innerWidth)
         var maxHeight = style.maximumSize(.Height).resolve(against: innerHeight)
+        var statedMaxWidth = F32.nan
+        var isCarried = false
         if !ratio.isNaN && ratio > 0 {
+            statedMaxWidth = maxWidth
+            isCarried = width.isNaN && !height.isNaN
             BlockPass.carry(ratio, &width, height, &minWidth, &minHeight, &maxWidth, &maxHeight)
         }
 
-        return BlockChildBox(
+        var box = BlockChildBox(
             width: sized(child, width, .Width, innerWidth, direction),
             height: sized(child, height, .Height, innerWidth, direction),
             minWidth: sized(child, minWidth, .Width, innerWidth, direction),
@@ -2183,6 +2267,12 @@ struct BlockPass {
             maxWidth: sized(child, maxWidth, .Width, innerWidth, direction),
             maxHeight: sized(child, maxHeight, .Height, innerWidth, direction)
         )
+        if isCarried {
+            let limit = sized(child, statedMaxWidth, .Width, innerWidth, direction)
+            box.minWidth = box.minWidth.max(other: contentFloorAcross(child, limit, direction, innerWidth, innerHeight))
+        }
+
+        return box
     }
 
     // `resolveChildBox` in a tree that has `stretch` somewhere: the same
@@ -2217,11 +2307,15 @@ struct BlockPass {
             &maxWidth,
             &maxHeight
         )
+        var statedMaxWidth = F32.nan
+        var isCarried = false
         if !ratio.isNaN && ratio > 0 {
+            statedMaxWidth = maxWidth
+            isCarried = width.isNaN && !height.isNaN
             BlockPass.carry(ratio, &width, height, &minWidth, &minHeight, &maxWidth, &maxHeight)
         }
 
-        return BlockChildBox(
+        var box = BlockChildBox(
             width: sized(child, width, .Width, innerWidth, direction),
             height: sized(child, height, .Height, innerWidth, direction),
             minWidth: sized(child, minWidth, .Width, innerWidth, direction),
@@ -2229,6 +2323,12 @@ struct BlockPass {
             maxWidth: sized(child, maxWidth, .Width, innerWidth, direction),
             maxHeight: sized(child, maxHeight, .Height, innerWidth, direction)
         )
+        if isCarried {
+            let limit = sized(child, statedMaxWidth, .Width, innerWidth, direction)
+            box.minWidth = box.minWidth.max(other: contentFloorAcross(child, limit, direction, innerWidth, innerHeight))
+        }
+
+        return box
     }
 
     // The lengths of a block child that say `stretch` or a content
@@ -2426,6 +2526,7 @@ struct BlockPass {
         var floatRightRun: F32 = 0
         var floatRun: F32 = 0
         var floatWidest: F32 = 0
+        var isFirst = true
         let runs = tree.hasInlineLevel
         let childCount = tree.layoutChildCount(index)
         var i = 0
@@ -2447,8 +2548,10 @@ struct BlockPass {
                     widthSizingMode,
                     availableInnerWidth,
                     ownerHeight,
-                    currentDepth
+                    currentDepth,
+                    startsContainer: isFirst
                 )
+                isFirst = false
                 widest = LayoutMath.larger(widest, run.width)
                 // Its lines are beside the floats before it.
                 floatRun = LayoutMath.larger(floatRun, floatLeftRun + floatRightRun + run.width)
@@ -2463,6 +2566,10 @@ struct BlockPass {
             }
 
             let childStyle = tree.styles[child]
+            if childStyle.float == .None {
+                isFirst = false
+            }
+
             // A percentage of a child's is of the width being worked out: a
             // width is `auto`, a minimum nothing, a maximum `none` and an
             // edge zero until that is known (CSS Sizing 3 § 5.2.1).
@@ -2506,6 +2613,8 @@ struct BlockPass {
                     .nan,
                     0
                 )
+                let limit = StyleResolution.resolvedMaxDimension(childStyle, .Width, .nan, 0, direction)
+                childWidth = childWidth.max(other: contentFloorAcross(child, limit, direction, .nan, innerHeight))
             } else {
                 let offered = availableInnerWidth.isNaN
                     ? .nan

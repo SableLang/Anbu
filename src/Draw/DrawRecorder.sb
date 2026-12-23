@@ -297,7 +297,7 @@ public struct DrawRecorder {
     public mutating fn stroke(_ path: DrawPath, _ stroke: Stroke, with paint: Paint) {
         let paintIndex = intern(paint)
         let strokeIndex = intern(stroke)
-        append(.StrokePath(path: path, paint: paintIndex, stroke: strokeIndex), covering: outset(recorded.shapes.bounds(path), by: reach(stroke)))
+        append(.StrokePath(path: path, paint: paintIndex, stroke: strokeIndex), covering: outset(recorded.shapes.bounds(path), by: reach(stroke, under: transform)))
     }
 
     /// Strokes the rectangle's outline.
@@ -350,7 +350,8 @@ public struct DrawRecorder {
     /// offset of the first character the glyph draws, in the string the
     /// text is a piece of — for a back end that writes a document
     /// (`DrawList.text(at:)`). With text and no clusters, the whole text is
-    /// one cluster. A run without text records nothing more than its glyphs.
+    /// one cluster, and one inside a character is taken at that character's
+    /// start. A run without text records nothing more than its glyphs.
     ///
     /// ```sable
     /// let line = "a fine day"
@@ -414,7 +415,7 @@ public struct DrawRecorder {
             for cluster in clusters {
                 let at = cluster - start
                 precondition(at >= 0 && at <= length, "a cluster at \(cluster), outside the text's \(start)..<\(start + length)")
-                recorded.side[0].clusters.append(U32(at))
+                recorded.side[0].clusters.append(U32(recorded.side[0].characterStart(at, from: firstByte)))
             }
         }
 
@@ -425,7 +426,7 @@ public struct DrawRecorder {
 
     /// The pixels of `source` in the image the handle names, drawn into
     /// `destination` and scaled to it. The whole image is drawn when no
-    /// source is given.
+    /// source is given, and nothing for what of one is past the image.
     ///
     /// The list keeps the handle, not the pixels, and keeps it once however
     /// often it is drawn; the back end resolves it (`SoftwareBackEnd.images`).
@@ -469,11 +470,8 @@ public struct DrawRecorder {
             return
         }
 
-        // The source cut in whole pixels, no side past the middle.
-        let left = DrawRecorder.cut(slice.left, from.width)
-        let right = DrawRecorder.cut(slice.right, from.width - left)
-        let top = DrawRecorder.cut(slice.top, from.height)
-        let bottom = DrawRecorder.cut(slice.bottom, from.height - top)
+        let (left, right) = DrawRecorder.cuts(slice.left, slice.right, from.width)
+        let (top, bottom) = DrawRecorder.cuts(slice.top, slice.bottom, from.height)
         let xs: Int[4] = [from.x, from.x + left, from.x + from.width - right, from.x + from.width]
         let ys: Int[4] = [from.y, from.y + top, from.y + from.height - bottom, from.y + from.height]
 
@@ -538,14 +536,18 @@ public struct DrawRecorder {
         append(.DrawShadow(shadow: recorded.side[0].shadows.count - 1), covering: shadow.bounds)
     }
 
-    // A side of a cut in whole pixels, at most what is left of the side.
-    static fn cut(_ inset: F32, _ room: Int) -> Int {
-        let whole = Int(inset.rounded())
-        if whole <= 0 {
-            return 0
+    // The cuts from the two ends of a side in whole pixels, each at most the
+    // side, and shrunk together where they would pass each other, so that
+    // cuts that are the same stay the same.
+    static fn cuts(_ start: F32, _ end: F32, _ side: Int) -> (Int, Int) {
+        let first = PixelBounds.whole(start, upTo: side)
+        let last = PixelBounds.whole(end, upTo: side)
+        if first <= side - last {
+            return (first, last)
         }
 
-        return whole < room ? whole : room
+        let share = F64(side) / (F64(first) + F64(last))
+        return (Int((F64(first) * share).floor()), Int((F64(last) * share).floor()))
     }
 
     // ---- State --------------------------------------------------------------
@@ -555,7 +557,9 @@ public struct DrawRecorder {
     public mutating fn pushClip(_ path: DrawPath, rule: FillRule = .NonZero) {
         append(.PushClip(path: path, rule: rule), covering: .zero)
         clips.append(clip)
-        clip = narrow(clip, to: outset(placed(recorded.shapes.bounds(path)), by: 1))
+        // As far again as the filters open spread what is drawn in it: the
+        // clip cuts what goes into them, not what comes out.
+        clip = narrow(clip, to: outset(placed(recorded.shapes.bounds(path)), by: pad))
         pushed.append(.PopClip)
     }
 
@@ -786,10 +790,12 @@ public struct DrawRecorder {
         }
 
         let index = keep(filter)
-        let covers = covered(recorded.shapes.bounds(path))
-        recorded.side[0].filterRegions[index] = covers
-        recorded.side[0].filterContents[index] = covers
-        append(.DrawBackdrop(path: path, filter: index), covering: recorded.shapes.bounds(path))
+        let bounds = recorded.shapes.bounds(path)
+        // All it reads: the whole shape, whatever the clip shows of it.
+        let reads = bounds.isEmpty ? .zero : outset(placed(bounds), by: pad)
+        recorded.side[0].filterRegions[index] = reads
+        recorded.side[0].filterContents[index] = reads
+        append(.DrawBackdrop(path: path, filter: index), covering: bounds)
     }
 
     /// Filters what is behind the rectangle.
@@ -1050,7 +1056,8 @@ public struct DrawRecorder {
 
     /// The rectangle of those local coordinates, placed on the surface by
     /// every transform pushed so far.
-    fn placed(_ local: RectF) -> RectF => transform.transform(local)
+    @inline(always)
+    fn placed(_ local: RectF) -> RectF => PixelBounds.placed(local, by: transform)
 
     /// The paint's index in the list's pool: the one last recorded when it
     /// is the same colour, which is most of what a control draws.
@@ -1137,16 +1144,28 @@ public struct DrawRecorder {
     }
 }
 
-/// How far outside the path a stroke of it can reach: half its width, and as
-/// far again as a miter is allowed to run past the corner.
-fn reach(_ stroke: Stroke) -> F32 {
-    let half = stroke.width / 2
-    if stroke.join == .Miter && stroke.miterLimit > 1 {
+/// How far outside the path a stroke of it can reach under the transform:
+/// half its width, as far again as a miter is allowed to run past the
+/// corner, and to the corner of a square cap, which is the diagonal of that
+/// half. A stroke under a pixel wide is drawn a pixel wide, so it reaches as
+/// far as that one does.
+fn reach(_ stroke: Stroke, under transform: Matrix3x2) -> F32 {
+    var half = stroke.width / 2
+    let area = transform.determinant.abs()
+    if stroke.width > 0 && stroke.width * stroke.width * area < 1 && area > 0 {
+        half = 0.5 / area.squareRoot()
+    }
+
+    if stroke.join == .Miter && stroke.miterLimit > squareCap {
         return half * stroke.miterLimit
     }
 
-    return half
+    return stroke.cap == .Square ? half * squareCap : half * (stroke.join == .Miter && stroke.miterLimit > 1 ? stroke.miterLimit : 1)
 }
+
+// How much further the corner of a square cap is than its side: √2, and a
+// little for the rounding.
+let squareCap: F32 = 1.4143
 
 /// The rectangle grown by the amount on every side.
 fn outset(_ rect: RectF, by amount: F32) -> RectF {
@@ -1246,7 +1265,7 @@ extension DrawRecorder: DrawingSink {
             let firstCluster = recorded.side[0].clusters.count
             for g in run.glyphs {
                 let at = g.cluster < 0 ? 0 : g.cluster > length ? length : g.cluster
-                recorded.side[0].clusters.append(U32(at))
+                recorded.side[0].clusters.append(U32(recorded.side[0].characterStart(at, from: firstByte)))
             }
 
             recorded.side[0].texts.append(DrawSlice(first: firstByte, count: length))
