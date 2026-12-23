@@ -22,7 +22,8 @@ import Sable.Text
 /// a parser that froze it into `rgb(…)` at load time. Here it stays an
 /// identifier and the consumer with a palette resolves it. `currentcolor` is
 /// kept for the same reason — it is the element's own `color`, which the
-/// cascade has not finished deciding.
+/// cascade has not finished deciding — and so is a `color-mix()` with either
+/// in it, whose colour `StyleValue.colour(_:_:)` then gives.
 ///
 /// Results are cached by value id, so a sheet that says `rgb(255 0 0)` in
 /// forty places parses it once.
@@ -47,6 +48,11 @@ public final class StyleValueParser {
 
     var cache: [Int: StyleValue] = [:]
 
+    // What it read of passing values, and how often the table had dropped
+    // some by then (`ValueTable.drops`).
+    var passing: [Int: StyleValue] = [:]
+    var passingRead: Int = 0
+
     // How many pixels one of a unit is while 'resolve' runs, and none
     // otherwise: a declaration's value is never folded against a font.
     var measure: ((StyleUnit) -> F32?)? = none
@@ -63,21 +69,39 @@ public final class StyleValueParser {
 
     /// Reads an interned value, once: the answer is kept against its id.
     public fn parse(_ value: Int) -> StyleValue {
+        if ValueTable.isPassing(value) {
+            return parsePassing(value)
+        }
+
         if let held = cache[value] {
             return held
         }
 
         let read = parse(values.components(of: value))
-        if !ValueTable.isPassing(value) {
-            cache[value] = read
+        cache[value] = read
+        return read
+    }
+
+    // The same of a passing value: kept until the table drops some.
+    fn parsePassing(_ value: Int) -> StyleValue {
+        if passingRead != values.drops {
+            passingRead = values.drops
+            passing = [:]
         }
 
+        if let held = passing[value] {
+            return held
+        }
+
+        let read = parse(values.components(of: value))
+        passing[value] = read
         return read
     }
 
     /// Forgets what it has read, which a sheet being reloaded asks for.
     public fn clear() {
         cache = [:]
+        passing = [:]
     }
 
     /// Reads a run of component values, whether or not they were interned.
@@ -931,14 +955,19 @@ public final class StyleValueParser {
     /// `color-mix(in <space>, <colour> <percentage>?, <colour> <percentage>?)`.
     ///
     /// The interpolation space is read and only the ones this engine mixes in
-    /// are taken: `oklab` and `oklch`, which are the same mix here, and
-    /// `srgb`, which is the linear-light one `Color.mixed` does. An
+    /// are taken: `oklab` and `oklch`, which are the same mix here, `srgb`,
+    /// which mixes the components as they are written, gamma and all (CSS
+    /// Color 4 § 12.1), and `srgb-linear`, which is the light. An
     /// unrecognised space is refused rather than defaulted, because a mix in a
     /// space nobody implemented would come out as a colour nobody asked for.
     ///
     /// Each colour counts by its alpha as well as by its percentage (CSS
     /// Color 4 § 12.3, interpolating premultiplied components), so mixing
     /// with `transparent` fades a colour and does not darken it.
+    ///
+    /// Where either colour is one only the element knows (`currentcolor`, a
+    /// system colour, a mix of one), the mix is kept as a function of the
+    /// space and of each colour with its percentage.
     fn colorMix(_ arguments: ComponentValueSyntax[:]) -> StyleValue {
         var groups: ComponentValueSyntax[][] = []
         var group: ComponentValueSyntax[] = []
@@ -957,7 +986,7 @@ public final class StyleValueParser {
             return .Unknown
         }
 
-        guard let perceptual = StyleValueParser.interpolationSpace(groups[0]) else {
+        guard let space = StyleValueParser.interpolationSpace(groups[0]) else {
             return .Unknown
         }
 
@@ -969,10 +998,8 @@ public final class StyleValueParser {
             return .Unknown
         }
 
-        // CSS Color 5 § 3: with neither percentage given both are half; with
-        // one, the other is its complement; and two that do not add up to a
-        // hundred are normalised, and where they fall short the mix is as
-        // much more transparent.
+        // CSS Color 5 § 3: with neither percentage given both are half, and
+        // with one, the other is its complement.
         let (one, weightOne) = first
         let (two, weightTwo) = second
         var share: F32 = 50
@@ -985,26 +1012,39 @@ public final class StyleValueParser {
             share = 100 - written
         }
 
-        let total = share + otherShare
-        if total <= 0 {
+        if share + otherShare <= 0 {
             return .Unknown
         }
 
-        let amount = otherShare / total
-        // Percentages written to add up to a hundred ('33.3%' and '66.7%')
-        // may miss it by a rounding error, which is no transparency.
-        let strength = total > 99.999 ? 1 : total / 100
-        if perceptual {
-            let mixed = StyleValue.mixOklab(one, two, amount)
-            return .Colour(mixed.withAlpha(mixed.a * strength))
+        if let start = one.colour {
+            if let end = two.colour {
+                return .Colour(StyleValue.mix(start, share, end, otherShare, in: space))
+            }
         }
 
-        let alpha = StyleValue.between(one.a, two.a, amount) * strength
-        return .Colour(one.mixed(with: two, by: StyleValue.share(one, two, amount)).withAlpha(alpha))
+        return .Function(
+            name: keywords.intern("color-mix"),
+            arguments: [
+                .List(values: [.Keyword(keywords.intern("in")), .Keyword(keywords.intern(space))], commas: false),
+                .List(values: [one, .Length(number: share, unit: .Percent)], commas: false),
+                .List(values: [two, .Length(number: otherShare, unit: .Percent)], commas: false),
+            ],
+            commas: true
+        )
     }
 
-    fn mixArgument(_ components: ComponentValueSyntax[:]) -> (Color, F32?)? {
-        var colour: Color? = none
+    // Whether a value is a colour only the element knows: `currentcolor`, a
+    // system colour, or a mix of one.
+    fn isUnsettledColour(_ value: StyleValue) -> Bool {
+        return match value {
+            case .Keyword(let word)        => keywords.nameOf(word) == "currentcolor" || SystemColor.named(keywords.nameOf(word)) != none
+            case .Function(let name, _, _) => keywords.nameOf(name) == "color-mix"
+            default                        => false
+        }
+    }
+
+    fn mixArgument(_ components: ComponentValueSyntax[:]) -> (StyleValue, F32?)? {
+        var colour: StyleValue? = none
         var percentage: F32? = none
         // The grammar is '<color> && <percentage>?', and '&&' is order-free:
         // '50% red' is as legal as 'red 50%'.
@@ -1016,10 +1056,11 @@ public final class StyleValueParser {
                         return none
                     }
 
-                    // Negative is invalid rather than clamped — CSS Color 5
-                    // § 3 says so, and it has to, because a negative weight
-                    // would make a mix that brightens past both its ends.
-                    if written < 0 {
+                    // Outside 0% to 100% is invalid rather than clamped — CSS
+                    // Color 5 § 3 says so, and it has to, because a negative
+                    // weight, which the complement of one past a hundred is
+                    // too, would make a mix that goes past both its ends.
+                    if written < 0 || written > 100 {
                         return none
                     }
 
@@ -1038,7 +1079,13 @@ public final class StyleValueParser {
 
             // Recursive, which is what makes a mix of a mix work and what
             // makes the ends accept every spelling this parser knows.
-            guard let read = one(component).colour else {
+            // A quoted word is no colour, though it reads as a keyword.
+            if StyleValueParser.isString(component) {
+                return none
+            }
+
+            let read = one(component)
+            if read.colour == none && !isUnsettledColour(read) {
                 return none
             }
 
@@ -1052,9 +1099,9 @@ public final class StyleValueParser {
         return (found, percentage)
     }
 
-    // 'in oklab', 'in srgb': whether the mix is perceptual, or none for a
-    // space this engine does not mix in.
-    static fn interpolationSpace(_ components: ComponentValueSyntax[:]) -> Bool? {
+    // 'in oklab', 'in srgb': the space, or none for one this engine does not
+    // mix in.
+    static fn interpolationSpace(_ components: ComponentValueSyntax[:]) -> String? {
         if components.count != 2 {
             return none
         }
@@ -1072,15 +1119,10 @@ public final class StyleValueParser {
         }
 
         let folded = AcssText.fold(space)
-        if folded == "oklab" || folded == "oklch" {
-            return true
+        return match folded {
+            case "oklab", "oklch", "srgb", "srgb-linear" => folded
+            default                                      => none
         }
-
-        if folded == "srgb" || folded == "srgb-linear" {
-            return false
-        }
-
-        return none
     }
 
     /// One colour component: a number, a percentage against a reference, or
@@ -1259,9 +1301,14 @@ public final class StyleValueParser {
         var argument = one(arguments[0])
         var fits = false
         if shape == 0 {
-            // In any other unit it is a length once 'resolve' measures it.
-            fits = argument.unit == .Pixels || argument.unit == .Em
-                || argument.unit == .Rem || argument.isZero
+            // Any length, a percentage not being one (Filter Effects 1
+            // § 5): the element says what each is worth.
+            if let unit = argument.unit {
+                fits = SyntaxAlternative.isLength(unit)
+            } else {
+                fits = argument.isZero
+            }
+
             if let radius = argument.number {
                 if radius < 0 && arguments[0].asFunctionValue != none {
                     // A 'calc()' below zero is zero where nothing less is
@@ -1286,16 +1333,13 @@ public final class StyleValueParser {
             return .Unknown
         }
 
-        var parts: StyleValue[] = []
-        parts.append(.Keyword(keywords.intern(name)))
-        parts.append(argument)
-        return .List(values: parts, commas: false)
+        return .Function(name: keywords.intern(name), arguments: [argument], commas: false)
     }
 
     // ---- Transforms -------------------------------------------------------
 
     // A transform function (CSS Transforms 1 § 7, 2 § 13), its arguments
-    // separated by commas, read into the one of the five primitives it is
+    // separated by commas, read into the one of the primitives it is
     // a case of (`TransformFunction`): `translateX(4px)` is
     // `translate(4px, 0)`, `scale(2)` is `scale(2, 2)`, `rotateZ` is
     // `rotate`. The 3D functions are taken as drawn flat, with no
@@ -1335,7 +1379,6 @@ public final class StyleValueParser {
         }
 
         var parts: StyleValue[] = []
-        parts.append(.Keyword(keywords.intern("drop-shadow")))
         for argument in arguments {
             let read = one(argument)
             if read.isUnknown {
@@ -1345,7 +1388,7 @@ public final class StyleValueParser {
             parts.append(read)
         }
 
-        return .List(values: parts, commas: false)
+        return .Function(name: keywords.intern("drop-shadow"), arguments: parts, commas: false)
     }
 
     /// Splits a run of component values on its top-level commas, which is
@@ -1407,6 +1450,14 @@ public final class StyleValueParser {
         return AcssKind.of(preserved.token.kind) == .IdentToken
             ? AcssText.unescape(preserved.token.text)
             : none
+    }
+
+    static fn isString(_ component: ComponentValueSyntax) -> Bool {
+        guard let preserved = component.asPreservedToken else {
+            return false
+        }
+
+        return AcssKind.of(preserved.token.kind) == .StringToken
     }
 
     static fn spaced(_ component: ComponentValueSyntax) -> Bool {

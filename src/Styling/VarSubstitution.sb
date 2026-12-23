@@ -62,6 +62,10 @@ public final class VarSubstitution {
     var edges: Int[][] = []
     var nextEdge: Int[] = []
 
+    // Whether a passing value has gone into the value being made, which is
+    // then passing too (`ValueTable.intern(passing:)`).
+    var holdsPassing: Bool = false
+
     /// How many bytes of component values have been spliced in, all told:
     /// what `maximumLength` bounds.
     public var spliced: Int = 0
@@ -104,11 +108,12 @@ public final class VarSubstitution {
             return value
         }
 
-        guard let built = run(values.greens(of: value)) else {
-            return none
-        }
-
-        return values.intern(greens: built)
+        let outer = holdsPassing
+        holdsPassing = ValueTable.isPassing(value)
+        let built = run(values.greens(of: value))
+        let made = built.map({ values.intern(greens: $0, passing: holdsPassing) })
+        holdsPassing = outer
+        return made
     }
 
     /// A custom property's own value with its `var()`s substituted, interned;
@@ -300,10 +305,17 @@ public final class VarSubstitution {
     fn run(_ greens: GreenNode[:]) -> GreenNode[]? {
         var built: GreenNode[] = []
         var length = 0
+        // Whether what comes next stood after a 'var()', and the trivia of
+        // one that came to nothing, which is still between its neighbours.
+        var seam = false
+        var owed: GreenNode[] = []
         for green in greens {
             if !VarSubstitution.mentionsVar(green) {
-                built.append(green)
-                length += green.width
+                let piece = seam ? VarSubstitution.joined(green, after: built, owed) : green
+                seam = false
+                owed = []
+                built.append(piece)
+                length += piece.width
                 continue
             }
 
@@ -312,15 +324,30 @@ public final class VarSubstitution {
                     return none
                 }
 
-                // Spliced as they are, trivia and all: a value is its
-                // component values, and `ValueTable` names one by their own
-                // texts rather than by the source slice — which is what makes
-                // the whitespace the 'var()' carried nobody's business here.
-                for piece in replacement {
+                // The first piece stands where the 'var()' did, with the
+                // trivia that was before it: a sum needs its white space,
+                // and `ValueTable` names a function by its text. What the
+                // value itself was written with is nobody's business: the
+                // table keeps the nodes of the first writing of it.
+                let before = green.firstToken?.leadingTrivia ?? []
+                var isFirst = true
+                for each in replacement {
+                    let piece = isFirst
+                        ? VarSubstitution.joined(VarSubstitution.leading(each, before), after: built, owed)
+                        : VarSubstitution.apart(each, after: built)
+                    isFirst = false
                     built.append(piece)
                     length += piece.width
                     spliced += piece.width
                 }
+
+                if !isFirst {
+                    owed = []
+                } else if owed.isEmpty {
+                    owed = before
+                }
+
+                seam = true
             } else {
                 // A function or a block with a 'var()' somewhere inside it:
                 // the arguments are substituted and the node rebuilt around
@@ -329,7 +356,13 @@ public final class VarSubstitution {
                     return none
                 }
 
-                let rebuilt = green.replacing(slot: 1, with: .list(inner))
+                var rebuilt = green.replacing(slot: 1, with: .list(inner))
+                if seam {
+                    rebuilt = VarSubstitution.joined(rebuilt, after: built, owed)
+                    seam = false
+                    owed = []
+                }
+
                 built.append(rebuilt)
                 length += rebuilt.width
             }
@@ -342,6 +375,84 @@ public final class VarSubstitution {
         return built
     }
 
+    // A piece with its first token's leading trivia in the place of what it
+    // had.
+    static fn leading(_ green: GreenNode, _ trivia: GreenNode[]) -> GreenNode {
+        if green.isToken {
+            return green.withTrivia(leading: trivia, trailing: green.trailingTrivia)
+        }
+
+        guard let first = green.slot(0) else {
+            return green
+        }
+
+        return green.replacing(slot: 0, with: VarSubstitution.leading(first, trivia))
+    }
+
+    // What stands at a seam a 'var()' left, after what was built: with the
+    // trivia owed it where it has none, and kept apart from the piece before
+    // where the two texts would read as one token ('25' and '5'). A comment
+    // does that (CSS Syntax 3 § 9), as white space would make 'a +b' the sum
+    // it is not.
+    static fn joined(_ green: GreenNode, after built: GreenNode[:], _ owed: GreenNode[]) -> GreenNode {
+        if green.leadingWidth > 0 || built.isEmpty {
+            return green
+        }
+
+        if !owed.isEmpty {
+            return VarSubstitution.leading(green, owed)
+        }
+
+        if !VarSubstitution.runsOn(built[built.count - 1], green) {
+            return green
+        }
+
+        return VarSubstitution.leading(green, [.trivia(AcssKind.CommentTrivia.raw, "/**/")])
+    }
+
+    // One of a value's pieces after its first: a space before it, as the
+    // value's canonical text has (`ValueTable`), but for a comma's sake.
+    static fn apart(_ green: GreenNode, after built: GreenNode[:]) -> GreenNode {
+        if green.leadingWidth > 0 || VarSubstitution.isComma(green) || VarSubstitution.isComma(built[built.count - 1]) {
+            return green
+        }
+
+        return VarSubstitution.leading(green, [.trivia(AcssKind.WhitespaceTrivia.raw, " ")])
+    }
+
+    static fn isComma(_ green: GreenNode) -> Bool {
+        return AcssKind.of(green.kind) == .PreservedToken && AcssKind.of(green.firstToken?.kind ?? 0) == .CommaToken
+    }
+
+    // Whether two pieces with nothing between them could be read as other
+    // tokens than they are. Said of more than would be, never of fewer.
+    static fn runsOn(_ before: GreenNode, _ after: GreenNode) -> Bool {
+        guard let left = before.lastToken?.text.utf8, let right = after.firstToken?.text.utf8 else {
+            return false
+        }
+
+        if left.isEmpty || right.isEmpty {
+            return false
+        }
+
+        let last = left[left.count - 1]
+        let first = right[0]
+
+        // ',', ')', ']', '}', ':', ';', '"' and '\'' end what is before them.
+        for ender in [0x2C, 0x29, 0x5D, 0x7D, 0x3A, 0x3B, 0x22, 0x27] as U8[] {
+            if last == ender || first == ender {
+                return false
+            }
+        }
+
+        // '/' and '*' would open a comment; '/' after anything else is one.
+        if last == 0x2F {
+            return first == 0x2A
+        }
+
+        return first != 0x2F && last != 0x2A
+    }
+
     fn expand(_ green: GreenNode) -> GreenNode[]? {
         let arguments = VarSubstitution.argumentsOf(green)
         guard let reference = VarSubstitution.parse(arguments) else {
@@ -349,6 +460,7 @@ public final class VarSubstitution {
         }
 
         if let found = value(of: properties.lookup(reference.0)) {
+            holdsPassing = holdsPassing || ValueTable.isPassing(found)
             return values.greens(of: found)
         }
 
