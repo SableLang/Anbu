@@ -30,7 +30,22 @@ module Anbu.Layout
 // reused: a tree that lays out the same floats every frame allocates
 // nothing for them after the first.
 final class FloatContext {
-    var placed: PlacedFloat[] = []
+    private var placed: PlacedFloat[] = []
+
+    // For each float the highest top and the lowest bottom in the block of
+    // entries that ends at it, which is as long as the lowest bit of its
+    // number counted from one: what a walk back over the list steps over at
+    // once where no float in it crosses a slice. A block holds no entry
+    // after its own, so taking the last ones off leaves the rest right.
+    private var blocks: (top: F32, bottom: F32)[] = []
+
+    // For each float what is the lowest top, and the lowest bottom on each
+    // side, of those the context it was placed in had by then.
+    private var reaches: FloatReach[] = []
+
+    // How many entries the pass has looked at since the tree was made:
+    // `LayoutTree.floatSteps`.
+    private(set) var steps = 0
 
     // The first entry the current context can see.
     var scopeStart = 0
@@ -61,6 +76,8 @@ final class FloatContext {
     // Back to an empty list for a new pass, keeping the storage.
     fn reset() {
         placed.removeAll(keepingCapacity: true)
+        blocks.removeAll(keepingCapacity: true)
+        reaches.removeAll(keepingCapacity: true)
         scopeStart = 0
         originX = 0
         originY = 0
@@ -79,7 +96,51 @@ final class FloatContext {
     fn rollBack(to mark: Int) {
         if placed.count > mark {
             placed.removeLast(placed.count - mark)
+            blocks.removeLast(blocks.count - mark)
+            reaches.removeLast(reaches.count - mark)
         }
+    }
+
+    // Places a float in the current context.
+    fn place(_ float: PlacedFloat) {
+        var reach = placed.count > scopeStart ? reaches[reaches.count - 1] : FloatReach()
+        reach.include(float)
+        reaches.append(reach)
+        var block = (top: float.top, bottom: float.bottom)
+        let number = placed.count + 1
+        var part = 1
+        while (number & part) == 0 {
+            let inner = blocks[number - part - 1]
+            block.top = LayoutMath.smaller(block.top, inner.top)
+            block.bottom = LayoutMath.larger(block.bottom, inner.bottom)
+            part *= 2
+        }
+
+        steps &+= 1
+        blocks.append(block)
+        placed.append(float)
+    }
+
+    // The last visible float before `end` that crosses a slice, or -1:
+    // what a walk over those that do goes by, from the last to the first.
+    //
+    // Floats that end above the slice or start below it are stepped over by
+    // the block, so that a float beside the last few of a long row of them
+    // is placed by looking at those (#1564).
+    private fn crossing(before end: Int, _ top: F32, _ bottom: F32) -> Int {
+        var i = end - 1
+        while i >= scopeStart {
+            steps &+= 1
+            if blocks[i].bottom <= top || blocks[i].top >= bottom {
+                i -= (i + 1) & -(i + 1)
+            } else if placed[i].crosses(top, bottom) {
+                return i
+            } else {
+                i -= 1
+            }
+        }
+
+        return -1
     }
 
     // Opens a fresh scope for a box that establishes a formatting context,
@@ -112,14 +173,12 @@ final class FloatContext {
     // `overflow: hidden` and `display: flow-root` are asked for in the
     // wild.
     fn lowestBottom() -> F32 {
-        var lowest = -F32.infinity
-        var i = scopeStart
-        while i < placed.count {
-            lowest = LayoutMath.larger(lowest, placed[i].bottom)
-            i += 1
+        if placed.count <= scopeStart {
+            return -.infinity
         }
 
-        return lowest == -F32.infinity ? lowest : lowest - originY
+        let reach = reaches[reaches.count - 1]
+        return LayoutMath.larger(reach.leftBottom, reach.rightBottom) - originY
     }
 
     // The band a horizontal slice leaves between the floats crossing it,
@@ -130,19 +189,15 @@ final class FloatContext {
         var left = -F32.infinity
         var right = F32.infinity
         let bottom = top + LayoutMath.larger(0, height)
-        var i = scopeStart
-        while i < placed.count {
-            let float = placed[i]
-            i += 1
-            if !float.crosses(top, bottom) {
-                continue
+        var i = crossing(before: placed.count, top, bottom)
+        while i >= 0 {
+            if placed[i].side == .Left {
+                left = LayoutMath.larger(left, placed[i].right)
+            } else {
+                right = LayoutMath.smaller(right, placed[i].left)
             }
 
-            if float.side == .Left {
-                left = LayoutMath.larger(left, float.right)
-            } else {
-                right = LayoutMath.smaller(right, float.left)
-            }
+            i = crossing(before: i, top, bottom)
         }
 
         return (left: left, right: right)
@@ -170,13 +225,13 @@ final class FloatContext {
     fn nextBottomBelow(_ top: F32, _ height: F32) -> F32 {
         let bottom = top + LayoutMath.larger(0, height)
         var next = F32.nan
-        var i = scopeStart
-        while i < placed.count {
-            let float = placed[i]
-            i += 1
-            if float.crosses(top, bottom) && (next.isNaN || float.bottom < next) {
-                next = float.bottom
+        var i = crossing(before: placed.count, top, bottom)
+        while i >= 0 {
+            if next.isNaN || placed[i].bottom < next {
+                next = placed[i].bottom
             }
+
+            i = crossing(before: i, top, bottom)
         }
 
         return next
@@ -196,8 +251,10 @@ final class FloatContext {
             let free = clampedBand(y, height, clampLeft, clampRight)
             // A float of no width, or one outside the containing block,
             // leaves the whole of it, and there is nothing
-            // to gain by going below it.
-            if free.right - free.left >= LayoutMath.smaller(width, clampRight - clampLeft) {
+            // to gain by going below it. Shares of the block that add up to
+            // the whole of it may leave the last a rounding less than it
+            // needs, and it fits all the same.
+            if free.right - free.left >= LayoutMath.smaller(width, clampRight - clampLeft) - FloatContext.fitTolerance {
                 return y
             }
 
@@ -214,41 +271,33 @@ final class FloatContext {
     // the current container's coordinates, or NaN where nothing is to be
     // cleared.
     fn clearancePoint(_ clear: Clear) -> F32 {
-        if clear == .None {
+        if clear == .None || placed.count <= scopeStart {
             return .nan
         }
 
-        var point = F32.nan
-        var i = scopeStart
-        while i < placed.count {
-            let float = placed[i]
-            i += 1
-            if clear.clears(float.side) && (point.isNaN || float.bottom > point) {
-                point = float.bottom
-            }
-        }
-
-        return point.isNaN ? point : point - originY
+        let reach = reaches[reaches.count - 1]
+        let point = LayoutMath.larger(
+            clear.clears(.Left) ? reach.leftBottom : -.infinity,
+            clear.clears(.Right) ? reach.rightBottom : -.infinity
+        )
+        return point == -.infinity ? .nan : point - originY
     }
 
     // § 9.5.1 rule 3: no float's top is higher than the top of one placed
     // before it. Minus infinity where there is none.
-    fn highestPermittedTop() -> F32 {
-        var top = -F32.infinity
-        var i = scopeStart
-        while i < placed.count {
-            top = LayoutMath.larger(top, placed[i].top)
-            i += 1
-        }
-
-        return top
-    }
+    fn highestPermittedTop() -> F32 =>
+        placed.count > scopeStart ? reaches[reaches.count - 1].top : -.infinity
 
     // ── Boxes that keep clear of the floats ─────────────────────────────
 
     // The least slice a box that keeps clear of the floats takes, in points:
     // Chrome's own unit of length.
     static let leastHeight: F32 = 0.015625
+
+    // How much less room than its width a box beside the floats still fits
+    // in: half of that unit, so nothing that Chrome would tell apart, and
+    // more than the lengths of a page lose when they are added up.
+    static let fitTolerance: F32 = 0.0078125
 
     // Where a box that establishes a formatting context goes beside the
     // floats, and how wide it may be.
@@ -446,7 +495,7 @@ final class FloatContext {
         }
 
         if statedWidth.isNaN {
-            return bandRight - borderLeft >= minimumWidth
+            return bandRight - borderLeft >= minimumWidth - FloatContext.fitTolerance
         }
 
         // A stated width is the one place the direction has a say: § 10.3.3
@@ -457,10 +506,10 @@ final class FloatContext {
         // and whose answers are beside the float in LTR and below it in
         // RTL.
         if direction == .Ltr {
-            return borderLeft + statedWidth <= bandRight
+            return borderLeft + statedWidth <= bandRight + FloatContext.fitTolerance
         }
 
-        return LayoutMath.smaller(bandRight, innerWidth - marginRight) - statedWidth >= bandLeft
+        return LayoutMath.smaller(bandRight, innerWidth - marginRight) - statedWidth >= bandLeft - FloatContext.fitTolerance
     }
 
     // ── A leaf's lines ──────────────────────────────────────────────────
@@ -522,5 +571,26 @@ final class FloatContext {
         }
 
         return bands
+    }
+}
+
+// How far the floats of a context reach, as one of them is placed: the
+// lowest top, and the lowest bottom on each side, or minus infinity where
+// there is none. Kept in this file because it exists only to serve
+// `FloatContext`.
+private struct FloatReach {
+    var top: F32 = -.infinity
+    var leftBottom: F32 = -.infinity
+    var rightBottom: F32 = -.infinity
+
+    init() { }
+
+    mutating fn include(_ float: PlacedFloat) {
+        top = LayoutMath.larger(top, float.top)
+        if float.side == .Left {
+            leftBottom = LayoutMath.larger(leftBottom, float.bottom)
+        } else {
+            rightBottom = LayoutMath.larger(rightBottom, float.bottom)
+        }
     }
 }

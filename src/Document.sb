@@ -110,11 +110,15 @@ public final class Document: ContainerBoxes {
     var motion: DocumentMotion? = none
     var owing: Element[] = []
     var owedPasses: Invalidation = [.Style, .Measure, .Arrange, .Draw]
-    var stringsSeen: Int = Strings.changes
+    var stringsSeen: Int = Strings.generation
     var resolvedLast: Int = 0
     var stylesChanged: Int = 0
     var appliedLast: Int = 0
     var placedLast: Int = 0
+
+    // Whether any float ended at a clamp as of the last arrange pass
+    // (`endAtClamp`).
+    var endsFloats: Bool = false
     var resizedLast: Element[] = []
     var drawnLast: Int = 0
     var laidOutLast: Bool = false
@@ -129,6 +133,9 @@ public final class Document: ContainerBoxes {
 
     // The text leaves of inline formatting contexts: what has edges.
     var textLeaves: Element[] = []
+
+    // The elements with no box whose children `enlistBoxless` has to look at.
+    var boxless: Element[] = []
 
     // Each text leaf that shares its line boxes, its shaped text prepared
     // to be broken a piece at a time (`InlineParagraph`), by its layout
@@ -369,6 +376,7 @@ public final class Document: ContainerBoxes {
         builder.markPaint(paintIds.backgroundClip, PaintProperties.backgroundClipMark)
         builder.markPaint(paintIds.filter, PaintProperties.filterMark)
         builder.markPaint(paintIds.backdropFilter, PaintProperties.filterMark)
+        builder.markPaint(paintIds.maskImage, PaintProperties.maskMark)
         builder.markPaint(paintIds.decorationLine, PaintProperties.decorationMark)
         builder.markPaint(paintIds.scrollbarColor, PaintProperties.controlMark)
         builder.markPaint(paintIds.scrollbarWidth, PaintProperties.controlMark)
@@ -1219,7 +1227,7 @@ public final class Document: ContainerBoxes {
             }
 
             currentTheme = newValue
-            if ResourceFollower.watching {
+            if ResourceFollower.watching.load(ordering: .Relaxed) {
                 ResourceFollower.changed(Document.themeId, on: root)
             }
         }
@@ -1768,7 +1776,7 @@ public final class Document: ContainerBoxes {
         get => heldUndoManager
         set {
             heldUndoManager = newValue
-            if ResourceFollower.watching {
+            if ResourceFollower.watching.load(ordering: .Relaxed) {
                 ResourceFollower.changed(UndoManager.hosted.id, on: root)
             }
         }
@@ -2107,8 +2115,8 @@ public final class Document: ContainerBoxes {
         return StylePosition.read(read, keywords: styles.parser.keywords, context: context)
     }
 
-    /// A property's value on an element, parsed with em and rem folded into
-    /// any math function, and what its lengths are measured against.
+    /// A property's value on an element, a math function of several units
+    /// worked out, and what its lengths are measured against.
     fn styleValue(of element: Element, _ property: String) -> (StyleValue, LengthContext)? {
         precondition(holds(element), "an element of this document")
         let style = styles.updater.style(of: element.node)
@@ -2125,20 +2133,13 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        let em = element.computedFontSize
-        let rem = root.computedFontSize
-        // What needs no font is read once and kept against the value's id;
-        // only a math function over em or rem is resolved each time.
-        var read = styles.parser.parse(value)
-        if read.isUnknown {
-            read = styles.parser.resolve(styles.values.components(of: value), em: em, rem: rem)
-        }
-
         let (viewWidth, viewHeight) = viewport(of: element)
-        var context = LengthContext(fontSize: em, rootFontSize: rem, viewportWidth: viewWidth, viewportHeight: viewHeight, containersOf: element.node, in: styles)
+        var context = LengthContext(fontSize: element.computedFontSize, rootFontSize: root.computedFontSize, viewportWidth: viewWidth, viewportHeight: viewHeight, containersOf: element.node, in: styles)
         context.lineHeight = lineHeight(of: element)
         context.rootLineHeight = lineHeight(of: root)
-        return (read, context)
+        // What needs no font is read once and kept against the value's id;
+        // only what mixes units is measured each time.
+        return (context.value(of: value, styles.parser), context)
     }
 
     // The size of the surface an element is shown on, what `vw` and `vh`
@@ -2376,6 +2377,7 @@ public final class Document: ContainerBoxes {
         }
 
         if edgesStale {
+            enlistBoxless()
             edgesStale = false
             settleEdges()
         }
@@ -2508,6 +2510,39 @@ public final class Document: ContainerBoxes {
         return gridTexts?.flows(element) ?? false
     }
 
+    // Lists those of an element's children that are on its lines, and keeps
+    // the ones with no box (`display: contents`), whose children are on them
+    // too, for `enlistBoxless`.
+    fn enlistChildren(of element: Element) {
+        for i in 0..<element.childCount {
+            let child = element.child(at: i)
+            enlist(child)
+            if child.childCount > 0 && (child.edges.bits & 32) == 0 && child.layoutId.isValid && InlineEdges.isBoxless(child, layout) {
+                child.edges.bits = child.edges.bits | 32
+                boxless.append(child)
+            }
+        }
+    }
+
+    // The same of each box-less element kept, down through those in it: once
+    // for each, however many of the elements above it moved.
+    fn enlistBoxless() {
+        var at = 0
+        while at < boxless.count {
+            let element = boxless[at]
+            at += 1
+            if holds(element) {
+                enlistChildren(of: element)
+            }
+        }
+
+        for element in boxless {
+            element.edges.bits = element.edges.bits & ~32
+        }
+
+        boxless.removeAll()
+    }
+
     // Lists a text leaf whose edges its neighbours decide.
     fn enlist(_ element: Element) {
         if element.measuring && !element.edges.listed && (InlineEdges.isFlattened(element, layout) || flowsText(element)) {
@@ -2553,6 +2588,10 @@ public final class Document: ContainerBoxes {
     /// since, it moves nothing.
     public fn arrange() -> Int {
         var placed = 0
+        let cuts = layout.cutsBoxes
+        // Once it did, floats are asked until none ends at a clamp.
+        let ends = layout.clampsFloats || endsFloats
+        endsFloats = false
         var stack = [root]
         while !stack.isEmpty {
             let element = stack.removeLast()
@@ -2570,6 +2609,14 @@ public final class Document: ContainerBoxes {
                     originX = owner.box.x
                     originY = owner.box.y
                 }
+            }
+
+            if cuts {
+                cutAway(element)
+            }
+
+            if ends {
+                endAtClamp(element)
             }
 
             let laid = layout.layout(of: element.layoutId)
@@ -2632,6 +2679,123 @@ public final class Document: ContainerBoxes {
         }
 
         return placed
+    }
+
+    // Whether an element is out of sight past a `line-clamp` or an ellipsis
+    // (CSS Overflow 4 § 5.3.1): the last layout cut it away, or what it is
+    // in; an absolutely positioned one is in its containing block, not in
+    // the box around it. Where that one shows and the box around it does
+    // not, the boxes between the two are walked for its sake. Asked from
+    // the root down, so what it is in has its answer.
+    @inline(never)
+    fn cutAway(_ element: Element) {
+        var isCutAway = layout.isCutAway(element.layoutId)
+        var shows = false
+        if let owner = element.parentLink {
+            if element.surfaceLink == none && owner.paint.isCutAway {
+                isCutAway = true
+                if layout.style(of: element.layoutId).positionType == .Absolute {
+                    isCutAway = containingBlock(of: element)?.paint.isCutAway ?? false
+                    shows = !isCutAway && !element.paint.skipped
+                }
+            }
+        }
+
+        let wasCutAway = element.paint.isCutAway
+        element.paint.cut(isCutAway)
+        if isCutAway != wasCutAway {
+            element.invalidate(.Draw)
+        }
+
+        if shows {
+            var above = element.parentLink
+            while let box = above {
+                if !box.paint.isCutAway || !box.paint.undrawn {
+                    break
+                }
+
+                box.paint.passThrough()
+                above = box.parentLink
+            }
+        }
+    }
+
+    // The nearest box above an absolutely positioned element that its
+    // insets are of, or none where that is its surface.
+    fn containingBlock(of element: Element) -> Element? {
+        var above = element.parentLink
+        while let box = above {
+            if box.surfaceLink != none {
+                return none
+            }
+
+            if box.layoutId.isValid {
+                let style = layout.style(of: box.layoutId)
+                if style.isAbsoluteContainingBlock && style.display != .Contents {
+                    return box
+                }
+            }
+
+            above = box.parentLink
+        }
+
+        return none
+    }
+
+    // Whether an element is a float that ends where the content of a box
+    // with a `line-clamp` does.
+    @inline(never)
+    fn endAtClamp(_ element: Element) {
+        let isEnded = layout.clampContainer(ofFloat: element.layoutId) != none
+        endsFloats = endsFloats || isEnded
+        if isEnded != element.paint.endsAtClamp {
+            element.paint.endAtClamp(isEnded)
+            element.invalidate(.Draw)
+        }
+    }
+
+    // What a float in a box with a `line-clamp` shows through (CSS Overflow
+    // 4 § 5.3.1): all there is before the block-end edge of the box's
+    // content, whatever the box's corners are. The other edges are far
+    // off, at a power of two, which a coordinate is added to without
+    // moving the one that counts.
+    @inline(never)
+    fn clampEnd(of float: Element) -> RectF? {
+        guard let id = layout.clampContainer(ofFloat: float.layoutId) else {
+            return none
+        }
+
+        var above = float.parentLink
+        while let box = above {
+            if box.layoutId == id {
+                let content = contentBox(box)
+                let far: F32 = 65536
+                let left = box.box.x + content.x
+                let top = box.box.y + content.y
+                return match layout.writingMode(of: id) {
+                    case .HorizontalTb => RectF(x: left - far, y: top + content.height - far, width: 2 * far, height: far)
+                    case .VerticalRl   => RectF(x: left, y: top - far, width: far, height: 2 * far)
+                    case .VerticalLr   => RectF(x: left + content.width - far, y: top - far, width: far, height: 2 * far)
+                }
+            }
+
+            above = box.parentLink
+        }
+
+        return none
+    }
+
+    // Whether a point is past the end of a clamped box, for a float in it.
+    fn isPastClamp(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        if !element.paint.endsAtClamp {
+            return false
+        }
+
+        guard let shown = clampEnd(of: element) else {
+            return false
+        }
+
+        return !Document.inside(shown, x, y)
     }
 
     /// How many elements the last arrange pass moved.
@@ -2948,14 +3112,33 @@ public final class Document: ContainerBoxes {
         let clamp = paragraph.maxLines
         let elides = paragraph.overflow == .Ellipsis
         let breaks = wrap != .Auto || clamp > 0 || elides
-        if !breaks && !element.breaksLines {
+        // A block in a clamped one may have the last line shown, and its
+        // ellipsis is of its own font.
+        let mayEnd = layout.clampsLines && element.childCount > 0
+        if !breaks && !element.breaksLines && !mayEnd {
             return
         }
 
         let id = element.layoutId
         layout.setTextWrapStyle(id, wrap, size: wrap == .Auto ? 16 : element.computedFontSize)
-        layout.setTextOverflow(id, clamp: clamp, elides: elides, ellipsis: clamp > 0 || elides ? ellipsisWidth(element) : 0)
+        layout.setTextOverflow(id, clamp: clamp, elides: elides, ellipsis: clamp > 0 || elides || mayEnd ? ellipsisWidth(element) : 0)
         element.breaksLines = breaks
+    }
+
+    // Says how wide the ellipsis of every element with others in it is.
+    @inline(never)
+    private fn measureEllipses() {
+        var stack = [root]
+        while !stack.isEmpty {
+            let element = stack.removeLast()
+            if element.layoutId.isValid && element.childCount > 0 && !element.breaksLines {
+                setLineBreaking(element)
+            }
+
+            for child in element.children {
+                stack.append(child)
+            }
+        }
     }
 
     // How wide the ellipsis is in an element's font (`LineWrapper.ellipsis`).
@@ -3091,7 +3274,9 @@ public final class Document: ContainerBoxes {
     /// repeated by `background-size`, `-position`, `-repeat`, `-origin` and
     /// `-clip`, an SVG drawn as vectors), its inset shadows, its border,
     /// then what its type draws (`Element.onDraw`), then its text, then its
-    /// children — inside a layer where its `opacity` is below one, and
+    /// children — inside a layer where its `opacity` is below one, through
+    /// the images `mask-image` names where it has any (a mask hides nothing
+    /// of what its `backdrop-filter` does to what is behind it), and
     /// clipped to its padding box where its overflow is not visible, its
     /// corners rounded by the radii less the borders. Its border, its
     /// shadows and its backdrop follow the same corners. Its
@@ -3268,7 +3453,7 @@ public final class Document: ContainerBoxes {
     fn record(_ element: Element, _ inherited: Visibility) {
         // One attached since the last style pass has not been laid out, and
         // nor has anything inside it (`placeLayout`).
-        if element.paint.skipped || !element.layoutId.isValid {
+        if element.paint.undrawn || !element.layoutId.isValid {
             return
         }
 
@@ -3284,7 +3469,7 @@ public final class Document: ContainerBoxes {
 
         let composited = element.paint.composited
         if composited {
-            openComposite(element, visibility == .Visible && !element.paint.hiddenByStyle)
+            openComposite(element, visibility == .Visible && !element.paint.hidesOwn)
         }
 
         // What decorations it and everything in it are inside, undone once
@@ -3301,7 +3486,7 @@ public final class Document: ContainerBoxes {
 
         let id = element.layoutId
         let box = element.box
-        if visibility == .Visible && !element.paint.hiddenByStyle {
+        if visibility == .Visible && !element.paint.hidesOwn {
             paintOwn(element, id, box)
         }
 
@@ -3345,7 +3530,7 @@ public final class Document: ContainerBoxes {
         }
 
         if composited {
-            closeComposite(element, visibility == .Visible && !element.paint.hiddenByStyle)
+            closeComposite(element, visibility == .Visible && !element.paint.hidesOwn)
         }
     }
 
@@ -3353,13 +3538,19 @@ public final class Document: ContainerBoxes {
     // of `record`'s line: what is behind its border box drawn through its
     // `backdrop-filter` (where it shows), before anything of its own and
     // outside its layer, since a backdrop is what is under the layer; then a
-    // layer where its `opacity` is below one; then its `filter`, which is
-    // applied before the opacity (Filter Effects 1 § 4.1, CSS Masking 1
+    // layer where its `opacity` is below one; then its mask; then its
+    // `filter`, which is applied before either (Filter Effects 1 § 4.1, CSS Masking 1
     // § 1: filter, clip, mask, opacity).
     // Whether it pushed a filter (`DrawLevel.filtered`).
     @inline(never)
     @discardable
     fn openComposite(_ element: Element, _ shows: Bool) -> Bool {
+        if element.paint.endsAtClamp {
+            // Around all of it: where the clamp ends, its transform says
+            // nothing of.
+            recorder.pushClip(rect: clampEnd(of: element) ?? drawnSurface)
+        }
+
         let opacity = element.paint.opacity
         if let extras = element.paint.extras {
             if extras.stacked {
@@ -3389,6 +3580,10 @@ public final class Document: ContainerBoxes {
                 recorder.pushLayer(opacity: opacity)
             }
 
+            if let mask = extras.mask {
+                openMask(element, mask)
+            }
+
             if let filter = extras.filter {
                 recorder.pushFilter(filter)
                 return true
@@ -3402,6 +3597,18 @@ public final class Document: ContainerBoxes {
         }
 
         return false
+    }
+
+    // Draws an element's mask and begins what is seen through it. An
+    // `inline` box's is over the box round all its fragments, as if it were
+    // one.
+    @inline(never)
+    fn openMask(_ element: Element, _ mask: StyleMask) {
+        let id = element.layoutId
+        let box = element.box
+        let (padding, content) = layerBoxes(id, box)
+        let table = recorder.images
+        mask.push(&recorder, table, border: box, padding: padding, content: content, radii: element.paint.radii, viewport: drawnSurface, visible: layersSeen(), options: svgRenderOptions(table))
     }
 
     // ---- Stacking contexts ----------------------------------------------------
@@ -3539,12 +3746,24 @@ public final class Document: ContainerBoxes {
             }
 
             for clip in each.clips {
-                pushOverflowClip(clip, clip.layoutId, clip.box)
+                if clip.paint.endsAtClamp {
+                    recorder.pushClip(rect: clampEnd(of: clip) ?? drawnSurface)
+                }
+
+                if clip.paint.clips {
+                    pushOverflowClip(clip, clip.layoutId, clip.box)
+                }
             }
 
             recordOrdered(each.element, each.visibility, each.depth, context: true)
-            for _ in each.clips {
-                recorder.popClip()
+            for clip in each.clips {
+                if clip.paint.endsAtClamp {
+                    recorder.popClip()
+                }
+
+                if clip.paint.clips {
+                    recorder.popClip()
+                }
             }
         }
     }
@@ -3596,7 +3815,7 @@ public final class Document: ContainerBoxes {
             }
 
             at += 1
-            if child.surfaceLink != none || child.paint.skipped || !child.layoutId.isValid {
+            if child.surfaceLink != none || child.paint.undrawn || !child.layoutId.isValid {
                 continue
             }
 
@@ -3622,7 +3841,7 @@ public final class Document: ContainerBoxes {
                 continue
             }
 
-            if child.paint.clips {
+            if child.paint.clips || child.paint.endsAtClamp {
                 clips.append(child)
                 gather(child, visibility, depth + 1, &clips, &found)
                 clips.removeLast()
@@ -3678,7 +3897,7 @@ public final class Document: ContainerBoxes {
     // Whether it is the root of a stacking context (CSS 2 § 9.9.1,
     // Compositing 1 § 3.2, Transforms 1 § 6): its `z-index` applies and is
     // not `auto`, or its `opacity` is below 1, or it has a `filter`, a
-    // `backdrop-filter` or a transform, or `isolation: isolate`.
+    // `backdrop-filter`, a mask or a transform, or `isolation: isolate`.
     fn formsContext(_ element: Element) -> Bool {
         if element.paint.opacity < 1 {
             return true
@@ -3688,7 +3907,7 @@ public final class Document: ContainerBoxes {
             return false
         }
 
-        if extras.filter != none || extras.backdrop != none {
+        if extras.filter != none || extras.backdrop != none || extras.mask != none {
             return true
         }
 
@@ -3722,7 +3941,7 @@ public final class Document: ContainerBoxes {
 
     // Closes what `openComposite` opened, its outline drawn first, where it
     // shows (`shows`): over it and everything in it, outside its own clip
-    // and inside its filter and its opacity.
+    // and inside its filter, its mask and its opacity.
     @inline(never)
     fn closeComposite(_ element: Element, _ shows: Bool) {
         var moves = false
@@ -3737,6 +3956,10 @@ public final class Document: ContainerBoxes {
                 recorder.popFilter()
             }
 
+            if extras.mask != none {
+                recorder.popMask()
+            }
+
             moves = extras.stacked && self.moves(element)
         }
 
@@ -3746,6 +3969,10 @@ public final class Document: ContainerBoxes {
 
         if moves {
             recorder.popTransform()
+        }
+
+        if element.paint.endsAtClamp {
+            recorder.popClip()
         }
     }
 
@@ -3827,7 +4054,7 @@ public final class Document: ContainerBoxes {
     fn enter(_ element: Element, _ inherited: Visibility) -> DrawLevel? {
         // One attached since the last style pass has not been laid out, and
         // nor has anything inside it (`placeLayout`).
-        if element.paint.skipped || !element.layoutId.isValid {
+        if element.paint.undrawn || !element.layoutId.isValid {
             return none
         }
 
@@ -3842,10 +4069,12 @@ public final class Document: ContainerBoxes {
         }
 
         var filtered = false
+        var masked = false
         var transformed = false
         if element.paint.composited {
-            filtered = openComposite(element, visibility == .Visible && !element.paint.hiddenByStyle)
+            filtered = openComposite(element, visibility == .Visible && !element.paint.hidesOwn)
             if let extras = element.paint.extras {
+                masked = extras.mask != none
                 transformed = extras.stacked && moves(element)
             }
         }
@@ -3862,7 +4091,7 @@ public final class Document: ContainerBoxes {
 
         let id = element.layoutId
         let box = element.box
-        if visibility == .Visible && !element.paint.hiddenByStyle {
+        if visibility == .Visible && !element.paint.hidesOwn {
             paintOwn(element, id, box)
         }
 
@@ -3872,13 +4101,13 @@ public final class Document: ContainerBoxes {
         }
 
         var outlined = false
-        if element.paint.composited && visibility == .Visible && !element.paint.hiddenByStyle {
+        if element.paint.composited && visibility == .Visible && !element.paint.hidesOwn {
             if let extras = element.paint.extras {
                 outlined = extras.outline != none
             }
         }
 
-        return DrawLevel(visibility: visibility, clips: clips, layered: element.paint.opacity < 1, filtered: filtered, transformed: transformed, decorates: decorates, outlined: outlined)
+        return DrawLevel(visibility: visibility, clips: clips, layered: element.paint.opacity < 1, filtered: filtered, masked: masked, transformed: transformed, decorates: decorates, outlined: outlined)
     }
 
     // What an element draws of its own: its background, its border, what
@@ -4068,32 +4297,8 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        let left = layout.resolvedBorder(of: id, .Left)
-        let top = layout.resolvedBorder(of: id, .Top)
-        let padding = RectF(
-            x: box.x + left,
-            y: box.y + top,
-            width: box.width - left - layout.resolvedBorder(of: id, .Right),
-            height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
-        )
-        let padLeft = layout.resolvedPadding(of: id, .Left)
-        let padTop = layout.resolvedPadding(of: id, .Top)
-        let content = RectF(
-            x: padding.x + padLeft,
-            y: padding.y + padTop,
-            width: padding.width - padLeft - layout.resolvedPadding(of: id, .Right),
-            height: padding.height - padTop - layout.resolvedPadding(of: id, .Bottom)
-        )
-        // What can be seen, in the element's coordinates: the clip, where
-        // nothing turns or scales them but the document's zoom.
-        var visible = RectF(x: -F32.greatestFiniteMagnitude / 4, y: -F32.greatestFiniteMagnitude / 4, width: F32.greatestFiniteMagnitude / 2, height: F32.greatestFiniteMagnitude / 2)
-        if recorder.currentTransform == (zoomed == 1 ? .identity : zoomTransform) {
-            visible = drawnSurface
-            if let clip = recorder.currentClip {
-                visible = BackgroundLayer.meet(visible, RectF(x: clip.x / zoomed, y: clip.y / zoomed, width: clip.width / zoomed, height: clip.height / zoomed))
-            }
-        }
-
+        let (padding, content) = layerBoxes(id, box)
+        let visible = layersSeen()
         let table = recorder.images
         let options = svgRenderOptions(table)
         let scrolled = element.scrollExtent
@@ -4119,6 +4324,42 @@ public final class Document: ContainerBoxes {
         }
     }
 
+    // The padding and content boxes inside a border box, which a background's
+    // or a mask's layers are placed in.
+    fn layerBoxes(_ id: LayoutNodeId, _ box: RectF) -> (RectF, RectF) {
+        let left = layout.resolvedBorder(of: id, .Left)
+        let top = layout.resolvedBorder(of: id, .Top)
+        let padding = RectF(
+            x: box.x + left,
+            y: box.y + top,
+            width: box.width - left - layout.resolvedBorder(of: id, .Right),
+            height: box.height - top - layout.resolvedBorder(of: id, .Bottom)
+        )
+        let padLeft = layout.resolvedPadding(of: id, .Left)
+        let padTop = layout.resolvedPadding(of: id, .Top)
+        let content = RectF(
+            x: padding.x + padLeft,
+            y: padding.y + padTop,
+            width: padding.width - padLeft - layout.resolvedPadding(of: id, .Right),
+            height: padding.height - padTop - layout.resolvedPadding(of: id, .Bottom)
+        )
+        return (padding, content)
+    }
+
+    // What can be seen, in the element's coordinates: the clip, where
+    // nothing turns or scales them but the document's zoom.
+    fn layersSeen() -> RectF {
+        var visible = RectF(x: -F32.greatestFiniteMagnitude / 4, y: -F32.greatestFiniteMagnitude / 4, width: F32.greatestFiniteMagnitude / 2, height: F32.greatestFiniteMagnitude / 2)
+        if recorder.currentTransform == (zoomed == 1 ? .identity : zoomTransform) {
+            visible = drawnSurface
+            if let clip = recorder.currentClip {
+                visible = BackgroundLayer.meet(visible, RectF(x: clip.x / zoomed, y: clip.y / zoomed, width: clip.width / zoomed, height: clip.height / zoomed))
+            }
+        }
+
+        return visible
+    }
+
     // Opens a mask of the glyphs of an element's text and of every
     // element's and generated box's in it that is shown (`background-clip: text`, CSS
     // Backgrounds 4 § 2.1), and begins what is drawn through it, which
@@ -4135,11 +4376,11 @@ public final class Document: ContainerBoxes {
         var stack = [(element, Visibility.Visible)]
         while !stack.isEmpty {
             let (each, shown) = stack.removeLast()
-            if each.paint.skipped || shown == .Collapsed || !each.layoutId.isValid {
+            if each.paint.undrawn || shown == .Collapsed || !each.layoutId.isValid {
                 continue
             }
 
-            if shown == .Visible && !each.paint.hiddenByStyle {
+            if shown == .Visible && !each.paint.hidesOwn {
                 text(each, each.layoutId, each.box, .black)
             }
 
@@ -4333,12 +4574,20 @@ public final class Document: ContainerBoxes {
             recorder.popFilter()
         }
 
+        if level.masked {
+            recorder.popMask()
+        }
+
         if level.layered {
             recorder.popLayer()
         }
 
         if level.transformed {
             recorder.popTransform()
+        }
+
+        if element.paint.endsAtClamp {
+            recorder.popClip()
         }
     }
 
@@ -4354,7 +4603,10 @@ public final class Document: ContainerBoxes {
             let fragments = layout.fragmentCount(of: id)
             if fragments > 1 {
                 for k in 0..<fragments {
-                    paintFragment(element, id, box, layout.fragment(of: id, at: k))
+                    let fragment = layout.fragment(of: id, at: k)
+                    if !fragment.isCutAway {
+                        paintFragment(element, id, box, fragment)
+                    }
                 }
 
                 return
@@ -4645,11 +4897,12 @@ public final class Document: ContainerBoxes {
     // every outline of a stacking context drawn after all its content.
     @inline(never)
     fn drawOutline(_ element: Element, _ outline: StyleOutline) {
+        let inner = outline.inner(element.box)
         for (outward, thick, style, colour) in outline.bands {
             if style != .Solid || element.paint.cornered {
                 StyledBorder(
-                    box: StyleOutline.grown(element.box, by: outward + thick),
-                    radii: StyleOutline.grown(element.paint.radii, by: outward + thick),
+                    box: StyleOutline.grown(inner, by: outward + thick),
+                    radii: StyleOutline.grown(element.paint.radii, by: outline.offset + outward + thick),
                     widths: [thick, thick, thick, thick],
                     colours: [colour, colour, colour, colour],
                     styles: [style, style, style, style],
@@ -4658,12 +4911,8 @@ public final class Document: ContainerBoxes {
                 continue
             }
 
-            let rect = StyleOutline.grown(element.box, by: outward + thick / 2)
-            if rect.width <= 0 || rect.height <= 0 {
-                continue
-            }
-
-            let round = StyleOutline.grown(element.paint.radius, by: outward + thick / 2)
+            let rect = StyleOutline.grown(inner, by: outward + thick / 2)
+            let round = StyleOutline.grown(element.paint.radius, by: outline.offset + outward + thick / 2)
             if round > 0 {
                 recorder.stroke(roundedRect: rect, radiusX: round, radiusY: round, Stroke(width: thick), with: .Solid(colour))
             } else {
@@ -4752,12 +5001,14 @@ public final class Document: ContainerBoxes {
     fn paintOf(_ style: ComputedStyle, _ laid: LayoutStyle, _ context: LengthContext, _ handed: InheritedStyle?) -> PaintStyle {
         var made = PaintStyle()
         made.skipped = laid.display == .None
+        made.undrawn = made.skipped
         made.clips = laid.overflowX != .Visible || laid.overflowY != .Visible
         made.isInline = laid.display == .Inline
         made.opacity = paintNumber(style, paintIds.opacity) ?? 1
         if let word = paintKeyword(style, paintIds.visibility) {
             let spelled = styles.properties.nameOf(word)
             made.hiddenByStyle = spelled == "hidden" || spelled == "collapse"
+            made.hidesOwn = made.hiddenByStyle
         }
 
         let ink = colour(style, paintIds.color) ?? Color.black
@@ -4831,6 +5082,13 @@ public final class Document: ContainerBoxes {
 
         if (marks & PaintProperties.filterMark) != 0 {
             effectsOf(style, context, ink, positioned, into: &made)
+        }
+
+        if (marks & PaintProperties.maskMark) != 0 {
+            if let mask = maskOf(style, context, ink) {
+                made.madeExtras().mask = mask
+                made.composited = true
+            }
         }
 
         if (marks & PaintProperties.controlMark) != 0 {
@@ -4992,16 +5250,17 @@ public final class Document: ContainerBoxes {
         }
 
         var width = ring ? StyleOutline.ringWidth : StyleOutline.mediumWidth
-        if let value = paintValue(style, paintIds.outlineWidth) {
-            if let keyword = value.keyword {
+        if let id = style.value(of: paintIds.outlineWidth) {
+            if let keyword = styles.parser.parse(id).keyword {
                 width = match styles.properties.nameOf(keyword) {
                     case "thin"  => 1
                     case "thick" => 5
                     case _       => StyleOutline.mediumWidth
                 }
             } else {
-                let length = context.length(value)
-                width = length.unit == .Point ? length.value : 0
+                // One that cannot be read is not written.
+                let length = context.length(of: id, styles.parser, fromZero: true)
+                width = length.unit == .Point ? length.value : width
             }
         }
 
@@ -5011,8 +5270,8 @@ public final class Document: ContainerBoxes {
 
         width = builder.snapped(width)
         var offset: F32 = 0
-        if let value = paintValue(style, paintIds.outlineOffset) {
-            let length = context.length(value)
+        if let id = style.value(of: paintIds.outlineOffset) {
+            let length = context.length(of: id, styles.parser)
             if length.unit == .Point {
                 offset = length.value
             }
@@ -5084,11 +5343,11 @@ public final class Document: ContainerBoxes {
         let state = stackingMade()
         let ids = state.ids
         let transform = StyleTransform.read(
-            transform: paintValue(style, ids.transform),
-            translate: paintValue(style, ids.translate),
-            rotate: paintValue(style, ids.rotate),
-            scale: paintValue(style, ids.scale),
-            origin: paintValue(style, ids.transformOrigin),
+            transform: measured(style, ids.transform, context),
+            translate: measured(style, ids.translate, context),
+            rotate: measured(style, ids.rotate, context),
+            scale: measured(style, ids.scale, context),
+            origin: measured(style, ids.transformOrigin, context),
             keywords: styles.properties,
             context: context
         )
@@ -5207,7 +5466,7 @@ public final class Document: ContainerBoxes {
     // it cannot read (`url()` among them) is none at all, as an invalid
     // declaration is.
     fn filterOf(_ style: ComputedStyle, _ property: Int, _ context: LengthContext, _ ink: Color) -> DrawFilter? {
-        guard let value = paintValue(style, property) else {
+        guard let value = measured(style, property, context) else {
             return none
         }
 
@@ -5282,41 +5541,24 @@ public final class Document: ContainerBoxes {
             return []
         }
 
-        let positions = backgroundComponents(style, paintIds.backgroundPosition)
-        let sizes = backgroundComponents(style, paintIds.backgroundSize)
-        let repeats = backgroundList(style, paintIds.backgroundRepeat)
+        let lists = LayerLists(
+            positions: backgroundComponents(style, paintIds.backgroundPosition),
+            sizes: backgroundComponents(style, paintIds.backgroundSize),
+            repeats: backgroundList(style, paintIds.backgroundRepeat),
+            origins: backgroundList(style, paintIds.backgroundOrigin)
+        )
         let attachments = backgroundList(style, paintIds.backgroundAttachment)
-        let origins = backgroundList(style, paintIds.backgroundOrigin)
         let clips = backgroundList(style, paintIds.backgroundClip)
         var made: BackgroundLayer[] = []
         for at in 0..<images.count {
             if var layer = images[at] {
-                if !positions.isEmpty {
-                    if let position = StylePosition.read(positions[at % positions.count], parser: styles.parser, context: context, threeValues: true) {
-                        layer.position = position
-                    }
-                }
-
-                if !sizes.isEmpty {
-                    var sized = layer
-                    if BackgroundLayer.readSize(sizes[at % sizes.count], styles.parser, context, into: &sized) {
-                        layer = sized
-                    }
-                }
-
-                if !repeats.isEmpty {
-                    var repeated = layer
-                    if BackgroundLayer.readRepeat(repeats[at % repeats.count], keywords, into: &repeated) {
-                        layer = repeated
-                    }
-                }
-
+                lists.place(&layer, at, styles.parser, context)
                 if !attachments.isEmpty {
                     layer.attachment = BackgroundLayer.attachmentOf(attachments[at % attachments.count], keywords) ?? layer.attachment
                 }
 
-                if !origins.isEmpty {
-                    layer.origin = BackgroundLayer.boxOf(origins[at % origins.count], keywords) ?? layer.origin
+                if !lists.origins.isEmpty {
+                    layer.origin = BackgroundLayer.boxOf(lists.origins[at % lists.origins.count], keywords) ?? layer.origin
                 }
 
                 if !clips.isEmpty {
@@ -5328,6 +5570,36 @@ public final class Document: ContainerBoxes {
         }
 
         return made
+    }
+
+    // `mask-image`'s layers with what the other mask lists give each; none
+    // where there are none, or the images are no list of `url()`s,
+    // gradients and `none`s.
+    @inline(never)
+    fn maskOf(_ style: ComputedStyle, _ context: LengthContext, _ ink: Color) -> StyleMask? {
+        guard let id = style.value(of: paintIds.maskImage) else {
+            return none
+        }
+
+        guard let images = BackgroundLayer.images(styles.values.components(of: id), styles.parser, context, { value in self.stopColour(value, ink) }) else {
+            return none
+        }
+
+        let lists = LayerLists(
+            positions: backgroundComponents(style, paintIds.maskPosition),
+            sizes: backgroundComponents(style, paintIds.maskSize),
+            repeats: backgroundList(style, paintIds.maskRepeat),
+            origins: backgroundList(style, paintIds.maskOrigin)
+        )
+        return StyleMask.read(
+            images,
+            lists,
+            clips: backgroundList(style, paintIds.maskClip),
+            modes: backgroundList(style, paintIds.maskMode),
+            composites: backgroundList(style, paintIds.maskComposite),
+            parser: styles.parser,
+            context: context
+        )
     }
 
     // A gradient stop's colour: one written, `currentcolor` (the element's
@@ -5423,12 +5695,13 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        if let thickness = paintValue(style, paintIds.decorationThickness) {
-            if let id = thickness.keyword {
+        if let value = style.value(of: paintIds.decorationThickness) {
+            // A percentage is of the font size.
+            if let id = styles.parser.parse(value).keyword {
                 if styles.properties.nameOf(id) == "from-font" {
                     made.thickness = .FromFont
                 }
-            } else if let pixels = decorationLength(context.length(thickness), context) {
+            } else if let pixels = context.pixels(of: value, styles.parser, percentOf: context.fontSize) {
                 made.thickness = .Length(pixels)
             }
         }
@@ -5456,7 +5729,7 @@ public final class Document: ContainerBoxes {
         }
 
         if length.unit == .Percent {
-            return length.value / 100 * context.fontSize
+            return length.value / 100 * context.fontSize + length.addedPoints
         }
 
         return none
@@ -5465,7 +5738,7 @@ public final class Document: ContainerBoxes {
     // `box-shadow` or `text-shadow` (`StyleShadow`), first on top; empty
     // where it is `none` or cannot be read.
     fn shadowsRead(_ style: ComputedStyle, _ property: Int, _ context: LengthContext) -> StyleShadow[] {
-        guard let value = paintValue(style, property) else {
+        guard let value = measured(style, property, context) else {
             return []
         }
 
@@ -5503,12 +5776,12 @@ public final class Document: ContainerBoxes {
         made.spacing = paragraph.spacing
         made.indent = paragraph.indent
         if says {
-            if let offset = paintValue(style, paintIds.underlineOffset) {
-                made.underlineOffset = context.length(offset)
+            if let offset = style.value(of: paintIds.underlineOffset) {
+                made.underlineOffset = context.length(of: offset, styles.parser)
             }
 
-            if let width = paintValue(style, paintIds.strokeWidth) {
-                made.strokeWidth = PaintProperties.strokeWidth(width, context)
+            if let width = style.value(of: paintIds.strokeWidth) {
+                made.strokeWidth = PaintProperties.strokeWidth(width, styles.parser, context)
             }
 
             if style.holds(paintIds.textShadow) {
@@ -5591,7 +5864,7 @@ public final class Document: ContainerBoxes {
     @inline(always)
     fn text(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ ink: Color) {
         guard let laid = element.paragraph else {
-            if element.breaksLines {
+            if element.breaksLines || layout.clampsLines {
                 lineEllipsis(element, id, box, ink)
             }
 
@@ -5608,12 +5881,13 @@ public final class Document: ContainerBoxes {
         paragraphLines(element, laid, x, y, ink)
     }
 
-    // The ellipsis a block container draws itself, where its clamp's last
-    // line ends with no text to (`LayoutTree.lineEllipsis`), in its own font.
-    // Not the document's text, so not recorded as any.
+    // The ellipses a block container draws itself, on the lines it cuts that
+    // end with no text to (`LayoutTree.lineEllipsis`), in its own font. Not
+    // the document's text, so not recorded as any.
     @inline(never)
     fn lineEllipsis(_ element: Element, _ id: LayoutNodeId, _ box: RectF, _ ink: Color) {
-        guard let place = layout.lineEllipsis(of: id) else {
+        let places = layout.lineEllipsis(of: id)
+        if places.isEmpty {
             return
         }
 
@@ -5628,7 +5902,9 @@ public final class Document: ContainerBoxes {
         let content = contentBox(element)
         if element.orientation == none {
             let laid = TextLayout(mark, width: .infinity, style: ParagraphStyle(), grid: fontGrid)
-            paragraphLines(element, laid, box.x + content.x + place.x, box.y + content.y + place.baseline - laid.lines[0].baseline, ink)
+            for place in places {
+                paragraphLines(element, laid, box.x + content.x + place.x, box.y + content.y + place.baseline - laid.lines[0].baseline, ink)
+            }
         } else {
             // `verticalText` puts a baseline as far from the content box's
             // right edge as it is down the text. Layout measures the
@@ -5636,10 +5912,12 @@ public final class Document: ContainerBoxes {
             // `vertical-lr`.
             let laid = TextLayout(mark, width: .infinity, style: ParagraphStyle(), grid: fontGrid, writingMode: element.writingMode, across: content.width)
             let from = laid.lines[0].baseline
-            let across = element.writingMode == .VerticalLr ? place.baseline + from - content.width : from - place.baseline
-            recorder.pushTransform(Matrix3x2(translation: Vector2(across, place.x)))
-            verticalText(element, box, laid, ink)
-            recorder.popTransform()
+            for place in places {
+                let across = element.writingMode == .VerticalLr ? place.baseline + from - content.width : from - place.baseline
+                recorder.pushTransform(Matrix3x2(translation: Vector2(across, place.x)))
+                verticalText(element, box, laid, ink)
+                recorder.popTransform()
+            }
         }
 
         textRecorded = recorded
@@ -5789,6 +6067,16 @@ public final class Document: ContainerBoxes {
         }
 
         return styles.parser.parse(id)
+    }
+
+    // The same with a math function of several units worked out, wherever in
+    // the value it is.
+    fn measured(_ style: ComputedStyle, _ property: Int, _ context: LengthContext) -> StyleValue? {
+        guard let id = style.value(of: property) else {
+            return none
+        }
+
+        return context.value(of: id, styles.parser)
     }
 
     fn paintNumber(_ style: ComputedStyle, _ property: Int) -> F32? {
@@ -5952,7 +6240,7 @@ public final class Document: ContainerBoxes {
     // deeper than `walkDepth` (`deepest`). `shown` is what the element
     // shows of `visibility`, worked out from its parent's on the way down.
     fn hit(_ element: Element, _ x: F32, _ y: F32, _ shown: Visibility) -> Element? {
-        if element.paint.skipped || shown == .Collapsed || element.currentState.contains(.Leaving) {
+        if passesOver(element, x, y, shown) {
             return none
         }
 
@@ -5997,7 +6285,7 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        if inside && shown == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer && element.takesPointer {
+        if inside && shown == .Visible && !element.paint.hidesOwn && !element.paint.passesPointer && element.takesPointer {
             return element
         }
 
@@ -6019,7 +6307,7 @@ public final class Document: ContainerBoxes {
     // (`LayoutLimits.maximumLayoutDepth`).
     @inline(never)
     fn hitOrdered(_ element: Element, _ x: F32, _ y: F32, _ shown: Visibility, _ depth: Int, context: Bool) -> Element? {
-        if element.paint.skipped || shown == .Collapsed || element.currentState.contains(.Leaving) {
+        if passesOver(element, x, y, shown) {
             return none
         }
 
@@ -6088,7 +6376,7 @@ public final class Document: ContainerBoxes {
             return found
         }
 
-        if inside && shown == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer && element.takesPointer {
+        if inside && shown == .Visible && !element.paint.hidesOwn && !element.paint.passesPointer && element.takesPointer {
             return element
         }
 
@@ -6129,7 +6417,7 @@ public final class Document: ContainerBoxes {
     // under.
     fn hitStacked(_ stacked: StackedElement, _ point: PointF) -> Element? {
         for clip in stacked.clips {
-            if !Document.inside(paddingBox(of: clip), point.x, point.y) {
+            if isPastClamp(clip, point.x, point.y) || (clip.paint.clips && !Document.inside(paddingBox(of: clip), point.x, point.y)) {
                 return none
             }
         }
@@ -6147,7 +6435,7 @@ public final class Document: ContainerBoxes {
         var element = top
         var shown = topShown
         while true {
-            let over = (element !== top && element.surfaceLink != none) || passesOver(element, shown)
+            let over = (element !== top && element.surfaceLink != none) || passesOver(element, x, y, shown)
             // On the border of one that clips, it is itself: what is in it
             // is cut there.
             let cut = over || (element.paint.clips && !Document.inside(paddingBox(of: element), x, y))
@@ -6227,16 +6515,17 @@ public final class Document: ContainerBoxes {
         return hit(box, x, y, box.visibility(inheriting: shown))
     }
 
-    // Whether nothing of an element, nor of anything in it, is under any
-    // point: not displayed, collapsed or leaving.
-    fn passesOver(_ element: Element, _ shown: Visibility) -> Bool {
-        return element.paint.skipped || shown == .Collapsed || element.currentState.contains(.Leaving)
+    // Whether nothing of an element, nor of anything in it, is under a
+    // point: not displayed, cut away, collapsed or leaving, or a float that
+    // a clamp ends before it.
+    fn passesOver(_ element: Element, _ x: F32, _ y: F32, _ shown: Visibility) -> Bool {
+        return element.paint.undrawn || shown == .Collapsed || element.currentState.contains(.Leaving) || isPastClamp(element, x, y)
     }
 
     // Whether an element itself, rather than something in it, is what a
     // point finds.
     fn isHit(_ element: Element, _ x: F32, _ y: F32, _ shown: Visibility) -> Bool {
-        return Document.inside(element.box, x, y) && shown == .Visible && !element.paint.hiddenByStyle && !element.paint.passesPointer && element.takesPointer
+        return Document.inside(element.box, x, y) && shown == .Visible && !element.paint.hidesOwn && !element.paint.passesPointer && element.takesPointer
     }
 
     static fn inside(_ box: RectF, _ x: F32, _ y: F32) -> Bool {
@@ -7482,9 +7771,9 @@ public final class Document: ContainerBoxes {
     @discardable
     public fn update(through last: Invalidation = .Draw) -> Invalidation {
         precondition(last == .Style || last == .Measure || last == .Arrange || last == .Draw, "one pass")
-        if stringsSeen != Strings.changes {
+        if stringsSeen != Strings.generation {
             // Another catalog: what is here says its words again.
-            stringsSeen = Strings.changes
+            stringsSeen = Strings.generation
             Document.relabel(root)
         }
 
@@ -7789,7 +8078,7 @@ public final class Document: ContainerBoxes {
         }
 
         if element.runsText {
-            Document.cutAsParent(&paragraph, inherited)
+            Document.cutAsParent(&paragraph, inherited, inFlow: element.parentLink != none && layout.style(of: element.parentLink!.layoutId).display.isFlow)
         }
 
         if element.orientation != none {
@@ -7834,6 +8123,16 @@ public final class Document: ContainerBoxes {
         }
 
         var built = builder.build(style, context)
+        if builder.builtAutoRatio {
+            if let ratio = element.naturalSize?.ratio {
+                if ratio > 0 {
+                    // `auto` beside a ratio: a box with one of its own keeps
+                    // that (CSS Sizing 4 § 5.1).
+                    built.aspectRatio = .nan
+                }
+            }
+        }
+
         if element.runsText && paragraph.overflow == .Ellipsis {
             // Its inline axis clips, as an ellipsis asks: which floors its
             // automatic minimum size at zero, as an item.
@@ -7896,8 +8195,23 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        // Of the last layout, and not of the style.
+        let isCutAway = element.paint.isCutAway
+        let isUndrawn = element.paint.undrawn
+        let endsAtClamp = element.paint.endsAtClamp
         element.handed = handing(element, style, context, paragraph)
         element.paint = paintOf(style, built, context, element.handed)
+        if isCutAway {
+            element.paint.cut(true)
+            if !isUndrawn {
+                element.paint.passThrough()
+            }
+        }
+
+        if endsAtClamp {
+            element.paint.endAtClamp(true)
+        }
+
         if let state = stacking {
             if let placed = state.pending {
                 // What `effectsOf` made for it.
@@ -7947,8 +8261,19 @@ public final class Document: ContainerBoxes {
         // `text-overflow`, for the same line boxes (#370): looked at only
         // where the paragraph style moved, or for an element that asked for
         // them before, whose font can move under them.
-        if paragraphMoved || element.breaksLines {
+        let clamped = layout.clampsLines
+        if layoutMoved && element.computedParagraph.maxLines > 0 {
+            // Whether a run in it takes its clamp is by its display.
+            cutMoved = true
+        }
+
+        if paragraphMoved || element.breaksLines || clamped {
             setLineBreaking(element)
+            if !clamped && layout.clampsLines {
+                // The first clamp of the document: what was styled before it
+                // has not said how wide its ellipsis is.
+                measureEllipses()
+            }
         }
 
         // `flex-line-count` sits beside the style (`setFlexLineCount`),
@@ -7959,7 +8284,7 @@ public final class Document: ContainerBoxes {
             layout.setFlexLineCount(id, builder.flexLineCount(style))
         }
 
-        if let grid = builder.gridStyle(style) {
+        if let grid = builder.gridStyle(style, context) {
             if layout.gridStyle(of: id) != grid {
                 layout.setGridStyle(id, grid)
                 layoutMoved = true
@@ -8018,9 +8343,7 @@ public final class Document: ContainerBoxes {
             enlist(element)
             if layoutMoved {
                 // Its children may have joined its lines, or left them.
-                for i in 0..<element.childCount {
-                    enlist(element.child(at: i))
-                }
+                enlistChildren(of: element)
             }
         }
 
@@ -8043,12 +8366,15 @@ public final class Document: ContainerBoxes {
     // parent's paragraph style holds only where it clips) and, where the
     // run states none, its `line-clamp`. Neither is inherited in CSS, where
     // they are read off the block container whose lines the text is on.
-    static fn cutAsParent(_ paragraph: inout ParagraphStyle, _ parent: ParagraphStyle) {
+    // Layout counts the lines of a clamped block across all that is in it, a
+    // run's among them, so only a run in a container of another kind takes
+    // the clamp for its own.
+    static fn cutAsParent(_ paragraph: inout ParagraphStyle, _ parent: ParagraphStyle, inFlow: Bool) {
         if parent.overflow == .Ellipsis {
             paragraph.overflow = .Ellipsis
         }
 
-        if paragraph.maxLines == 0 {
+        if paragraph.maxLines == 0 && !inFlow {
             paragraph.maxLines = parent.maxLines
         }
     }
@@ -9104,7 +9430,7 @@ public final class Document: ContainerBoxes {
             overlay.onLeaving(element)
         }
 
-        if Element.hasAmbientChildren {
+        if Element.hasAmbientChildren.load(ordering: .Relaxed) {
             var found: Element[] = []
             var stack = [element]
             while !stack.isEmpty {
@@ -9144,7 +9470,7 @@ public final class Document: ContainerBoxes {
         }
 
         let owner = element.parentLink
-        if leaving && (!overlayStack.isEmpty || Element.hasAmbientChildren) {
+        if leaving && (!overlayStack.isEmpty || Element.hasAmbientChildren.load(ordering: .Relaxed)) {
             // First, as one that closes gives the focus back.
             tellLeaving(element, inside: true)
             if !holds(element) || !Document.same(element.parentLink, owner) {
@@ -9157,13 +9483,17 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        if leaving && gesturing {
+            // A pinch that ends by it is told, and may move things too.
+            gestures.forget(element)
+            gesturing = !gestures.isIdle
+            if !holds(element) || !Document.same(element.parentLink, owner) {
+                return
+            }
+        }
+
         var subtree = descendants(of: element)
         if leaving {
-            if gesturing {
-                gestures.forget(element)
-                gesturing = !gestures.isIdle
-            }
-
             removing.append(element)
             let before = regrafted
             for each in subtree {
@@ -9767,8 +10097,10 @@ struct DrawLevel {
     var clips: Bool
     var layered: Bool
 
-    // Whether it pushed a filter, and a transform (`Document.openComposite`).
+    // Whether it pushed a filter, a mask, and a transform
+    // (`Document.openComposite`).
     var filtered: Bool
+    var masked: Bool
     var transformed: Bool
 
     // Whether it changed the decorations open, which closing it undoes
@@ -9833,6 +10165,14 @@ struct PaintProperties {
     let backgroundClip: Int
     let filter: Int
     let backdropFilter: Int
+    let maskImage: Int
+    let maskPosition: Int
+    let maskSize: Int
+    let maskRepeat: Int
+    let maskOrigin: Int
+    let maskClip: Int
+    let maskMode: Int
+    let maskComposite: Int
     let scrollbarColor: Int
     let scrollbarWidth: Int
     let strokeWidth: Int
@@ -9871,6 +10211,10 @@ struct PaintProperties {
     // colour.
     static let logicalRadiusMark: U16 = 512
     static let logicalBorderMark: U16 = 1024
+
+    // `mask-image`, without which the other mask properties say nothing.
+    // 2048 is the builder's own (`LayoutStyleBuilder.borderStyleMark`).
+    static let maskMark: U16 = 4096
 
     init(_ names: NameTable) {
         color = names.intern("color")
@@ -9912,6 +10256,14 @@ struct PaintProperties {
         backgroundClip = names.intern("background-clip")
         filter = names.intern("filter")
         backdropFilter = names.intern("backdrop-filter")
+        maskImage = names.intern("mask-image")
+        maskPosition = names.intern("mask-position")
+        maskSize = names.intern("mask-size")
+        maskRepeat = names.intern("mask-repeat")
+        maskOrigin = names.intern("mask-origin")
+        maskClip = names.intern("mask-clip")
+        maskMode = names.intern("mask-mode")
+        maskComposite = names.intern("mask-composite")
         scrollbarColor = names.intern("scrollbar-color")
         scrollbarWidth = names.intern("scrollbar-width")
         strokeWidth = names.intern("stroke-width")
@@ -9963,6 +10315,15 @@ struct PaintProperties {
         support.declare(backgroundAttachment, reads: { values, id in BackgroundLayer.supports("background-attachment", values, id) })
         support.declare(backgroundOrigin, reads: { values, id in BackgroundLayer.supports("background-origin", values, id) })
         support.declare(backgroundClip, reads: { values, id in BackgroundLayer.supports("background-clip", values, id) })
+        // A mask's, four of them read as a background's are.
+        support.declare(maskImage, reads: { values, id in BackgroundLayer.supports("background-image", values, id) })
+        support.declare(maskPosition, reads: { values, id in BackgroundLayer.supports("background-position", values, id) })
+        support.declare(maskSize, reads: { values, id in BackgroundLayer.supports("background-size", values, id) })
+        support.declare(maskRepeat, reads: { values, id in BackgroundLayer.supports("background-repeat", values, id) })
+        support.declare(maskOrigin, reads: { values, id in StyleMask.supports("mask-origin", values, id) })
+        support.declare(maskClip, reads: { values, id in StyleMask.supports("mask-clip", values, id) })
+        support.declare(maskMode, reads: { values, id in StyleMask.supports("mask-mode", values, id) })
+        support.declare(maskComposite, reads: { values, id in StyleMask.supports("mask-composite", values, id) })
         // A comma list of shadows, read by `StyleShadow`.
         support.declare(boxShadow, reads: { values, id in StyleShadow.supports(values, id, text: false) })
         support.declare(textShadow, reads: { values, id in StyleShadow.supports(values, id, text: true) })
@@ -9986,6 +10347,7 @@ struct PaintProperties {
         support.declare(decorationColor, keywords: [currentColor], colours: true)
         support.declare(decorationThickness, keywords: [names.intern("auto"), names.intern("from-font")], lengths: true, percentages: true)
         support.declare(underlineOffset, keywords: [names.intern("auto")], lengths: true, percentages: true)
+        support.declareMath([decorationThickness, underlineOffset], reads: { values, id in LengthContext.reads(values, id, percentages: true) })
         support.declare(underlinePosition, keywords: [names.intern("auto"), names.intern("from-font"), names.intern("under")])
         // As `outlineOf` reads them: a border's styles but `hidden`, and
         // `auto` (CSS UI 4 § 3.2).
@@ -9994,6 +10356,8 @@ struct PaintProperties {
         support.declare(outlineWidth, keywords: PaintProperties.words(names, ["thin", "medium", "thick"]), lengths: true)
         support.declare(outlineColor, keywords: [currentColor, names.intern("auto")], colours: true)
         support.declare(outlineOffset, lengths: true)
+        support.declareMath([outlineWidth, outlineOffset], reads: { values, id in LengthContext.reads(values, id, percentages: false) })
+        support.declareFromZero([outlineWidth])
         // As `controlPaintOf` reads them: a colour, or `auto` for what the
         // control draws without one.
         support.declare(accentColor, keywords: [currentColor, names.intern("auto")], colours: true)
@@ -10044,7 +10408,7 @@ struct PaintProperties {
         let keywords = NameTable()
         let parser = StyleValueParser(values: values, keywords: keywords)
         let context = LengthContext(fontSize: 16, rootFontSize: 16, viewportWidth: 0, viewportHeight: 0)
-        return StylePosition.read(parser.parse(values.components(of: id)), keywords: keywords, context: context) != none
+        return StylePosition.read(context.value(of: id, parser), keywords: keywords, context: context) != none
     }
 
     // CSS UI 4 § 5.1: `[<url> [<x> <y>]?,]* <keyword>`.
@@ -10074,24 +10438,18 @@ struct PaintProperties {
     static fn isStrokeWidth(_ values: ValueTable, _ id: Int) -> Bool {
         let parser = StyleValueParser(values: values, keywords: NameTable())
         let context = LengthContext(fontSize: 16, rootFontSize: 16, viewportWidth: 0, viewportHeight: 0)
-        return PaintProperties.strokeWidth(parser.parse(values.components(of: id)), context) != none
+        return PaintProperties.strokeWidth(id, parser, context) != none
     }
 
     // A `stroke-width` value in pixels (a number is pixels, SVG 2
     // § 13.5.2) or in percent; none for a negative one or anything else.
-    static fn strokeWidth(_ value: StyleValue, _ context: LengthContext) -> StyleLength? {
-        if let number = value.number {
-            if number < 0 {
-                return none
-            }
+    static fn strokeWidth(_ value: Int, _ parser: StyleValueParser, _ context: LengthContext) -> StyleLength? {
+        if case .Number(let number) = parser.parse(value) {
+            return number >= 0 ? .points(number) : (LengthContext.isFunction(value, parser) ? .zero : none)
         }
 
-        if case .Number(let number) = value {
-            return .points(number)
-        }
-
-        let length = context.length(value)
-        return length.isResolvable && length.value >= 0 ? length : none
+        let length = context.length(of: value, parser, fromZero: true)
+        return length.isResolvable ? length : none
     }
 
     static fn isScrollbarColor(_ values: ValueTable, _ id: Int) -> Bool {

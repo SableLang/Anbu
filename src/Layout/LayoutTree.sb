@@ -111,6 +111,9 @@ public final class LayoutTree {
     // every tree the pass lays out whole, and kept between passes.
     var refused: Int[] = []
 
+    // The same, to look a box up in: each is asked more than once.
+    var refusedNodes: Set<Int> = Set()
+
     // Set by a min-content answer that read the probe width it was asked
     // under, for the node that asked to know whether its own answer did
     // (`IntrinsicSizes.minContentSize`).
@@ -134,7 +137,7 @@ public final class LayoutTree {
     private var orderScratch: Int[] = []
 
     // What `childListSteps` reports.
-    private var listSteps = 0
+    var listSteps = 0
 
     // What `boxLayouts` reports, counted by `FlexPass.layoutBox`.
     var boxLayoutCount = 0
@@ -256,6 +259,17 @@ public final class LayoutTree {
     // that inline formatting exists.
     private var inlineLevelCount = 0
 
+    // Whether a box may have line baselines or fragments of an earlier
+    // layout to forget: settled once a pass (`FlexPass.run`).
+    var mayHaveLines = false
+
+    // The child `removeChild` took out last and the parent it was in, for
+    // `insertChild` to put it back there with every answer it has, as a
+    // child moved among its siblings is. -1 once anything has changed that
+    // the child, out of the tree, was not told of.
+    private var takenOut = -1
+    private var takenOutOf = -1
+
     // Each node's strut (`setStrut`), allocated only once a node is given
     // one: a tree with no text in it pays nothing for the fact that fonts
     // exist.
@@ -292,6 +306,19 @@ public final class LayoutTree {
     // `setTextWrapMode`…); see `LineBoxStyle`.
     var lineBoxStyles: LineBoxStyle[] = []
 
+    // Where each block container that draws ellipses itself does
+    // (`lineEllipsis(of:)`), by its index: nearly none does.
+    var lineEllipses: [Int: (x: F32, baseline: F32)[]] = [:]
+
+    // How many nodes have a `line-clamp`: every other thing a clamp costs is
+    // behind this being zero. And the clamp the walks are inside of.
+    var clampCount = 0
+    var lineClamp: LineClampScope = LineClampScope()
+
+    /// Whether any box of the tree was ever cut away: where none was,
+    /// `isCutAway(_:)` need not be asked.
+    public private(set) var cutsBoxes: Bool = false
+
     // The table pass's working storage, made the first time a table is
     // laid out; see `TableScratch`.
     private var tableScratch: TableScratch? = none
@@ -327,7 +354,9 @@ public final class LayoutTree {
     /// How many child-list entries the tree has stepped over in its own
     /// bookkeeping since it was made: building each container's list of
     /// items (through `display: contents` boxes, sorted by `order`), and
-    /// finding a child to take out. The pass's own reads of those lists are
+    /// finding a child to take out; and how many children of a table's rows
+    /// the table pass has looked at to find the cells of its columns. The
+    /// other reads a pass makes of those lists are
     /// not counted. What a test bounds that bookkeeping by, so that work
     /// which should be linear is not quadratic.
     ///
@@ -555,6 +584,11 @@ public final class LayoutTree {
         }
 
         if !lineBoxStyles.isEmpty {
+            if lineBoxStyles[index].drawsEllipses {
+                forgetLineEllipses(index)
+            }
+
+            clampCount -= lineBoxStyles[index].clamp > 0 ? 1 : 0
             lineBoxStyles[index] = LineBoxStyle()
         }
 
@@ -631,6 +665,8 @@ public final class LayoutTree {
     // too, or has let go of it already, so its place in the parent's list
     // is left as it is.
     private fn destroy(_ index: Int) {
+        // Another node may take the slot.
+        takenOut = -1
         children.free(links[index].childOffset, links[index].childCapacity)
         releaseOrderedBlock(index)
         layoutChildOffsets[index] = -1
@@ -713,6 +749,11 @@ public final class LayoutTree {
         }
 
         if !lineBoxStyles.isEmpty {
+            if lineBoxStyles[index].drawsEllipses {
+                forgetLineEllipses(index)
+            }
+
+            clampCount -= lineBoxStyles[index].clamp > 0 ? 1 : 0
             lineBoxStyles[index] = LineBoxStyle()
         }
 
@@ -779,17 +820,19 @@ public final class LayoutTree {
         children.set(offset, index, childIndex)
         links[parentIndex].childCount += 1
         links[childIndex].parent = parentIndex
-        if hasTables && (styles[childIndex].display.isTableBox || styles[childIndex].display == .Contents) {
-            // What a table answered is of the container it was in, which
-            // gave it a size or only room, and a row or a cell is one only
-            // where it was (`TablePass`).
+        if takenOut == childIndex && takenOutOf == parentIndex {
+            // Back where it was: what it answered holds. It may not be dirty
+            // all through, and then nor is anything it is under.
+            takenOut = -1
+            if results[childIndex].subtreeMarked != markEpoch {
+                forgetSubtreeMarks(parentIndex)
+            }
+        } else {
+            // What it answered may be of the parent it had, or of having
+            // none, and no key says so: whether its margins collapse with
+            // its parent's, the tracks a subgrid has from the grid around
+            // it, whether a row is a table's.
             markSubtreeDirty(childIndex)
-        }
-
-        // A child that may have been laid out is not dirty all through,
-        // and nor is anything it is now under.
-        if results[childIndex].subtreeMarked != markEpoch {
-            forgetSubtreeMarks(parentIndex)
         }
 
         // The document block may have moved, and a sorted one is now a
@@ -836,7 +879,9 @@ public final class LayoutTree {
         }
 
         links[parentIndex].childCount -= 1
-        links[childIndex].parent = -1
+        links[childIndex].parent = LayoutLinks.takenOut
+        takenOut = childIndex
+        takenOutOf = parentIndex
         // As in `insertChild`: a sorted block naming the child just taken
         // out must not be what the walk reads.
         layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
@@ -865,7 +910,7 @@ public final class LayoutTree {
     }
 
     /// A node's parent, or no node at a root.
-    public fn parent(of node: LayoutNodeId) -> LayoutNodeId => LayoutNodeId(links[validated(node)].parent)
+    public fn parent(of node: LayoutNodeId) -> LayoutNodeId => LayoutNodeId(links[validated(node)].parent.max(other: -1))
 
     // ── Styles and callbacks ────────────────────────────────────────────
 
@@ -1905,23 +1950,23 @@ public final class LayoutTree {
         let index = validated(node)
         var line = lineBoxStyleAt(index)
         let lines = clamp > 0 ? clamp : 0
-        let width = lines > 0 || elides ? ellipsis : 0
-        if line.clamp == lines && line.elides == elides && line.ellipsis == width {
+        if line.clamp == lines && line.elides == elides && line.ellipsis == ellipsis {
             return
         }
 
+        clampCount += (lines > 0 ? 1 : 0) - (line.clamp > 0 ? 1 : 0)
         line.clamp = lines
         line.elides = elides
-        line.ellipsis = width
+        line.ellipsis = ellipsis
         writeLineBoxStyle(index, line)
     }
 
-    /// Where a block container draws an ellipsis itself: `x` is its left
-    /// edge and `baseline` its baseline, both from the corner of the
-    /// container's content box. None where it draws none, which is nearly
-    /// always: the ellipsis a cut line ends in is a text's
-    /// (`LayoutTextPiece.ellipsis`), but for the clamp's last line where an
-    /// atomic box ends what is drawn of it.
+    /// Where a block container draws ellipses itself, a place for each line
+    /// it does on, in the order of the lines: `x` is the ellipsis' left edge
+    /// and `baseline` its baseline, both from the corner of the container's
+    /// content box. Empty where it draws none, which is nearly always: the
+    /// ellipsis a cut line ends in is a text's (`LayoutTextPiece.ellipsis`),
+    /// but on a line where an atomic box ends what is drawn of it.
     ///
     /// ```sable
     /// let tree = LayoutTree()
@@ -1942,19 +1987,173 @@ public final class LayoutTree {
     ///
     /// tree.setTextOverflow(block, clamp: 1, elides: false, ellipsis: 12)
     /// tree.calculateLayout(block, ownerWidth: F32.nan, ownerHeight: F32.nan)
-    /// let place = tree.lineEllipsis(of: block)!
-    /// assert(place.x == 60 && place.baseline == 10)
+    /// let places = tree.lineEllipsis(of: block)
+    /// assert(places.count == 1 && places[0].x == 60 && places[0].baseline == 10)
     /// ```
-    public fn lineEllipsis(of node: LayoutNodeId) -> (x: F32, baseline: F32)? {
-        let line = lineBoxStyleAt(validated(node))
-        return line.ellipsisX.isNaN ? none : (x: line.ellipsisX, baseline: line.ellipsisBaseline)
+    public fn lineEllipsis(of node: LayoutNodeId) -> (x: F32, baseline: F32)[] {
+        let index = validated(node)
+        return lineBoxStyleAt(index).drawsEllipses ? lineEllipses[index] ?? [] : []
     }
 
-    // Records it, for a container that has a `LineBoxStyle`: no other cuts
-    // a line. A result, so nothing is laid out again for it.
-    fn setLineEllipsis(_ index: Int, _ x: F32, _ baseline: F32) {
-        lineBoxStyles[index].ellipsisX = x
-        lineBoxStyles[index].ellipsisBaseline = baseline
+    // Records one more, in a tree that has `LineBoxStyle`s: nothing is cut
+    // in another. A result, so nothing is laid out again for it.
+    @inline(never)
+    fn addLineEllipsis(_ index: Int, _ x: F32, _ baseline: F32) {
+        lineBoxStyles[index].drawsEllipses = true
+        lineEllipses[index, default: []].append((x: x, baseline: baseline))
+    }
+
+    // Moves a container's ellipses down with its lines.
+    @inline(never)
+    fn moveLineEllipses(_ index: Int, by offset: F32) {
+        lineEllipses[index] = (lineEllipses[index] ?? []).map((each) => (x: each.x, baseline: each.baseline + offset))
+    }
+
+    @inline(never)
+    fn forgetLineEllipses(_ index: Int) {
+        lineBoxStyles[index].drawsEllipses = false
+        lineEllipses.remove(index)
+    }
+
+    /// Whether any node has a `line-clamp` (`setTextOverflow`): where none
+    /// has, no text has a `lineLimit(of:)`.
+    public var clampsLines: Bool => clampCount > 0
+
+    /// Whether any node has a `line-clamp` and any floats: where none does,
+    /// `clampContainer(ofFloat:)` need not be asked.
+    public var clampsFloats: Bool => clampCount > 0 && floatCount > 0
+
+    /// The box with a `line-clamp` whose formatting context a float is in,
+    /// or none for a box that is no float or is in no such context. The
+    /// float is drawn no further than the block-end edge of that box's
+    /// content, and does not make it taller (CSS Overflow 4 § 5.3.1).
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var style = LayoutStyle()
+    /// style.display = .Block
+    /// let root = tree.createNode()
+    /// tree.setStyle(root, style)
+    /// style.float = .Left
+    /// let float = tree.createNode()
+    /// tree.setStyle(float, style)
+    /// tree.addChild(root, float)
+    /// assert(tree.clampContainer(ofFloat: float) == none)
+    /// tree.setTextOverflow(root, clamp: 1, elides: false, ellipsis: 0)
+    /// assert(tree.clampContainer(ofFloat: float) == root)
+    /// ```
+    public fn clampContainer(ofFloat node: LayoutNodeId) -> LayoutNodeId? {
+        let index = validated(node)
+        if clampCount == 0 || styles[index].float == .None || styles[index].positionType == .Absolute {
+            return none
+        }
+
+        let blocks = BlockPass(FlexPass(self))
+        var at = layoutParent(index)
+        while at >= 0 && styles[at].display.isFlow {
+            if lineBoxStyles[at].clamp > 0 {
+                return LayoutNodeId(at)
+            }
+
+            // An inline box is in the context of the block it is in.
+            if styles[at].display != .Inline && blocks.opensFloatContext(at) {
+                return none
+            }
+
+            at = layoutParent(at)
+        }
+
+        return none
+    }
+
+    /// Whether the last layout left a box out of what is shown, and with it
+    /// everything in it: a box past the last line a `line-clamp` shows, or
+    /// an atomic box past the ellipsis of a cut line. It has a place, below
+    /// or beside what is shown, that nothing makes room for (CSS Overflow 4
+    /// § 5.3: it is "visually suppressed").
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var blockStyle = LayoutStyle()
+    /// blockStyle.display = .Block
+    /// blockStyle.setSize(.Width, .points(100))
+    /// let block = tree.createNode()
+    /// tree.setStyle(block, blockStyle)
+    /// var chipStyle = LayoutStyle()
+    /// chipStyle.display = .InlineBlock
+    /// chipStyle.setSize(.Width, .points(60))
+    /// chipStyle.setSize(.Height, .points(10))
+    /// let shown = tree.createNode()
+    /// let cut = tree.createNode()
+    /// for chip in [shown, cut] {
+    ///     tree.setStyle(chip, chipStyle)
+    ///     tree.addChild(block, chip)
+    /// }
+    ///
+    /// tree.setTextOverflow(block, clamp: 1, elides: false, ellipsis: 12)
+    /// tree.calculateLayout(block, ownerWidth: F32.nan, ownerHeight: F32.nan)
+    /// assert(!tree.isCutAway(shown) && tree.isCutAway(cut))
+    /// ```
+    public fn isCutAway(_ node: LayoutNodeId) -> Bool => lineBoxStyleAt(validated(node)).isCutAway
+
+    /// How many of a measured text's lines a `line-clamp` of a block it is
+    /// in leaves to show, and whether the last of them ends in an ellipsis
+    /// though the text has no more, as something follows it. None where it
+    /// shows them all: a measure function asks it each time, and says how
+    /// many lines there are with `setLineCount(of:_:)`.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// var style = LayoutStyle()
+    /// style.display = .Block
+    /// let block = tree.createNode()
+    /// tree.setStyle(block, style)
+    /// let paragraph = tree.createNode()
+    /// tree.setStyle(paragraph, style)
+    /// tree.addChild(block, paragraph)
+    /// // Five lines, each ten tall.
+    /// tree.setMeasureFunction(paragraph, (request) => {
+    ///     tree.setLineCount(of: paragraph, 5)
+    ///     let shown = tree.lineLimit(of: paragraph)?.lines ?? 5
+    ///     return LayoutSize(width: 100, height: F32(shown) * 10)
+    /// })
+    /// tree.setTextOverflow(block, clamp: 2, elides: false, ellipsis: 12)
+    /// tree.calculateLayout(block, ownerWidth: 100, ownerHeight: F32.nan)
+    /// assert(tree.layout(of: block).height == 20)
+    /// ```
+    public fn lineLimit(of node: LayoutNodeId) -> (lines: Int, continues: Bool)? {
+        let line = lineBoxStyleAt(validated(node))
+        return line.lineLimit > 0 ? (lines: line.lineLimit, continues: line.continues) : none
+    }
+
+    /// Says how many lines a measured text has at the width it is being
+    /// measured at: where `lineLimit(of:)` gives it one, any count past that
+    /// is as good as another. A leaf that says nothing has no lines a
+    /// `line-clamp` counts, and nor has one that establishes a formatting
+    /// context of its own, as a flex container does, unless `isAnonymous`:
+    /// its text is written straight into the block it is in, whose lines
+    /// they then are. Of use in a tree that `clampsLines` only.
+    public fn setLineCount(of node: LayoutNodeId, _ lines: Int, isAnonymous: Bool = false) {
+        let index = validated(node)
+        if !lineBoxStyles.isEmpty {
+            lineBoxStyles[index].lineCount = lines
+            lineBoxStyles[index].isAnonymous = isAnonymous
+        }
+    }
+
+    // Leaves a box out of what is drawn. Its answers are forgotten, so that
+    // the next layout reaches it, and shows it again where it is not cut
+    // away then (`FlexPass.beginLines`).
+    @inline(never)
+    fn cutAway(_ index: Int) {
+        cutsBoxes = true
+        lineBoxStyles[index].isCutAway = true
+        forgetAnswers(index)
+    }
+
+    fn forgetAnswers(_ index: Int) {
+        results[index].nextCachedMeasurementsIndex = 0
+        results[index].cachedLayout = .unanswered()
     }
 
     fn lineBoxStyleAt(_ index: Int) -> LineBoxStyle => lineBoxStyles.isEmpty ? LineBoxStyle() : lineBoxStyles[index]
@@ -2155,6 +2354,23 @@ public final class LayoutTree {
         let at = (index * LayoutTree.baselineSlots + slot) * 2
         lineBaselines[index * 2] = cachedLineBaselines[at]
         lineBaselines[index * 2 + 1] = cachedLineBaselines[at + 1]
+    }
+
+    // Forgets what a line walk left of a node that is laid out as nothing:
+    // its fragments, its line baselines, its ellipses, and what a clamp or
+    // a cut line made of it.
+    fn forgetLines(_ index: Int) {
+        clearFragments(index)
+        setLineBaselines(index, .nan, .nan)
+        if !lineBoxStyles.isEmpty && lineBoxStyles[index].holdsResults {
+            if lineBoxStyles[index].drawsEllipses {
+                forgetLineEllipses(index)
+            }
+
+            lineBoxStyles[index].isCutAway = false
+            lineBoxStyles[index].continues = false
+            lineBoxStyles[index].lineLimit = 0
+        }
     }
 
     // Forgets a node's fragments, where it had any.
@@ -2686,8 +2902,16 @@ public final class LayoutTree {
         ownerHeight: F32,
         direction: WritingDirection = .Ltr
     ) {
+        let index = validated(node)
+        if links[index].parent == LayoutLinks.takenOut {
+            // Its answers are of the parent it had: see `insertChild`.
+            links[index].parent = -1
+            markSubtreeDirty(index)
+        }
+
+        takenOut = -1
         endMarkEpoch()
-        FlexPass(self).run(validated(node), ownerWidth, ownerHeight, direction)
+        FlexPass(self).run(index, ownerWidth, ownerHeight, direction)
         forgetRunAnswers()
         endMarkEpoch()
     }
@@ -3103,23 +3327,50 @@ public final class LayoutTree {
             && !flags[index].contains(.HasMeasureFunction)
     }
 
-    private fn holdsRowsAlone(_ index: Int) -> Bool {
-        let mode = writingModeAt(index)
+    // Whether every box in a plain row is one too, however deep, and in its
+    // writing mode. The levels are on `walkStack` and not the machine's
+    // stack, as this is asked of a chain before the pass has gone down it
+    // and refused what is past its limit (#195). Every box gone through is
+    // answered for, so that asking a chain at each of its levels goes down
+    // it once.
+    private fn holdsRowsAlone(_ top: Int) -> Bool {
+        let mode = writingModeAt(top)
+        let base = walkStack.count
+        var node = top
         var i = 0
-        while i < layoutChildCount(index) {
-            let child = layoutChildAt(index, i)
-            i += 1
-            let style = styles[child]
-            if style.display == .None || style.positionType == .Absolute {
-                continue
-            }
+        while true {
+            if i < layoutChildCount(node) {
+                let child = layoutChildAt(node, i)
+                i += 1
+                if styles[child].display == .None || styles[child].positionType == .Absolute {
+                    continue
+                }
 
-            if writingModeAt(child) != mode || !isPlainRow(child) || !isRowOfRows(child) {
-                return false
+                let known = rowsOfRows[child]
+                if writingModeAt(child) != mode || !isPlainRow(child) || known == false {
+                    // Nor is any box it is in.
+                    while walkStack.count > base {
+                        rowsOfRows[node] = false
+                        node = LayoutTree.resumeNode(walkStack.removeLast())
+                    }
+
+                    return false
+                }
+
+                if known == none {
+                    walkStack.append(LayoutTree.resume(node, i))
+                    node = child
+                    i = 0
+                }
+            } else if walkStack.count > base {
+                rowsOfRows[node] = true
+                let resume = walkStack.removeLast()
+                node = LayoutTree.resumeNode(resume)
+                i = LayoutTree.resumeChild(resume)
+            } else {
+                return true
             }
         }
-
-        return true
     }
 
     // Forgets what `exchangeOwnerAnswers` put aside and the items'
@@ -3237,6 +3488,19 @@ public final class LayoutTree {
     /// assert(tree.gridItemVisits == 0)   // no grid
     /// ```
     public var gridItemVisits: Int => gridScratch?.itemVisits ?? 0
+
+    /// How many placed floats the block passes have looked at so far, over
+    /// every layout this tree has run, to find the room beside them: a few
+    /// for each float and each line beside one, however many there are in
+    /// all. What a test bounds the work by, without a clock.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: F32.nan)
+    /// assert(tree.floatSteps == 0)   // no float
+    /// ```
+    public var floatSteps: Int => floatContext?.steps ?? 0
 
     // Grid's per-pass working storage. A grid can contain a grid, so what
     // this hands out is shared and the pass takes a watermark on the way
@@ -3449,6 +3713,7 @@ public final class LayoutTree {
     // current epoch (`LayoutResult.subtreeMarked`) is passed over, which
     // is what keeps styling a tree from the top down linear (#217).
     private fn markSubtreeDirty(_ top: Int) {
+        takenOut = -1
         let epoch = markEpoch
         if results[top].subtreeMarked == epoch {
             return

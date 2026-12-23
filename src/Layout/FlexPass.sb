@@ -27,6 +27,7 @@ struct FlexPass {
         tree.readsOwnerHeights = tree.hasRowDependentSizes || !tree.writingModes.isEmpty
         if !tree.refused.isEmpty {
             tree.refused.removeAll(keepingCapacity: true)
+            tree.refusedNodes.removeAll()
         }
 
         // § 5.4's order-modified document order, worked out before
@@ -42,6 +43,9 @@ struct FlexPass {
             return
         }
 
+        // Fragments outlive the last inline-level box, so they are looked for
+        // as long as there may be any.
+        tree.mayHaveLines = tree.hasInlineLevel || tree.hasFragments
         if tree.hasDisplayContents {
             settleDisplayContents(index)
         }
@@ -118,7 +122,7 @@ struct FlexPass {
         }
 
         if laid {
-            root.place(index, ownerWidth, ownerHeight, direction)
+            root.place(index, ownerWidth, ownerHeight, direction, ownerDirection)
             PixelGrid(tree).round(index, 0, 0)
         }
     }
@@ -917,8 +921,8 @@ struct FlexPass {
         tree.results[index].offsetDown = offsetDown
         tree.results[index].generationCount = tree.generation
         // A box is asked more than one question in a pass, and is refused
-        // each time; it is listed once.
-        if !tree.refused.contains(index) {
+        // each time; it is listed once, in the order they came.
+        if tree.refusedNodes.insert(index) {
             tree.refused.append(index)
         }
     }
@@ -993,9 +997,16 @@ struct FlexPass {
         tree.results[index].implGeneration = tree.generation
         let direction = tree.styles[index].writingDirection.resolved(against: ownerDirection)
         tree.results[index].direction = direction
-        // Nor an ellipsis of its own yet: the line walk below may give it one.
-        if performLayout && !tree.lineBoxStyles.isEmpty && !tree.lineBoxStyles[index].ellipsisX.isNaN {
-            tree.setLineEllipsis(index, .nan, .nan)
+        if performLayout {
+            // For every algorithm, as only a flex container's sets it.
+            tree.results[index].hadOverflow = false
+            // Nor an ellipsis of its own yet: the line walk below may give it one.
+            // And no longer cut away, nor its lines limited, unless the walk
+            // it is in says so again.
+            if !tree.lineBoxStyles.isEmpty
+                && (tree.lineBoxStyles[index].holdsResults || tree.lineClamp.leaf == index) {
+                beginLines(index)
+            }
         }
 
         let margins = resolveBoxEdges(index, direction, ownerWidth)
@@ -1009,7 +1020,7 @@ struct FlexPass {
         // here, so one that does reach here is one box: whatever fragments
         // it had are forgotten (a span that was split last frame and sits
         // whole inside a flex container this one).
-        if tree.hasInlineLevel {
+        if tree.mayHaveLines {
             tree.setLineBaselines(index, .nan, .nan)
             if performLayout {
                 tree.clearFragments(index)
@@ -1035,6 +1046,22 @@ struct FlexPass {
         }
 
         if tree.flags[index].contains(.HasMeasureFunction) {
+            if !performLayout
+                && !tree.lineBoxStyles.isEmpty
+                && (tree.lineBoxStyles[index].lineLimit > 0 || tree.lineClamp.leaf == index) {
+                measureLimited(
+                    index,
+                    direction,
+                    availableWidth - marginAxisRow,
+                    availableHeight - marginAxisColumn,
+                    widthSizingMode,
+                    heightSizingMode,
+                    ownerWidth,
+                    ownerHeight
+                )
+                return .nan
+            }
+
             measureNodeWithMeasureFunction(
                 index,
                 direction,
@@ -1107,6 +1134,24 @@ struct FlexPass {
                 marginAxisRow,
                 marginAxisColumn
             ) {
+            return .nan
+        }
+
+        if display.isFlow && tree.clampCount > 0 {
+            BlockPass(self).layoutAmongClamps(
+                index,
+                availableWidth,
+                availableHeight,
+                direction,
+                widthSizingMode,
+                heightSizingMode,
+                ownerWidth,
+                ownerHeight,
+                performLayout,
+                currentDepth,
+                marginAxisRow,
+                marginAxisColumn
+            )
             return .nan
         }
 
@@ -1377,8 +1422,6 @@ struct FlexPass {
         _ marginAxisColumn: F32,
         _ childCount: Int
     ) -> F32 {
-        tree.results[index].hadOverflow = false
-
         // A container whose width comes from items that read it has them
         // read nothing until it has one: it is measured for its content
         // first, and laid out again at the width that gives it
@@ -1473,7 +1516,14 @@ struct FlexPass {
         var totalLineCrossDim: F32 = 0
         // Whether STEP 7 left an item for STEP 8 to lay out.
         var leavesItems = false
-        let crossAxisGap = StyleResolution.gapForAxis(tree.styles[index], c.crossAxis, c.availableInnerCrossDim)
+        // A percentage between a row's lines is of the height it has, and
+        // of nothing where it has none of its own, whatever it is offered
+        // (CSS Box Alignment 3 § 8.3).
+        let crossAxisGap = StyleResolution.gapForAxis(
+            tree.styles[index],
+            c.crossAxis,
+            c.isMainAxisRow ? c.childOwnerHeight : c.availableInnerCrossDim
+        )
         var maxLineMainDim: F32 = 0
         // A percentage main-axis gutter on a content-sized box is cyclic,
         // and the box's size is decided without it. See
@@ -1484,18 +1534,17 @@ struct FlexPass {
         // settled for the whole container first, and each line is then
         // collected up to its end with nothing to break against.
         let isBalanced = tree.styles[index].flexWrap.isBalanced
-        if !isBalanced
-            && c.isNodeFlexWrap
+        if c.isNodeFlexWrap
             && !c.isMainAxisRow
-            && mainIsDefinite
+            && (mainIsDefinite || isBalanced)
             && c.sizingModeMainDim != .StretchFit {
-            settleWrappedHeight(index, &c, ownerDirection, direction, ownerWidth, childCount)
+            settleWrappedHeight(index, &c, ownerDirection, direction, ownerWidth, childCount, isBalanced)
         }
 
         let wrapThreshold = c.isMainSettled
             ? c.mainBreaksAt
             : mainIsDefinite ? c.availableInnerMainDim : .nan
-        if isBalanced {
+        if isBalanced && !c.isMainSettled {
             balanceLines(
                 index,
                 ownerDirection,
@@ -1575,7 +1624,11 @@ struct FlexPass {
                 )
             }
 
-            tree.results[index].hadOverflow = tree.results[index].hadOverflow || line.remainingFreeSpace < 0
+            // Only a layout says so: a measurement at another size, after a
+            // layout the cache keeps, would leave what it found.
+            if performLayout && line.remainingFreeSpace < 0 {
+                tree.results[index].hadOverflow = true
+            }
 
             // STEP 6: the main axis justified, and the cross size decided
             let alignsBaselines = isBaselineLayout(index)
@@ -1747,6 +1800,10 @@ struct FlexPass {
             return .nan
         }
 
+        if widthSizingMode != .StretchFit {
+            settleOffsetsAcross(index, c, direction, childCount)
+        }
+
         // STEP 10: the trailing edges of the children
         placeTrailingEdges(index, c.mainAxis, c.crossAxis, childCount)
 
@@ -1822,6 +1879,7 @@ struct FlexPass {
             ownerHeight,
             ownerWidth
         )
+        c.offeredInnerWidth = c.availableInnerWidth
         c.availableInnerMainDim = c.isMainAxisRow ? c.availableInnerWidth : c.availableInnerHeight
         c.availableInnerCrossDim = c.isMainAxisRow ? c.availableInnerHeight : c.availableInnerWidth
         // The containing block this box hands its children on the block
@@ -1959,7 +2017,8 @@ struct FlexPass {
     // The height of a wrapping column that states none and a maximum: the
     // lines break at the maximum, and the column is as tall as the longest
     // of them, which all of them are then flexed and justified in (CSS
-    // Flexbox 1 § 9.3, § 9.6).
+    // Flexbox 1 § 9.3, § 9.6). So is one that balances its lines, which may
+    // have several with no maximum.
     @inline(never)
     private fn settleWrappedHeight(
         _ index: Int,
@@ -1967,7 +2026,8 @@ struct FlexPass {
         _ ownerDirection: WritingDirection,
         _ direction: WritingDirection,
         _ ownerWidth: F32,
-        _ childCount: Int
+        _ childCount: Int,
+        _ isBalanced: Bool
     ) {
         if hasDefiniteLength(index, .Height, c.mainAxisOwnerSize) {
             return
@@ -1979,6 +2039,10 @@ struct FlexPass {
             StyleResolution.resolvedMaxDimension(style, .Height, c.mainAxisOwnerSize, ownerWidth, direction)
             - c.contentInsetAxisMain
         )
+        if isBalanced {
+            balanceLines(index, ownerDirection, c.itemMainOwnerSize, c.availableInnerWidth, c.mainGapBasis, maximum)
+        }
+
         var longest: F32 = 0
         var start = 0
         var lineIndex = 0
@@ -1989,8 +2053,8 @@ struct FlexPass {
                 c.itemMainOwnerSize,
                 c.availableInnerWidth,
                 c.mainGapBasis,
-                maximum,
-                childCount,
+                isBalanced ? .nan : maximum,
+                isBalanced ? balancedLineEnd(index, start, lineIndex, childCount) : childCount,
                 start,
                 lineIndex
             )
@@ -2056,7 +2120,9 @@ struct FlexPass {
             if !minInnerMainDim.isNaN && consumed < minInnerMainDim {
                 c.availableInnerMainDim = minInnerMainDim
                 c.unboundedMainDim = consumed
-            } else if !maxInnerMainDim.isNaN && consumed > maxInnerMainDim {
+            } else if !maxInnerMainDim.isNaN
+                && consumed > maxInnerMainDim
+                && !(fitContentCapsLine && c.availableInnerMainDim < maxInnerMainDim) {
                 c.availableInnerMainDim = maxInnerMainDim
                 c.unboundedMainDim = consumed
             } else {
@@ -2080,21 +2146,22 @@ struct FlexPass {
                             currentDepth
                         )
                     )
+                    // Its maximum holds what its narrowest content asks too.
+                    if !maxInnerMainDim.isNaN {
+                        fitContentMainDim = LayoutMath.smaller(fitContentMainDim, LayoutMath.larger(0, maxInnerMainDim))
+                    }
                 }
 
                 if fitContentCapsLine && fitContentMainDim < line.sizeConsumed - 0.001 {
                     c.availableInnerMainDim = fitContentMainDim
                 } else {
-                    if line.totalFlexGrowFactors == 0
-                        || StyleResolution.resolveFlexGrow(style, isRoot: tree.links[index].parent < 0) == 0 {
-                        // Nothing here can flex, so the room used is
-                        // all the room needed: no less than none, as a
-                        // box is no smaller than empty, so items whose
-                        // negative margins take more than the rest give
-                        // grow the difference (CSS Flexbox 1 § 9.7).
-                        c.availableInnerMainDim = LayoutMath.larger(consumed, 0)
-                    }
-
+                    // The room its items use is all the room needed,
+                    // whatever factor it has of its own, which is about
+                    // its parent's line (CSS Flexbox 1 § 9.9.1). No less
+                    // than none, as a box is no smaller than empty, so
+                    // items whose negative margins take more than the
+                    // rest give grow the difference (§ 9.7).
+                    c.availableInnerMainDim = LayoutMath.larger(consumed, 0)
                     sizeBasedOnContent = true
                 }
             }
@@ -2198,7 +2265,7 @@ struct FlexPass {
                 var mode = offer.isNaN ? SizingMode.MaxContent : .FitContent
                 let aspectRatio = tree.styles[child].aspectRatio
                 if aspectRatio > 0 && !stated.isNaN {
-                    offer = height * aspectRatio
+                    offer = widthAcrossRatio(child, direction, height, c.availableInnerWidth)
                         + StyleResolution.marginForAxis(tree.styles[child], .Row, c.availableInnerWidth)
                     mode = .StretchFit
                 }
@@ -2441,6 +2508,25 @@ struct FlexPass {
         }
     }
 
+    // A relative offset across that is a percentage is of the container's
+    // width, which one laid out in the room it was offered has only now:
+    // what `setPosition` took of the room is taken of that instead.
+    @inline(never)
+    private fn settleOffsetsAcross(_ index: Int, _ c: FlexContainerSizes, _ direction: WritingDirection, _ childCount: Int) {
+        let width = tree.results[index].measuredDimensions[Dimension.Width.slot] - c.contentInsetAxisRow
+        for at in 0..<childCount {
+            let child = tree.layoutChildAt(index, at)
+            if tree.styles[child].writtenInsets == 0 || !isInFlow(child) {
+                continue
+            }
+
+            let own = tree.styles[child].writingDirection.resolved(against: direction)
+            let moved = relativePosition(child, .Row, own, width) - relativePosition(child, .Row, own, c.offeredInnerWidth)
+            tree.results[child].position[FlexAxis.inlineStartEdge(.Row, own).slot] += moved
+            tree.results[child].position[FlexAxis.inlineEndEdge(.Row, own).slot] -= moved
+        }
+    }
+
     // STEP 10: the trailing edges of the children, on the axes that run
     // backwards.
     private fn placeTrailingEdges(_ index: Int, _ mainAxis: FlexDirection, _ crossAxis: FlexDirection, _ childCount: Int) {
@@ -2645,6 +2731,52 @@ struct FlexPass {
             ownerHeight,
             ownerWidth
         )
+    }
+
+    // What a layout that places a box starts from of what the last one made
+    // of its lines: nothing, but the limit of a text leaf in a clamp.
+    @inline(never)
+    private fn beginLines(_ index: Int) {
+        if tree.lineBoxStyles[index].drawsEllipses {
+            tree.forgetLineEllipses(index)
+        }
+
+        tree.lineBoxStyles[index].isCutAway = false
+        limitLines(index)
+    }
+
+    // Measures a text, without placing it, under the limit of the clamp it is
+    // measured in: the limit it is drawn with is kept.
+    @inline(never)
+    private fn measureLimited(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) {
+        let drawn = tree.lineBoxStyles[index]
+        limitLines(index)
+        measureNodeWithMeasureFunction(
+            index,
+            direction,
+            availableWidth,
+            availableHeight,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight
+        )
+        tree.lineBoxStyles[index] = drawn
+    }
+
+    private fn limitLines(_ index: Int) {
+        let isLeaf = tree.lineClamp.leaf == index
+        tree.lineBoxStyles[index].lineLimit = isLeaf ? tree.lineClamp.leafLimit : 0
+        tree.lineBoxStyles[index].continues = isLeaf && tree.lineClamp.leafContinues
     }
 
     // How tall a leaf is whose maximum width is less than its content asked
@@ -2889,8 +3021,9 @@ struct FlexPass {
         let childCount = tree.layoutChildCount(index)
         // One item that can both grow and shrink absorbs the whole line,
         // so its base need not be measured at all: it is going to be told
-        // what size to be. Where there are lines, the bases say which one
-        // it is on.
+        // what size to be. Not with a factor of less than one, which takes
+        // only that much of the room beside its base (§ 9.7 step 4b). Where
+        // there are lines, the bases say which one it is on.
         if sizingModeMainDim == .StretchFit && tree.styles[index].flexWrap == .NoWrap {
             var i = 0
             while i < childCount {
@@ -2902,8 +3035,8 @@ struct FlexPass {
 
                 let isRoot = tree.links[child].parent < 0
                 if singleFlexChild >= 0
-                    || StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot) == 0
-                    || StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) == 0 {
+                    || StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: isRoot) < 1
+                    || StyleResolution.resolveFlexShrink(tree.styles[child], isRoot: isRoot) < 1 {
                     singleFlexChild = -1
                     break
                 }
@@ -2938,7 +3071,7 @@ struct FlexPass {
 
             if performLayout {
                 let childDirection = tree.styles[child].writingDirection.resolved(against: direction)
-                setPosition(child, childDirection, availableInnerWidth, availableInnerHeight)
+                setPosition(child, childDirection, availableInnerWidth, childOwnerHeight)
             }
 
             if tree.styles[child].positionType == .Absolute {
@@ -3044,6 +3177,12 @@ struct FlexPass {
                     currentDepth
                 )
                 contentBase = tree.results[child].unclampedMeasuredDimensions[FlexAxis.dimensionOf(mainAxis).slot]
+                if isMainAxisRow
+                    ? offerBoundsNoMinimum(child, childWidth, direction, ownerWidth, ownerHeight, currentDepth)
+                    : offerHoldsHeight(child, contentBase, childHeight, ownerWidth) {
+                    settleContentFlexBasis(child, mainAxis, direction, ownerWidth, contentBase)
+                    return
+                }
             }
 
             _ = layoutInternal(
@@ -3058,8 +3197,84 @@ struct FlexPass {
                 false,
                 currentDepth
             )
+            if !isMainAxisRow && childHeightSizingMode != .StretchFit && tree.styles[child].aspectRatio > 0 {
+                // It is as tall as the ratio makes the width it has for its
+                // content (CSS Sizing 4 § 4.1).
+                contentBase = heightAcrossRatio(
+                    child,
+                    direction,
+                    tree.results[child].measuredDimensions[Dimension.Width.slot],
+                    ownerWidth
+                )
+            }
+
             settleContentFlexBasis(child, mainAxis, direction, ownerWidth, contentBase)
         }
+    }
+
+    // Whether how wide a row's item is for its content is the same at any
+    // height: what runs down the page, where nothing in the tree takes a
+    // width from a height. It is asked with no height then. Asked at the
+    // height of its row, a nest of them was asked again under that of every
+    // row around each.
+    @inline(never)
+    private fn widthIgnoresHeight(_ child: Int, _ widthMode: SizingMode) -> Bool {
+        let style = tree.styles[child]
+        return widthMode != .StretchFit
+            && tree.links[child].childCount > 0
+            && !tree.heightDecidesWidth
+            && !tree.flags[child].contains(.HasMeasureFunction)
+            && (style.display.isFlex
+                ? !style.flexDirection.isHorizontal && style.flexWrap == .NoWrap
+                : style.display == .Block || style.display == .FlowRoot)
+    }
+
+    // Whether a column's item that is `content` tall is the same in the
+    // room it is offered, which holds it, so that it is not asked again.
+    @inline(always)
+    private fn offerHoldsHeight(_ child: Int, _ content: F32, _ offer: F32, _ ownerWidth: F32) -> Bool =>
+        !tree.heightDecidesWidth
+        && !tree.hasSizingKeywords
+        && !tree.hasSizeContainment
+        && content + StyleResolution.marginForAxis(tree.styles[child], .Column, ownerWidth) <= offer
+
+    // Whether what a row's item measures in the room it is offered is of no
+    // use once its max-content width is known. That measurement only holds
+    // the item's automatic minimum down (`measuredContentCeiling`), and a
+    // minimum no wider than the offer is no wider than what is fitted to it
+    // (CSS Sizing 3 § 5.1).
+    //
+    // An item is measured so at the whole width of its row and then laid
+    // out at the share it got, and its own items at both: a row in a row's
+    // item doubled the questions, and their widths, at every level.
+    @inline(never)
+    private fn offerBoundsNoMinimum(
+        _ child: Int,
+        _ offer: F32,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ currentDepth: Int
+    ) -> Bool {
+        let style = tree.styles[child]
+        if !tree.writingModes.isEmpty || !style.aspectRatio.isNaN {
+            return false
+        }
+
+        if style.minimumSize(.Width).isDefined || overflowOn(child, .Width) != .Visible {
+            return true
+        }
+
+        let floor = IntrinsicSizes(self).minContentSize(
+            child,
+            .Row,
+            direction,
+            ownerWidth,
+            ownerHeight,
+            ownerWidth,
+            currentDepth
+        )
+        return floor + StyleResolution.marginForAxis(style, .Row, ownerWidth) <= offer
     }
 
     // The first half of `computeFlexBasisForChild`: writes the base where a
@@ -3181,10 +3396,10 @@ struct FlexPass {
             let aspectRatio = childStyle.aspectRatio
             if !aspectRatio.isNaN {
                 if !isMainAxisRow && childWidthSizingMode == .StretchFit {
-                    childHeight = marginColumn + (childWidth - marginRow) / aspectRatio
+                    childHeight = marginColumn + heightAcrossRatio(child, direction, childWidth - marginRow, ownerWidth)
                     childHeightSizingMode = .StretchFit
                 } else if isMainAxisRow && childHeightSizingMode == .StretchFit {
-                    childWidth = marginRow + (childHeight - marginColumn) * aspectRatio
+                    childWidth = marginRow + widthAcrossRatio(child, direction, childHeight - marginColumn, ownerWidth)
                     childWidthSizingMode = .StretchFit
                 }
             }
@@ -3196,35 +3411,39 @@ struct FlexPass {
             // its line, which is not known yet, so it is measured at its
             // width for its content (CSS Flexbox 1 § 9.8.1, #552).
             let hasExactWidth = !width.isNaN && widthMode == .StretchFit
-            let childWidthStretch = resolveChildAlignment(index, child) == .Stretch
-                && childWidthSizingMode != .StretchFit
-                && tree.styles[index].flexWrap == .NoWrap
+            let crossAxis = isMainAxisRow ? .Column : FlexDirection.Row
+            // Nor one with an `auto` cross margin, which takes the room
+            // instead (§ 8.3).
+            let isStretched = tree.styles[index].flexWrap == .NoWrap
+                && resolveChildAlignment(index, child) == .Stretch
+                && !StyleResolution.flexStartMarginIsAuto(childStyle, crossAxis, direction)
+                && !StyleResolution.flexEndMarginIsAuto(childStyle, crossAxis, direction)
+            let childWidthStretch = isStretched && childWidthSizingMode != .StretchFit
             if !isMainAxisRow && !isRowStyleDimDefined && hasExactWidth && childWidthStretch {
                 childWidth = width
                 childWidthSizingMode = .StretchFit
                 if !aspectRatio.isNaN {
-                    childHeight = marginColumn + (childWidth - marginRow) / aspectRatio
+                    childHeight = marginColumn + heightAcrossRatio(child, direction, childWidth - marginRow, ownerWidth)
                     childHeightSizingMode = .StretchFit
                 }
             }
 
             let hasExactHeight = !height.isNaN && heightMode == .StretchFit
-            let childHeightStretch = resolveChildAlignment(index, child) == .Stretch
-                && childHeightSizingMode != .StretchFit
+            let childHeightStretch = isStretched && childHeightSizingMode != .StretchFit
             if isMainAxisRow && !isColumnStyleDimDefined && hasExactHeight && childHeightStretch {
                 childHeight = height
                 childHeightSizingMode = .StretchFit
                 if !aspectRatio.isNaN {
-                    childWidth = marginRow + (childHeight - marginColumn) * aspectRatio
+                    childWidth = marginRow + widthAcrossRatio(child, direction, childHeight - marginColumn, ownerWidth)
                     childWidthSizingMode = .StretchFit
                 }
             }
 
             if isMainAxisRow
-                && tree.results[child].readsContainingBlock
                 && !isColumnStyleDimDefined
                 && !childHeight.isNaN
-                && tree.isRowOfRows(child) {
+                && (widthIgnoresHeight(child, childWidthSizingMode)
+                    || (tree.results[child].readsContainingBlock && tree.isRowOfRows(child))) {
                 childHeight = .nan
                 childHeightSizingMode = .MaxContent
             }
@@ -3358,7 +3577,9 @@ struct FlexPass {
     // as a stretch-fit offer, where an item's flex basis is not what it
     // contributes: its lines are broken by the items' bases at the size
     // their contributions make (§ 9.9.1, § 9.3). NaN where every item
-    // contributes its base, and the lines can be broken as it is.
+    // contributes its base, and the lines can be broken as it is. A row
+    // that balances its lines is as wide as the longest of them, which the
+    // others are then justified and flexed in.
     @inline(never)
     private fn widthOfContributions(
         _ index: Int,
@@ -3370,7 +3591,9 @@ struct FlexPass {
         _ ownerHeight: F32,
         _ currentDepth: Int
     ) -> F32 {
-        var differs = false
+        let isBalanced = tree.styles[index].flexWrap.isBalanced
+        var sizes: F32[] = []
+        var differs = isBalanced
         var total: F32 = 0
         var items = 0
         let childCount = tree.layoutChildCount(index)
@@ -3384,7 +3607,7 @@ struct FlexPass {
             let declared = declaredFlexBasis(child, .Row, direction, .nan, c.availableInnerWidth)
             differs = differs || (!declared.isNaN && declared != contribution)
             items += 1
-            total += boundAxisWithinMinAndMax(
+            let size = boundAxisWithinMinAndMax(
                 child,
                 direction,
                 c.mainAxis,
@@ -3393,13 +3616,23 @@ struct FlexPass {
                 c.availableInnerWidth
             )
                 + StyleResolution.marginForAxis(tree.styles[child], c.mainAxis, c.availableInnerWidth)
+            total += size
+            if isBalanced {
+                sizes.append(size)
+            }
         }
 
         if !differs {
             return .nan
         }
 
-        total += StyleResolution.gapForAxis(tree.styles[index], c.mainAxis, .nan) * ((items - 1) as F32)
+        let gap = StyleResolution.gapForAxis(tree.styles[index], c.mainAxis, .nan)
+        if isBalanced {
+            total = longestBalancedLine(index, sizes, gap)
+        } else {
+            total += gap * ((items - 1) as F32)
+        }
+
         if widthSizingMode == .FitContent && total > c.availableInnerWidth {
             let floor = fitContentLineFloor(
                 index,
@@ -3449,11 +3682,11 @@ struct FlexPass {
             }
 
             let childStyle = tree.styles[child]
-            if StyleResolution.flexStartMarginIsAuto(childStyle, mainAxis, ownerDirection) {
+            if StyleResolution.flexStartMarginIsAuto(childStyle, mainAxis, direction) {
                 line.autoMarginCount += 1
             }
 
-            if StyleResolution.flexEndMarginIsAuto(childStyle, mainAxis, ownerDirection) {
+            if StyleResolution.flexEndMarginIsAuto(childStyle, mainAxis, direction) {
                 line.autoMarginCount += 1
             }
 
@@ -3594,6 +3827,32 @@ struct FlexPass {
 
             line += 1
         }
+    }
+
+    // How long the longest line is of a `flex-wrap: balance` container with
+    // no limit to its lines, whose items are of these sizes with their
+    // margins.
+    @inline(never)
+    private fn longestBalancedLine(_ index: Int, _ sizes: F32[], _ gap: F32) -> F32 {
+        let counts = FlexLineBalancing.lineItemCounts(
+            sizes,
+            limit: .nan,
+            gap: gap,
+            minimumLineCount: tree.flexLineCountAt(index)
+        )
+        var longest: F32 = 0
+        var next = 0
+        for count in counts {
+            var line = gap * ((count - 1) as F32)
+            for _ in 0..<count {
+                line += sizes[next]
+                next += 1
+            }
+
+            longest = LayoutMath.larger(longest, line)
+        }
+
+        return longest
     }
 
     // Where the balanced line `lineIndex`, starting at `start`, ends: the
@@ -3902,17 +4161,27 @@ struct FlexPass {
         let base = tree.results[child].computedFlexBasis
         if line.remainingFreeSpace < 0 {
             return line.totalFlexShrinkScaledFactors > 0
-                ? base
-                + line.remainingFreeSpace / line.totalFlexShrinkScaledFactors
-                * scaledShrinkFactor(child, mainAxis, direction, ownerWidth)
+                ? share(
+                    base,
+                    line.remainingFreeSpace,
+                    scaledShrinkFactor(child, mainAxis, direction, ownerWidth),
+                    line.totalFlexShrinkScaledFactors
+                )
                 : base
         }
 
         let factor = StyleResolution.resolveFlexGrow(tree.styles[child], isRoot: tree.links[child].parent < 0)
         return factor > 0 && line.totalFlexGrowFactors > 0
-            ? base + line.remainingFreeSpace / line.totalFlexGrowFactors * factor
+            ? share(base, line.remainingFreeSpace, factor, line.totalFlexGrowFactors)
             : base
     }
+
+    // `base` and `part` of `total` in the pool, worked out in twice the
+    // digits: an item of 200 with all of a pool of -120 to take is 80, and
+    // not 79.99999, which holds one word less.
+    @inline(always)
+    private fn share(_ base: F32, _ pool: F32, _ part: F32, _ total: F32) -> F32 =>
+        ((base as F64) + (pool as F64) * (part as F64) / (total as F64)) as F32
 
     // § 9.7 step 4, round after round, for a line where a share breaks a
     // bound: each round shares the pool among the items left, and freezes
@@ -4090,10 +4359,10 @@ struct FlexPass {
             let hasCrossLength = hasDefiniteLength(child, crossDimension, crossOwner)
             let statesCrossSize = hasCrossLength || statesUnknownHeight(child, crossDimension)
             let aspectRatio = childStyle.aspectRatio
-            if !aspectRatio.isNaN {
+            if !aspectRatio.isNaN && !hasCrossLength {
                 childCrossSize = isMainAxisRow
-                    ? (childMainSize - marginMain) / aspectRatio
-                    : (childMainSize - marginMain) * aspectRatio
+                    ? heightAcrossRatio(child, direction, updatedMainSize, availableInnerWidth)
+                    : widthAcrossRatio(child, direction, updatedMainSize, availableInnerWidth)
                 childCrossSizingMode = .StretchFit
                 childCrossSize += marginCross
             } else if !availableInnerCrossDim.isNaN
@@ -4191,10 +4460,20 @@ struct FlexPass {
                 isLayoutPass,
                 currentDepth
             )
-            tree.results[index].hadOverflow = tree.results[index].hadOverflow || tree.results[child].hadOverflow
+            if isLayoutPass {
+                passOverflowOn(child, index)
+            }
         }
 
         return deltaFreeSpace
+    }
+
+    // An item that was laid out and overflowed says so for its container.
+    @inline(always)
+    private fn passOverflowOn(_ child: Int, _ container: Int) {
+        if tree.results[child].hadOverflow {
+            tree.results[container].hadOverflow = true
+        }
     }
 
     // ── STEP 6: the main axis justified ─────────────────────────────────
@@ -4562,6 +4841,9 @@ struct FlexPass {
                         !isLeft,
                         currentDepth
                     )
+                    if !isLeft {
+                        passOverflowOn(child, index)
+                    }
                 }
             } else {
                 let remainingCrossDim = containerCrossAxis
@@ -4657,6 +4939,8 @@ struct FlexPass {
     ) {
         let style = tree.styles[index]
         let crossDimension = FlexAxis.dimensionOf(crossAxis)
+        // What an item's percentages on the cross axis are of.
+        let crossOwner = isMainAxisRow ? childOwnerHeight : availableInnerCrossDim
         var leadPerLine: F32 = 0
         var currentLead = leadingContentInsetCross
         var extraSpacePerLine: F32 = 0
@@ -4784,9 +5068,11 @@ struct FlexPass {
             // that line's cross size is the container's own inner one —
             // which is what STEP 7 aligns against. This walk is here for
             // a baseline row rather than for wrapping, so without this
-            // the two steps would measure the free space differently.
+            // the two steps would measure the free space differently. An
+            // item taller than that hangs out of the line, and is not what
+            // the others are aligned in.
             if tree.styles[index].flexWrap == .NoWrap {
-                lineHeight = LayoutMath.larger(lineHeight, innerCrossDim)
+                lineHeight = innerCrossDim
             }
 
             // Where this line sits. Under `wrap-reverse` the stack runs
@@ -4824,7 +5110,7 @@ struct FlexPass {
                     child,
                     crossStartEdge,
                     childStyle.writingDirection.resolved(against: direction),
-                    availableInnerCrossDim
+                    crossOwner
                 )
                 // § 9.6 step 1: an `auto` cross margin takes the line's
                 // free space before any alignment keyword sees it, so an
@@ -4895,7 +5181,7 @@ struct FlexPass {
                     // not the line's. The line's is `lineHeight`: the room
                     // between two lines (`leadPerLine`) is in neither
                     // (CSS Flexbox 1 § 9.4 step 11).
-                    if !statesCrossSize(child, crossDimension, availableInnerCrossDim) {
+                    if !statesCrossSize(child, crossDimension, crossOwner) {
                         let childWidth = isMainAxisRow
                             ? tree.results[child].measuredDimensions[Dimension.Width.slot]
                             + StyleResolution.marginForAxis(childStyle, mainAxis, availableInnerWidth)
@@ -4931,6 +5217,7 @@ struct FlexPass {
                                 true,
                                 currentDepth
                             )
+                            passOverflowOn(child, index)
                         }
                     }
 
@@ -5044,6 +5331,10 @@ struct FlexPass {
             return synthesisedBaseline(index)
         }
 
+        if isLaidOutAsNothing(index) {
+            return synthesisedBaseline(index)
+        }
+
         if !tree.writingModes.isEmpty && tree.writingModes[index] != tree.frame {
             return baselineAcross(index, last)
         }
@@ -5069,7 +5360,7 @@ struct FlexPass {
         // laid its own children out on line boxes answers with the last
         // line's baseline instead (#32), which `flowContentBaseline` reads.
         if tree.styles[index].display.isFlow {
-            let inherited = flowContentBaseline(index, last: last)
+            let inherited = baselineToGive(index, last: last)
             return inherited.isNaN ? synthesisedBaseline(index) : inherited
         }
 
@@ -5354,6 +5645,13 @@ struct FlexPass {
         return .nan
     }
 
+    // Whether a box with boxes in it was refused for its depth
+    // (`refuseDepth`), and so has no baseline of theirs. The walk down for
+    // one stops here, at the level the pass did, rather than at the bottom
+    // of the machine's stack (#195).
+    private fn isLaidOutAsNothing(_ index: Int) -> Bool =>
+        tree.results[index].implGeneration == 0 && tree.links[index].childCount > 0
+
     // What a node hands its block container for a baseline, or NaN where
     // it has none to hand over.
     //
@@ -5372,7 +5670,7 @@ struct FlexPass {
         }
 
         let says = tree.flags[index].contains(.HasBaselineFunction)
-        if !says && tree.layoutChildCount(index) == 0 {
+        if !says && (tree.layoutChildCount(index) == 0 || isLaidOutAsNothing(index)) {
             return .nan
         }
 
@@ -5956,7 +6254,7 @@ struct FlexPass {
             return (keyword: .Stretch, overflow: overflow)
         }
 
-        // Only the four writing-relative keywords and `last baseline` need
+        // Only the writing-relative keywords and `last baseline` need
         // an axis to resolve against; every other one is its own answer,
         // and the grid pass asks this once per item.
         if !justify.isWritingRelative && justify != .LastBaseline {
@@ -5981,7 +6279,10 @@ struct FlexPass {
             return (keyword: axis.resolve(justify.fallback), overflow: .Safe)
         }
 
-        return (keyword: axis.resolve(justify), overflow: overflow)
+        // A vertical container's inline axis runs down: neither side is on
+        // it, and either is `start` (§ 4.1).
+        let isSide = justify == .Left || justify == .Right
+        return (keyword: axis.resolve(isSide && tree.frame.isVertical ? .Start : justify), overflow: overflow)
     }
 
     // The axis a `justify-self` is resolved on: the container's inline
@@ -6042,7 +6343,8 @@ struct FlexPass {
 
     // The node's own clamps, with each axis's clamps transferred across
     // the ratio onto the other axis as well (CSS Sizing 4 § 5.1): a
-    // `max-height` is a `max-width` too, once a ratio relates them.
+    // `max-height` is a `max-width` too, once a ratio relates them. A
+    // minimum that comes across is no more than the maximum stated there.
     fn resolveAspectBounds(
         _ index: Int,
         _ direction: WritingDirection,
@@ -6071,8 +6373,8 @@ struct FlexPass {
         let widthFromMaxHeight = acrossRatio(index, direction, maxHeight, ownerWidth, true)
         let heightFromMaxWidth = acrossRatio(index, direction, maxWidth, ownerWidth, false)
         return (
-            minWidth: FlexPass.mergeBound(minWidth, widthFromMinHeight, true),
-            minHeight: FlexPass.mergeBound(minHeight, heightFromMinWidth, true),
+            minWidth: FlexPass.mergeBound(minWidth, FlexPass.capped(widthFromMinHeight, maxWidth), true),
+            minHeight: FlexPass.mergeBound(minHeight, FlexPass.capped(heightFromMinWidth, maxHeight), true),
             maxWidth: FlexPass.mergeBound(maxWidth, widthFromMaxHeight, false),
             maxHeight: FlexPass.mergeBound(maxHeight, heightFromMaxWidth, false)
         )
@@ -6093,6 +6395,9 @@ struct FlexPass {
             ? widthAcrossRatio(index, direction, value, ownerWidth)
             : heightAcrossRatio(index, direction, value, ownerWidth)
     }
+
+    private static fn capped(_ transferred: F32, _ maximum: F32) -> F32 =>
+        !transferred.isNaN && maximum >= 0 && transferred > maximum ? maximum : transferred
 
     private static fn mergeBound(_ own: F32, _ transferred: F32, _ isMinimum: Bool) -> F32 {
         if own.isNaN || own < 0 {
@@ -6540,11 +6845,15 @@ struct FlexPass {
         let specified = resolvedDimension(index, mainDimension, ownerMainAxisSize, ownerWidth, direction)
         var transferred = F32.nan
         let aspectRatio = style.aspectRatio
-        if !aspectRatio.isNaN {
+        // Of a box that is its content alone, as an image is: what is in any
+        // other holds it open past its ratio.
+        if !aspectRatio.isNaN && tree.layoutChildCount(index) == 0 {
             let crossOwner = isMainAxisRow ? ownerHeight : ownerWidth
             let cross = resolvedDimension(index, crossDimension, crossOwner, ownerWidth, direction)
             if !cross.isNaN {
-                transferred = isMainAxisRow ? cross * aspectRatio : cross / aspectRatio
+                transferred = isMainAxisRow
+                    ? widthAcrossRatio(index, direction, cross, ownerWidth)
+                    : heightAcrossRatio(index, direction, cross, ownerWidth)
             }
         }
 
@@ -6717,6 +7026,18 @@ struct FlexPass {
     private fn measuredContentCeiling(_ index: Int, _ mainDimension: Dimension) -> F32 {
         if !tree.results[index].flexBasisFromContent {
             return .nan
+        }
+
+        if tree.styles[index].aspectRatio > 0 {
+            // Its base is of its size across, and not a reading of its
+            // content. As tall as its content it was measured beside that.
+            if mainDimension == .Height {
+                return tree.results[index].unclampedMeasuredDimensions[mainDimension.slot]
+            }
+
+            if tree.layoutChildCount(index) > 0 {
+                return .nan
+            }
         }
 
         let ceiling = tree.results[index].computedFlexBasis
@@ -7156,6 +7477,7 @@ struct FlexPass {
         tree.results[index].sizesForContentAlone = sizesForContentAlone
         tree.results[index].ownerReading = ownerReading
         tree.clearGridArea(index)
+        tree.forgetLines(index)
         tree.results[index].dimensions = [0, 0]
         tree.results[index].roundedDimensions = [0, 0]
         tree.results[index].measuredDimensions = [0, 0]
@@ -7198,6 +7520,8 @@ struct FlexPass {
                     tree.results[child].roundedDimensions = [0, 0]
                     tree.results[child].measuredDimensions = [0, 0]
                     tree.results[child].unclampedMeasuredDimensions = [0, 0]
+                    tree.results[child].hadOverflow = false
+                    tree.forgetLines(child)
                     // And it counts as visited this run, which is what the
                     // rounding walk descends on: a box-less node never
                     // moves, so without this the walk would stop at it and
@@ -7252,6 +7576,9 @@ private struct FlexContainerSizes {
     var sizingModeCrossDim: SizingMode = .MaxContent
     var availableInnerWidth: F32 = 0
     var availableInnerHeight: F32 = 0
+
+    // `availableInnerWidth` as STEP 3 has it.
+    var offeredInnerWidth: F32 = 0
 
     // The inner main size, which STEP 5 settles line by line.
     var availableInnerMainDim: F32 = 0
