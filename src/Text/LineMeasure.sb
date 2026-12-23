@@ -8,17 +8,25 @@ import Sable.Text
 /// or at a place `hyphens: auto` breaks a word, draws. What LineWrapper and
 /// its filler measure with.
 struct LineMeasure {
+    let shaped: ShapedText
     let text: String
     let count: Int
 
     // Where the pen is before each byte, as if the text were one line read
     // in order: each glyph's advance counted at its cluster, a tab's as
-    // nothing (its stop is measured where it lands).
-    let pen: F32[]
+    // nothing (its stop is measured where it lands). In F64, which holds
+    // a sum of such advances exactly: in F32 the letters late in a long
+    // text would each be rounded.
+    let pen: F64[]
+
+    // Whether a cluster holds several scalars (a ligature, a mark on its
+    // letter), so that a line may end inside one: its glyphs are then the
+    // whole cluster's, and each side is measured shaped alone.
+    let joined: Bool
 
     // The byte offsets of the tabs, where they have a stop to go to.
     let tabs: Int[]
-    let stop: F32
+    let stops: TabStops
     let hyphen: F32
 
     // Whether spaces at a line's end take room rather than hang.
@@ -44,6 +52,7 @@ struct LineMeasure {
     let spacing: TextSpacing
 
     init(_ shaped: ShapedText, _ style: ParagraphStyle) {
+        self.shaped = shaped
         text = shaped.text
         count = text.utf8Count
         keepsSpaces = style.keepsTrailingSpace
@@ -55,16 +64,24 @@ struct LineMeasure {
         soft = text.contains("\u{AD}")
         // Each cluster's width at its offset, then made a running total in
         // place: one array, not two.
-        var at = F32[](repeating: 0, count: count + 1)
+        var at = F64[](repeating: 0, count: count + 1)
+        var clusters = 0
         for run in shaped.runs {
+            let scale = run.scale
+            var previous = -1
             if run.spacing.isEmpty {
                 // The common run, without spacing, walked as glyphs.
                 for glyph in run.glyphs {
+                    if glyph.cluster != previous {
+                        previous = glyph.cluster
+                        clusters += 1
+                    }
+
                     if tabbed && bytes[glyph.cluster] == 0x09 {
                         continue
                     }
 
-                    at[glyph.cluster] += F32(glyph.xAdvance) * run.scale
+                    at[glyph.cluster] += F64(F32(glyph.xAdvance) * scale)
                 }
 
                 continue
@@ -72,26 +89,36 @@ struct LineMeasure {
 
             for g in 0..<run.glyphs.count {
                 let cluster = run.glyphs[g].cluster
+                if cluster != previous {
+                    previous = cluster
+                    clusters += 1
+                }
+
                 if tabbed && bytes[cluster] == 0x09 {
                     continue
                 }
 
-                at[cluster] += run.advance(of: g)
+                at[cluster] += F64(F32(run.glyphs[g].xAdvance) * scale + run.spacing[g])
             }
         }
 
-        var total: F32 = 0
+        var total: F64 = 0
+        var scalars = 0
         for i in 0..<count {
             let width = at[i]
             at[i] = total
             total += width
+            if (bytes[i] & 0xC0) != 0x80 {
+                scalars += 1
+            }
         }
 
         at[count] = total
         pen = at
-        stop = tabbed ? style.tabSize.stop(in: shaped) : 0
+        joined = clusters < scalars
+        stops = tabbed ? TabStops(style.tabSize, in: shaped) : TabStops()
         var found: Int[] = []
-        if stop > 0 {
+        if !stops.isNone {
             for i in 0..<count {
                 if bytes[i] == 0x09 {
                     found.append(i)
@@ -162,49 +189,79 @@ struct LineMeasure {
     /// The letter spacing a line from `start` to `end` whose content ends
     /// at `last` leaves out (CSS Text 3 § 8.1.1): its last unit's, where
     /// that unit is its content's last — no white space hangs after it,
-    /// whose own spacing hangs with it — and has any.
+    /// whose own spacing hangs with it — and has any. None where the line
+    /// ends with a hyphen, which is drawn after that spacing.
     @inline(never)
     fn trailing(_ start: Int, _ last: Int, _ end: Int) -> F32 {
         if spacing.letter == 0 || last <= start || TextLayout.visibleEnd(text, last, end) != last {
             return 0
         }
 
+        if hyphen > 0 && last == end && hyphenates(at: last) {
+            return 0
+        }
+
         return spacing.trailing(in: text, before: last)
+    }
+
+    /// From where the word separators of a justified line's text from
+    /// `start` to `end` stretch: after its last tab, which a wider space
+    /// before it would only move to another stop, or from its start.
+    fn stretchStart(_ start: Int, _ end: Int) -> Int {
+        if tabs.isEmpty {
+            return start
+        }
+
+        let last = firstTab(at: end) - 1
+        return last >= 0 && tabs[last] >= start ? tabs[last] + 1 : start
+    }
+
+    // The first tab at or after the offset, by bisection.
+    private fn firstTab(at offset: Int) -> Int {
+        var low = 0
+        var high = tabs.count
+        var steps = 0
+        while low < high {
+            let middle = (low + high) / 2
+            steps += 1
+            if tabs[middle] < offset {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        TextWork.add(steps)
+        return low
     }
 
     /// `width` of a range whose content end, `last`, is already known.
     fn measured(_ start: Int, _ last: Int, _ end: Int, _ origin: F32) -> F32 {
-        var x = pen[last] - pen[start]
+        var x = F32(pen[last] - pen[start])
+        var lead: F32 = 0
+        var rest: F32 = 0
+        if joined {
+            (lead, rest) = split(start, last)
+            x += lead + rest
+        }
+
         if !tabs.isEmpty {
             // From the first tab at or after the start, found by bisection:
             // a width is asked for at every opportunity, and a text of tabs
             // (a table, code) has as many tabs as words.
-            var low = 0
-            var high = tabs.count
-            var steps = 0
-            while low < high {
-                let middle = (low + high) / 2
-                steps += 1
-                if tabs[middle] < start {
-                    low = middle + 1
-                } else {
-                    high = middle
-                }
-            }
-
+            let low = firstTab(at: start)
             var from = start
-            var pos = origin
+            var pos = origin + lead
             var k = low
             while k < tabs.count && tabs[k] < last {
                 let tab = tabs[k]
-                pos += pen[tab] - pen[from]
-                pos = ((pos / stop).floor() + 1) * stop
+                pos = stops.next(after: pos + F32(pen[tab] - pen[from]))
                 from = tab + 1
                 k += 1
             }
 
-            TextWork.add(steps + k - low)
-            x = pos + pen[last] - pen[from] - origin
+            TextWork.add(k - low)
+            x = pos + F32(pen[last] - pen[from]) + rest - origin
         }
 
         if hyphen > 0 && last == end && last > start && hyphenates(at: last) {
@@ -212,5 +269,29 @@ struct LineMeasure {
         }
 
         return x
+    }
+
+    /// What a line from `start` to `last` that begins or ends inside a
+    /// cluster is wider by than its pens say, which count the whole cluster
+    /// at its first byte: at its start by the letters of the cluster that
+    /// are on it, and at its end by those less the cluster.
+    @inline(never)
+    fn split(_ start: Int, _ last: Int) -> (F32, F32) {
+        var lead: F32 = 0
+        if let cluster = shaped.cluster(around: start) {
+            let end = cluster.end < last ? cluster.end : last
+            lead = shaped.advance(from: start, to: end)
+            if last < cluster.end {
+                return (lead, 0)
+            }
+        }
+
+        if last > start {
+            if let cluster = shaped.cluster(around: last) {
+                return (lead, shaped.advance(from: cluster.start, to: last) - F32(pen[last] - pen[cluster.start]))
+            }
+        }
+
+        return (lead, 0)
     }
 }
