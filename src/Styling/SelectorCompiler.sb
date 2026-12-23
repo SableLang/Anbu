@@ -31,6 +31,8 @@ import Sable.Syntax
 /// `::first-line`, a namespace, the column combinator — is refused with a
 /// `StyleDiagnostic` naming it, and a refusal takes the whole rule with it,
 /// which is what Selectors 4 § 3.3 says an invalid selector in a list does.
+/// The arguments of `:is()` and `:where()` are a forgiving list (§ 4.2): one
+/// that is refused is dropped without a word, and the others stay.
 ///
 /// **A component's rule is its own** (#447). Compiled for a component's
 /// scoped `<style>` (`componentScope`), a selector's subject is given a test
@@ -130,6 +132,22 @@ public final class SelectorCompiler {
     /// ```
     public static var anyMentionsMoving: Bool => movingSeen
 
+    // How many ':has()'s arguments deep it is: inside one there is no other.
+    var hasDepth: Int = 0
+
+    // Whether a forgiving list drops what is refused in it. '@supports
+    // selector()' asks without (CSS Conditional 4 § 2.2).
+    var forgives: Bool = true
+
+    // Where the arguments that forgiving lists dropped of the selector being
+    // compiled start: they add nothing to its specificity.
+    var dropped: Int[] = []
+
+    // Whether every root of the '@scope' the selector is in is the
+    // component's own already, its host or an element it built, so that
+    // ':scope' needs no test of whose it is (`componentScope`).
+    var ownsScope: Bool = false
+
     // Whether the selector being compiled is written directly inside an
     // '@scope', where '&' is ':where(:scope)'.
     var insideScope: Bool = false
@@ -184,8 +202,14 @@ public final class SelectorCompiler {
     ///
     /// Empty when anything in the list was refused: Selectors 4 makes a list
     /// holding an invalid selector invalid, so the rule goes with it. The
-    /// forgiving lists are `:is()`'s and `:where()`'s, which the parser has
-    /// already turned into `SelectorError` and which are dropped one by one.
+    /// forgiving lists are `:is()`'s and `:where()`'s, whose arguments are
+    /// dropped one by one.
+    ///
+    /// ```sable
+    /// let compiler = SelectorCompiler(names: NameTable(), table: SelectorTable())
+    /// assert(compiler.compile(".a:is(.b, ::before)").count == 1 && compiler.diagnostics.isEmpty)
+    /// assert(compiler.compile(".a:not(.b, ::before)").isEmpty && compiler.diagnostics.count == 1)
+    /// ```
     public fn compile(_ list: SelectorListSyntax, parent: CompiledSelector[:] = []) -> CompiledSelector[] {
         var compiled: CompiledSelector[] = []
         for selector in list.selectors {
@@ -272,6 +296,10 @@ public final class SelectorCompiler {
         argument: Bool = false
     ) -> CompiledSelector? {
         let source = selector.node.text
+        if !argument && !dropped.isEmpty {
+            dropped.removeAll(keepingCapacity: true)
+        }
+
         var leading: Combinator? = none
         if !selector.leading.isEmpty {
             guard let read = combinator(selector.leading) else {
@@ -364,7 +392,7 @@ public final class SelectorCompiler {
         // Each '&' is charged the parent's specificity wherever it is
         // written, and an implicit one exactly as a written one is.
         let share = parent.isEmpty ? .zero : highest(parent)
-        var specificity = Specificity.of(selector, nesting: share)
+        var specificity = Specificity.of(selector, nesting: share, dropping: dropped)
         if implicitSubject {
             specificity = specificity + share
         }
@@ -467,11 +495,6 @@ public final class SelectorCompiler {
     // The name '::part(name)' asks for, interned, or 'NameTable.missing'
     // where this engine refuses it, having said why.
     fn partName(_ part: SimpleSelectorSyntax, _ written: ValueArgumentSyntax?) -> Int {
-        if argumentDepth > 0 {
-            refuse(part.node.text, "is a pseudo-element, and the argument of a pseudo-class tests an element")
-            return NameTable.missing
-        }
-
         guard let values = written else {
             refuse(part.node.text, "takes the name of a part as its argument, and names none")
             return NameTable.missing
@@ -745,7 +768,7 @@ public final class SelectorCompiler {
             // ':out-of-range''s. A bit of its own would be a second thing to
             // keep in step with the first, and the two would disagree the
             // first time a control wrote one and forgot the other.
-            let inner = table.addNested(stateSelector(absent))
+            let inner = table.addNested(only(SimpleSelector(kind: .State, state: absent)))
             return SimpleSelector(kind: .Not, nestedStart: inner, nestedCount: 1)
         }
 
@@ -790,6 +813,11 @@ public final class SelectorCompiler {
         }
 
         let name = AcssText.fold(SelectorParser.functionName(functional.name.text))
+        if argumentDepth > 0 && functional.colons.count == 2 {
+            refuse(part.node.text, "is a pseudo-element, and the argument of a pseudo-class tests an element")
+            return none
+        }
+
         if name == "part" && functional.colons.count == 2 {
             // '::part(name)' (#447): what the compound is for, and no test
             // of this element. Said as a 'Never' with a name, which no other
@@ -850,7 +878,22 @@ public final class SelectorCompiler {
             }
 
             let relative = name == "has"
-            guard let nested = arguments(selectors.selectors, parent: parent, relative: relative) else {
+            if relative {
+                if hasDepth > 0 {
+                    // Selectors 4 § 4.5.
+                    refuse(part.node.text, "is a ':has()' inside a ':has()'")
+                    return none
+                }
+
+                hasDepth += 1
+            }
+
+            let compiled = arguments(selectors.selectors, parent: parent, relative: relative, forgiving: takesSelectors)
+            if relative {
+                hasDepth -= 1
+            }
+
+            guard let nested = compiled else {
                 return none
             }
 
@@ -928,16 +971,32 @@ public final class SelectorCompiler {
     // The arguments of a selector-taking pseudo-class, written into the table
     // in one run so that the pair of indices names them all. Each is compiled
     // first, because compiling one may itself add nested selectors.
-    fn arguments(_ list: SelectorListSyntax, parent: CompiledSelector[:], relative: Bool) -> (Int, Int)? {
+    // A list that is not 'forgiving' is none where one of them is refused.
+    fn arguments(_ list: SelectorListSyntax, parent: CompiledSelector[:], relative: Bool, forgiving: Bool = false) -> (Int, Int)? {
         var compiled: CompiledSelector[] = []
         argumentDepth += 1
         for selector in list.selectors {
-            guard let one = complex(selector, parent: parent, relative: relative, argument: true) else {
+            let refusals = diagnostics.count
+            if let one = complex(selector, parent: parent, relative: relative, argument: true) {
+                if one.pseudoElement == .None {
+                    compiled.append(one)
+                    continue
+                }
+
+                refuse(selector.node.text, "names a pseudo-element, and the argument of a pseudo-class tests an element")
+            }
+
+            if !forgiving || !forgives {
                 argumentDepth -= 1
                 return none
             }
 
-            compiled.append(one)
+            // Dropped, which refuses nothing of the rule.
+            while diagnostics.count > refusals {
+                diagnostics.removeLast()
+            }
+
+            dropped.append(selector.node.span.start)
         }
 
         argumentDepth -= 1
@@ -950,29 +1009,38 @@ public final class SelectorCompiler {
         return (start, compiled.count)
     }
 
-    fn stateSelector(_ state: ElementState) -> CompiledSelector {
-        let simple = table.addSimple(SimpleSelector(kind: .State, state: state))
+    // A selector of one test and no specificity of its own, for a nested one
+    // that nobody wrote.
+    fn only(_ test: SimpleSelector) -> CompiledSelector {
+        let simple = table.addSimple(test)
         let compound = table.addCompound(CompoundSelector(combinator: none, start: simple, count: 1))
         return CompiledSelector(start: compound, count: 1, specificity: .zero)
     }
 
     // '&' as a simple selector: ':is()' of the parent's whole selector list,
     // which is what css-nesting-1 § 2 says it means — specificity and all.
+    // It cannot stand for a pseudo-element (§ 4), so the parent's selectors
+    // that name one are left out, and where all do it matches nothing.
     fn nestingSimples(_ parent: CompiledSelector[:]) -> SimpleSelector[] {
         let start = table.nestedCount
         for one in parent {
-            _ = table.addNested(one)
+            if one.pseudoElement == .None {
+                _ = table.addNested(one)
+            }
         }
 
+        let count = table.nestedCount - start
         var simples: SimpleSelector[] = []
-        simples.append(SimpleSelector(kind: .Is, nestedStart: start, nestedCount: parent.count))
+        simples.append(count == 0 ? SimpleSelector(kind: .Never) : SimpleSelector(kind: .Is, nestedStart: start, nestedCount: count))
         return simples
     }
 
     fn highest(_ parent: CompiledSelector[:]) -> Specificity {
         var best = Specificity.zero
         for one in parent {
-            best = best.higher(than: one.specificity)
+            if one.pseudoElement == .None {
+                best = best.higher(than: one.specificity)
+            }
         }
 
         return best
