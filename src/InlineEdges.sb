@@ -2,6 +2,7 @@ module Anbu
 
 import Anbu.Layout
 import Anbu.Text
+import Sable.Text
 
 // Whether a text leaf's two ends are line edges, and so whether the
 // collapsible white space at each is removed (CSS Text 3 § 4.1.1's step 4
@@ -33,9 +34,13 @@ import Anbu.Text
 // the start's trim, bit 1 the end's, bit 2 the hang, bit 3 whether the
 // document lists the element as a text leaf of an inline formatting
 // context (`Document.settleEdges`), and bit 4 whether its text is broken
-// on those lines a piece at a time (`LayoutTree.setTextFunction`); the
-// last two are not part of the edges. Bit 5 is of an element with no box,
-// which has none: whether it waits in `Document.boxless`.
+// on those lines a piece at a time (`LayoutTree.setTextFunction`); those
+// two are not part of the edges. Bits 5 to 7 are whether a line may break
+// between it and the text beside it (`InlineJoins`): bit 5 whether text
+// comes before it, bit 6 whether text comes after it, and bit 7 whether a
+// line may break before that. An element with no box has no
+// edges, and bit 7 without bit 6, which no text has, is whether it waits in
+// `Document.boxless`.
 @derive(Equatable)
 struct InlineEdges {
     var bits: U8
@@ -60,14 +65,35 @@ struct InlineEdges {
     // Whether its layout node breaks its text a line at a time.
     var sharesLines: Bool => (bits & 16) != 0
 
-    // Whether the two say the same of the text's ends, the listing aside.
+    // Whether text comes before it on its lines, which says whether a line
+    // may break between the two.
+    var followsText: Bool => (bits & 32) != 0
+
+    // Whether a line may break between it and the text after it; none where
+    // no text comes after it.
+    var breaksAfter: Bool? => (bits & 64) == 0 ? none : (bits & 128) != 0
+
+    mutating fn join(followsText: Bool, breaksAfter: Bool?) {
+        bits = (bits & 31) | (followsText ? 32 : 0) | (breaksAfter == none ? 0 : breaksAfter! ? 192 : 64)
+    }
+
+    // Whether the element, which has no box, waits in `Document.boxless`.
+    var waits: Bool => (bits & 192) == 128
+
+    mutating fn wait(_ waits: Bool) {
+        bits = (bits & 31) | (waits ? 128 : 0)
+    }
+
+    // Whether the two say the same of the text's ends, the listing and the
+    // joins aside.
     fn same(_ other: InlineEdges) -> Bool {
         return (bits & 7) == (other.bits & 7)
     }
 
-    // What a text was collapsed under, in a byte: the two trims and the
-    // white-space value. A shaped text is good while this is unchanged.
-    fn shaping(_ whiteSpace: WhiteSpaceCollapse) -> U8 {
+    // What a text was collapsed and shaped under, in a byte: the two trims,
+    // the white-space value and the base direction. A shaped text is good
+    // while this is unchanged.
+    fn shaping(_ whiteSpace: WhiteSpaceCollapse, _ direction: TextDirection?) -> U8 {
         let value: U8 = match whiteSpace {
             case .Collapse       => 0
             case .Preserve       => 1
@@ -76,7 +102,8 @@ struct InlineEdges {
             case .BreakSpaces    => 4
         }
 
-        return (bits & 3) | (value << 2)
+        let base: U8 = direction == none ? 0 : direction == .RightToLeft ? 64 : 32
+        return (bits & 3) | (value << 2) | base
     }
 
     // The edges of the element's text where it is laid out.
@@ -85,22 +112,100 @@ struct InlineEdges {
     // it generates none, and `own` whether the element's own text is on its
     // lines between them (`Document.flowsText`): given, not looked up
     // through the element's weak link to its document, which retains it.
-    static fn of(_ element: Element, in layout: LayoutTree, _ generated: GeneratedBoxes? = none, own: Bool = false) -> InlineEdges {
+    //
+    // `look` is one settling's, for what an earlier leaf's walk found.
+    static fn of(_ element: Element, in layout: LayoutTree, _ generated: GeneratedBoxes?, own: Bool, _ look: inout InlineLook) -> InlineEdges {
         let root = InlineEdges.formattingRoot(element, layout)
         if root == none && !own {
             return InlineEdges()
         }
 
-        let after = own ? InlineEdges.afterOwnText(element, root, layout, generated) : InlineEdges.after(element, root!, layout, generated)
+        let after = InlineEdges.ahead(of: element, root, layout, generated, own: own, &look)
         let end = after != .Content
         if !element.computedParagraph.whiteSpace.collapsesSpaces {
             // Nothing is collapsible, so neither trim changes anything.
             return InlineEdges(trimStart: false, trimEnd: false, hangs: end)
         }
 
-        let before = own ? InlineEdges.beforeOwnText(element, root, layout, generated) : InlineEdges.before(element, root!, layout, generated)
+        let before = own ? InlineEdges.beforeOwnText(element, root, layout, generated, &look) : InlineEdges.before(element, root!, layout, generated, &look)
         let start = before != .Content
         return InlineEdges(trimStart: start, trimEnd: end, hangs: end)
+    }
+
+    // What comes after the element's text, texts of nothing but white space
+    // that collapses looked past.
+    //
+    // Text by text rather than in one walk: what comes after such a text is
+    // what comes after every text before it, so it is found once and kept
+    // (`InlineLook.ahead`), and a run of them costs one walk rather than one
+    // for each.
+    static fn ahead(of element: Element, _ root: Element?, _ layout: LayoutTree, _ generated: GeneratedBoxes?, own: Bool, _ look: inout InlineLook) -> InlineNeighbour {
+        // The element whose lines the text is on.
+        let lines = root ?? element
+        var passed: Int[] = []
+        var at = element
+        var owns = own
+        var outer = root
+        var answer = InlineNeighbour.Nothing
+        while true {
+            look.seesSpaces = true
+            look.leaf = none
+            answer = owns ? InlineEdges.afterOwnText(at, outer, layout, generated, &look) : InlineEdges.after(at, outer!, layout, generated, &look)
+            look.seesSpaces = false
+            guard let next = look.leaf else {
+                break
+            }
+
+            if let known = look.ahead[next.layoutId.index] {
+                answer = known
+                break
+            }
+
+            answer = InlineEdges.firstOfText(next, &look)
+            if answer != .Nothing {
+                break
+            }
+
+            let nextRoot = InlineEdges.formattingRoot(next, layout)
+            owns = InlineEdges.boxes(of: next, generated) != none
+            if !((nextRoot ?? next) === lines) || (nextRoot == none && !owns) {
+                // Its own walk would end elsewhere, as that of a text in a
+                // 'display: contents' does: one walk from the element.
+                answer = own ? InlineEdges.afterOwnText(element, root, layout, generated, &look) : InlineEdges.after(element, root!, layout, generated, &look)
+                return answer
+            }
+
+            passed.append(next.layoutId.index)
+            at = next
+            outer = nextRoot
+        }
+
+        for index in passed {
+            look.ahead[index] = answer
+        }
+
+        return answer
+    }
+
+    // The text leaf next to the element's text on its lines, after it or
+    // before, white space alone counted; none where something else is.
+    // `generated` and `own` are as `of` is given them.
+    static fn textBeside(_ element: Element, in layout: LayoutTree, _ generated: GeneratedBoxes?, own: Bool, forward: Bool, _ look: inout InlineLook) -> Element? {
+        let root = InlineEdges.formattingRoot(element, layout)
+        if root == none && !own {
+            return none
+        }
+
+        look.seesSpaces = true
+        look.leaf = none
+        if forward {
+            _ = own ? InlineEdges.afterOwnText(element, root, layout, generated, &look) : InlineEdges.after(element, root!, layout, generated, &look)
+        } else {
+            _ = own ? InlineEdges.beforeOwnText(element, root, layout, generated, &look) : InlineEdges.before(element, root!, layout, generated, &look)
+        }
+
+        look.seesSpaces = false
+        return look.leaf
     }
 
     // The boxes an element generates (`GeneratedBoxes`), none in a document
@@ -115,9 +220,9 @@ struct InlineEdges {
 
     // What comes before an element's own text, which is between its
     // boxes: its '::before', then what comes before the element.
-    static fn beforeOwnText(_ element: Element, _ root: Element?, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn beforeOwnText(_ element: Element, _ root: Element?, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         if let box = InlineEdges.boxes(of: element, generated)?.before {
-            let found = InlineEdges.last(box, layout, generated)
+            let found = InlineEdges.last(box, layout, generated, &look)
             if found != .Nothing {
                 return found
             }
@@ -127,13 +232,13 @@ struct InlineEdges {
             return .Nothing
         }
 
-        return InlineEdges.before(element, outer, layout, generated)
+        return InlineEdges.before(element, outer, layout, generated, &look)
     }
 
     // What comes after it: its '::after', then what comes after the element.
-    static fn afterOwnText(_ element: Element, _ root: Element?, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn afterOwnText(_ element: Element, _ root: Element?, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         if let box = InlineEdges.boxes(of: element, generated)?.after {
-            let found = InlineEdges.first(box, layout, generated)
+            let found = InlineEdges.first(box, layout, generated, &look)
             if found != .Nothing {
                 return found
             }
@@ -143,7 +248,7 @@ struct InlineEdges {
             return .Nothing
         }
 
-        return InlineEdges.after(element, outer, layout, generated)
+        return InlineEdges.after(element, outer, layout, generated, &look)
     }
 
     // Whether a generated box is a '::before' or a '::marker' (true), or
@@ -207,9 +312,10 @@ struct InlineEdges {
     }
 
     // What comes before the element in its formatting context.
-    static fn before(_ element: Element, _ root: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn before(_ element: Element, _ root: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         var node = element
         while !(node === root) {
+            look.steps += 1
             guard let parent = node.parentLink else {
                 break
             }
@@ -227,7 +333,7 @@ struct InlineEdges {
                     // An '::after' comes after its element's own text and
                     // children.
                     if parent.childCount == 0 {
-                        let found = InlineEdges.lastOfText(parent)
+                        let found = InlineEdges.lastOfText(parent, &look)
                         if found != .Nothing {
                             return found
                         }
@@ -238,7 +344,7 @@ struct InlineEdges {
             }
 
             while i >= 0 {
-                let found = InlineEdges.last(parent.child(at: i), layout, generated)
+                let found = InlineEdges.last(parent.child(at: i), layout, generated, &look)
                 if found != .Nothing {
                     return found
                 }
@@ -248,7 +354,7 @@ struct InlineEdges {
 
             if let box = pair?.before {
                 if !(box === node) {
-                    let found = InlineEdges.last(box, layout, generated)
+                    let found = InlineEdges.last(box, layout, generated, &look)
                     if found != .Nothing {
                         return found
                     }
@@ -262,9 +368,10 @@ struct InlineEdges {
     }
 
     // What comes after the element in its formatting context.
-    static fn after(_ element: Element, _ root: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn after(_ element: Element, _ root: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         var node = element
         while !(node === root) {
+            look.steps += 1
             guard let parent = node.parentLink else {
                 break
             }
@@ -282,7 +389,7 @@ struct InlineEdges {
                     // A '::before' comes before its element's own text and
                     // children.
                     if parent.childCount == 0 {
-                        let found = InlineEdges.firstOfText(parent)
+                        let found = InlineEdges.firstOfText(parent, &look)
                         if found != .Nothing {
                             return found
                         }
@@ -293,7 +400,7 @@ struct InlineEdges {
             }
 
             while i < parent.childCount {
-                let found = InlineEdges.first(parent.child(at: i), layout, generated)
+                let found = InlineEdges.first(parent.child(at: i), layout, generated, &look)
                 if found != .Nothing {
                     return found
                 }
@@ -303,7 +410,7 @@ struct InlineEdges {
 
             if let box = pair?.after {
                 if !(box === node) {
-                    let found = InlineEdges.first(box, layout, generated)
+                    let found = InlineEdges.first(box, layout, generated, &look)
                     if found != .Nothing {
                         return found
                     }
@@ -322,9 +429,10 @@ struct InlineEdges {
     // parent and place rather than recursing, so that spans nested deep are
     // not the stack's. A document that generates no box (`generated` none)
     // looks up none.
-    static fn last(_ top: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn last(_ top: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         var element = top
         while true {
+            look.steps += 1
             var found = InlineNeighbour.Nothing
             if let edge = InlineEdges.boundary(element, layout) {
                 found = edge
@@ -340,7 +448,7 @@ struct InlineEdges {
                     continue
                 }
 
-                found = InlineEdges.lastOfText(element)
+                found = InlineEdges.lastOfText(element, &look)
                 if found == .Nothing {
                     if let box = pair?.before {
                         element = box
@@ -374,7 +482,7 @@ struct InlineEdges {
                                 break
                             }
 
-                            let text = InlineEdges.lastOfText(owner)
+                            let text = InlineEdges.lastOfText(owner, &look)
                             if text != .Nothing {
                                 return text
                             }
@@ -406,12 +514,13 @@ struct InlineEdges {
     }
 
     // How a leaf's text ends.
-    static fn lastOfText(_ element: Element) -> InlineNeighbour {
+    static fn lastOfText(_ element: Element, _ look: inout InlineLook) -> InlineNeighbour {
         let text = element.text
         if text.isEmpty {
             return .Nothing
         }
 
+        look.leaf = element
         let whiteSpace = element.computedParagraph.whiteSpace
         let c = text[text.index(before: text.endIndex)]
         if TransformedText.isSegmentBreak(c) {
@@ -429,9 +538,10 @@ struct InlineEdges {
     // past: it is only asked about from an element whose own end
     // collapses, and then the run is the one that goes, so what that end
     // is really next to is what comes after it.
-    static fn first(_ top: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?) -> InlineNeighbour {
+    static fn first(_ top: Element, _ layout: LayoutTree, _ generated: GeneratedBoxes?, _ look: inout InlineLook) -> InlineNeighbour {
         var element = top
         while true {
+            look.steps += 1
             var found = InlineNeighbour.Nothing
             if let edge = InlineEdges.boundary(element, layout) {
                 found = edge
@@ -447,7 +557,7 @@ struct InlineEdges {
                     continue
                 }
 
-                found = InlineEdges.firstOfText(element)
+                found = InlineEdges.firstOfText(element, &look)
                 if found == .Nothing {
                     if let box = pair?.after {
                         element = box
@@ -481,7 +591,7 @@ struct InlineEdges {
                                 break
                             }
 
-                            let text = InlineEdges.firstOfText(owner)
+                            let text = InlineEdges.firstOfText(owner, &look)
                             if text != .Nothing {
                                 return text
                             }
@@ -513,7 +623,12 @@ struct InlineEdges {
     }
 
     // How a leaf's text begins, past a leading collapsible run.
-    static fn firstOfText(_ element: Element) -> InlineNeighbour {
+    static fn firstOfText(_ element: Element, _ look: inout InlineLook) -> InlineNeighbour {
+        if look.seesSpaces && !element.text.isEmpty {
+            look.leaf = element
+            return .Content
+        }
+
         let whiteSpace = element.computedParagraph.whiteSpace
         for c in element.text {
             let space = c.codePoint == 0x20 || c.codePoint == 0x09
@@ -557,21 +672,4 @@ struct InlineEdges {
         // ends the lines before it.
         return own.display.isInlineLevel ? .Content : .Break
     }
-}
-
-// What sits across an element boundary from a leaf's end.
-@derive(Equatable)
-enum InlineNeighbour {
-    // Nothing that draws: the walk ran out, or met only empty or
-    // out-of-flow boxes.
-    Nothing
-
-    // A line edge: a block-level box, or a forced break.
-    Break
-
-    // A collapsible space, which a run on this side collapses onto.
-    Space
-
-    // Anything else: a character that is not collapsible, an atomic inline.
-    Content
 }

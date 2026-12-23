@@ -1,6 +1,7 @@
 module Anbu.CommandLine
 
 import Anbu
+import Anbu.Styling
 import Sable.Serialize.Json
 import Sable.Syntax
 import Sable.Text
@@ -58,29 +59,31 @@ final class LspSheet {
     }
 
     // What may be written at the offset: at a rule's selector, an element
-    // type's name, a class after '.', an id after '#'; in a block, a
-    // property's name, or after its ':' the keywords it takes.
+    // type's name, a class after '.', an id after '#'; in a rule's block, a
+    // property's name or, as a rule may be nested there, a selector, and
+    // after a property's ':' the keywords it takes.
     fn complete(_ text: LspText, _ offset: Int, _ analysis: LspAnalysis) -> JsonValue[] {
-        let place = LspSheet.place(text.bytes, offset)
+        let place = LspSheet.place(AcssParser.parse(text.text), offset)
         let start = LspMarkup.wordStart(text.bytes, offset, dots: false)
         let before = start > 0 ? text.bytes[start - 1] : 0
         var items: JsonValue[] = []
-        if let property = place.property {
-            guard let known = properties[property] else {
-                for keyword in wide {
-                    items.append(LanguageServer.item(keyword, kind: 14, detail: "CSS-wide keyword"))
+        // No value has a '.' with a name after it, and what reads as a
+        // property that is none may be a selector: 'a:hover #main'.
+        let isSelector = before == 0x2E || (before == 0x23 && (place.property.map({ !isKnown($0) }) ?? false))
+        if place.kind == .Nothing {
+            return items
+        }
+
+        if let property = place.property, !isSelector {
+            if let known = properties[property] {
+                for keyword in known.keywords {
+                    items.append(LanguageServer.item(keyword, kind: 12, detail: property))
                 }
 
-                return items
-            }
-
-            for keyword in known.keywords {
-                items.append(LanguageServer.item(keyword, kind: 12, detail: property))
-            }
-
-            if known.reads.contains(character: 'C') {
-                for colour in colours {
-                    items.append(LanguageServer.item(colour, kind: 16, detail: "colour"))
+                if known.reads.contains(character: 'C') {
+                    for colour in colours {
+                        items.append(LanguageServer.item(colour, kind: 16, detail: "colour"))
+                    }
                 }
             }
 
@@ -91,12 +94,10 @@ final class LspSheet {
             return items
         }
 
-        if place.inBlock && before != 0x2E && before != 0x23 && before != 0x3A && before != 0x26 {
+        if place.kind == .Declarations && before != 0x2E && before != 0x23 && before != 0x3A && before != 0x26 {
             for name in names {
                 items.append(LanguageServer.item(name, kind: 10, detail: properties[name].map({ LspSheet.reading($0.reads) }) ?? "shorthand"))
             }
-
-            return items
         }
 
         if before == 0x2E {
@@ -116,30 +117,23 @@ final class LspSheet {
         return items
     }
 
+    // Whether a property is one it reads, or a custom one.
+    fn isKnown(_ property: String) -> Bool => properties[property] != none || shorthands.contains(property) || property.hasPrefix("--")
+
     // What to say of a property's name at the offset: what it reads.
     fn hover(_ text: LspText, _ offset: Int) -> (text: String, span: TextSpan)? {
-        let start = LspMarkup.wordStart(text.bytes, offset, dots: false)
-        var end = offset
-        while end < text.bytes.count && (LspCodeMember.isWordByte(text.bytes[end]) || text.bytes[end] == 0x2D) {
-            end += 1
-        }
-
-        if start == end {
+        let tree = AcssParser.parse(text.text)
+        guard let token = LspSheet.name(in: tree, at: offset) else {
             return none
         }
 
-        // A property's name is followed by its ':'.
-        var after = end
-        while after < text.bytes.count && (text.bytes[after] == 0x20 || text.bytes[after] == 0x09) {
-            after += 1
-        }
-
-        if after >= text.bytes.count || text.bytes[after] != 0x3A || !LspSheet.place(text.bytes, start).inBlock {
+        let place = LspSheet.place(tree, token.span.start)
+        if place.kind != .Declarations || !place.isStyle || !LspSheet.declares(token) {
             return none
         }
 
-        let name = text.slice(start, end)
-        let span = TextSpan(start: start, length: end - start)
+        let name = LspSheet.property(token.text)
+        let span = token.span
         if shorthands.contains(name) {
             return (text: "```acss\n\(name)\n```\na shorthand Anbu takes apart into the longhands it reads", span: span)
         }
@@ -163,7 +157,7 @@ final class LspSheet {
     // The kinds of value a summary's letters say a property reads.
     static fn reading(_ letters: String) -> String {
         var kinds: String[] = []
-        for (letter, kind) in [('L', "lengths"), ('P', "percentages"), ('N', "numbers"), ('C', "colours"), ('T', "times"), ('W', "lists of its keywords"), ('A', "any value"), ('R', "a grammar of its own")] {
+        for (letter, kind) in [('L', "lengths"), ('P', "percentages"), ('N', "numbers"), ('C', "colours"), ('T', "times"), ('W', "lists of its keywords"), ('M', "values of several parts"), ('A', "any value"), ('R', "a grammar of its own")] {
             if letters.contains(character: letter) {
                 kinds.append(kind)
             }
@@ -172,81 +166,179 @@ final class LspSheet {
         return kinds.isEmpty ? "keywords" : kinds.joined(separator: ", ")
     }
 
-    // Where an offset is in a sheet: in a block or at a rule's prelude,
-    // and the property whose value it is in, if it is in one. Comments and
-    // strings are passed over.
-    static fn place(_ bytes: U8[:], _ offset: Int) -> (inBlock: Bool, property: String?) {
-        var depth = 0
-        var segment = 0
-        var at = 0
-        let end = offset < bytes.count ? offset : bytes.count
-        while at < end {
-            let byte = bytes[at]
-            if byte == 0x2F && at + 1 < end && bytes[at + 1] == 0x2A {
-                at += 2
-                while at + 1 < end && !(bytes[at] == 0x2A && bytes[at + 1] == 0x2F) {
-                    at += 1
-                }
+    // ---- The tree ---------------------------------------------------------
 
-                at += 2
-                segment = at
+    // The identifier the offset is in or ends.
+    static fn name(in tree: SyntaxTree, at offset: Int) -> SyntaxToken? {
+        for at in [offset, offset - 1] {
+            if at >= 0, let token = tree.root.token(at: at) {
+                if AcssKind.of(token.kind) == .IdentToken && token.span.start <= offset && offset <= token.span.end && !token.isMissing {
+                    return token
+                }
+            }
+        }
+
+        return none
+    }
+
+    // A property's name as it is looked up: in lower case, but a custom one,
+    // whose case counts.
+    static fn property(_ written: String) -> String {
+        let name = AcssText.unescape(written)
+        return name.hasPrefix("--") ? name : AcssText.fold(name)
+    }
+
+    // Where an offset is in a sheet, as the parser reads it: whether what is
+    // written there is a selector or a declaration, the property whose value
+    // it is in, if it is in one, and whether the declarations are a style's.
+    static fn place(_ tree: SyntaxTree, _ offset: Int) -> (kind: LspSheetPlace, property: String?, isStyle: Bool) {
+        if LspSheet.isInComment(tree, offset) {
+            return (kind: .Nothing, property: none, isStyle: false)
+        }
+
+        guard let last = LspMarkup.tokenBefore(tree, offset) else {
+            return (kind: .Selectors, property: none, isStyle: false)
+        }
+
+        // The innermost block it is in. An at-rule that holds rules is as what
+        // it is in: rules at the top of the sheet, declarations in a rule.
+        var kind = LspSheetPlace.Selectors
+        var isStyle = false
+        for node in LspMarkup.ancestors(last) {
+            guard let block = BlockSyntax.cast(node) else {
                 continue
             }
 
-            if byte == 0x22 || byte == 0x27 {
-                at += 1
-                while at < end && bytes[at] != byte && bytes[at] != 0x0A {
-                    at += bytes[at] == 0x5C ? 2 : 1
-                }
-
-                at += 1
+            if block.openBrace.span.end > offset || (!block.closeBrace.isMissing && block.closeBrace.span.end <= offset) {
                 continue
             }
 
-            if byte == 0x7B {
-                depth += 1
-                segment = at + 1
-            } else if byte == 0x7D {
-                depth = depth > 0 ? depth - 1 : 0
-                segment = at + 1
-            } else if byte == 0x3B {
-                segment = at + 1
+            let keyword = node.parent?.firstToken
+            if keyword == none || AcssKind.of(keyword!.kind) != .AtKeywordToken {
+                kind = .Declarations
+                isStyle = true
+                break
             }
 
-            at += 1
-        }
-
-        if depth == 0 {
-            return (inBlock: false, property: none)
-        }
-
-        // A declaration not yet ended is on a line of its own: the one being
-        // written starts on the last line, where that line has its ':'.
-        var start = segment < end ? segment : end
-        var lineStart = end
-        while lineStart > start && bytes[lineStart - 1] != 0x0A {
-            lineStart -= 1
-        }
-
-        for byte in bytes[lineStart..<end] {
-            if byte == 0x3A {
-                start = lineStart
+            let name = AcssParser.atName(keyword!.text)
+            if name != "starting-style" && (name == "property" || !AcssParser.hasOwnShape(name)) {
+                kind = name == "keyframes" ? .Nothing : .Declarations
                 break
             }
         }
 
-        let written = bytes[start..<end].toString()
-        guard let (name, _) = written.splitOnce(":") else {
-            return (inBlock: true, property: none)
+        return (kind: kind, property: kind == .Declarations ? LspSheet.property(from: last, at: offset) : none, isStyle: isStyle)
+    }
+
+    // The property whose value an offset is in, in a block of declarations:
+    // one not yet ended by its ';' is on a line of its own, so the name
+    // and ':' that are first on a line start another.
+    static fn property(from last: SyntaxToken, at offset: Int) -> String? {
+        var after: SyntaxToken? = none
+        var at: SyntaxToken? = last
+        while let token = at {
+            let kind = AcssKind.of(token.kind)
+            if kind == .SemicolonToken || kind == .OpenBraceToken || kind == .CloseBraceToken {
+                return none
+            }
+
+            if kind == .IdentToken {
+                if let colon = after {
+                    if AcssKind.of(colon.kind) == .ColonToken && colon.span.end <= offset && LspSheet.starts(token) {
+                        return LspSheet.isOfSelector(token) ? none : LspSheet.property(token.text)
+                    }
+                }
+            }
+
+            if !token.isMissing {
+                after = token
+            }
+
+            at = token.previous
         }
 
-        let property = "\(name)".trimmed()
-        for byte in property.utf8Bytes() {
-            if !(LspCodeMember.isWordByte(byte) || byte == 0x2D) {
-                return (inBlock: true, property: none)
+        return none
+    }
+
+    // Whether a token is the first of a declaration: after what ends the one
+    // before, or on a line of its own.
+    static fn starts(_ token: SyntaxToken) -> Bool {
+        var before = token.previous
+        while before?.isMissing ?? false {
+            before = before!.previous
+        }
+
+        guard let last = before else {
+            return true
+        }
+
+        let kind = AcssKind.of(last.kind)
+        if kind == .SemicolonToken || kind == .OpenBraceToken || kind == .CloseBraceToken {
+            return true
+        }
+
+        return last.trailingTrivia.chained(with: token.leadingTrivia).contains(where: { $0.text.contains("\n") })
+    }
+
+    // Whether an identifier in a block is a declaration's name, and no word of
+    // a value or of a nested rule's selector.
+    static fn declares(_ token: SyntaxToken) -> Bool {
+        var after = token.next
+        while after?.isMissing ?? false {
+            after = after!.next
+        }
+
+        return LspSheet.starts(token) && !LspSheet.isOfSelector(token) && (after.map({ AcssKind.of($0.kind) == .ColonToken }) ?? false)
+    }
+
+    // Whether a token is of a nested rule's selector: 'b:hover { … }'. The
+    // parser takes a declaration with no ';' yet for part of the selector of
+    // the rule on the lines after it, which is what it is not.
+    static fn isOfSelector(_ token: SyntaxToken) -> Bool {
+        for node in LspMarkup.ancestors(token) {
+            if BlockSyntax.cast(node) != none {
+                return false
+            }
+
+            if let rule = StyleRuleSyntax.cast(node) {
+                var at = token.next
+                while let next = at {
+                    if next.span.start > rule.block.openBrace.span.start {
+                        return true
+                    }
+
+                    if next.leadingTrivia.contains(where: { $0.text.contains("\n") }) {
+                        return false
+                    }
+
+                    at = next.next
+                }
+
+                return true
             }
         }
 
-        return (inBlock: true, property: property.isEmpty ? none : property.lowercased())
+        return false
     }
+
+    static fn isInComment(_ tree: SyntaxTree, _ offset: Int) -> Bool {
+        guard let token = tree.root.token(at: offset > 0 ? offset - 1 : 0) else {
+            return false
+        }
+
+        for trivia in token.leadingTrivia.chained(with: token.trailingTrivia) {
+            if trivia.text.hasPrefix("/*") && trivia.span.start < offset && (offset < trivia.span.end || !trivia.text.hasSuffix("*/")) {
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+// What may be written at a place in a sheet.
+enum LspSheetPlace {
+    Selectors
+    Declarations
+    Nothing
 }

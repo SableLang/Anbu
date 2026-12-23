@@ -2,8 +2,10 @@ module Anbu.Previews
 
 import Anbu
 import Anbu.Draw
+import Anbu.HotReload
 import Anbu.Input
 import Anbu.Styling
+import Anbu.Text
 import Sable.Drawing
 import Sable.IO
 import Sable.Time
@@ -32,13 +34,35 @@ public final class PreviewServer {
     var pending: U8[] = []
     var output: U8[] = []
 
-    // The fonts sent, by where their bytes lie, their face and their weight.
+    // The fonts sent, by where their bytes lie, their face and where on its
+    // axes it was put.
     var files: [Int: U64] = [:]
     var fonts: [SentFont: U64] = [:]
 
     /// Whether what came was no message of an editor's: the connection is
     /// to be let go.
     public internal(set) var isBroken: Bool = false
+
+    /// The most bytes of one message to the editor: the most `PreviewClient`
+    /// reads, which it may not be over. An image, a font or a picture that
+    /// takes more is not sent; it is a problem of its preview
+    /// (`PreviewSession.problems`) for as long as it is drawn, and the rest
+    /// is shown.
+    ///
+    /// ```sable
+    /// let server = PreviewServer(PreviewBoard(previews: [], components: []))
+    /// assert(server.frameLimit == 268_435_456)
+    /// // An editor on a slow line may want less.
+    /// server.frameLimit = 1_048_576
+    /// ```
+    public var frameLimit: Int = PreviewMessage.limit {
+        didSet {
+            precondition(frameLimit >= 1_024 && frameLimit <= PreviewMessage.limit, "no more than the editor reads")
+        }
+    }
+
+    // The files that cannot be watched, each as it is said.
+    var unwatched: String[] = []
 
     /// One showing the board's previews.
     public init(_ board: PreviewBoard) {
@@ -183,7 +207,7 @@ public final class PreviewServer {
             if "\(preview.component)/\(preview.name)" == name {
                 let stage = PreviewStage(at, preview, board, setting)
                 board.stages.append(stage)
-                views.append(ServedView(id, stage, stage.test.document))
+                views.append(ServedView(id, stage, stage.test.document, share: InspectionShare(stage.test.document)))
                 return
             }
         }
@@ -208,11 +232,22 @@ public final class PreviewServer {
         }
     }
 
+    // What is done to a document by all that look at it.
+    fn share(of document: Document) -> InspectionShare {
+        for view in views {
+            if view.document === document {
+                return view.inspection.share
+            }
+        }
+
+        return InspectionShare(document)
+    }
+
     fn attach(_ id: Int, _ name: String) {
         close(id)
         for window in windows {
             if window.name == name {
-                views.append(ServedView(id, none, window.document))
+                views.append(ServedView(id, none, window.document, share: share(of: window.document)))
                 return
             }
         }
@@ -236,6 +271,43 @@ public final class PreviewServer {
         }
 
         reload([file], saved: text == none)
+    }
+
+    /// Watches the files the previews are drawn from, for what is to be given
+    /// to `changed` (`FileChanges.take`). A directory that cannot be watched
+    /// is a problem of every preview, and keeps none of the others from being
+    /// watched.
+    ///
+    /// ```sable
+    /// import Anbu.Markup
+    ///
+    /// let board = PreviewBoard(previews: [MarkupPreview("Empty", of: "Card", path: "nowhere/card.axml", width: 8, height: 8)], components: [], sheets: [FilePath("nowhere/theme.acss")])
+    /// let server = PreviewServer(board)
+    /// _ = server.watch()
+    /// let client = PreviewClient()
+    /// let card = client.open("Card/Empty")
+    /// let said = client.takeOutput()
+    /// server.receive(said[0..<said.count], at: .zero)
+    /// let answer = server.update(to: .zero)
+    /// client.receive(answer[0..<answer.count])
+    /// assert(card.problems.contains { $0.message.contains("'nowhere' cannot be watched") })
+    /// ```
+    public fn watch() -> any FileChanges {
+        let watching = WatchedDirectories()
+        unwatched = []
+        for directory in board.watchedDirectories {
+            do {
+                try watching.add(directory)
+            } catch {
+                unwatched.append("'\(directory.string ?? "\(directory)")' cannot be watched, so a file saved there is not shown: \(error)")
+            }
+        }
+
+        for view in views {
+            view.saysProblems = view.saysProblems || view.stage != none
+        }
+
+        return watching
     }
 
     /// Reloads what saved files reach.
@@ -283,16 +355,6 @@ public final class PreviewServer {
             document.advance(to: now)
             stage.host.scheduler.flush()
             let ran = document.update()
-            if view.saysProblems {
-                view.saysProblems = false
-                var problems: PreviewProblem[] = []
-                for diagnostic in stage.wrong {
-                    problems.append(PreviewProblem(diagnostic))
-                }
-
-                say(.Problems(view: view.id, message: view.said, problems: problems))
-            }
-
             let cursor = document.styleText(of: document.hovered ?? document.root, "cursor") ?? "default"
             let caret = document.caretArea
             if ran.contains(.Draw) || !view.isDrawn || cursor != view.cursor || caret != view.caret {
@@ -302,6 +364,7 @@ public final class PreviewServer {
                 draw(view)
             }
 
+            sayProblems(view)
             if ran != .None || view.inspection.asked {
                 view.inspection.report(view.id) { message in self.say(message) }
             }
@@ -325,6 +388,7 @@ public final class PreviewServer {
         if view.inspection.followsLayers && (moved || !view.isDrawn) {
             view.isDrawn = true
             draw(view)
+            sayProblems(view)
         }
 
         if moved || view.inspection.asked {
@@ -336,15 +400,40 @@ public final class PreviewServer {
 
     var saidBuild: Bool = false
 
+    // Tells of what is wrong with a view, where that may have changed.
+    fn sayProblems(_ view: ServedView) {
+        if !view.saysProblems {
+            return
+        }
+
+        view.saysProblems = false
+        var problems: PreviewProblem[] = []
+        if let stage = view.stage {
+            problems = stage.wrong.map { PreviewProblem($0) }
+        }
+
+        for message in view.unsent.chained(with: view.stage == none ? [] : unwatched) {
+            problems.append(PreviewProblem(path: "", line: 0, column: 0, code: "", message: message))
+        }
+
+        say(.Problems(view: view.id, message: view.said, problems: problems))
+    }
+
     // Sends what a view draws, after the fonts and images it names that were
-    // not sent. Images it no longer names are forgotten at both ends.
+    // not sent. Images it no longer names are forgotten at both ends. What is
+    // larger than a frame may be is not sent, and is a problem of the view.
     fn draw(_ view: ServedView) {
         let document = view.document
         let list = document.drawing
         var renamed: [FontHandle: FontHandle] = [:]
+        var unsent: String[] = []
         for handle in list.fontHandles {
             if let font = document.font(for: handle) {
-                renamed[handle] = FontHandle(send(font, document.fontWeight(for: handle)))
+                if let id = send(font, document.fontVariations(for: handle)) {
+                    renamed[handle] = FontHandle(id)
+                } else if !unsent.contains(PreviewServer.largeFont) {
+                    unsent.append(PreviewServer.largeFont)
+                }
             }
         }
 
@@ -356,6 +445,14 @@ public final class PreviewServer {
                     continue
                 }
 
+                if !fits(pixels.width * pixels.height * 4) {
+                    if !unsent.contains(PreviewServer.largeImage) {
+                        unsent.append(PreviewServer.largeImage)
+                    }
+
+                    continue
+                }
+
                 say(.Image(view: view.id, id: handle.id, pixels: pixels))
             }
 
@@ -364,19 +461,42 @@ public final class PreviewServer {
 
         view.images = kept
         let ours = list.renamed(fonts: { renamed[$0] ?? .unresolved }, images: { $0 })
-        say(.Drawn(view: view.id, picture: PreviewPicture(width: document.primary.windowSize.width, height: document.primary.windowSize.height, background: view.stage?.test.background ?? .white, cursor: view.cursor, caret: view.caret, list: ours)))
+        let frame = PreviewMessage.Drawn(view: view.id, picture: PreviewPicture(width: document.primary.windowSize.width, height: document.primary.windowSize.height, background: view.stage?.test.background ?? .white, cursor: view.cursor, caret: view.caret, list: ours)).frame()
+        if fits(frame.count) {
+            output.append(contentsOf: frame)
+        } else {
+            unsent.append(PreviewServer.largePicture)
+        }
+
+        if unsent != view.unsent {
+            view.unsent = unsent
+            view.saysProblems = true
+        }
     }
 
-    // The number a font is sent under, sent the first time it is asked for.
-    fn send(_ font: Font, _ weight: Int) -> U64 {
+    static let largeImage = "an image it draws cannot be shown: it is too large"
+    static let largeFont = "a font it is written in cannot be shown: its file is too large"
+    static let largePicture = "what it draws now cannot be shown: it is too large"
+
+    // Whether a message of so many bytes is one the editor reads, with the few
+    // it has beside them.
+    fn fits(_ bytes: Int) -> Bool => bytes <= frameLimit - 64
+
+    // The number a font is sent under, sent the first time it is asked for;
+    // none for one whose file is too large to send.
+    fn send(_ font: Font, _ variations: FontVariation[]) -> U64? {
         let address = font.data.withPointer { $0.address }
-        let key = SentFont(address: address, face: font.collectionIndex, weight: weight)
+        let key = SentFont(address: address, face: font.collectionIndex, variations: variations)
         if let id = fonts[key] {
             return id
         }
 
         var file = files[address]
         if file == none {
+            if !fits(font.data.count) {
+                return none
+            }
+
             file = U64(files.count + 1)
             files[address] = file
             held.append(font)
@@ -385,7 +505,7 @@ public final class PreviewServer {
 
         let id = U64(fonts.count + 1)
         fonts[key] = id
-        say(.Font(id: id, file: file!, face: font.collectionIndex, weight: weight))
+        say(.Font(id: id, file: file!, face: font.collectionIndex, variations: variations))
         return id
     }
 
@@ -397,7 +517,7 @@ public final class PreviewServer {
 struct SentFont {
     var address: Int
     var face: Int
-    var weight: Int
+    var variations: FontVariation[]
 }
 
 // A preview an editor has open, or a window of the program's.
@@ -410,20 +530,24 @@ final class ServedView {
     var cursor: String = "default"
     var caret: RectF? = none
     var said: String = ""
-    var saysProblems: Bool = true
+    var saysProblems: Bool
 
-    // The images of it the editor has.
+    // The images of it the editor has, and what of its last picture could
+    // not be sent.
     var images: [U64: Bool] = [:]
+    var unsent: String[] = []
 
     // The passes of a window's that were told of.
     var drawVersion: Int = -1
     var styleVersion: Int = -1
 
-    init(_ id: Int, _ stage: PreviewStage?, _ document: Document) {
+    init(_ id: Int, _ stage: PreviewStage?, _ document: Document, share: InspectionShare) {
         self.id = id
         self.stage = stage
         self.document = document
-        inspection = Inspection(document)
+        // A window is asked what is wrong with it only once something is.
+        saysProblems = stage != none
+        inspection = Inspection(share)
     }
 
     fn hold(_ x: F32, _ y: F32, _ state: ElementState) {
