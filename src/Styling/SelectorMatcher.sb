@@ -30,6 +30,11 @@ public struct SelectorMatcher {
     /// The table the selectors being matched point into.
     public let table: SelectorTable
 
+    // The element the ':has()' being answered is on, which its arguments are
+    // relative to (`SimpleSelectorKind.Anchor`). Here rather than passed
+    // along, so that no other selector's walk carries it.
+    var anchor: StyleNodeId = .invalid
+
     /// A matcher over one table of compiled selectors.
     public init(table: SelectorTable) {
         self.table = table
@@ -38,7 +43,11 @@ public struct SelectorMatcher {
     /// Whether `selector` matches `element`.
     ///
     /// `useBloom` off is the brute-force path the oracle test compares
-    /// against: it must always give the same answer, only more slowly.
+    /// against: it must always give the same answer, only more slowly. It
+    /// counts for `:nth-child(… of S)` afresh too.
+    ///
+    /// `scope` is the root of the `@scope` the rule is in, which `:scope`
+    /// matches.
     public fn matches<Nodes: StyleNodes>(
         _ nodes: Nodes,
         _ element: StyleNodeId,
@@ -200,9 +209,10 @@ public struct SelectorMatcher {
             // Every bit, not any: ':user-invalid' is two of them, and a
             // conjunction is what makes that one comparison.
             case .State    => nodes.state(of: element).contains(simple.state)
-            case .Position => matchesPosition(nodes, element, simple, useBloom)
+            case .Position => matchesPosition(nodes, element, simple, scope, useBloom)
             case .Root     => !nodes.parent(of: element).isValid
             case .Scope    => scope.isValid && element == scope
+            case .Anchor   => element == anchor
             // ⚠ Text counts, and getting this wrong inverts the selector. CSS
             // asks for no child *nodes*, and a toolkit that hangs text off
             // the element rather than in a node of its own would call every
@@ -212,7 +222,7 @@ public struct SelectorMatcher {
             case .Lang  => matchesLanguage(nodes, element, simple)
             case .Not   => !matchesAny(nodes, element, simple, scope, useBloom)
             case .Is    => matchesAny(nodes, element, simple, scope, useBloom)
-            case .Has   => matchesHas(nodes, element, simple, useBloom)
+            case .Has   => matchesHas(nodes, element, simple, scope, useBloom)
             // A component's own (#447), out of line: what is inlined into
             // every selector's walk stays as it was for a page with none.
             case .Component, .Host, .Slotted => matchesComponent(nodes, element, simple, scope, useBloom)
@@ -294,11 +304,11 @@ public struct SelectorMatcher {
 
     /// Whether one of a `:has()`'s relative selectors is satisfied.
     ///
-    /// Each argument was compiled with a `:scope` compound at its left end,
-    /// so this walks the elements the argument could *end* at and matches it
-    /// right to left from there, with this element as the anchor. Which
-    /// elements those are is read off the argument's combinators, left to
-    /// right (Selectors 4 § 4.5): a leading run of `+` and `~` picks the
+    /// Each argument was compiled with a compound for this element at its
+    /// left end (`SimpleSelectorKind.Anchor`), so this walks the elements the
+    /// argument could *end* at and matches it right to left from there,
+    /// with this element as the anchor. Which elements those are is read off
+    /// the argument's combinators, left to right (Selectors 4 § 4.5): a leading run of `+` and `~` picks the
     /// sibling — exactly one when every one is a `+`, every later one from
     /// there when one is a `~` — and whatever follows goes down into that
     /// sibling's subtree, or this element's when there was no run: exactly as
@@ -316,12 +326,15 @@ public struct SelectorMatcher {
         _ nodes: Nodes,
         _ element: StyleNodeId,
         _ simple: SimpleSelector,
+        _ scope: StyleNodeId,
         _ useBloom: Bool
     ) -> Bool {
+        var relative = self
+        relative.anchor = element
         var at = 0
         while at < simple.nestedCount {
             let nested = table.nested(simple.nestedStart + at)
-            if nested.count >= 2 && matchesRelative(nodes, element, nested, useBloom) {
+            if nested.count >= 2 && relative.matchesRelative(nodes, element, nested, scope, useBloom) {
                 return true
             }
 
@@ -335,6 +348,7 @@ public struct SelectorMatcher {
         _ nodes: Nodes,
         _ anchor: StyleNodeId,
         _ nested: CompiledSelector,
+        _ scope: StyleNodeId,
         _ useBloom: Bool
     ) -> Bool {
         // The leading run of sibling combinators: how many steps sideways,
@@ -373,7 +387,7 @@ public struct SelectorMatcher {
         }
 
         if steps == 0 {
-            return matchesBelow(nodes, anchor, nested, anchor, levels, useBloom)
+            return matchesBelow(nodes, anchor, nested, scope, levels, useBloom)
         }
 
         var sibling = anchor
@@ -389,10 +403,10 @@ public struct SelectorMatcher {
 
         while sibling.isValid {
             if down {
-                if matchesBelow(nodes, sibling, nested, anchor, levels, useBloom) {
+                if matchesBelow(nodes, sibling, nested, scope, levels, useBloom) {
                     return true
                 }
-            } else if matchFrom(nodes, sibling, nested, nested.count - 1, anchor, useBloom) {
+            } else if matchFrom(nodes, sibling, nested, nested.count - 1, scope, useBloom) {
                 return true
             }
 
@@ -620,16 +634,17 @@ public struct SelectorMatcher {
         _ nodes: Nodes,
         _ element: StyleNodeId,
         _ simple: SimpleSelector,
+        _ scope: StyleNodeId,
         _ useBloom: Bool
     ) -> Bool {
         if simple.nestedCount > 0 {
             // ':nth-child(an+b of S)' counts a different sequence: the
             // siblings matching S, this element among them.
-            if !matchesAny(nodes, element, SimpleSelector(kind: .Is, nestedStart: simple.nestedStart, nestedCount: simple.nestedCount), .invalid, useBloom) {
+            let (index, total) = filteredPosition(nodes, element, simple, scope, useBloom)
+            if index == 0 {
                 return false
             }
 
-            let (index, total) = filteredPosition(nodes, element, simple, useBloom)
             return match simple.position {
                 case .NthLast => SelectorMatcher.matchesNth(total - index + 1, simple.step, simple.offset)
                 default       => SelectorMatcher.matchesNth(index, simple.step, simple.offset)
@@ -658,25 +673,30 @@ public struct SelectorMatcher {
         }
     }
 
+    // The element's place among the siblings that match 'S', from one, and
+    // how many do; 0 where it does not match itself. Every sibling is tested
+    // to count them, so a store that keeps what was counted answers the
+    // rest of the siblings from it.
+    @inline(never)
     fn filteredPosition<Nodes: StyleNodes>(
         _ nodes: Nodes,
         _ element: StyleNodeId,
         _ simple: SimpleSelector,
+        _ scope: StyleNodeId,
         _ useBloom: Bool
     ) -> (Int, Int) {
         let parent = nodes.parent(of: element)
         if !parent.isValid {
-            return (1, 1)
+            return matchesAny(nodes, element, simple, scope, useBloom) ? (1, 1) : (0, 0)
         }
 
-        let filter = SimpleSelector(kind: .Is, nestedStart: simple.nestedStart, nestedCount: simple.nestedCount)
         let count = nodes.childCount(of: parent)
         var seen = 0
         var index = 0
         var at = 0
         while at < count {
             let sibling = nodes.child(of: parent, at: at)
-            if matchesAny(nodes, sibling, filter, .invalid, useBloom) {
+            if matchesAny(nodes, sibling, simple, scope, useBloom) {
                 seen += 1
                 if sibling == element {
                     index = seen
