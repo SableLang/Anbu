@@ -121,12 +121,24 @@ public final class PreviewBoard {
     // The name of each preview's file, by its index in 'previews'.
     let stems: String[]
 
+    // The files of the components and of the previews, each once: as a reload
+    // files it, and as the program names it.
+    let written: (key: FilePath, path: String)[]
+
     // Each preview drawn, by its index in 'previews'.
     var stages: PreviewStage[] = []
 
     // The text of files an editor has changed and not saved, by the path a
     // reload files them under, read instead of the file.
     var unsaved: [String: String] = [:]
+
+    // The components' files told of as changed, the last last, which a preview
+    // drawn the first time after that is to show as they are now.
+    var edits: FilePath[] = []
+
+    // What says whether a component's saved file can be reloaded while no
+    // preview is there to be: the program's components, and nothing drawn.
+    var idle: HotReloadWatcher? = none
 
     /// A board of the previews of a program (`markupPreviews()`) and its
     /// components (`markupComponents()`), with the element types its markup
@@ -165,6 +177,15 @@ public final class PreviewBoard {
         self.previews = previews.toArray()
         stems = PreviewDrawing.stems(of: previews)
         self.components = components.toArray()
+        var files: (key: FilePath, path: String)[] = []
+        for path in components.map({ $0.path }).chained(with: previews.map({ $0.path })) {
+            let file = PreviewBoard.key(FilePath(path))
+            if !files.contains(where: { $0.key == file }) {
+                files.append((key: file, path: path))
+            }
+        }
+
+        written = files
         self.types = types
         self.sheets = sheets.toArray()
         self.width = width
@@ -226,7 +247,7 @@ public final class PreviewBoard {
             if PreviewBoard.selects(names, previews[at]) {
                 for setting in settings {
                     precondition(setting.isPossible, "a setting a document can have")
-                    drawn.append(stage(at, setting).draw("", []))
+                    drawn.append(stage(at, setting).draw(""))
                 }
             }
 
@@ -274,7 +295,7 @@ public final class PreviewBoard {
     public fn changed(_ paths: FilePath[:]) -> PreviewDrawing[] {
         var drawn: PreviewDrawing[] = []
         for reload in reload(paths) {
-            drawn.append(reload.stage.draw(reload.message, reload.refused))
+            drawn.append(reload.stage.draw(reload.message))
         }
 
         return drawn
@@ -284,10 +305,6 @@ public final class PreviewBoard {
     // drawn again. Files an editor has not saved ask for no build: what they
     // change of the code or of a preview's values may yet be changed back.
     fn reload(_ paths: FilePath[:], saved: Bool = true) -> PreviewReload[] {
-        if stages.isEmpty {
-            return []
-        }
-
         var code: FilePath[] = []
         var files: FilePath[] = []
         for path in paths {
@@ -295,7 +312,17 @@ public final class PreviewBoard {
                 code.append(path)
             } else {
                 files.append(path)
+                changedSinceBuild(path)
             }
+        }
+
+        if stages.isEmpty {
+            if saved {
+                judge(code, files)
+                checkSources(files)
+            }
+
+            return []
         }
 
         // A patch is the program's, applied once: the first stage applies
@@ -304,6 +331,7 @@ public final class PreviewBoard {
         var all = false
         if let patched = stages[0].host.applyPendingCode() {
             messages.append(patched.message)
+            stages[0].took(patched, self)
             if patched.applied {
                 all = true
                 bringUp(patched.path, from: 1)
@@ -326,31 +354,28 @@ public final class PreviewBoard {
             }
 
             var said = messages
-            var refused: Diagnostic[] = []
             var redraw = all
+            var refused = false
             for report in stage.watcher.poll() {
                 said.append(report.message)
+                stage.took(report, self)
                 if report.applied {
                     redraw = true
                     if first && report.kind == .Code {
                         bringUp(report.path, from: 1)
                         all = true
                     }
-
-                    stage.refused(report.path, [])
                 } else {
-                    let why = reasons(report)
-                    refused.append(contentsOf: why)
-                    stage.refused(report.path, why)
-                    if saved && (report.kind == .Code || PreviewBoard.refusesCode(report)) {
-                        buildNeeded(report.message)
+                    refused = refused || !reasons(report).isEmpty
+                    if saved {
+                        judge(report)
                     }
                 }
             }
 
             first = false
-            if redraw || !refused.isEmpty {
-                found.append(PreviewReload(stage: stage, message: said.joined(separator: "; "), refused: refused))
+            if redraw || refused {
+                found.append(PreviewReload(stage: stage, message: said.joined(separator: "; ")))
             }
         }
 
@@ -361,20 +386,95 @@ public final class PreviewBoard {
         return found
     }
 
+    // Notes that a component's file is no longer as it was compiled; a
+    // directory is each of them in it.
+    fn changedSinceBuild(_ path: FilePath) {
+        for file in componentFiles(at: path) {
+            edits.removeAll { $0 == file }
+            edits.append(file)
+        }
+    }
+
+    // The files of the components, and of the previews, a path is or holds.
+    fn componentFiles(at path: FilePath) -> FilePath[] {
+        let key = PreviewBoard.key(path)
+        let isFile = ReloadKind.of(path) != none
+        var found: FilePath[] = []
+        for file in written {
+            if isFile ? file.key == key : file.key.starts(with: key) {
+                found.append(file.key)
+            }
+        }
+
+        return found
+    }
+
+    // Asks for a build where a refused reload of a saved file is one that only
+    // a build gives. A file the editor has unsaved is reloaded from what the
+    // editor has, though a save of its directory was told of.
+    fn judge(_ report: ReloadReport) {
+        if unsaved.contains(PreviewBoard.key(report.path).string ?? "") {
+            return
+        }
+
+        if report.kind == .Code || PreviewBoard.refusesCode(report) {
+            buildNeeded(report.message)
+        }
+    }
+
+    // As 'judge(_:)', for files saved while no preview is drawn.
+    fn judge(_ code: FilePath[], _ files: FilePath[]) {
+        var watcher: HotReloadWatcher
+        if let held = idle {
+            watcher = held
+        } else {
+            let host = HotReloadHost(document: Document(), types: types, scheduler: EffectScheduler(in: ReactiveGraph()))
+            _ = host.register(components: components)
+            watcher = HotReloadWatcher(host: host, read: [weak self] { path in self?.text(of: path) })
+            idle = watcher
+        }
+
+        for path in code.chained(with: files) {
+            watcher.notify(path)
+        }
+
+        for report in watcher.poll() {
+            if !report.applied {
+                judge(report)
+            }
+        }
+    }
+
+    // What is wrong in the styles of a file as a host has them up.
+    fn mistakes(in path: FilePath, of host: HotReloadHost) -> Diagnostic[] {
+        let (diagnostics, refusals) = host.mistakes(in: path)
+        return diagnostics.chained(with: refused(refusals, in: path)).toArray()
+    }
+
+    // What the cascade refused of a file, each where it is.
+    fn refused(_ refusals: StyleDiagnostic[], in path: FilePath) -> Diagnostic[] {
+        if refusals.isEmpty {
+            return []
+        }
+
+        let tree = AcssParser.parse(text(of: path) ?? "", path: path.string ?? "")
+        return refusals.map { (refusal) in
+            return Diagnostic(PreviewBoard.refusal, tree.location(of: TextSpan(start: refusal.offset ?? 0, length: 0)), [refusal.message])
+        }
+    }
+
+    // That a sheet could not be read when a preview was first drawn.
+    static fn unreadable(_ path: FilePath) -> Diagnostic {
+        let name = path.string ?? "\(path)"
+        return Diagnostic(refusal, AcssParser.parse("", path: name).location(of: TextSpan(start: 0, length: 0)), ["'\(name)' could not be read: it is drawn without it"])
+    }
+
     // What a refused reload says is wrong, each where it is: what reading
     // the file found, what the cascade refused of a sheet, and for a file
     // that could not be read, that. A patch or a '.sb' file says only that a
     // build is needed (`buildReason`).
     fn reasons(_ report: ReloadReport) -> Diagnostic[] {
-        var found = report.diagnostics
-        if !report.refusals.isEmpty {
-            let tree = AcssParser.parse(text(of: report.path) ?? "", path: report.path.string ?? "")
-            for refusal in report.refusals {
-                let place = TextSpan(start: refusal.offset ?? 0, length: 0)
-                found.append(Diagnostic(PreviewBoard.refusal, tree.location(of: place), [refusal.message]))
-            }
-        }
-
+        var found = report.diagnostics.chained(with: refused(report.refusals, in: report.path)).toArray()
         if found.isEmpty && report.kind != .Code {
             found.append(Diagnostic(PreviewBoard.refusal, AcssParser.parse("", path: report.path.string ?? "").location(of: TextSpan(start: 0, length: 0)), [report.message]))
         }
@@ -411,7 +511,7 @@ public final class PreviewBoard {
                 }
             }
 
-            _ = host.reloadCode(path, remaking: names)
+            stages[at].took(host.reloadCode(path, remaking: names), self)
             at += 1
         }
     }
@@ -436,47 +536,63 @@ public final class PreviewBoard {
     }
 
     // Whether the previews of each document changed are those compiled:
-    // each block, as written, found in it, and no other.
+    // each block, as written, found in it, and no other. One the editor has
+    // unsaved is not looked at until it is saved.
     fn checkSources(_ paths: FilePath[:]) {
         for path in paths {
-            if ReloadKind.of(path) != .Markup {
-                continue
-            }
-
-            let key = PreviewBoard.key(path)
-            var compiled: String[] = []
-            var named: String[] = []
-            for preview in previews {
-                if PreviewBoard.key(FilePath(preview.path)) == key && !preview.source.isEmpty {
-                    compiled.append(preview.source)
-                    named.append(preview.name)
-                }
-            }
-
-            if compiled.isEmpty {
-                continue
-            }
-
-            guard let text = text(of: path) else {
-                continue
-            }
-
-            let written = PreviewBoard.blocks(text)
-            var at = 0
-            while at < compiled.count {
-                if !written.contains(compiled[at]) {
-                    buildNeeded("the preview '\(named[at])' of '\(path.string ?? "")' changed: its values are compiled, and are drawn once the program is built again")
+            for file in componentFiles(at: path) {
+                if needsBuild {
                     return
                 }
 
-                at += 1
+                if !unsaved.contains(file.string ?? "") {
+                    checkSource(file)
+                }
             }
+        }
+    }
 
-            if written.count != compiled.count {
-                buildNeeded("'\(path.string ?? "")' has previews the program was not built with: they are drawn once it is built again")
+    fn checkSource(_ path: FilePath) {
+        var compiled: String[] = []
+        var named: String[] = []
+        var isWritten = true
+        for preview in previews {
+            if PreviewBoard.key(FilePath(preview.path)) == path {
+                if preview.source.isEmpty {
+                    // Made by the program, and in no file.
+                    isWritten = false
+                    continue
+                }
+
+                compiled.append(preview.source)
+                named.append(preview.name)
+            }
+        }
+
+        if compiled.isEmpty && !isWritten {
+            return
+        }
+
+        guard let text = text(of: path) else {
+            return
+        }
+
+        let blocks = PreviewBoard.blocks(text)
+        for at in 0..<compiled.count {
+            if !blocks.contains(compiled[at]) {
+                buildNeeded("the preview '\(named[at])' of '\(shown(path))' changed: its values are compiled, and are drawn once the program is built again")
                 return
             }
         }
+
+        if blocks.count != compiled.count {
+            buildNeeded("'\(shown(path))' has previews the program was not built with: they are drawn once it is built again")
+        }
+    }
+
+    // A file as the program names it.
+    fn shown(_ path: FilePath) -> String {
+        return written.first(where: { $0.key == path })?.path ?? path.string ?? "\(path)"
     }
 
     // A path as a reload files it: absolute, '.' and '..' worked out.
@@ -524,14 +640,13 @@ public final class PreviewBoard {
             return ok ? 0 : 1
         }
 
-        var watched: FilePath[] = []
-        for path in watchedDirectories() {
-            watched.append(path)
-        }
-
         do {
-            let changes = try FileSystemChanges.watch(watched)
-            request.say("anbu preview: watching \(watched.count) directories; stop with Ctrl-C")
+            let changes = WatchedDirectories()
+            for directory in watchedDirectories {
+                try changes.add(directory)
+            }
+
+            request.say("anbu preview: watching \(changes.each.count) directories; stop with Ctrl-C")
             watch(changes, until: {
                 Thread.sleep(.milliseconds(100))
                 return true
@@ -547,36 +662,32 @@ public final class PreviewBoard {
         return PreviewRequest.rebuildStatus
     }
 
-    // The directories of the components and the sheets, and 'src' where
-    // there is one: what a watch reads changes from.
-    fn watchedDirectories() -> FilePath[] {
-        var found: String[] = []
-        var paths: String[] = []
-        for component in components {
-            paths.append(component.path)
-        }
-
-        for sheet in sheets {
-            paths.append(sheet.string ?? "")
-        }
-
-        for path in paths {
-            let directory = FilePath(path).parent?.string ?? "."
-            if !found.contains(directory) {
-                found.append(directory)
+    /// The directories a watch reads changes from: those of the components
+    /// and the sheets, and `src` where there is one.
+    ///
+    /// ```sable
+    /// let board = PreviewBoard(previews: [], components: [], sheets: [FilePath("theme.acss"), FilePath("ui/app.acss")])
+    /// assert(board.watchedDirectories[0..<2] == [FilePath("."), FilePath("ui")])
+    /// ```
+    public var watchedDirectories: FilePath[] {
+        get {
+            var found: FilePath[] = []
+            for path in components.map({ FilePath($0.path) }).chained(with: sheets) {
+                // The parent of a name alone is empty, and no directory: the
+                // file is in the current one.
+                let parent = path.parent ?? FilePath(".")
+                let directory = parent.isEmpty ? FilePath(".") : parent
+                if !found.contains(directory) {
+                    found.append(directory)
+                }
             }
-        }
 
-        if Directory.exists("src") && !found.contains("src") {
-            found.append("src")
-        }
+            if Directory.exists("src") && !found.contains(FilePath("src")) {
+                found.append(FilePath("src"))
+            }
 
-        var directories: FilePath[] = []
-        for directory in found {
-            directories.append(FilePath(directory))
+            return found
         }
-
-        return directories
     }
 
     // Writes each drawing's PNG into a directory, saying where, and what
@@ -622,9 +733,8 @@ public final class PreviewBoard {
     }
 }
 
-// A stage a change reached, with what its reloads said and refused.
+// A stage a change reached, with what its reloads said.
 struct PreviewReload {
     var stage: PreviewStage
     var message: String
-    var refused: Diagnostic[]
 }
