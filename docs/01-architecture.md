@@ -132,19 +132,26 @@ import `Anbu.Charts.Geo`.
   Anbu or a module of Anbu's elements (#637): `sable check` and `sable
   build` fail at the `.axml` line with the code binding would give, rather
   than the program when it binds. A capitalised tag that is no component
-  of the package, no type of Anbu's and none `@markupCode(elements:
-  ["Gauge"])` names is M301 (a type the program registers itself is named
-  there); a capitalised attribute that is no parameter or property of a
-  known tag is M302; a child placed in a slot a plain element or a
-  component of the package has not is M403. An `@…` an attribute is given
-  whole is checked by the compiler against what it sets (`MarkupCheck`,
-  in an `if false` that costs nothing): an element's own property (M402)
+  of the package, no element class and none `@markupCode(elements:
+  ["Gauge"])` names is M301; a capitalised attribute that is no parameter
+  or property of a known tag is M302, as is a `change:` of what is no
+  property, and a `bind:` of what is none is M324; a child placed in a slot
+  its parent has not is M403. An attribute with a small letter that names
+  no property is one a selector matches, and no mistake. An `@…` an
+  attribute is given whole is checked by the compiler against what it sets
+  (`MarkupCheck`, in an `if false` that costs nothing): a property (M402)
   and a component's parameter (M415) take a value of their type, a
   subclass or an optional of it, and text or `any Any`, which binding
   converts and checks as the program runs (`MarkupUnchecked`); an `@for`
-  over what is no sequence fails where its list is written. A control's
-  properties and slots are binding's to check, as a generator is not told
-  a type's static members (Rikarin/Sable#1409). A document that is not
+  over what is no sequence fails where its list is written. What an element
+  is, is read from its class (#646): `@markupElement("Gauge", slots:
+  ["header"])` names the tags that make one and the slots its `namedHost`
+  has, and its properties are its statics named for them,
+  `levelProperty`, an `ElementProperty<F32>`, and those of what it derives
+  from. Anbu's classes say so, and a program's own may, which has them
+  checked as Anbu's are; `elements:` is for a type registered under a name
+  no class says, of which only the name is known, and for a name of
+  Anbu's the program registers a type of its own under. A document that is not
   compiled — one hot reload reads — is bound as before, and binding says
   the same, in the same words.
   A document that says `@component Card` is compiled in by the same
