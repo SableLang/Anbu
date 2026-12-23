@@ -68,8 +68,23 @@ public final class StyleUpdater {
     var shown: ComputedStyle[] = []
     var roots: StyleNodeId[] = []
     var changedNames: Int[] = []
-    var wanted: Bool[] = []
+
+    // What the pass under way owes each slot: nothing, a look at whether it is
+    // shown, or its cascade.
+    var wanted: U8[] = []
     var marks: Int = 0
+    static let toShow: U8 = 1
+    static let toResolve: U8 = 2
+
+    // Whether each slot is shown, as bits: `display: none` is no property an
+    // element inherits, so what it does to what is inside is kept here.
+    var hiding: U8[] = []
+    static let isHidden: U8 = 1
+    static let hidesInside: U8 = 2
+
+    // The slots of generated boxes by their owner's, made in a pass that asks
+    // for one, as an element does not list them.
+    var generated: [Int: Int[]]? = none
 
     // The one style a slot holds before it is first resolved, compared by
     // identity: `ComputedStyle.empty` is a new one each time it is read.
@@ -84,6 +99,12 @@ public final class StyleUpdater {
     // How many passing values (`ValueTable.intern(passing:)`) are held
     // before those no longer shown are dropped.
     var passingLimit: Int = 256
+
+    // How many styles the cache may hold before those no element has are let
+    // go of: 0 after a reload, so that the first pass lets go of the old
+    // sheets'.
+    var styleLimit: Int = leastStyles
+    static let leastStyles: Int = 512
 
     /// A pass over one store and one rule set.
     public init(tree: StyleTree, rules: StyleRuleSet, resolver: StyleResolver, animator: Animator) {
@@ -159,6 +180,7 @@ public final class StyleUpdater {
         lastPassResolved = 0
         var at = 0
         while at < tree.count {
+            unmark(at)
             if tree.isAlive(StyleNodeId(at)) {
                 resolve(at)
                 lastPassResolved += 1
@@ -166,6 +188,8 @@ public final class StyleUpdater {
 
             at += 1
         }
+
+        endPass()
     }
 
     /// Restyles after classes were added or removed; how many elements were
@@ -267,6 +291,12 @@ public final class StyleUpdater {
     public fn advance(to time: F64) -> Int {
         now = time
         let ended = animator.advance(to: time)
+        showAll()
+        return ended
+    }
+
+    // Shows every element as it is now, whatever moves written over it.
+    fn showAll() {
         grow()
         if rules.values.passingCount >= passingLimit {
             dropPassed()
@@ -274,20 +304,171 @@ public final class StyleUpdater {
 
         var at = 0
         while at < tree.count {
+            let isMarked = unmark(at)
             if tree.isAlive(StyleNodeId(at)) {
-                let next = animator.apply(StyleNodeId(at), cascaded[at], now: now)
-                if !(next === shown[at]) {
-                    shown[at] = next
-                    if tracksResolved {
-                        resolvedSlots.append(StyleNodeId(at))
-                    }
+                if isMarked {
+                    look(at)
+                }
+
+                if show(at) {
+                    settleHiding(at)
                 }
             }
 
             at += 1
         }
 
-        return ended
+        generated = none
+    }
+
+    // Ends the transitions that are running, and shows what they were going
+    // to: what asking for less motion does.
+    fn endTransitions() {
+        let ended = animator.endTransitions()
+        showAll()
+        if tracksResolved {
+            // One in its delay looks no different, and whoever waits for it
+            // to end is still to be told.
+            for slot in ended {
+                resolvedSlots.append(StyleNodeId(slot))
+            }
+        }
+    }
+
+    // Shows a slot as it is now; whether that is not what it showed.
+    @discardable
+    fn show(_ slot: Int) -> Bool {
+        let next = showing(slot)
+        if next === shown[slot] {
+            return false
+        }
+
+        shown[slot] = next
+        if tracksResolved {
+            resolvedSlots.append(StyleNodeId(slot))
+        }
+
+        return true
+    }
+
+    // What a slot shows now: what it settled, with what moves over it.
+    fn showing(_ slot: Int) -> ComputedStyle {
+        let element = StyleNodeId(slot)
+        if !animator.moves(element) {
+            return cascaded[slot]
+        }
+
+        let parent = tree.parent(of: element)
+        return animator.apply(element, cascaded[slot], now: now, parent: parent.isValid ? cascaded[parent.index] : none)
+    }
+
+    // Whether a slot is inside something that is not shown.
+    fn isInsideHidden(_ slot: Int) -> Bool {
+        let parent = tree.parent(of: StyleNodeId(slot))
+        return parent.isValid && (hiding[parent.index] & StyleUpdater.hidesInside) != 0
+    }
+
+    // Notes whether a slot is shown, after its style or what is over it moved.
+    // One no longer shown moves nothing, and what is inside one that changed
+    // is owed a look.
+    fn settleHiding(_ slot: Int) {
+        let element = StyleNodeId(slot)
+        let isHidden = isInsideHidden(slot) || animator.isLeftOut(element, cascaded[slot])
+        if isHidden && (hiding[slot] & StyleUpdater.isHidden) == 0 {
+            // What has run out as well, which plays again when it is shown.
+            let moved = animator.moves(element)
+            animator.forget(element)
+            if moved {
+                show(slot)
+            }
+        }
+
+        var next: U8 = isHidden ? StyleUpdater.isHidden : 0
+        // An animation may set 'display' too, and goes on.
+        if isHidden || (shown[slot] !== cascaded[slot] && animator.hides(shown[slot])) {
+            next |= StyleUpdater.hidesInside
+        }
+
+        let was = hiding[slot]
+        hiding[slot] = next
+        if ((was ^ next) & StyleUpdater.hidesInside) == 0 {
+            return
+        }
+
+        var child = 0
+        while child < tree.childCount(of: element) {
+            mark(tree.child(of: element, at: child).index, StyleUpdater.toShow)
+            child += 1
+        }
+
+        for box in generatedBoxes(of: slot) {
+            mark(box, StyleUpdater.toShow)
+        }
+    }
+
+    // A look at a slot whose parent was hidden or shown: the style it has is
+    // still its own, but it is shown no more, or for the first time (CSS
+    // Animations 1 § 2, CSS Transitions 2 § 3.1).
+    fn look(_ slot: Int) {
+        if before(slot) == none {
+            return
+        }
+
+        let element = StyleNodeId(slot)
+        let wasHidden = (hiding[slot] & StyleUpdater.isHidden) != 0
+        let style = cascaded[slot]
+        if wasHidden && !isInsideHidden(slot) && !animator.hides(style) {
+            animator.observe(element, before: starting(element, style), after: style, now: now, on: tree.surface(of: element))
+            show(slot)
+        }
+
+        settleHiding(slot)
+    }
+
+    // The style an element shown for the first time starts from, where an
+    // '@starting-style' gives it one (CSS Transitions 2 § 3.1), its parent's
+    // style as it is; asked only where the sheets wrote one.
+    fn starting(_ element: StyleNodeId, _ style: ComputedStyle) -> ComputedStyle? {
+        if !rules.conditions.hasStartingStyleGroups || tree.pseudoElement(of: element) != .None {
+            return none
+        }
+
+        let parent = tree.parent(of: element)
+        let start = resolver.resolveStarting(tree, element, parent: parent.isValid ? cascaded[parent.index] : none, inline: tree.inlineStyle(of: element))
+        return start === style ? none : start
+    }
+
+    fn generatedBoxes(of slot: Int) -> Int[] {
+        if tree.pseudos.isEmpty {
+            return []
+        }
+
+        if generated == none {
+            var made: [Int: Int[]] = [:]
+            for (box, _) in tree.pseudos {
+                made.modify(tree.parent(of: StyleNodeId(box)).index, default: []) { $0.append(box) }
+            }
+
+            generated = made
+        }
+
+        return generated![slot] ?? []
+    }
+
+    // The end of a pass: once the cache holds more than twice what the last
+    // look found on the elements, it lets go of the styles none has. So the
+    // walk over the elements is paid for by as many new styles.
+    fn endPass() {
+        generated = none
+        if resolver.interning.count <= styleLimit {
+            return
+        }
+
+        resolver.interning.keep(cascaded)
+        // The resolver shares styles the cache no longer has.
+        resolver.forget()
+        let held = resolver.interning.count * 2
+        styleLimit = held < StyleUpdater.leastStyles ? StyleUpdater.leastStyles : held
     }
 
     // Drops the values animations showed and show no more (#826), keeping
@@ -331,6 +512,7 @@ public final class StyleUpdater {
         let empty = blankStyle()
         let again = ComputedStyle.empty
         reloaded = again
+        styleLimit = 0
         for style in old.cascaded {
             var isNew = false
             if let blank = old.blank {
@@ -339,7 +521,8 @@ public final class StyleUpdater {
 
             cascaded.append(isNew ? empty : again)
             shown.append(empty)
-            wanted.append(false)
+            wanted.append(0)
+            hiding.append(0)
         }
     }
 
@@ -391,10 +574,13 @@ public final class StyleUpdater {
     fn sweep(_ from: Int) {
         var at = from
         while marks > 0 && at < tree.count {
-            if wanted[at] {
-                wanted[at] = false
-                marks -= 1
-                if tree.isAlive(StyleNodeId(at)) {
+            let owed = wanted[at]
+            if unmark(at) {
+                if owed == StyleUpdater.toShow {
+                    if tree.isAlive(StyleNodeId(at)) {
+                        look(at)
+                    }
+                } else if tree.isAlive(StyleNodeId(at)) {
                     let before = cascaded[at]
                     resolve(at)
                     lastPassResolved += 1
@@ -411,13 +597,30 @@ public final class StyleUpdater {
 
             at += 1
         }
+
+        endPass()
     }
 
-    fn mark(_ slot: Int) {
-        if !wanted[slot] {
-            wanted[slot] = true
+    fn mark(_ slot: Int, _ owed: U8 = toResolve) {
+        if wanted[slot] == 0 {
             marks += 1
         }
+
+        if wanted[slot] < owed {
+            wanted[slot] = owed
+        }
+    }
+
+    // Takes a slot's mark off; whether it had one.
+    @discardable
+    fn unmark(_ slot: Int) -> Bool {
+        if wanted[slot] == 0 {
+            return false
+        }
+
+        wanted[slot] = 0
+        marks -= 1
+        return true
     }
 
     fn resolve(_ slot: Int) {
@@ -449,29 +652,30 @@ public final class StyleUpdater {
         // The animator is told what moved before anything is shown, because
         // what it starts is decided by the change rather than by the frame.
         // An element styled for the first time moved from nothing, unless
-        // an '@starting-style' rule gives it a style to start from (CSS
-        // Transitions 2 § 3.1), its parent's style as it is: asked only
-        // where the sheets wrote one. One styled before the sheets were
-        // reloaded moved from nothing too, and has entered already. One
-        // shown again after 'display: none' is styled for the first time too (§ 3.1 again): the animator
-        // starts nothing from what it was while hidden
-        // (`Animator.showsAgain`), and here it is given its starting style.
-        if rules.conditions.hasStartingStyleGroups {
-            if let before = was {
-                if !(before === style) && animator.showsAgain(element, before, style) {
-                    animator.forgetAnimations(element)
-                    first = true
-                }
-            }
-
-            if first {
-                let start = resolver.resolveStarting(tree, element, parent: inherited, inline: tree.inlineStyle(of: element))
-                was = start === style ? none : start
-            }
+        // an '@starting-style' rule gives it a style to start from
+        // (`starting`). One styled before the sheets were reloaded moved
+        // from nothing too, and has entered already. One shown again, after
+        // a 'display: none' of its own or of something it is in, is styled
+        // for the first time too (CSS Transitions 2 § 3.1): it starts
+        // nothing from what it was while hidden.
+        let inside = isInsideHidden(slot)
+        if isShownAgain(slot, style, inside: inside) {
+            first = true
+            was = none
         }
 
-        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: element))
-        shown[slot] = animator.apply(element, style, now: now)
+        if first && !inside {
+            was = starting(element, style)
+        }
+
+        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: element), inside: inside)
+        shown[slot] = showing(slot)
+        settleHiding(slot)
+    }
+
+    // Whether a slot that was not shown is, by the style it came to.
+    fn isShownAgain(_ slot: Int, _ style: ComputedStyle, inside hidden: Bool) -> Bool {
+        return (hiding[slot] & StyleUpdater.isHidden) != 0 && !hidden && !animator.hides(style)
     }
 
     // A generated box's slot (`StyleTree.createPseudo`): the cascade of the
@@ -481,11 +685,17 @@ public final class StyleUpdater {
     @inline(never)
     fn resolveGenerated(_ slot: Int, _ pseudo: PseudoElement, _ owner: StyleNodeId, _ inherited: ComputedStyle?) {
         let element = StyleNodeId(slot)
-        let was = before(slot)
+        var was = before(slot)
         let style = resolver.cascade(tree, owner, inherited, none, pseudo)
         cascaded[slot] = style
-        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: owner))
-        shown[slot] = animator.apply(element, style, now: now)
+        let inside = isInsideHidden(slot)
+        if isShownAgain(slot, style, inside: inside) {
+            was = none
+        }
+
+        animator.observe(element, before: was, after: style, now: now, on: tree.surface(of: owner), inside: inside)
+        shown[slot] = showing(slot)
+        settleHiding(slot)
     }
 
     /// Resolves one element alone, from its parent's style as it is: what a
@@ -505,6 +715,10 @@ public final class StyleUpdater {
         precondition(tree.isAlive(element), "an element in the tree")
         grow()
         resolve(element.index)
+        if marks > 0 {
+            // It was hidden or shown, and what is inside it with it.
+            sweep(element.index)
+        }
     }
 
     /// Starts an element gliding (FLIP) from `dx` and `dy` off where it is
@@ -531,7 +745,7 @@ public final class StyleUpdater {
             return false
         }
 
-        shown[slot] = animator.apply(element, cascaded[slot], now: now)
+        shown[slot] = showing(slot)
         if tracksResolved {
             resolvedSlots.append(element)
         }
@@ -545,6 +759,7 @@ public final class StyleUpdater {
     fn compacted(_ moves: Int[:]) {
         StyleTree.rewrite(&cascaded, by: moves)
         StyleTree.rewrite(&shown, by: moves)
+        StyleTree.rewrite(&hiding, by: moves)
         wanted.removeLast(wanted.count - cascaded.count)
         var kept = 0
         for element in resolvedSlots {
@@ -577,7 +792,8 @@ public final class StyleUpdater {
         while cascaded.count < tree.count {
             cascaded.append(empty)
             shown.append(empty)
-            wanted.append(false)
+            wanted.append(0)
+            hiding.append(0)
         }
     }
 }
