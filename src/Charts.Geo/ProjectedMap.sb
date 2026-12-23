@@ -35,8 +35,12 @@ public final class ProjectedMap {
     /// The projection.
     public let projection: any GeoProjection
 
-    /// What it covers on the plane; the whole disc for a globe.
+    /// What it covers on the plane, its points with it; the whole disc for a
+    /// globe.
     public private(set) var bounds: GeoBounds = .empty
+
+    // What the whole of its projection covers, once it was asked for.
+    var whole: GeoBounds? = none
 
     var xs: F64[] = []
     var ys: F64[] = []
@@ -58,12 +62,12 @@ public final class ProjectedMap {
     public init(_ map: GeoMap, projection: any GeoProjection) {
         self.map = map
         self.projection = projection
-        var whole = GeoBounds.empty
+        var covered = GeoBounds.empty
         for feature in map.features {
             var box = GeoBounds.empty
             for polygon in feature.geometry.polygons {
-                for ring in polygon.rings {
-                    for piece in GeoClip.ring(ring, for: projection) {
+                for (at, ring) in polygon.rings.enumerated() {
+                    for piece in GeoClip.ring(ring, for: projection, hole: at > 0) {
                         box.include(add(piece, closed: true))
                     }
                 }
@@ -77,33 +81,88 @@ public final class ProjectedMap {
 
             featureStart.append(pathClosed.count)
             featureBounds.append(box)
-            whole.include(box)
+            covered.include(box)
+            // Its points are on the map, though nothing of the feature is
+            // drawn at them. One past a pole is no place on it.
+            for point in feature.geometry.points {
+                if !point.longitude.isFinite || !(point.latitude.abs() <= 90) {
+                    continue
+                }
+
+                if let at = projection.project(longitude: point.longitude, latitude: point.latitude) {
+                    if at.0.isFinite && at.1.isFinite {
+                        covered.include(longitude: at.0, latitude: at.1)
+                    }
+                }
+            }
         }
 
         if projection.horizon != none {
-            whole = GeoBounds(west: -1, south: -1, east: 1, north: 1)
+            covered = GeoBounds(west: -1, south: -1, east: 1, north: 1)
         }
 
-        bounds = whole
+        bounds = covered
     }
 
-    // Projects a path and weighs its vertices; what it covers.
+    /// What the whole of its projection covers on the plane, to about two
+    /// degrees at its edges: what a map with nothing on it is fitted to. A
+    /// projection that goes on for ever is taken to a turn from its origin.
+    public var extent: GeoBounds {
+        get {
+            if let known = whole {
+                return known
+            }
+
+            var box = GeoBounds.empty
+            for column in 0...180 {
+                for row in 0...90 {
+                    guard let at = projection.project(longitude: projection.centralMeridian + F64(column * 2 - 180), latitude: F64(row * 2 - 90)) else {
+                        continue
+                    }
+
+                    if at.0.abs() <= 2 * F64.pi && at.1.abs() <= 2 * F64.pi {
+                        box.include(longitude: at.0, latitude: at.1)
+                    }
+                }
+            }
+
+            whole = box
+            return box
+        }
+    }
+
+    // Projects a path and weighs its vertices; what it covers. A line is
+    // broken where its projection does not draw a position, a ring goes on
+    // from the one before to the one after.
     fn add(_ path: GeoPath, closed: Bool) -> GeoBounds {
-        let first = xs.count
+        var first = xs.count
+        var covered = GeoBounds.empty
         var box = GeoBounds.empty
         for index in 0..<path.count {
             if let at = projection.project(longitude: path.longitudes[index], latitude: path.latitudes[index]) {
                 // The hit test's grid cannot hold a point at infinity.
-                if !at.0.isFinite || !at.1.isFinite {
+                if at.0.isFinite && at.1.isFinite {
+                    xs.append(at.0)
+                    ys.append(at.1)
+                    box.include(longitude: at.0, latitude: at.1)
                     continue
                 }
+            }
 
-                xs.append(at.0)
-                ys.append(at.1)
-                box.include(longitude: at.0, latitude: at.1)
+            if !closed {
+                covered.include(finish(from: first, box, closed: false))
+                first = xs.count
+                box = .empty
             }
         }
 
+        covered.include(finish(from: first, box, closed: closed))
+        return covered
+    }
+
+    // Ends the path whose vertices were added from `first` on, or takes them
+    // out again where they are too few; what it covers.
+    fn finish(from first: Int, _ box: GeoBounds, closed: Bool) -> GeoBounds {
         let end = xs.count
         if end - first < (closed ? 3 : 2) {
             for _ in first..<end {
@@ -319,6 +378,11 @@ public final class ProjectedMap {
         return found
     }
 
+    /// How many entries the index that finds a region under a point has, 0
+    /// before it is made: at most a small multiple of the map's vertices,
+    /// whatever its rings' shapes.
+    public var indexEntryCount: Int => hitIndex == none ? 0 : hitIndex!.cellPaths.count + hitIndex!.bandEdges.count
+
     /// Whether a feature's lines or rings pass within `distance` of a point
     /// of the plane, at full detail: what finds a map's line under the
     /// pointer.
@@ -381,6 +445,10 @@ final class ProjectedIndex {
     // A path's edges in a band, about: a band is a few edges high.
     static let edgesPerBand = 8
 
+    // The most cells a path is in, about: rings that each cover the map get
+    // fewer and larger cells.
+    static let cellsPerPath = 16
+
     init(_ map: ProjectedMap) {
         let paths = map.pathClosed.count
         var box = GeoBounds.empty
@@ -395,6 +463,10 @@ final class ProjectedIndex {
         // About a ring a cell, at most 64 cells a side.
         var side = Int(F64(closed).squareRoot().ceiling())
         side = side < 1 ? 1 : (side > 64 ? 64 : side)
+        while side > 1 && ProjectedIndex.reached(map, box, side) > closed * ProjectedIndex.cellsPerPath {
+            side /= 2
+        }
+
         columns = side
         rows = side
         west = box.isEmpty ? 0 : box.west
@@ -454,6 +526,14 @@ final class ProjectedIndex {
             pathBand.append(I32(total))
             let n = map.pathStart[path + 1] - map.pathStart[path]
             var bands = map.pathClosed[path] ? n / ProjectedIndex.edgesPerBand : 0
+            if bands > 1 {
+                // An edge is in each band its height reaches: a ring whose
+                // edges go up and down its whole height has fewer bands, so
+                // that they are in about four each at most.
+                let heights = ProjectedIndex.heights(map, path)
+                bands = heights * F64(bands) > 2 * F64(n) ? Int(2 * F64(n) / heights) : bands
+            }
+
             bands = map.pathClosed[path] && bands < 1 ? 1 : bands
             pathBands.append(I32(bands))
             total += bands
@@ -497,6 +577,35 @@ final class ProjectedIndex {
                 bandEdges.append(repeating: 0, count: Int(marks[total]))
             }
         }
+    }
+
+    // How many cells the boxes of a map's rings reach in all, in a grid of so
+    // many a side.
+    static fn reached(_ map: ProjectedMap, _ box: GeoBounds, _ side: Int) -> Int {
+        let across = box.width > 0 ? F64(side) / box.width : 0
+        let up = box.height > 0 ? F64(side) / box.height : 0
+        var count = 0
+        for path in 0..<map.pathClosed.count {
+            if map.pathClosed[path] {
+                let b = map.pathBounds[path]
+                count += (Int(b.width * across) + 1) * (Int(b.height * up) + 1)
+            }
+        }
+
+        return count
+    }
+
+    // The heights of a ring's edges together, for its own height.
+    static fn heights(_ map: ProjectedMap, _ path: Int) -> F64 {
+        let first = map.pathStart[path]
+        let end = map.pathStart[path + 1]
+        var sum: F64 = 0
+        for i in first..<end {
+            sum += (map.ys[i] - map.ys[i == first ? end - 1 : i - 1]).abs()
+        }
+
+        let height = map.pathBounds[path].height
+        return height > 0 ? sum / height : 0
     }
 
     // The column and the row of the grid a coordinate is in, kept to it.
