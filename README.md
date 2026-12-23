@@ -104,21 +104,16 @@ subcommand is a thin wrapper over the library (`Anbu.CommandLine`): the
 checks and the layout are the ones the library, the generator and hot reload
 use.
 
-To install it from a checkout, build it and put it beside `sable`:
+To install it from a checkout, in `~/.sable/bin` beside `sable`:
 
 ```bash
-sable build --release --bin anbu
+sable install --path .
 ```
 
-```bash
-cp target/release/anbu ~/.sable/bin/
-```
-
-(`target\release\anbu.exe` on Windows.) `sable install` installs only from a
-registry, and Anbu is not published yet: once `sable install` takes a
-checkout (Rikarin/Sable#1422) or Anbu is published, it is `sable install
-anbu`. From a checkout, `sable run --bin anbu -- <command>` runs it without
-installing.
+It is built with the release profile. Run it again to update it, and
+`sable uninstall anbu` takes it out. Once Anbu is published it is
+`sable install anbu`, from the registry. From a checkout, `sable run --bin
+anbu -- <command>` runs it without installing.
 
 ```bash
 anbu check [dir]
@@ -228,15 +223,44 @@ inspector?.poll()
 
 connects to it, and the editor opens its window with
 `PreviewClient.inspect("main")`. Nothing listens in the program and no network
-port is used. An editor's messages are Open, Show, Attach, Close, Pointer,
-Scroll, Key, Typed, Composed, Blurred, Hold, HoldOn, Text, Inspect, Pick,
-Outline, Styles and Attempt; a program's are Hello, FontFile, Font, Image,
-Drawn, Problems, NeedsBuild, Tree, Picked, Styled and Layers. Each is a frame
-of a length, a kind and its values; `src/Previews/Previews.sb` says what each
-is for.
+port is used.
 
-CI runs `anbu fmt --check src examples` and `anbu check
-examples/markup-code/ui`.
+Each message is a frame: the length of what follows in four bytes, the kind
+in one, and its values. Both ends are of one version of Anbu, which the
+program says first and the editor checks. A view is one preview or window an
+editor has open, by the number the editor gave it. An editor says:
+
+| Message | What it says |
+|---|---|
+| Open | show a preview, by `Component/Preview`, at a size, a scheme, a text scale and a scale |
+| Show | another setting for an open view, which keeps its state |
+| Attach | look at a window of the program's, by name |
+| Close | let a view go, and leave its document as it was |
+| Pointer, Scroll, Key, Typed, Composed, Blurred | the input given a view; a window takes none |
+| Hold, HoldOn | hold states such as `:hover` on the element at a point, or on one by its number |
+| Text | a file's text as it is being edited, or none: it is as saved |
+| Inspect | whether to tell a view's tree, and its layers |
+| Pick | which element is at a point? |
+| Outline | draw an outline round an element |
+| Styles | tell an element's styles, and again as they change |
+| Attempt | try a property on an element, or take it back |
+
+and a program:
+
+| Message | What it says |
+|---|---|
+| Hello | its version, its previews and its windows |
+| FontFile, Font, Image | what a draw list names, once each, before it |
+| Drawn | a view's draw list, its size and the cursor to show |
+| Problems | what is wrong in the files: path, line, column, code and message |
+| NeedsBuild | only a build shows the change, and why |
+| Tree | the elements that changed, each with its boxes and markup, and those gone |
+| Picked | the element at the point asked about |
+| Styled | an element's properties, each with the rules that won and lost |
+| Layers | the place and transform of each layer the draw list marks |
+
+CI runs `anbu fmt --check src examples`, and `anbu check` on the `ui/` of
+each example.
 
 ## What is waiting on Sable
 
