@@ -35,6 +35,14 @@ public final class StyleSheetLoader {
     /// a sheet was not given.
     public var diagnostics: StyleDiagnostic[] = []
 
+    /// What was refused of the inline styles read (`declarations(of:)`), each
+    /// said once and at no place in a sheet: the last `inlineLimit` of them,
+    /// as a bound style is read again whenever what it is bound to changes.
+    public internal(set) var inlineDiagnostics: StyleDiagnostic[] = []
+
+    /// How many refusals of inline styles are kept.
+    public static let inlineLimit = 100
+
     var anonymousLayers: Int = 0
 
     // What a checking engine checks each declaration against
@@ -71,7 +79,9 @@ public final class StyleSheetLoader {
 
     /// The declarations a style attribute's text says — `width: 120px;
     /// flex-grow: 0` — read as a rule's block is, shorthands expanded and
-    /// what it will not take dropped: what an element's inline style is.
+    /// what it will not take dropped: what an element's inline style is. What
+    /// it refuses is in `inlineDiagnostics`; a `}` that closes nothing ends
+    /// it, with what is after.
     ///
     /// ```sable
     /// let rules = StyleRuleSet(names: NameTable(), properties: NameTable(), values: ValueTable())
@@ -87,8 +97,12 @@ public final class StyleSheetLoader {
         }
 
         hasErrors = tree.root.containsDiagnostics
-        for rule in sheet.rules {
-            if let style = rule.asStyleRule {
+        let ofSheets = diagnostics
+        diagnostics = []
+        // The first rule is the attribute's. A stray '}' would end its block,
+        // and what is after it is no part of it.
+        if !sheet.rules.isEmpty {
+            if let style = sheet.rules[0].asStyleRule {
                 for item in style.block.items {
                     if let declared = item.asDeclaration {
                         self.read(declared, into: &read)
@@ -97,7 +111,26 @@ public final class StyleSheetLoader {
             }
         }
 
+        for refused in diagnostics {
+            noteInline(refused)
+        }
+
+        diagnostics = ofSheets
         return read
+    }
+
+    fn noteInline(_ refused: StyleDiagnostic) {
+        var said = refused
+        said.offset = none
+        if inlineDiagnostics.contains(said) {
+            return
+        }
+
+        if inlineDiagnostics.count >= StyleSheetLoader.inlineLimit {
+            inlineDiagnostics.remove(at: 0)
+        }
+
+        inlineDiagnostics.append(said)
     }
 
     /// Loads a parsed sheet; how many rules it added.
@@ -179,6 +212,7 @@ public final class StyleSheetLoader {
 
     fn styleRule(_ rule: StyleRuleSyntax, _ state: LoadState, parent: CompiledSelector[:]) {
         let before = rules.compiler.diagnostics.count
+        rules.compiler.ownsScope = state.ownsScope
         // Directly inside an '@scope', a selector is relative to the scope's
         // root; nested in a rule, it is relative to that rule, as anywhere.
         let compiled = state.scoped && parent.isEmpty
@@ -241,16 +275,21 @@ public final class StyleSheetLoader {
         // 'color' are one.
         let custom = InheritedProperties.isCustom(written)
         let name = custom ? written : AcssText.fold(written)
-        if declared.value.isEmpty {
+        if declared.value.isEmpty && !custom {
             // A declaration with no value is invalid; the parser keeps it so
             // that the text round-trips, and the cascade has nothing to do
-            // with it.
+            // with it. A custom property's may be empty (CSS Variables 1
+            // § 2): '--x:;' is set, to nothing.
             return none
         }
 
-        if hasErrors && AcssParser.holdsBadToken(declared.value.node!.green) {
-            refuse(declared.node.text, "has a string or a url that is cut short, or brackets nested too deeply, so it is dropped", at: declared.node)
-            return none
+        if hasErrors {
+            if let value = declared.value.node {
+                if AcssParser.holdsBadToken(value.green) {
+                    refuse(declared.node.text, "has a string or a url that is cut short, or brackets nested too deeply, so it is dropped", at: declared.node)
+                    return none
+                }
+            }
         }
 
         if custom {
@@ -328,7 +367,7 @@ public final class StyleSheetLoader {
             // '@layer base, utilities;' — the line that fixes the order, which
             // is the entire reason the statement form exists.
             for name in statement.names {
-                _ = rules.layers.declare(state.under + StyleSheetLoader.layerName(name))
+                _ = rules.layers.declare(state.under + StyleSheetLoader.layerName(name), origin: state.origin, inside: state.conditions)
             }
 
             return
@@ -346,7 +385,7 @@ public final class StyleSheetLoader {
                 name = state.under + "(anonymous \(anonymousLayers))"
             }
 
-            inner.layer = rules.layers.declare(name)
+            inner.layer = rules.layers.declare(name, origin: state.origin, inside: state.conditions)
             inner.under = name + "."
             block(layer.block, &inner, parent: parent)
             return
@@ -368,6 +407,7 @@ public final class StyleSheetLoader {
             // '&' the enclosing rule; the end is relative to the root.
             var start: CompiledSelector[]? = none
             let before = rules.compiler.diagnostics.count
+            rules.compiler.ownsScope = state.ownsScope
             if let written = scope.start {
                 let compiled = state.scoped && parent.isEmpty
                     ? rules.compiler.compileScopeStart(written.selectors)
@@ -381,6 +421,10 @@ public final class StyleSheetLoader {
                 start = compiled
             }
 
+            // A start written in a component's sheet picks its host or what it
+            // built, and one left out has the enclosing scope's roots.
+            let owned = scope.start != none || state.ownsScope
+            rules.compiler.ownsScope = owned
             var end: CompiledSelector[] = []
             if let written = scope.end {
                 end = rules.compiler.compileScoped(written.selectors)
@@ -395,12 +439,13 @@ public final class StyleSheetLoader {
             var inner = state
             inner.conditions = rules.conditions.declare(scope: start, end: end, inside: state.conditions)
             inner.scoped = true
+            inner.ownsScope = owned
             block(scope.block, &inner, parent: [])
             return
         }
 
         if let property = at.asPropertyRule {
-            register(property)
+            register(property, at: state.place)
             return
         }
 
@@ -424,7 +469,7 @@ public final class StyleSheetLoader {
     // be of the syntax and computationally independent — no 'var()', no unit
     // that needs an element to resolve. A rule that is not valid is ignored
     // whole (CSS Properties and Values API 1 § 3.1), and says why.
-    fn register(_ rule: PropertyRuleSyntax) {
+    fn register(_ rule: PropertyRuleSyntax, at place: DefinitionPlace) {
         let label = rule.atKeyword.text + " " + rule.name.text
         var syntax: PropertySyntax? = none
         var inherits: Bool? = none
@@ -495,7 +540,7 @@ public final class StyleSheetLoader {
 
         let property = rules.properties.intern(AcssText.unescape(rule.name.text))
         rules.properties.holdsCustom = true
-        rules.registry.register(PropertyRegistration(property: property, syntax: written, inherits: inheriting, initialValue: initial))
+        rules.registry.register(PropertyRegistration(property: property, syntax: written, inherits: inheriting, initialValue: initial), at: place, rules.layers)
     }
 
     // A scope's root and its limits are elements: a boundary naming a
@@ -513,12 +558,12 @@ public final class StyleSheetLoader {
     fn unknownAtRule(_ unknown: UnknownAtRuleSyntax, _ state: inout LoadState, parent: CompiledSelector[:]) {
         let name = AcssText.fold(AcssParser.atName(unknown.atKeyword.text))
         if name == "keyframes" {
-            keyframes(unknown, inside: state.conditions)
+            keyframes(unknown, at: state.place)
             return
         }
 
         if name == "counter-style" {
-            counterStyle(unknown, inside: state.conditions)
+            counterStyle(unknown, at: state.place)
             return
         }
 
@@ -555,9 +600,9 @@ public final class StyleSheetLoader {
 
     /// Reads an `@counter-style` into the table (CSS Counter Styles 3 § 3):
     /// its name, and its descriptors as `CounterStyle.read` takes them. A
-    /// rule that defines no style is refused, and says why. `group` is the
-    /// conditional group it is inside.
-    fn counterStyle(_ rule: UnknownAtRuleSyntax, inside group: Int) {
+    /// rule that defines no style is refused, and says why. `place` is
+    /// where it is written.
+    fn counterStyle(_ rule: UnknownAtRuleSyntax, at place: DefinitionPlace) {
         var words: String[] = []
         for value in rule.prelude {
             let text = value.node.text.trimmed()
@@ -596,7 +641,7 @@ public final class StyleSheetLoader {
             return
         }
 
-        rules.defineCounterStyle(style, inside: group)
+        rules.defineCounterStyle(style, at: place)
     }
 
     /// Reads an `@keyframes` into the table, stop by stop.
@@ -605,17 +650,15 @@ public final class StyleSheetLoader {
     /// selectors rather than off a compiled selector, because a keyframe
     /// selector is not a selector: `50%` is a percentage token, and `from`
     /// only looks like a type selector. The parser keeps them as tokens
-    /// (`KeyframeRuleSyntax`). `group` is the conditional group it is
-    /// inside.
-    fn keyframes(_ rule: UnknownAtRuleSyntax, inside group: Int) {
-        var name = ""
-        for value in rule.prelude {
-            name += value.node.text
-        }
+    /// (`KeyframeRuleSyntax`). `place` is where it is written.
+    fn keyframes(_ rule: UnknownAtRuleSyntax, at place: DefinitionPlace) {
+        guard let name = StyleSheetLoader.keyframesName(rule.prelude) else {
+            var written = rule.atKeyword.text
+            for value in rule.prelude {
+                written += " " + value.node.text.trimmed()
+            }
 
-        name = name.trimmed()
-        if name.isEmpty {
-            refuse(rule.atKeyword.text, "names no animation", at: rule.node)
+            refuse(written, "names no animation: it is one identifier or one string", at: rule.node)
             return
         }
 
@@ -626,16 +669,27 @@ public final class StyleSheetLoader {
 
         // A second '@keyframes' of one name replaces the first, whole: CSS
         // Animations 1 § 4.2, and what makes a theme able to redefine one —
-        // where the conditions it is written inside hold.
-        rules.keyframes.define(name, inside: group)
+        // where the conditions it is written inside hold, and it is in no
+        // lower origin or layer.
+        rules.keyframes.define(name, at: place)
         for item in block.items {
             guard let stop = item.asKeyframeRule else {
+                continue
+            }
+
+            guard let offsets = offsets(of: stop) else {
                 continue
             }
 
             var declarations: Declaration[] = []
             for inner in stop.block.items {
                 if let declared = inner.asDeclaration {
+                    if declared.important != none {
+                        // CSS Animations 1 § 4.1.
+                        refuse(declared.node.text, "is important, which nothing in a keyframe can be, so it is dropped", at: declared.node)
+                        continue
+                    }
+
                     read(declared, into: &declarations)
                 }
             }
@@ -644,21 +698,69 @@ public final class StyleSheetLoader {
                 continue
             }
 
-            var selectors = ""
-            for token in stop.selectors {
-                selectors += token.text
-            }
-
-            for written in selectors.split(separator: ',') {
-                guard let offset = Keyframe.offset(of: written) else {
-                    refuse(written.trimmed(), "is not a keyframe selector", at: stop.node)
-                    continue
-                }
-
-                rules.properties.watched.notice(declarations)
+            rules.properties.watched.notice(declarations)
+            for offset in offsets {
                 rules.keyframes.add(name, offset: offset, declarations)
             }
         }
+    }
+
+    // Where a keyframe's selectors put it, or none, said once, where one of
+    // them is no keyframe selector: a percentage outside 0% to 100% is none
+    // either, and one that is not makes the whole block invalid (CSS
+    // Animations 1 § 4.1).
+    fn offsets(of stop: KeyframeRuleSyntax) -> F32[]? {
+        var selectors = ""
+        for token in stop.selectors {
+            selectors += token.text
+        }
+
+        var offsets: F32[] = []
+        for written in selectors.split(",") {
+            if let offset = Keyframe.offset(of: written) {
+                if offset >= 0 && offset <= 1 {
+                    offsets.append(offset)
+                    continue
+                }
+            }
+
+            refuse(written.trimmed(), "is not a keyframe selector, so its block is left out", at: stop.node)
+            return none
+        }
+
+        return offsets
+    }
+
+    // The name an '@keyframes' is written with (CSS Animations 1 § 4): one
+    // identifier that is neither 'none' nor a CSS-wide keyword, or one string.
+    static fn keyframesName(_ prelude: SyntaxList<ComponentValueSyntax>) -> String? {
+        var name: String? = none
+        for value in prelude {
+            guard let token = value.asPreservedToken?.token else {
+                return none
+            }
+
+            if name != none {
+                return none
+            }
+
+            let kind = AcssKind.of(token.kind)
+            if kind == .StringToken {
+                name = AcssText.unquote(token.text)
+            } else if kind == .IdentToken {
+                let read = AcssText.unescape(token.text)
+                let folded = AcssText.fold(read)
+                if folded == "none" || folded == "default" || CssWideKeyword.of(read) != none {
+                    return none
+                }
+
+                name = read
+            } else {
+                return none
+            }
+        }
+
+        return name
     }
 
     // A block's items in source order. Its declarations are read in runs, and
@@ -761,5 +863,12 @@ public final class StyleSheetLoader {
 
         // Inside an '@scope', where a rule's selector is relative to its root.
         var scoped: Bool = false
+
+        // Whether that root is the component's own whatever it is, where the
+        // sheet is one (`SelectorCompiler.ownsScope`).
+        var ownsScope: Bool = false
+
+        // Where an at-rule here that defines a name is written.
+        var place: DefinitionPlace => DefinitionPlace(origin: origin, layer: layer, group: conditions)
     }
 }

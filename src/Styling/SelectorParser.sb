@@ -60,7 +60,57 @@ public struct SelectorParser {
     /// let green = SelectorParser.list(all, relative: true)
     /// assert(SelectorListSyntax.cast(SyntaxNode(green))!.selectors.count == 1)
     /// ```
+    ///
+    /// A list nested deeper than `maximumDepth` is one `SelectorError`, and
+    /// reports it however forgiving it is.
     public static fn list(_ tokens: GreenNode[], relative: Bool = false, forgiving: Bool = false) -> GreenNode {
+        if SelectorParser.isTooDeep(tokens) {
+            var marked = tokens
+            let first = marked[0]
+            let span = TextSpan(start: first.leadingWidth, length: first.text.utf8Count)
+            marked[0] = first.adding(diagnostics: [SyntaxDiagnostic(AcssDiagnostics.selectorTooDeep, span, ["\(SelectorParser.maximumDepth)"])])
+            let refused = SelectorErrorSyntax.make(tokens: .list(marked))
+            let compound = CompoundSelectorSyntax.make(parts: .list([refused]))
+            let complex = ComplexSelectorSyntax.make(leading: .list([]), first: compound, steps: .list([]))
+            return SelectorListSyntax.make(selectors: .list([complex]))
+        }
+
+        return SelectorParser.argument(tokens, relative: relative, forgiving: forgiving)
+    }
+
+    /// How many brackets deep a selector may nest. Parsing one, compiling it
+    /// and matching it each call themselves once a level, so a selector from
+    /// a sheet the program did not write must not decide how deep that goes.
+    ///
+    /// ```sable
+    /// var text = "a"
+    /// for _ in 0..<SelectorParser.maximumDepth { text = ":is(\(text))" }
+    /// assert(SelectorParser.parse(text).diagnostics.isEmpty)
+    /// assert(!SelectorParser.parse(":is(\(text))").diagnostics.isEmpty)
+    /// ```
+    public static let maximumDepth: Int = 32
+
+    // Read over the tokens before anything is parsed, so that a selector of
+    // any depth costs one walk.
+    static fn isTooDeep(_ tokens: GreenNode[]) -> Bool {
+        // A bracket is closed by its own kind, as the parser closes it.
+        var closers: AcssKind[] = []
+        for token in tokens {
+            if let kind = AcssKind.of(token.kind) {
+                AcssParser.follow(kind, &closers)
+            }
+
+            if closers.count > SelectorParser.maximumDepth {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The list of tokens known not to nest too deep: a whole selector's, or
+    // an argument's inside one.
+    static fn argument(_ tokens: GreenNode[], relative: Bool, forgiving: Bool) -> GreenNode {
         var parser = SelectorParser(tokens, forgiving: forgiving)
         return parser.selectorList(relative: relative)
     }
@@ -234,13 +284,32 @@ public struct SelectorParser {
 
     mutating fn compound() -> GreenNode {
         var parts: GreenNode[] = []
+        // A type comes first (selectors-4 § 17), but for the '&' that
+        // css-nesting-1 § 4 lets stand before it.
+        var takesType = true
         while !isAtEnd() {
             if !parts.isEmpty && spaced() {
                 break
             }
 
+            let from = at
             guard let part = simpleSelector() else {
                 break
+            }
+
+            let isType = part.kind == AcssKind.TypeSelector.raw || part.kind == AcssKind.UniversalSelector.raw
+            if isType && !takesType {
+                var written: GreenNode[] = []
+                for index in from..<at {
+                    written.append(tokens[index])
+                }
+
+                parts.append(error(written, AcssDiagnostics.typeAfterOther))
+                continue
+            }
+
+            if part.kind != AcssKind.NestingSelector.raw {
+                takesType = false
             }
 
             parts.append(part)
@@ -273,6 +342,10 @@ public struct SelectorParser {
         }
 
         if kind == .HashToken {
+            if !SelectorParser.namesId(token().text) {
+                return error([take()], AcssDiagnostics.idNotIdentifier)
+            }
+
             return IdSelectorSyntax.make(hash: take())
         }
 
@@ -407,6 +480,22 @@ public struct SelectorParser {
             colons.append(take())
         }
 
+        if (kind() == .FunctionToken || kind() == .IdentToken) && spaced() {
+            // selectors-4 § 3.5: no whitespace before the name.
+            let isFunction = kind() == .FunctionToken
+            var written = colons
+            written.append(take())
+            if isFunction {
+                let (inner, close) = enclosed()
+                written.append(contentsOf: inner)
+                if let closer = close {
+                    written.append(closer)
+                }
+            }
+
+            return error(written, AcssDiagnostics.spaceAfterColon)
+        }
+
         if kind() == .FunctionToken {
             var name = take()
             let word = SelectorParser.functionName(name.text)
@@ -435,9 +524,10 @@ public struct SelectorParser {
 
     // What selectors-4 forbids inside a selector-taking pseudo-class, beyond
     // what the grammar above already refuses. A forgiving list drops the
-    // selector instead of reporting it, so nothing is said there.
+    // selector instead of reporting it, so nothing is said of what is in one,
+    // whether it is around the pseudo-class or its own argument.
     fn fault(_ name: String, _ argument: GreenNode?, _ span: TextSpan) -> SyntaxDiagnostic? {
-        if forgiving || !SelectorParser.takesSelectors(name) {
+        if forgiving || !SelectorParser.takesSelectors(name) || SelectorParser.isForgiving(name) {
             return none
         }
 
@@ -558,6 +648,28 @@ public struct SelectorParser {
         return false
     }
 
+    // Whether a hash token's name is an identifier, which an id selector's
+    // has to be (selectors-4 § 6.7) and a colour's need not: the "id" type of
+    // css-syntax-3 § 4.3.4. Every character of it may be in an identifier
+    // already, so only how it starts is asked.
+    static fn namesId(_ hash: String) -> Bool {
+        let bytes = hash.utf8Bytes()
+        var at = !bytes.isEmpty && bytes[0] == 0x23 ? 1 : 0
+        if at < bytes.count && bytes[at] == 0x2D {
+            at += 1
+            if at < bytes.count && bytes[at] == 0x2D {
+                return true
+            }
+        }
+
+        if at >= bytes.count {
+            return false
+        }
+
+        let byte = bytes[at]
+        return (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || byte == 0x5F || byte == 0x5C || byte >= 0x80
+    }
+
     /// A function token's name: its text without the `(`, its escapes
     /// resolved and its ASCII letters lowercased, as CSS compares it.
     ///
@@ -597,7 +709,7 @@ public struct SelectorParser {
             // valid one that matches nothing.
             let relative = AcssTokenizer.asciiEquals(name, "has")
             let inherited = forgiving || SelectorParser.isForgiving(name)
-            return SelectorArgumentSyntax.make(selectors: SelectorParser.list(inner, relative: relative, forgiving: inherited))
+            return SelectorArgumentSyntax.make(selectors: SelectorParser.argument(inner, relative: relative, forgiving: inherited))
         }
 
         if SelectorParser.takesNth(name) {
@@ -715,6 +827,6 @@ public struct SelectorParser {
         }
 
         return NthArgumentSyntax.make(nth: .list(nth), ofKeyword: ofKeyword,
-            selectors: SelectorParser.list(rest, forgiving: forgiving))
+            selectors: SelectorParser.argument(rest, relative: false, forgiving: forgiving))
     }
 }
