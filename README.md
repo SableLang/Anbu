@@ -104,21 +104,16 @@ subcommand is a thin wrapper over the library (`Anbu.CommandLine`): the
 checks and the layout are the ones the library, the generator and hot reload
 use.
 
-To install it from a checkout, build it and put it beside `sable`:
+To install it from a checkout, in `~/.sable/bin` beside `sable`:
 
 ```bash
-sable build --release --bin anbu
+sable install --path .
 ```
 
-```bash
-cp target/release/anbu ~/.sable/bin/
-```
-
-(`target\release\anbu.exe` on Windows.) `sable install` installs only from a
-registry, and Anbu is not published yet: once `sable install` takes a
-checkout (Rikarin/Sable#1422) or Anbu is published, it is `sable install
-anbu`. From a checkout, `sable run --bin anbu -- <command>` runs it without
-installing.
+It is built with the release profile. Run it again to update it, and
+`sable uninstall anbu` takes it out. Once Anbu is published it is
+`sable install anbu`, from the registry. From a checkout, `sable run --bin
+anbu -- <command>` runs it without installing.
 
 ```bash
 anbu check [dir]
@@ -235,8 +230,8 @@ Drawn, Problems, NeedsBuild, Tree, Picked, Styled and Layers. Each is a frame
 of a length, a kind and its values; `src/Previews/Previews.sb` says what each
 is for.
 
-CI runs `anbu fmt --check src examples` and `anbu check
-examples/markup-code/ui`.
+CI runs `anbu fmt --check src examples`, and `anbu check` on the `ui/` of
+each example.
 
 ## What is waiting on Sable
 
