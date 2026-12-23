@@ -1,5 +1,7 @@
 module Anbu.Styling
 
+import Sable.Text
+
 /// The cascade layers a stylesheet declared, in the order it declared them.
 ///
 /// Layers exist so that "which of these two rules wins" can be answered by
@@ -28,6 +30,12 @@ module Anbu.Styling
 /// own rules come after all of its sublayers. The rank is the tree's
 /// post-order: each layer's children in declaration order, then the layer.
 ///
+/// Each origin has layers of its own (§ 6.4): the `components` of the
+/// toolkit's sheets and an application's `components` are two, and neither
+/// decides where the other goes. A layer named inside a conditional group is
+/// declared only where the group holds, so the order may be one on a wide
+/// surface and another on a narrow one (`settle`).
+///
 /// ```sable
 /// let layers = CascadeLayers()
 /// let a = layers.declare("a")
@@ -47,22 +55,50 @@ module Anbu.Styling
 /// assert(layers.importantRank(CascadeLayers.unlayered) < layers.importantRank(utilities))
 /// ```
 public final class CascadeLayers {
-    var indices: [String: Int] = [:]
+    // The layers of each origin by name: the toolkit's, a person's, the
+    // application's.
+    var indices: [String: Int][] = [[:], [:], [:]]
     var order: String[] = []
 
-    // The tree, as links between indices: each layer's first and last child
-    // and its next sibling, in declaration order, with -1 for none. The top
-    // level is the children of no layer.
+    // The tree, as links between indices: each layer's parent, its first
+    // and last child and its next sibling, in the order they are declared on
+    // the surface it is settled for, with -1 for none. The top level is the
+    // children of no layer, every origin's in one list: two of different
+    // origins are never compared.
+    var parents: Int[] = []
     var firstChild: Int[] = []
     var lastChild: Int[] = []
     var nextSibling: Int[] = []
     var firstTop: Int = -1
     var lastTop: Int = -1
 
-    // Each layer's place in the post-order walk, worked out again whenever a
-    // layer is declared, which is at load time and not during the cascade.
+    // Each layer's place in the post-order walk, worked out when one is
+    // first asked for after a layer was declared: the sheets have loaded by
+    // then, so once for all of them.
     var ranks: Int[] = []
     var ranked: Int = 0
+    var isRanked: Bool = true
+
+    // Every place that names a layer, with the conditional group it is in,
+    // in source order, up to the first inside no condition: from there on it
+    // is declared wherever one asks. A place whose group does not hold
+    // declares nothing.
+    var places: (layer: Int, group: Int)[] = []
+    var certain: Bool[] = []
+
+    // What the links and ranks were last settled for: a surface, by the
+    // answers its groups gave then, and how many places there were.
+    var settledSurface: Int = -1
+    var settledVersion: Int = -1
+    var settledPlaces: Int = -1
+
+    /// Whether the order of the layers may differ between two surfaces: some
+    /// layer is first named inside a conditional group.
+    public private(set) var isConditional: Bool = false
+
+    /// Moves whenever `settle` comes to another order than the one before:
+    /// what a cache of what a cascade came to is good for.
+    public private(set) var generation: Int = 0
 
     /// No layers declared.
     public init() { }
@@ -72,6 +108,7 @@ public final class CascadeLayers {
     init(copying other: CascadeLayers) {
         indices = other.indices
         order = other.order
+        parents = other.parents
         firstChild = other.firstChild
         lastChild = other.lastChild
         nextSibling = other.nextSibling
@@ -79,10 +116,36 @@ public final class CascadeLayers {
         lastTop = other.lastTop
         ranks = other.ranks
         ranked = other.ranked
+        isRanked = other.isRanked
+        places = other.places
+        certain = other.certain
+        isConditional = other.isConditional
     }
 
     /// The index standing for "not in any layer".
     public static var unlayered: Int => -1
+
+    /// How many layers deep one may be, itself counted. Declaring one and
+    /// ranking them each call themselves once a level, and a dotted name says
+    /// a level in two characters, so a sheet the program did not write must
+    /// not decide how deep that goes.
+    public static let maximumDepth: Int = 64
+
+    /// How many layers deep a name says one is.
+    ///
+    /// ```sable
+    /// assert(CascadeLayers.depth(of: "a") == 1 && CascadeLayers.depth(of: "a.b.c") == 3)
+    /// ```
+    public static fn depth(of name: String) -> Int {
+        var depth = 1
+        for byte in name.utf8Bytes() {
+            if byte == 0x2E {
+                depth += 1
+            }
+        }
+
+        return depth
+    }
 
     /// How many layers have been declared.
     public var count: Int => order.count
@@ -90,12 +153,25 @@ public final class CascadeLayers {
     /// The layers, in declaration order.
     public var names: String[] => order
 
-    /// Declares a layer, or gives back the index it already has.
+    static fn slot(_ origin: StyleOrigin) -> Int {
+        return match origin {
+            case .UserAgent => 0
+            case .User      => 1
+            case .Author    => 2
+        }
+    }
+
+    /// Declares a layer of an origin, or gives back the index it already
+    /// has. `group` is the conditional group (`ConditionGroups`) the
+    /// declaration is written inside.
     ///
     /// ⚠ Re-declaring a layer does *not* move it. A sheet that says
     /// `@layer base, theme;` and later opens `@layer base { … }` has added
     /// rules to a layer whose position was fixed by the first statement, which
     /// is the entire reason the statement form exists.
+    ///
+    /// A name is at most `maximumDepth` deep, or the program ends; a sheet's
+    /// that is deeper is refused by the loader.
     ///
     /// ```sable
     /// let layers = CascadeLayers()
@@ -103,30 +179,70 @@ public final class CascadeLayers {
     /// _ = layers.declare("theme")
     /// assert(layers.declare("base") == first)
     /// assert(layers.count == 2)
+    /// assert(layers.declare("base", origin: .UserAgent) != first)
     /// ```
-    public fn declare(_ name: String) -> Int {
+    public fn declare(_ name: String, origin: StyleOrigin = .Author, inside group: Int = ConditionGroups.unconditional) -> Int {
         precondition(!name.isEmpty, "a layer has a name")
-        if let held = indices[name] {
+        let slot = CascadeLayers.slot(origin)
+        if let held = indices[slot][name] {
+            place(held, group)
             return held
         }
 
+        precondition(CascadeLayers.depth(of: name) <= CascadeLayers.maximumDepth, "a layer nested no deeper than CascadeLayers.maximumDepth")
         // '@layer a.b' implies 'a', and implies it *here* if nothing has
         // declared it yet.
         var parent = -1
         if let dot = name.lastIndex(of: ".") {
             let written = name[name.startIndex..<dot].toString()
             if !written.isEmpty {
-                parent = declare(written)
+                parent = declare(written, origin: origin, inside: group)
             }
         }
 
         let index = order.count
         order.append(name)
-        indices[name] = index
+        indices[slot][name] = index
+        parents.append(parent)
         firstChild.append(-1)
         lastChild.append(-1)
         nextSibling.append(-1)
         ranks.append(0)
+        certain.append(false)
+        record(index, group)
+        link(index)
+        isRanked = false
+        return index
+    }
+
+    // Another place that names a layer there is, and by that every layer it
+    // is inside.
+    fn place(_ layer: Int, _ group: Int) {
+        if certain[layer] {
+            return
+        }
+
+        if parents[layer] != -1 {
+            place(parents[layer], group)
+        }
+
+        record(layer, group)
+    }
+
+    fn record(_ layer: Int, _ group: Int) {
+        if group == ConditionGroups.unconditional {
+            certain[layer] = true
+        } else {
+            isConditional = true
+        }
+
+        places.append((layer: layer, group: group))
+    }
+
+    // Puts a layer after its siblings.
+    fn link(_ index: Int) {
+        nextSibling[index] = -1
+        let parent = parents[index]
         if parent == -1 {
             if lastTop == -1 {
                 firstTop = index
@@ -135,23 +251,84 @@ public final class CascadeLayers {
             }
 
             lastTop = index
-        } else {
-            if lastChild[parent] == -1 {
-                firstChild[parent] = index
-            } else {
-                nextSibling[lastChild[parent]] = index
-            }
-
-            lastChild[parent] = index
+            return
         }
 
+        if lastChild[parent] == -1 {
+            firstChild[parent] = index
+        } else {
+            nextSibling[lastChild[parent]] = index
+        }
+
+        lastChild[parent] = index
+    }
+
+    /// Puts the layers in the order a surface declares them in: a layer is
+    /// where the first place that names it, and whose groups hold there, put
+    /// it. What the ranks say from then on, until another surface is settled
+    /// for. Costs one test where no layer is named inside a condition.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// engine.load("@media (min-width: 5000px) { @layer theme, base; } @layer base, theme;")
+    /// let layers = engine.rules.layers
+    /// layers.settle(on: ConditionGroups.document, in: engine.rules.conditions)
+    /// assert(layers.normalRank(layers.index(of: "base")!) < layers.normalRank(layers.index(of: "theme")!))
+    /// _ = engine.setMedia(MediaContext(width: 6000, height: 800))
+    /// layers.settle(on: ConditionGroups.document, in: engine.rules.conditions)
+    /// assert(layers.normalRank(layers.index(of: "base")!) > layers.normalRank(layers.index(of: "theme")!))
+    /// ```
+    public fn settle(on surface: Int, in conditions: ConditionGroups) {
+        if !isConditional {
+            return
+        }
+
+        if settledSurface == surface && settledVersion == conditions.version && settledPlaces == places.count {
+            return
+        }
+
+        settledSurface = surface
+        settledVersion = conditions.version
+        settledPlaces = places.count
+        let before = ranks
+        firstTop = -1
+        lastTop = -1
+        var at = 0
+        while at < order.count {
+            firstChild[at] = -1
+            lastChild[at] = -1
+            at += 1
+        }
+
+        var linked = Bool[](repeating: false, count: order.count)
+        for each in places {
+            if !linked[each.layer] && conditions.holds(each.group, on: surface) {
+                linked[each.layer] = true
+                link(each.layer)
+            }
+        }
+
+        // One no place declares here holds no rule here either.
+        at = 0
+        while at < order.count {
+            if !linked[at] {
+                link(at)
+            }
+
+            at += 1
+        }
+
+        // Against the ranks last asked for: what is kept was made by those.
         rank()
-        return index
+        if ranks != before {
+            generation += 1
+        }
     }
 
     // The post-order walk: a layer's sublayers, then the layer itself,
     // written over the ranks in place.
     fn rank() {
+        isRanked = true
         ranked = 0
         var child = firstTop
         while child != -1 {
@@ -171,17 +348,28 @@ public final class CascadeLayers {
         ranked += 1
     }
 
-    /// Looks a layer up without declaring it: its index, or none.
-    public fn index(of name: String) -> Int? => indices[name]
+    /// Looks a layer of an origin up without declaring it: its index, or
+    /// none.
+    public fn index(of name: String, origin: StyleOrigin = .Author) -> Int? => indices[CascadeLayers.slot(origin)][name]
 
     /// Where a layer sorts among normal declarations: later layers beat
     /// earlier ones, a layer's own rules beat its sublayers', and unlayered
-    /// styles beat all of them.
+    /// styles beat all of them. Good for comparing two of one origin, which
+    /// is all the cascade compares.
     ///
     /// The rank is worked out against the layers as they stand, so it is
     /// asked after the sheets have loaded — which is also when the cascade
-    /// runs.
-    public fn normalRank(_ layer: Int) -> Int => layer == CascadeLayers.unlayered ? order.count : ranks[layer]
+    /// runs — and, where a condition decides the order, after `settle`.
+    public fn normalRank(_ layer: Int) -> Int => layer == CascadeLayers.unlayered ? order.count : rankOf(layer)
+
+    // A layer's place in the walk as the layers stand.
+    fn rankOf(_ layer: Int) -> Int {
+        if !isRanked {
+            rank()
+        }
+
+        return ranks[layer]
+    }
 
     /// Where a layer sorts among `!important` declarations: earlier layers
     /// beat later ones, and unlayered styles lose to all of them.
@@ -190,7 +378,7 @@ public final class CascadeLayers {
     /// the defaults, and when I insist on one I mean it", which is the only
     /// reading under which layering a reset stylesheet is useful.
     public fn importantRank(_ layer: Int) -> Int {
-        return layer == CascadeLayers.unlayered ? -1 : order.count - 1 - ranks[layer]
+        return layer == CascadeLayers.unlayered ? -1 : order.count - 1 - rankOf(layer)
     }
 
     /// The name of a layer index, for a diagnostic.

@@ -1,0 +1,321 @@
+module Anbu.Draw
+
+import Sable.Drawing
+import Sable.Math.Geometry
+
+// What is given to a canvas, held to what it can draw. A list may hold
+// coordinates, widths and transforms far past any surface, its own or read
+// from another process (`WireReader`), and a canvas works its edges out in
+// F32: past about 1e19 their products are no numbers, which no pixel is.
+//
+// What is near enough, which is all that is ever seen, is handed to the
+// canvas as it is. What is further is placed first, each point held to
+// `device`, and drawn from there: nothing of it that is on a surface moves by
+// as much as can be seen.
+enum CanvasReach {
+    // How far from the surface's origin a point is drawn at, at most, in
+    // pixels.
+    static let device: F32 = 1e9
+
+    // How far from the list's origin one is, at most, in its units: the
+    // square of twice it is a number.
+    static let user: F32 = 1e17
+
+    // How wide a stroke is, in pixels, before its round parts are drawn
+    // with a tolerance that grows with it.
+    static let widest: F32 = 10_000
+
+    // How many dashes and gaps one path is drawn with. One of more is drawn
+    // with none.
+    static let mostDashes: F64 = 1_000_000
+
+    // The furthest any coordinate of the path is from 0; no number where one
+    // of them is none.
+    static fn furthest(_ path: DrawPath, in shapes: DrawGeometry) -> F32 {
+        var most: F32 = 0
+        for index in path.points.first..<path.points.end {
+            let p = shapes.points[index]
+            most = most.maximum(p.x.abs()).maximum(p.y.abs())
+        }
+
+        return most
+    }
+
+    // Whether what is no further than that from the origin can be given to a
+    // canvas under the transform. False for what is no number.
+    static fn isNear(_ furthest: F32, _ placing: Matrix3x2) -> Bool {
+        return furthest <= user
+            && furthest * (placing.m11.abs() + placing.m21.abs()) + placing.m31.abs() <= device
+            && furthest * (placing.m12.abs() + placing.m22.abs()) + placing.m32.abs() <= device
+    }
+
+    // ---- What is drawn ------------------------------------------------------
+
+    // The path filled, where the furthest of its coordinates is no further
+    // than that.
+    static fn fill(_ path: Path2D, _ furthest: F32, with paint: Paint, rule: FillRule = .NonZero, _ canvas: inout Canvas) {
+        if !isNear(furthest, canvas.transform) {
+            fillFar(path, paint, rule, &canvas)
+            return
+        }
+
+        if case .Solid(_) = paint {
+            canvas.fill(path, with: paint, rule: rule)
+        } else if let ink = drawable(paint, canvas) {
+            canvas.fill(path, with: ink, rule: rule)
+        }
+    }
+
+    // The path stroked.
+    static fn stroke(_ path: Path2D, _ furthest: F32, _ stroke: Stroke, with paint: Paint, _ canvas: inout Canvas) {
+        let scale = DrawRecorder.scale(of: canvas.transform)
+        // To the end of its longest corner.
+        let past = stroke.width * (stroke.miterLimit > 2 ? stroke.miterLimit : 2)
+        if stroke.width * scale <= widest && isNear(furthest + past, canvas.transform) && !hasTooManyDashes(path, stroke) {
+            if case .Solid(_) = paint {
+                canvas.stroke(path, stroke, with: paint)
+            } else if let ink = drawable(paint, canvas) {
+                canvas.stroke(path, stroke, with: ink)
+            }
+
+            return
+        }
+
+        strokeFar(path, stroke, scale, paint, &canvas)
+    }
+
+    // What follows cut to the path; to nothing where it is nowhere.
+    static fn clip(_ path: Path2D, _ furthest: F32, rule: FillRule, _ canvas: inout Canvas) {
+        let placing = canvas.transform
+        if isNear(furthest, placing) {
+            canvas.clip(path, rule: rule)
+            return
+        }
+
+        let moved = held(path, under: placing, to: device) ?? Path2D()
+        canvas.transform = .identity
+        canvas.clip(moved, rule: rule)
+        canvas.transform = placing
+    }
+
+    // The outline of the path stroked, for a back end that has no canvas to
+    // stroke it on; empty where it is nowhere.
+    static fn outline(_ path: Path2D, _ stroke: Stroke, tolerance: F32) -> Path2D {
+        if !(stroke.width > 0) {
+            return Path2D()
+        }
+
+        guard let line = held(path, under: .identity, to: user) else {
+            return Path2D()
+        }
+
+        var pen = stroke
+        pen.width = pen.width < user ? pen.width : user
+        // No corner is as sharp as that.
+        pen.miterLimit = pen.miterLimit < 1e6 ? pen.miterLimit : 1e6
+        if hasTooManyDashes(line, pen) {
+            pen.dash = []
+        }
+
+        // The arcs of a very wide stroke are drawn within a millionth of
+        // its width: closer, their steps are no angle an F32 holds.
+        let least = pen.width * 1e-6
+        return line.stroked(pen, tolerance: tolerance > least ? tolerance : least)
+    }
+
+    @inline(never)
+    private static fn fillFar(_ path: Path2D, _ paint: Paint, _ rule: FillRule, _ canvas: inout Canvas) {
+        let placing = canvas.transform
+        guard let moved = held(path, under: placing, to: device) else {
+            return
+        }
+
+        guard let ink = drawable(placed(paint, by: placing), under: .identity, canvas) else {
+            return
+        }
+
+        canvas.save()
+        canvas.transform = .identity
+        canvas.fill(moved, with: ink, rule: rule)
+        canvas.restore()
+    }
+
+    @inline(never)
+    private static fn strokeFar(_ path: Path2D, _ stroke: Stroke, _ scale: F32, _ paint: Paint, _ canvas: inout Canvas) {
+        let stretch = FilterFunction.stretch(canvas.transform)
+        if !(scale > 0) || !stretch.isFinite {
+            return
+        }
+
+        var pen = stroke
+        var ink = paint
+        // Under a pixel wide it is a pixel wide, and as faint as it is thin.
+        if stroke.width * scale < 1 {
+            pen.width = 1 / scale
+            if case .Solid(let colour) = paint {
+                ink = .Solid(colour.withAlpha(colour.a * stroke.width * scale))
+            }
+        }
+
+        fillFar(outline(path, pen, tolerance: canvas.tolerance / stretch), ink, .NonZero, &canvas)
+    }
+
+    // The path with each point moved by the transform and held to so far from
+    // the origin; none where one is nowhere: infinity less infinity.
+    private static fn held(_ path: Path2D, under placing: Matrix3x2, to limit: F32) -> Path2D? {
+        var made = Path2D()
+        var isSomewhere = true
+        let place = { (p: PointF) -> PointF in
+            let moved = placing.transform(p)
+            if moved.x.isNaN || moved.y.isNaN {
+                isSomewhere = false
+                return .zero
+            }
+
+            return PointF(x: moved.x.clamped(to: -limit...limit), y: moved.y.clamped(to: -limit...limit))
+        }
+
+        for step in path.steps {
+            match step {
+                case .MoveTo(let p)                  => made.moveTo(place(p))
+                case .LineTo(let p)                  => made.lineTo(place(p))
+                case .QuadTo(let c, let p)           => made.quadTo(place(c), place(p))
+                case .CubicTo(let c1, let c2, let p) => made.cubicTo(place(c1), place(c2), place(p))
+                case .Close                          => made.close()
+            }
+        }
+
+        return isSomewhere ? made : none
+    }
+
+    // ---- Paints -------------------------------------------------------------
+
+    // The paint as a canvas can paint with it, or none where nothing of it
+    // can be seen.
+    static fn drawable(_ paint: Paint, _ canvas: Canvas) -> Paint? => drawable(paint, under: canvas.transform, canvas)
+
+    private static fn drawable(_ paint: Paint, under placing: Matrix3x2, _ canvas: Canvas) -> Paint? {
+        match paint {
+            // One stop is its colour everywhere, however it is spread: a
+            // place that is infinitely far along it is no part of a turn.
+            case .Linear(let ramp) => {
+                if ramp.stops.count == 1 && ramp.spread != .Pad {
+                    var one = ramp
+                    one.spread = .Pad
+                    return .Linear(one)
+                }
+            }
+            case .Radial(let ramp) => {
+                if ramp.stops.count == 1 && ramp.spread != .Pad {
+                    var one = ramp
+                    one.spread = .Pad
+                    return .Radial(one)
+                }
+            }
+            case .Conic(let ramp) => {
+                if ramp.stops.count == 1 && ramp.spread != .Pad {
+                    var one = ramp
+                    one.spread = .Pad
+                    return .Conic(one)
+                }
+            }
+            case .Pattern(let tile) => return isReadable(tile, placing, canvas) ? paint : none
+            case _                  => { }
+        }
+
+        return paint
+    }
+
+    // Whether every pixel of the canvas is a place in the tile that a whole
+    // number can say. One it is not for has its pixels far smaller than the
+    // surface's, too small for any to be seen.
+    private static fn isReadable(_ tile: ImagePattern, _ placing: Matrix3x2, _ canvas: Canvas) -> Bool {
+        guard let back = (tile.transform * placing).inverted() else {
+            return false
+        }
+
+        let width = F32(canvas.width) + 1
+        let height = F32(canvas.height) + 1
+        let most: F32 = 1e15
+        return back.m11.abs() * width + back.m21.abs() * height + back.m31.abs() <= most
+            && back.m12.abs() * width + back.m22.abs() * height + back.m32.abs() <= most
+    }
+
+    // The paint moved by the transform.
+    private static fn placed(_ paint: Paint, by placing: Matrix3x2) -> Paint {
+        match paint {
+            case .Linear(let ramp) => {
+                var moved = ramp
+                moved.transform = ramp.transform * placing
+                return .Linear(moved)
+            }
+            case .Radial(let ramp) => {
+                var moved = ramp
+                moved.transform = ramp.transform * placing
+                return .Radial(moved)
+            }
+            case .Conic(let ramp) => {
+                var moved = ramp
+                moved.transform = ramp.transform * placing
+                return .Conic(moved)
+            }
+            case .Pattern(let tile) => {
+                var moved = tile
+                moved.transform = tile.transform * placing
+                return .Pattern(moved)
+            }
+            case _ => return paint
+        }
+    }
+
+    // ---- Dashes -------------------------------------------------------------
+
+    // Whether the stroke cuts the path into more pieces than are drawn, by
+    // the length of its lines and of its curves' control points.
+    private static fn hasTooManyDashes(_ path: Path2D, _ stroke: Stroke) -> Bool {
+        if stroke.dash.isEmpty {
+            return false
+        }
+
+        var turn: F64 = 0
+        for length in stroke.dash {
+            turn += F64(length)
+        }
+
+        if !(turn > 0) {
+            return false
+        }
+
+        var whole: F64 = 0
+        var first = PointF.zero
+        var last = PointF.zero
+        for step in path.steps {
+            match step {
+                case .MoveTo(let p) => {
+                    first = p
+                    last = p
+                }
+                case .LineTo(let p) => {
+                    whole += apart(last, p)
+                    last = p
+                }
+                case .QuadTo(let c, let p) => {
+                    whole += apart(last, c) + apart(c, p)
+                    last = p
+                }
+                case .CubicTo(let c1, let c2, let p) => {
+                    whole += apart(last, c1) + apart(c1, c2) + apart(c2, p)
+                    last = p
+                }
+                case .Close => {
+                    whole += apart(last, first)
+                    last = first
+                }
+            }
+        }
+
+        return !(whole / turn * F64(stroke.dash.count) <= mostDashes)
+    }
+
+    private static fn apart(_ a: PointF, _ b: PointF) -> F64 => (F64(a.x) - F64(b.x)).abs() + (F64(a.y) - F64(b.y)).abs()
+}
