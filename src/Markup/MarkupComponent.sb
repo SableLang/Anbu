@@ -152,21 +152,26 @@ import Anbu.Reactive
 ///         var ticks = 0
 ///
 ///         fn appeared(_ link: MarkupCodeLink) {
-///             Clock.listening = {
-///                 ticks += 1
-///                 link.refresh()
+///             unsafe {
+///                 Clock.listening = {
+///                     ticks += 1
+///                     link.refresh()
+///                 }
 ///             }
 ///             link.onDisappear {
-///                 Clock.listening = none
-///                 Clock.stops += 1
+///                 unsafe {
+///                     Clock.listening = none
+///                     Clock.stops += 1
+///                 }
 ///             }
 ///         }
 ///     }
 ///     """#)
 /// enum Clock {
 ///     // A timer, stepped by hand: what it calls each tick, until stopped.
-///     static var listening: (() -> Void)? = none
-///     static var stops = 0
+///     // 'unsafe', as nothing keeps it to one thread but this example.
+///     unsafe static var listening: (() -> Void)? = none
+///     unsafe static var stops = 0
 /// }
 ///
 /// @markup(#"""
@@ -183,7 +188,7 @@ import Anbu.Reactive
 /// let scope = MarkupScope()
 /// scope.set("shown", signal: shown)
 /// let face = ClockFace.markupDocument(types: types).build(scope, on: scheduler).roots[0]
-/// if let tick = Clock.listening {
+/// if let tick = unsafe { Clock.listening } {
 ///     tick()
 /// }
 ///
@@ -191,7 +196,7 @@ import Anbu.Reactive
 /// assert(face.child(at: 0).child(at: 0).child(at: 0).text == "1")
 /// shown.value = false
 /// scheduler.flush()
-/// assert(face.childCount == 0 && Clock.stops == 1)
+/// assert(face.childCount == 0 && unsafe { Clock.stops } == 1)
 /// ```
 ///
 /// A new version of its document (a reload of a component,
@@ -253,8 +258,20 @@ public final class MarkupComponent: Element, TemplateHost {
     // way back of a 'bind:' on its tag, or nothing.
     var parameterWrites: ((any Any) -> Void)?[] = []
 
-    var slotNames: String[] = []
-    var slotHosts: Element[] = []
+    // Whether its document waits for a parameter it must be given.
+    var waiting: Bool = false
+
+    // The parameters its tag says as text, in a build hot reload made
+    // (`MarkupTarget.noteLiteral`).
+    package var literals: String[] = []
+
+    // The slots its document marks: the ones its build made, in document
+    // order, and then those no '@if', '@switch' or '@for' shows now.
+    var slotsHeld: MarkupComponentSlot[] = []
+
+    // The element that had the focus in what waits in the component, which
+    // lost it as it was moved and is given it back in its slot.
+    weak var focusHeld: Element? = none
 
     /// The templates its tag gave it, one for each slot at most, in the
     /// order given: what each `<slot>` of its document makes in place of
@@ -299,12 +316,238 @@ public final class MarkupComponent: Element, TemplateHost {
         }
 
         built = true
+        if needsParameter {
+            // Its code would read a parameter that holds nothing: it is
+            // built once the last one it must be given is.
+            waiting = true
+            content.isPending = true
+            settle()
+            return
+        }
+
+        construct()
+    }
+
+    // Whether a parameter its tag must give has given none it could read.
+    var needsParameter: Bool {
+        get {
+            var at = 0
+            while at < parameterKinds.count {
+                if parameterKinds[at].isRequired && MarkupParameter.holdsNone(parameterSignals[at].peek()) {
+                    return true
+                }
+
+                at += 1
+            }
+
+            return false
+        }
+    }
+
+    // Builds its document, the newest version of it, and shows in its slots
+    // what its tag has written so far.
+    fn construct() {
+        let early = waiting && slotsHeld.isEmpty ? children.toArray() : []
+        waiting = false
         content = template.build(scope, recording: made != none, on: scheduler, templates: templates)
         content.mount(in: self)
+        // What it takes itself comes after its own.
+        for child in early {
+            append(child)
+        }
 
-        collect(self)
+        settle()
+        follow(content)
         if let tell = made {
             tell(self)
+        }
+    }
+
+    // Hears when an '@if', '@switch' or '@for' of its document takes a slot
+    // out, or makes one.
+    fn follow(_ build: MarkupBuild) {
+        build.outletLeaving = [weak self] (outlet) => {
+            self?.park(outlet)
+        }
+
+        build.outletsChanged = [weak self] () => {
+            self?.settle()
+        }
+    }
+
+    // Takes what its tag wrote out of a slot about to go. In a document it
+    // waits in the component itself until the piece is built again, so that
+    // it never leaves: it keeps what it is showing, and is given the focus
+    // back.
+    fn park(_ outlet: MarkupOutlet<ElementTypes>) {
+        if !isAttached {
+            return
+        }
+
+        var at = 0
+        while at < slotsHeld.count {
+            if slotsHeld[at].outlet === outlet {
+                let given = slotsHeld[at].given
+                holdFocus(of: given)
+                for child in given {
+                    append(child)
+                }
+
+                slotsHeld[at].parked.append(contentsOf: given)
+            }
+
+            at += 1
+        }
+    }
+
+    // Remembers which element has the focus, where it is in one of these:
+    // an element that moves loses it.
+    fn holdFocus(of elements: Element[]) {
+        guard let had = document?.focused else {
+            return
+        }
+
+        if elements.contains(where: { $0.contains(had) }) {
+            focusHeld = had
+        }
+    }
+
+    // Finds the slots its document shows now and puts in each what its tag
+    // wrote for it. What was written for one that is not there stays in the
+    // element it was in, or one of its own, in no document, until it is.
+    fn settle() {
+        var found: MarkupComponentSlot[] = []
+        for outlet in content.outlets {
+            if outlet.isOver {
+                continue
+            }
+
+            var at = 0
+            while at < found.count && found[at].name != outlet.name {
+                at += 1
+            }
+
+            let slot = MarkupComponentSlot(name: outlet.name, host: outlet.element, outlet: outlet)
+            if at == found.count {
+                found.append(slot)
+            } else if comesBefore(outlet.element, found[at].host) {
+                found[at] = slot
+            }
+        }
+
+        if found.count > 1 {
+            found.sort(by: { self.comesBefore($0.host, $1.host) })
+        }
+
+        for marked in template.templateSlots {
+            if found.contains(where: { $0.name == marked.name }) {
+                continue
+            }
+
+            var kept: MarkupComponentSlot? = none
+            for held in slotsHeld {
+                if held.name == marked.name {
+                    kept = MarkupComponentSlot(name: held.name, host: held.host, outlet: held.outlet)
+                }
+            }
+
+            found.append(kept ?? MarkupComponentSlot(name: marked.name, host: Element("slot"), outlet: none))
+        }
+
+        // Read before any moves, as one slot's element may be another's now.
+        let before = slotsHeld
+        var written: Element[][] = []
+        for held in before {
+            held.outlet?.shows = false
+            let content = held.parked.isEmpty ? held.given : held.parked
+            holdFocus(of: content)
+            written.append(content)
+        }
+
+        for slot in found {
+            guard let outlet = slot.outlet else {
+                continue
+            }
+
+            outlet.shows = true
+            if outlet.own == none {
+                outlet.own = slot.host.children.filter { child in
+                    !written.contains(where: { $0.contains(where: { $0 === child }) })
+                }
+            }
+        }
+
+        slotsHeld = found
+        var at = 0
+        while at < before.count {
+            let host = namedHost(before[at].name) ?? before[at].host
+            for child in written[at] {
+                if child.parent !== host {
+                    host.append(child)
+                }
+            }
+
+            at += 1
+        }
+
+        // Unless what heard it go gave it to another.
+        if let had = focusHeld {
+            focusHeld = none
+            if let document = had.document {
+                if document.focused == none {
+                    document.focus(had)
+                }
+            }
+        }
+    }
+
+    // Whether an element is before another in the component's document
+    // order; one that is not in it yet comes last.
+    fn comesBefore(_ a: Element, _ b: Element) -> Bool {
+        let first = place(of: a)
+        let second = place(of: b)
+        if first.isEmpty || second.isEmpty {
+            return !first.isEmpty
+        }
+
+        var at = 0
+        while at < first.count && at < second.count {
+            if first[at] != second[at] {
+                return first[at] < second[at]
+            }
+
+            at += 1
+        }
+
+        return first.count < second.count
+    }
+
+    // Where an element is in it: the index at each level from here down,
+    // none where it is not in it.
+    fn place(of element: Element) -> Int[] {
+        var path: Int[] = []
+        var at = element
+        while at !== self {
+            guard let parent = at.parent else {
+                return []
+            }
+
+            path.append(at.indexInParent)
+            at = parent
+        }
+
+        path.reverse()
+        return path
+    }
+
+    // Whether an element is in what its tag wrote for a slot, whether or not
+    // its document shows the slot now.
+    package fn keeps(_ element: Element) -> Bool => slotsHeld.contains(where: { $0.host.contains(element) })
+
+    // Notes a parameter its tag says as text.
+    fn note(literal name: String) {
+        if !literals.contains(name) {
+            literals.append(name)
         }
     }
 
@@ -402,6 +645,13 @@ public final class MarkupComponent: Element, TemplateHost {
                 }
 
                 parameterSignals[at].value = held
+                if waiting && !content.isDisposed && !needsParameter {
+                    // What it reads as it is built is its own bindings'.
+                    scheduler.graph.untracked({
+                        construct()
+                    })
+                }
+
                 return true
             }
 
@@ -478,10 +728,23 @@ public final class MarkupComponent: Element, TemplateHost {
         return none
     }
 
+    // The none a parameter that holds none is given back as, where it takes
+    // one.
+    package fn unset(_ name: String) -> (any Any)? {
+        for kind in parameterKinds {
+            if kind.name == name {
+                return kind.isOptional ? kind.holding(provided: none) : none
+            }
+        }
+
+        return none
+    }
+
     /// Takes the parameters of a version of its document that it does not
     /// have yet, each starting where the scope it was given says or else
     /// at its default: what a reload does before building the new version
-    /// against `scope`. One it has keeps its value.
+    /// against `scope`. One it has keeps its value, where that is still of
+    /// its type, and takes what the new version says it takes.
     public fn declare(_ template: MarkupTemplate) {
         if template.hasCode {
             if !ownsScope {
@@ -529,14 +792,25 @@ public final class MarkupComponent: Element, TemplateHost {
         }
 
         for parameter in template.parameters {
-            var known = false
-            for kind in parameterKinds {
-                if kind.name == parameter.name {
-                    known = true
+            var known = -1
+            var at = 0
+            while at < parameterKinds.count {
+                if parameterKinds[at].name == parameter.name {
+                    known = at
                 }
+
+                at += 1
             }
 
-            if known {
+            if known >= 0 {
+                let changed = parameterKinds[known].typeName != parameter.typeName || parameterKinds[known].valueType != parameter.valueType
+                parameterKinds[known] = parameter
+                if changed {
+                    let signal = parameterSignals[known]
+                    signal.value = parameter.holding(signal.peek()) ?? parameter.initialValue
+                    give(parameter, signal)
+                }
+
                 continue
             }
 
@@ -553,16 +827,21 @@ public final class MarkupComponent: Element, TemplateHost {
             }
 
             let signal = Signal(initial, in: scheduler.graph, equals: (a, b) => BoxedValue.same(a, b))
-            let name = parameter.name
             parameterKinds.append(parameter)
             parameterSignals.append(signal)
             parameterWrites.append(none)
-            scope.set(parameter, signal: signal, written: [weak self] (value) => {
-                if let component = self {
-                    component.passBack(name, value)
-                }
-            })
+            give(parameter, signal)
         }
+    }
+
+    // Puts a parameter in the scope its document reads.
+    fn give(_ parameter: MarkupParameter, _ signal: Signal<any Any>) {
+        let name = parameter.name
+        scope.set(parameter, signal: signal, written: [weak self] (value) => {
+            if let component = self {
+                component.passBack(name, value)
+            }
+        })
     }
 
     /// Takes a new version of its document and what building it against
@@ -573,53 +852,19 @@ public final class MarkupComponent: Element, TemplateHost {
     /// version of the document put there, is not what was written into it:
     /// `own` names it, and it stays where it is.
     public fn adopt(_ template: MarkupTemplate, _ content: MarkupBuild, own: Element[:] = []) {
-        let names = slotNames
-        let hosts = slotHosts
-        // Read before any moves, as one slot's element may be another's now.
-        var written: Element[][] = []
-        for host in hosts {
-            var given: Element[] = []
-            for child in host.children {
-                if !own.contains(where: { $0 === child }) {
-                    given.append(child)
-                }
+        for held in slotsHeld {
+            if let outlet = held.outlet {
+                var all = outlet.own ?? []
+                all.append(contentsOf: own)
+                outlet.own = all
             }
-
-            written.append(given)
         }
 
         self.template = template
         self.content = content
-        slotNames = []
-        slotHosts = []
-        collect(self)
-        var at = 0
-        while at < names.count {
-            if let now = namedHost(names[at]) {
-                if now !== hosts[at] {
-                    for child in written[at] {
-                        now.append(child)
-                    }
-                }
-            }
-
-            at += 1
-        }
-    }
-
-    // Finds the slots, in document order; the first of a name is the one.
-    fn collect(_ element: Element) {
-        for child in element.children {
-            if child.tag == "slot" {
-                let name = child.attribute("name") ?? "default"
-                if !slotNames.contains(name) {
-                    slotNames.append(name)
-                    slotHosts.append(child)
-                }
-            }
-
-            collect(child)
-        }
+        waiting = false
+        settle()
+        follow(content)
     }
 
     /// Its type's styles (`ElementType.styles`): its document's `<style>`
@@ -647,24 +892,54 @@ public final class MarkupComponent: Element, TemplateHost {
     public override var typeStyles: TypeStyles? => source?.styles
 
     /// The names of the slots its document marks, in document order.
-    public var slots: String[] => slotNames
+    public var slots: String[] => slotsHeld.map { $0.name }
 
-    /// Its default slot, or itself where its document marks none.
+    /// Its default slot, or itself where its document marks none. While the
+    /// `@if` or `@switch` around the slot shows nothing it is an element in
+    /// no document, whose children go into the slot once it is there.
     public override var contentHost: Element {
         get => namedHost("default") ?? self
     }
 
     /// The slot of that name its document marks, or none.
     public override fn namedHost(_ name: String) -> Element? {
-        var at = 0
-        while at < slotNames.count {
-            if slotNames[at] == name {
-                return slotHosts[at]
+        for slot in slotsHeld {
+            if slot.name == name {
+                return slot.host
             }
-
-            at += 1
         }
 
         return none
+    }
+}
+
+// A slot of a component's document, and what its tag wrote for it.
+struct MarkupComponentSlot {
+    let name: String
+
+    // The '<slot>' of the document, or, while it is not there, an element in
+    // no document that keeps what it is to show.
+    let host: Element
+
+    // What the build says of it: none for one that was never built.
+    let outlet: MarkupOutlet<ElementTypes>?
+
+    // What was taken out of it as it went, until its document is built.
+    var parked: Element[] = []
+
+    init(name: String, host: Element, outlet: MarkupOutlet<ElementTypes>?) {
+        self.name = name
+        self.host = host
+        self.outlet = outlet
+    }
+
+    // What is in it that its document did not put there.
+    var given: Element[] {
+        get {
+            let own = outlet?.own ?? []
+            return host.children.filter { child in
+                !own.contains(where: { $0 === child })
+            }
+        }
     }
 }
