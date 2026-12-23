@@ -419,8 +419,10 @@ import `Anbu.Charts.Geo`.
   climb to its root; the mark is one compare on the rules that have it,
   and a document with no component's `<style>` marks nothing and loads
   nothing. Crossing the boundary is CSS's: `:host` and `:host(.wide)`
-  style the component's element, `::slotted(label)` what its slots hold
-  of the page, and `::part(title)` an element its document wrote with
+  style the component's element (`:scope`, which in the page's sheets is
+  the root where no `@scope` is around it, matches nothing there, so that
+  it does not reach the page's root by accident), `::slotted(label)` what
+  its slots hold of the page, and `::part(title)` an element its document wrote with
   `part="title"`, from the page's sheets or another component's
   (`Combinator.Part`): the element is reached from the nearest element
   above it that hosts the component that built it. Parts are elements, as

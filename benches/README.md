@@ -68,6 +68,7 @@ says when one no longer fails, so that it can be taken off.
 | `inline-layout` | one inline formatting pass over a page of 48 paragraphs, 4,657 boxes: words, padded spans that fragment across lines, `inline-block` badges, `super` and `middle` alignment, struts, four `text-align` keywords, and figures that split a run into two anonymous block boxes |
 | `float-layout` | one block pass over 1,616 boxes with floats in every section: placement, boxes that keep clear of them, and `clear` |
 | `grid-track-sizing` | one grid pass over 833 boxes, three grids deep, whose tracks mix every class § 12 branches on |
+| `grid-line-names` | one grid pass over twelve items placed by a line's name among 1,000 named lines, and among 4,000, which is to cost four times as much |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
 | `draw-text` | a screenful of text, 48 runs of 180 glyphs, played back in software from outlines read once, beside the same glyphs drawn with `Canvas.drawGlyphs` |
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
