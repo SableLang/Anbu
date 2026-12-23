@@ -18,7 +18,14 @@ import Sable.Text
 /// What the spec calls a parse error is a `SyntaxDiagnostic` on the token it
 /// was found in, and the token the spec says to produce is produced: an
 /// unterminated string is a `StringToken`, a newline in one a
-/// `BadStringToken`, and tokenizing never stops early.
+/// `BadStringToken`, and tokenizing never stops early. A comment the input
+/// ends in has no token of its own, so its diagnostic is on the
+/// `EndOfFileToken` it hangs on.
+///
+/// Brackets nest `deepest` deep and no deeper: what is nested further is one
+/// `DeepBlockToken`, with a diagnostic. This is the one place that limits it,
+/// so that whatever reads the tokens, or a tree made of them, may call
+/// itself for each bracket.
 ///
 /// ```sable
 /// var tokens = AcssTokenizer("a.b { width: 2px }")
@@ -36,6 +43,17 @@ public struct AcssTokenizer {
     // Where the token being made starts, its leading trivia counted, so that
     // a diagnostic's span is relative to that as GreenNode wants.
     var tokenStart: Int = 0
+
+    // The brackets that are open here, each as the kind that closes it.
+    var closers: AcssKind[] = []
+
+    // Where a comment the input ended in started, until its diagnostic is
+    // given.
+    var unclosedComment: Int? = none
+
+    /// How many brackets may be open at once. Far more than a sheet written
+    /// by hand has, and few enough for a thread with a small stack.
+    public static var deepest: Int => 64
 
     /// Reads the text.
     public init(_ text: String) {
@@ -72,10 +90,67 @@ public struct AcssTokenizer {
     /// leading trivia. At the end of the input it is `EndOfFileToken`, of no
     /// text, as often as it is asked for.
     public mutating fn next() -> GreenNode {
+        let token = scan()
+        let kind = AcssKind.of(token.kind) ?? .EndOfFileToken
+        guard let closer = AcssTokenizer.closer(of: kind) else {
+            if !closers.isEmpty && closers[closers.count - 1] == kind {
+                closers.removeLast()
+            }
+
+            return token
+        }
+
+        if closers.count < AcssTokenizer.deepest {
+            closers.append(closer)
+            return token
+        }
+
+        // Nested too deeply: on to the bracket that closes it, in one token.
+        let from = tokenStart
+        var inside = [closer]
+        while !inside.isEmpty && at < bytes.count {
+            let inner = AcssKind.of(scan().kind) ?? .EndOfFileToken
+            if let next = AcssTokenizer.closer(of: inner) {
+                inside.append(next)
+            } else if inside[inside.count - 1] == inner {
+                inside.removeLast()
+            }
+        }
+
+        tokenStart = from
+        return bad(.DeepBlockToken, from + token.leadingWidth, token.leadingTrivia, AcssDiagnostics.nestedTooDeeply)
+    }
+
+    /// The kind that closes what a token of that kind opens: a `)` for a
+    /// `(` or a function, a `]` for a `[` and a `}` for a `{`; none for a
+    /// token that opens nothing.
+    ///
+    /// ```sable
+    /// assert(AcssTokenizer.closer(of: .FunctionToken) == AcssKind.CloseParenToken)
+    /// assert(AcssTokenizer.closer(of: .CloseParenToken) == none)
+    /// ```
+    public static fn closer(of kind: AcssKind) -> AcssKind? {
+        return match kind {
+            case .OpenParenToken, .FunctionToken => .CloseParenToken
+            case .OpenSquareToken                => .CloseSquareToken
+            case .OpenBraceToken                 => .CloseBraceToken
+            default                              => none
+        }
+    }
+
+    // The next token, however deep.
+    mutating fn scan() -> GreenNode {
         tokenStart = at
         let leading = trivia()
         if at >= bytes.count {
-            return .token(AcssKind.EndOfFileToken.raw, "", leading: leading)
+            var diagnostics: SyntaxDiagnostic[] = []
+            if let from = unclosedComment {
+                let span = TextSpan(start: from - tokenStart, length: at - from)
+                diagnostics.append(SyntaxDiagnostic(AcssDiagnostics.unclosedComment, span))
+                unclosedComment = none
+            }
+
+            return .token(AcssKind.EndOfFileToken.raw, "", leading: leading, diagnostics: diagnostics)
         }
 
         let start = at
@@ -231,9 +306,11 @@ public struct AcssTokenizer {
 
             if bytes[at] == 0x2F && at + 1 < bytes.count && bytes[at + 1] == 0x2A {
                 at += 2
+                unclosedComment = start
                 while at < bytes.count {
                     if bytes[at] == 0x2A && at + 1 < bytes.count && bytes[at + 1] == 0x2F {
                         at += 2
+                        unclosedComment = none
                         break
                     }
 
@@ -338,14 +415,15 @@ public struct AcssTokenizer {
         let value = name()
         if at < bytes.count && bytes[at] == 0x28 {
             at += 1
-            if !AcssTokenizer.asciiEquals(value, "url") {
+            if !AcssTokenizer.asciiEquals(AcssText.unescape(value), "url") {
                 return make(.FunctionToken, start, leading)
             }
 
-            // 'url(' before a quote is a function, and the string in it is a
-            // token of its own; before anything else it is one URL token.
+            // 'url(' before a quote, whatever white space is between them, is
+            // a function, and the string in it is a token of its own; before
+            // anything else it is one URL token.
             var after = at
-            while after < bytes.count && isWhitespace(bytes[after]) && after < at + 2 {
+            while after < bytes.count && isWhitespace(bytes[after]) {
                 after += 1
             }
 
@@ -538,7 +616,8 @@ public struct AcssTokenizer {
     // ---- Code points ------------------------------------------------------
 
     // Whether an identifier may start with the scalar at the offset: a
-    // letter, '_', or one of the ident code points above ASCII.
+    // letter, '_', a null, which stands for U+FFFD (§ 3.3), or one of the
+    // ident code points above ASCII.
     fn isNameStartByte(_ from: Int) -> Bool {
         if from >= bytes.count {
             return false
@@ -546,7 +625,7 @@ public struct AcssTokenizer {
 
         let byte = bytes[from]
         if byte < 0x80 {
-            return isLetter(byte) || byte == 0x5F
+            return isLetter(byte) || byte == 0x5F || byte == 0
         }
 
         return AcssTokenizer.isIdentScalar(scalar(from))
@@ -560,7 +639,7 @@ public struct AcssTokenizer {
 
         let byte = bytes[from]
         if byte < 0x80 {
-            return isLetter(byte) || isDigit(byte) || byte == 0x5F || byte == 0x2D
+            return isLetter(byte) || isDigit(byte) || byte == 0x5F || byte == 0x2D || byte == 0
         }
 
         return AcssTokenizer.isIdentScalar(scalar(from))
@@ -680,8 +759,9 @@ public struct AcssTokenizer {
         return (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x41 && byte <= 0x5A)
     }
 
+    // Not a null, which stands for U+FFFD.
     fn isNonPrintable(_ byte: U8) -> Bool {
-        return byte <= 0x08 || byte == 0x0B || (byte >= 0x0E && byte <= 0x1F) || byte == 0x7F
+        return (byte >= 0x01 && byte <= 0x08) || byte == 0x0B || (byte >= 0x0E && byte <= 0x1F) || byte == 0x7F
     }
 
     // ---- Making the token -------------------------------------------------
