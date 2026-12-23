@@ -95,6 +95,10 @@ struct BlockPass {
     // layout — a single alignment subject stretches nowhere. `flex-start`
     // is as much a keyword as `start`, and keeps the margins in.
     //
+    // And a `line-clamp`, whose container is an independent formatting
+    // context by CSS Overflow 4 § 5.3.1, so that a clamp in a clamp counts
+    // lines of its own.
+    //
     // A box whose writing mode is not its parent's establishes one too
     // (CSS Writing Modes 4 § 3.2), which is asked where it matters rather
     // than here, on every box of every tree: its margins collapse with
@@ -109,6 +113,7 @@ struct BlockPass {
             || !style.alignContent.stretches
             || style.float != .None
             || style.containment.isIndependentFormattingContext
+            || (tree.clampCount > 0 && tree.lineBoxStyles[index].clamp > 0)
     }
 
     // Whether a box in a block container keeps clear of the floats beside
@@ -181,6 +186,120 @@ struct BlockPass {
 
     // ── The algorithm ───────────────────────────────────────────────────
 
+    // `layout`, in a tree with a `line-clamp`: under the box's own, under
+    // the one it is in, or, where it establishes a formatting context of its
+    // own, under none (CSS Overflow 4 § 5.2). In a function of its own, so
+    // that what it holds is not in the frame every level keeps (#195).
+    @inline(never)
+    fn layoutAmongClamps(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ availableHeight: F32,
+        _ direction: WritingDirection,
+        _ widthSizingMode: SizingMode,
+        _ heightSizingMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int,
+        _ marginAxisRow: F32,
+        _ marginAxisColumn: F32
+    ) {
+        let outer = tree.lineClamp
+        let line = tree.lineBoxStyles[index]
+        let keeps = line.clamp == 0 && outer.isActive && !opensFloatContext(index)
+        if !keeps {
+            var own = LineClampScope()
+            if line.clamp > 0 {
+                own.container = index
+                own.limit = line.clamp
+                own.ellipsis = line.ellipsis
+            }
+
+            tree.lineClamp = own
+        }
+
+        layout(
+            index,
+            availableWidth,
+            availableHeight,
+            direction,
+            widthSizingMode,
+            heightSizingMode,
+            ownerWidth,
+            ownerHeight,
+            performLayout,
+            currentDepth,
+            marginAxisRow,
+            marginAxisColumn
+        )
+        if !keeps {
+            tree.lineClamp = outer
+        }
+    }
+
+    // Says that an in-flow child is about to be laid out for good inside a
+    // clamp, `lines` lines into it: the walks in the child count on from
+    // there. A child that is a text is asked now how many it has at the
+    // border-box `width` it gets, and told how many of them show.
+    @inline(never)
+    fn enterClamped(_ child: Int, _ width: F32, _ lines: Int, _ direction: WritingDirection, _ innerWidth: F32) {
+        tree.lineClamp.lines = lines
+        tree.lineClamp.leaf = -1
+        let isApart = opensFloatContext(child)
+        if isApart && !tree.flags[child].contains(.HasMeasureFunction) {
+            return
+        }
+
+        tree.forgetAnswers(child)
+        if lines == LineClampScope.past || !tree.flags[child].contains(.HasMeasureFunction) {
+            return
+        }
+
+        let style = tree.styles[child]
+        let left = tree.lineClamp.limit - lines
+        let inset = StyleResolution.paddingAndBorderForAxis(style, .Row, direction, innerWidth)
+            + StyleResolution.scrollbarGutterForAxis(style, .Row)
+        let drawn = tree.lineBoxStyles[child]
+        tree.lineBoxStyles[child].lineLimit = left
+        tree.lineBoxStyles[child].continues = false
+        tree.lineBoxStyles[child].lineCount = 0
+        _ = tree.measure(
+            child,
+            MeasureRequest(
+                node: LayoutNodeId(child),
+                availableWidth: LayoutMath.larger(0, width - inset),
+                widthMode: .Exactly,
+                availableHeight: .nan,
+                heightMode: .Undefined
+            )
+        )
+        let count = tree.lineBoxStyles[child].lineCount
+        let isAnonymous = tree.lineBoxStyles[child].isAnonymous
+        tree.lineBoxStyles[child] = drawn
+        if count == 0 || (isApart && !isAnonymous) {
+            return
+        }
+
+        let continues = count == left && InlinePass(pass).isFollowed(child)
+        tree.lineClamp.leaf = child
+        tree.lineClamp.leafLimit = left
+        tree.lineClamp.leafContinues = continues
+        tree.lineClamp.lines = count > left || continues ? LineClampScope.past : lines + count
+    }
+
+    // Says that it was: nothing it answered is kept, as the next layout may
+    // find it after other lines, and after the clamp point it is cut away.
+    @inline(never)
+    fn leaveClamped(_ child: Int, _ linesBefore: Int, _ performLayout: Bool) {
+        tree.lineClamp.leaf = -1
+        if performLayout && linesBefore == LineClampScope.past {
+            tree.cutAway(child)
+        } else if tree.flags[child].contains(.HasMeasureFunction) || !opensFloatContext(child) {
+            tree.forgetAnswers(child)
+        }
+    }
+
     // Lays a block container out, and records what its margins collapsed
     // to for its own parent to read.
     fn layout(
@@ -248,6 +367,8 @@ struct BlockPass {
             rawWidth = availableWidth - marginAxisRow
         } else {
             let probeWidth = availableWidth.isNaN ? .nan : availableWidth - marginAxisRow - c.insetRow
+            // The lines of a child asked how wide it is are not counted.
+            let lines = tree.lineClamp.lines
             rawWidth = contentWidth(
                 index,
                 direction,
@@ -258,6 +379,7 @@ struct BlockPass {
                 currentDepth
             )
                 + c.insetRow
+            tree.lineClamp.lines = lines
         }
 
         let outerWidth = pass.boundAxis(index, .Row, direction, rawWidth, ownerWidth, ownerWidth)
@@ -268,11 +390,11 @@ struct BlockPass {
         // A tree with a float or a `clear` in it walks the children among
         // them, and that is one test per container for a tree without. So
         // does a container with a run of inline-level children in it, whose
-        // runs are § 9.2.1.1's anonymous block boxes: that walk is the one
-        // that knows them, so that `walkChildren` — the walk every
+        // runs are § 9.2.1.1's anonymous block boxes, and one in a
+        // `line-clamp`: that walk is the one that knows them, so that `walkChildren` — the walk every
         // float-free tree of block boxes runs — pays nothing per child for
         // the fact that they exist.
-        let walk = tree.hasFloats || (tree.hasInlineLevel && holdsInlineLevelChild(index))
+        let walk = tree.hasFloats || (tree.hasInlineLevel && holdsInlineLevelChild(index)) || tree.lineClamp.isActive
             ? walkAmongFloatsInScope(
                 index,
                 direction,
@@ -561,8 +683,8 @@ struct BlockPass {
         }
 
         // The ellipsis the container draws on one of the lines goes along.
-        if !tree.lineBoxStyles.isEmpty && !tree.lineBoxStyles[index].ellipsisX.isNaN {
-            tree.lineBoxStyles[index].ellipsisBaseline += offset
+        if !tree.lineBoxStyles.isEmpty && tree.lineBoxStyles[index].drawsEllipses {
+            tree.moveLineEllipses(index, by: offset)
         }
 
         let childCount = tree.layoutChildCount(index)
@@ -1290,9 +1412,8 @@ struct BlockPass {
         _ top: F32,
         _ performLayout: Bool,
         _ currentDepth: Int,
-        startsContainer: Bool,
-        linesBefore: Int
-    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32, end: Int, lines: Int, isClamped: Bool) {
+        startsContainer: Bool
+    ) -> (contentHeight: F32, firstBaseline: F32, lastBaseline: F32, end: Int) {
         let end = InlinePass.anonymousRunEnd(tree, index, start)
         let walk = InlinePass(pass).walkLines(
             index,
@@ -1308,17 +1429,9 @@ struct BlockPass {
             false,
             performLayout,
             currentDepth,
-            startsContainer: startsContainer,
-            linesBefore: linesBefore
+            startsContainer: startsContainer
         )
-        return (
-            contentHeight: walk.contentHeight,
-            firstBaseline: walk.firstBaseline,
-            lastBaseline: walk.lastBaseline,
-            end: end,
-            lines: walk.lines,
-            isClamped: walk.isClamped
-        )
+        return (contentHeight: walk.contentHeight, firstBaseline: walk.firstBaseline, lastBaseline: walk.lastBaseline, end: end)
     }
 
     // The width a run of inline-level children wants, and where it ends.
@@ -1449,8 +1562,10 @@ struct BlockPass {
             performLayout,
             currentDepth
         )
+        // But what a clamp cuts off ends at its last line, floats and all
+        // (CSS Overflow 4 § 5.3.1).
         let lowest = context.lowestBottom()
-        if lowest != -F32.infinity {
+        if lowest != -F32.infinity && !tree.lineClamp.isCut {
             walk.contentHeight = LayoutMath.larger(walk.contentHeight, lowest + insetBottom)
         }
 
@@ -1509,18 +1624,17 @@ struct BlockPass {
     // - The origin. Each child is laid out with the exclusion list's
     //   origin on its own border box, so the floats it places land in the
     //   formatting context's coordinates.
-    // - A child that clears, or that keeps clear of the floats, has to be
-    //   MEASURED before it can be placed, and placed before it can be laid
-    //   out: where it goes depends on the margins that escape from inside
-    //   it, which only its own layout knows, and where its floats go
-    //   depends on where it went. So it is measured first, the floats that
-    //   measurement placed are forgotten, and it is laid out for real at an
-    //   origin the list can trust.
+    // - A child that keeps clear of the floats has to be MEASURED before it
+    //   can be placed, and placed before it can be laid out: where it goes
+    //   depends on its size and on the margins that escape from inside it,
+    //   which only its own layout knows. So it is measured first, the
+    //   floats that measurement placed are forgotten, and it is laid out for
+    //   real at an origin the list can trust.
     // - Any other child is laid out ONCE, at the origin the margins before
-    //   it put it — Vixen measured every child twice here — and again only
-    //   where a margin escaping from inside it moved it after all. Under a
-    //   cache that floats have to bypass, two layouts a level is two to
-    //   the depth of the tree.
+    //   it and the floats it clears put it — Vixen measured every child
+    //   twice here — and again only where a margin escaping from inside it
+    //   moved it after all. Under a cache that floats have to bypass, two
+    //   layouts a level is two to the depth of the tree.
     private fn walkChildrenAmongFloats(
         _ index: Int,
         _ direction: WritingDirection,
@@ -1556,16 +1670,27 @@ struct BlockPass {
         var lastLineBaseline = F32.nan
         // An outside marker with a block after it.
         var hanging = -1
-        // How many lines the runs so far had, which `line-clamp` counts
-        // together, and where the last of them it shows ends, with its
-        // baseline and how many floats were placed by then.
-        var lines = 0
+        // Whether a `line-clamp` counts the lines, whether its clamp point
+        // was before all of this, and, where it is in here, where what it
+        // shows ends, the margin and the baseline that ends with, and how
+        // many floats were placed by then.
+        let clamps = tree.lineClamp.isActive
+        let isPast = clamps && tree.lineClamp.isCut
         var clampedEnd = F32.nan
+        var clampedMargin = CollapsibleMargin.zero
         var clampedBaseline = F32.nan
         var clampedMark = 0
         let childCount = tree.layoutChildCount(index)
         var position = 0
         while position < childCount {
+            if clamps && !isPast && clampedEnd.isNaN && tree.lineClamp.isCut {
+                clampedEnd = committed
+                clampedMargin = active
+                clampedBaseline = lastLineBaseline
+                clampedMark = context.mark
+            }
+
+            let linesBefore = tree.lineClamp.lines
             let child = tree.layoutChildAt(index, position)
             position += 1
             // CSS 2.1 § 9.2.1.1: a block container holding both kinds of
@@ -1598,17 +1723,9 @@ struct BlockPass {
                     committed + runAdvance,
                     performLayout,
                     currentDepth,
-                    startsContainer: inFlowCount == 1,
-                    linesBefore: lines
+                    startsContainer: inFlowCount == 1
                 )
                 let runEnd = run.end
-                lines = run.lines
-                if run.isClamped {
-                    clampedEnd = run.contentHeight
-                    clampedBaseline = run.lastBaseline
-                    clampedMark = context.mark
-                }
-
                 allCollapseThrough = false
                 stillCollapsingWithFirst = false
                 committed = run.contentHeight
@@ -1649,6 +1766,10 @@ struct BlockPass {
                     performLayout,
                     currentDepth
                 )
+                if clamps && performLayout && tree.lineClamp.isCut {
+                    tree.cutAway(child)
+                }
+
                 continue
             }
 
@@ -1699,7 +1820,8 @@ struct BlockPass {
             var advance = guess
             var clearanceApplied = false
             var floatLeft = F32.nan
-            if avoids || clear != .None {
+            let clearPoint = context.clearancePoint(clear)
+            if avoids {
                 let mark = context.mark
                 context.originX = containerOriginX + insetLeft
                 context.originY = containerOriginY + committed + guess
@@ -1728,11 +1850,13 @@ struct BlockPass {
                 advance = escapesTopEdge
                     ? 0
                     : active.with(tree.results[child].topCollapsibleMargin.with(marginTop)).collapsed
+            }
+
+            if avoids || clear != .None {
                 // Clearance SPENDS the margin that would have positioned
                 // the box rather than being added to it.
                 // `float_forced_clearance_adjoining_float` is a 400-point
                 // top margin over a 50-point float, and Chrome answers 50.
-                let clearPoint = context.clearancePoint(clear)
                 if !clearPoint.isNaN && committed + advance < clearPoint {
                     advance = clearPoint - committed
                     clearanceApplied = true
@@ -1801,6 +1925,10 @@ struct BlockPass {
             context.originNode = child
             context.originDirection = direction
             forgetCachedAnswers(child)
+            if clamps {
+                enterClamped(child, size.width, linesBefore, direction, innerWidth)
+            }
+
             _ = pass.layoutInternal(
                 child,
                 size.width + marginStart + marginEnd,
@@ -1814,16 +1942,26 @@ struct BlockPass {
                 currentDepth
             )
             let topSet = tree.results[child].topCollapsibleMargin.with(marginTop)
-            if !(avoids || clear != .None) {
+            if !avoids {
                 // Laid out at the origin its own top margin gave it; if a
                 // margin escaping from inside it moves it, its floats were
                 // placed at the wrong height, and it is laid out again
                 // where it really is.
+                let guessed = advance
                 advance = escapesTopEdge ? 0 : active.with(topSet).collapsed
-                if advance != guess {
+                clearanceApplied = !clearPoint.isNaN && committed + advance < clearPoint
+                if clearanceApplied {
+                    advance = clearPoint - committed
+                }
+
+                if advance != guessed {
                     context.rollBack(to: mark)
                     context.originY = containerOriginY + committed + advance
                     forgetCachedAnswers(child)
+                    if clamps {
+                        enterClamped(child, size.width, linesBefore, direction, innerWidth)
+                    }
+
                     _ = pass.layoutInternal(
                         child,
                         size.width + marginStart + marginEnd,
@@ -1837,6 +1975,10 @@ struct BlockPass {
                         currentDepth
                     )
                 }
+            }
+
+            if clamps {
+                leaveClamped(child, linesBefore, performLayout)
             }
 
             context.originX = containerOriginX
@@ -1924,12 +2066,13 @@ struct BlockPass {
         }
 
         if !clampedEnd.isNaN {
-            // The container ends below the last line its clamp shows: what
-            // is after it neither makes it taller, nor has a margin that
-            // goes out through its bottom edge, nor shortens the lines of
-            // what follows it.
+            // The container ends with the child the last line shown is in,
+            // edges, margin and all (CSS Overflow 4 § 5.3.1): what is after
+            // it neither makes it taller, nor has a margin that goes out
+            // through its bottom edge, nor shortens the lines of what
+            // follows it.
             committed = clampedEnd
-            active = .zero
+            active = clampedMargin
             lastLineBaseline = clampedBaseline
             context.rollBack(to: clampedMark)
         }
@@ -2202,7 +2345,7 @@ struct BlockPass {
         let free = context.clampedBand(top, slice, clampLeft, clampRight)
         let side = style.float.resolved(direction)
         let marginLeft = side == .Left ? free.left : free.right - marginWidth
-        context.placed.append(PlacedFloat(
+        context.place(PlacedFloat(
             side: side,
             left: marginLeft,
             right: marginLeft + marginWidth,

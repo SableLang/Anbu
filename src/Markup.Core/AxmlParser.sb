@@ -48,6 +48,27 @@ public struct AxmlParser {
     /// it sits.
     var openElements: String[] = []
 
+    /// How deep elements and directive bodies may nest, a document's own
+    /// content at 0. One written deeper is an error (`M209`) and is kept
+    /// unread, as `SkippedTokens`: reading, binding, building and laying
+    /// out go down a level with a call inside a call, and a file no person
+    /// wrote would run out of stack in whichever comes first.
+    ///
+    /// ```sable
+    /// let deep = AxmlParser.deepest + 1
+    /// let text = "<a>".repeated(deep) + "</a>".repeated(deep)
+    /// let tree = AxmlParser.parse(text)
+    /// assert(tree.diagnostics.count == 1 && tree.diagnostics[0].code == "M209")
+    /// assert(tree.root.fullText == text)
+    /// ```
+    public static let deepest: Int = 256
+
+    // How deep the content being parsed is, and whether an 'else if' was
+    // left unread for being too deep, which is what an 'else' in content is
+    // then.
+    var depth: Int = 0
+    var cut: Bool = false
+
     // How many nodes this parse took whole from the old tree. Counted here
     // rather than read off SyntaxReuse because a candidate may still be
     // turned down after it is offered (see 'aligned').
@@ -332,7 +353,8 @@ public struct AxmlParser {
         var defaultValue: GreenNode? = none
         if kind() == .EqualsToken {
             equals = take()
-            defaultValue = expect(.TextToken, AxmlDiagnostics.malformedParam, "the parameter's default")
+            let wanted = "the parameter's default"
+            defaultValue = atDefault() ? take() : missing(.TextToken, AxmlDiagnostics.malformedParam, [wanted, AxmlParser.describe(token())])
         }
 
         return ParamDirectiveSyntax.make(keyword: keyword, name: name, colon: colon, type: type, equals: equals, defaultValue: defaultValue)
@@ -371,7 +393,9 @@ public struct AxmlParser {
 
     mutating fn content() -> GreenNode {
         var items: GreenNode[] = []
+        depth += 1
         contentInto(&items)
+        depth -= 1
         return .list(items)
     }
 
@@ -396,7 +420,16 @@ public struct AxmlParser {
     }
 
     mutating fn contentNode() -> GreenNode? {
-        return match kind() {
+        let current = kind()
+        if cut || depth >= AxmlParser.deepest {
+            let after = cut && current == .ElseKeyword
+            cut = false
+            if after || AxmlParser.nests(current) {
+                return tooDeep()
+            }
+        }
+
+        return match current {
             case .LessThanToken  => atStyleTag() ? styleBlock() : element()
             case .TextToken      => TextSyntax.make(token: take())
             case .AtToken        => interpolation()
@@ -410,6 +443,61 @@ public struct AxmlParser {
             case .BadToken       => skipped([take()], AxmlDiagnostics.badByteInTag)
             default              => none
         }
+    }
+
+    // Whether a token starts what has content of its own.
+    static fn nests(_ kind: AxmlKind) -> Bool {
+        return match kind {
+            case .LessThanToken, .IfKeyword, .ForKeyword, .RowsKeyword, .SwitchKeyword => true
+            default                                                                    => false
+        }
+    }
+
+    // An element or a directive nested deeper than any is read, with all
+    // that is in it, or the rest of an '@if' from an 'else if' on: its
+    // tokens in a row, up to the one that closes it.
+    mutating fn tooDeep() -> GreenNode {
+        var all: GreenNode[] = []
+        var elements = 0
+        var braces = 0
+        var ending = false
+        while kind() != .EndOfFileToken {
+            let current = kind()
+            if elements == 0 && braces == 0 && !all.isEmpty && AxmlParser.endsContent(current) {
+                // What is around it ends here, and it was not finished.
+                break
+            }
+
+            if current == .CloseBraceToken && braces == 0 {
+                break
+            }
+
+            all.append(take())
+            var closed = false
+            if current == .LessThanToken || current == .LessThanSlashToken {
+                ending = current == .LessThanSlashToken
+            } else if current == .GreaterThanToken {
+                elements += ending ? -1 : 1
+                closed = ending
+            } else if current == .SlashGreaterThanToken {
+                closed = true
+            } else if current == .OpenBraceToken {
+                braces += 1
+            } else if current == .CloseBraceToken {
+                braces -= 1
+                closed = kind() != .ElseKeyword && kind() != .EmptyKeyword
+            }
+
+            if elements < 0 {
+                elements = 0
+            }
+
+            if closed && elements == 0 && braces == 0 {
+                break
+            }
+        }
+
+        return skipped(all, AxmlDiagnostics.nestedTooDeep, ["\(AxmlParser.deepest)"])
     }
 
     // What the recovery could not use, kept where it was written. The
@@ -475,8 +563,18 @@ public struct AxmlParser {
 
         if AxmlParser.isDirectiveKeyword(current) {
             var all = [take()]
-            while kind() == .NameToken || kind() == .StaticKeyword || kind() == .EqualsToken {
+            while true {
+                let next = kind()
+                if next != .NameToken && next != .StaticKeyword && next != .ColonToken && next != .TypeToken && next != .EqualsToken {
+                    break
+                }
+
                 all.append(take())
+                // A '@param''s default, to the end of its line.
+                if next == .EqualsToken && current == .ParamKeyword && atDefault() {
+                    all.append(take())
+                    break
+                }
             }
 
             return skipped(all, AxmlDiagnostics.lateHeader, [all[0].text])
@@ -486,7 +584,24 @@ public struct AxmlParser {
             return skipped([take()], AxmlDiagnostics.strayCloseBrace)
         }
 
-        return skipped([take()], AxmlDiagnostics.misplaced, [AxmlParser.describe(token())])
+        let what = AxmlParser.describe(token())
+        return skipped([take()], AxmlDiagnostics.misplaced, [what])
+    }
+
+    // Whether the text here is the default of the '@param' whose '=' was
+    // just taken, and not content on a line after it.
+    fn atDefault() -> Bool {
+        if kind() != .TextToken {
+            return false
+        }
+
+        for trivia in token().leadingTrivia {
+            if trivia.text.contains("\n") || trivia.text.contains("\r") {
+                return false
+            }
+        }
+
+        return !token().text.hasPrefix("\n") && !token().text.hasPrefix("\r")
     }
 
     /// Whether a kind is one of the document's header keywords, which after
@@ -521,6 +636,11 @@ public struct AxmlParser {
         }
 
         guard let count = aligned(candidate) else {
+            return none
+        }
+
+        // One that fits where it was may be nested too deep where it is.
+        if depth + AxmlParser.height(candidate) > AxmlParser.deepest {
             return none
         }
 
@@ -624,6 +744,25 @@ public struct AxmlParser {
         }
 
         return mine.count
+    }
+
+    // How many levels of content a node has in it.
+    static fn height(_ node: GreenNode) -> Int {
+        if node.isToken {
+            return 0
+        }
+
+        var deepest = 0
+        for i in 0..<node.slotCount {
+            if let child = node.slot(i) {
+                let below = AxmlParser.height(child)
+                deepest = below > deepest ? below : deepest
+            }
+        }
+
+        // An 'else' is one as well: an 'else if' is parsed inside the last.
+        let nests = node.kind == AxmlKind.Element.raw || node.kind == AxmlKind.MarkupBlock.raw || node.kind == AxmlKind.SwitchSection.raw || node.kind == AxmlKind.ElseClause.raw
+        return nests ? deepest + 1 : deepest
     }
 
     // The tokens of a green node, in order.
@@ -774,7 +913,14 @@ public struct AxmlParser {
             return AttributeSyntax.make(name: name, equals: none, value: none)
         }
 
-        let equals = take()
+        // An '=' with nothing after it says so itself, but where what is
+        // there is a mistake the lexer told.
+        var equals = take()
+        if kind() != .QuoteToken && kind() != .AtToken && !token().containsDiagnostics {
+            let span = TextSpan(start: equals.leadingWidth, length: equals.text.utf8Count)
+            equals = equals.adding(diagnostics: [SyntaxDiagnostic(AxmlDiagnostics.missingAttributeValue, span, ["a quoted value or an '@' expression after the '='", AxmlParser.describe(token())])])
+        }
+
         return AttributeSyntax.make(name: name, equals: equals, value: attributeValue())
     }
 
@@ -829,7 +975,11 @@ public struct AxmlParser {
         let body = markupBlock()
         var elseClause: GreenNode? = none
         if kind() == .ElseKeyword {
-            elseClause = self.elseClause()
+            if depth + 1 >= AxmlParser.deepest && kind(1) == .IfKeyword {
+                cut = true
+            } else {
+                elseClause = self.elseClause()
+            }
         }
 
         return IfSyntax.make(keyword: keyword, openParen: openParen, condition: condition, closeParen: closeParen, body: body, elseClause: elseClause)
@@ -837,7 +987,10 @@ public struct AxmlParser {
 
     mutating fn elseClause() -> GreenNode {
         let keyword = take()
-        return ElseClauseSyntax.make(keyword: keyword, body: kind() == .IfKeyword ? ifDirective() : markupBlock())
+        depth += 1
+        let body = kind() == .IfKeyword ? ifDirective() : markupBlock()
+        depth -= 1
+        return ElseClauseSyntax.make(keyword: keyword, body: body)
     }
 
     mutating fn forDirective() -> GreenNode {
