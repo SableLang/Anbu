@@ -111,6 +111,9 @@ public final class LayoutTree {
     // every tree the pass lays out whole, and kept between passes.
     var refused: Int[] = []
 
+    // The same, to look a box up in: each is asked more than once.
+    var refusedNodes: Set<Int> = Set()
+
     // Set by a min-content answer that read the probe width it was asked
     // under, for the node that asked to know whether its own answer did
     // (`IntrinsicSizes.minContentSize`).
@@ -134,7 +137,7 @@ public final class LayoutTree {
     private var orderScratch: Int[] = []
 
     // What `childListSteps` reports.
-    private var listSteps = 0
+    var listSteps = 0
 
     // What `boxLayouts` reports, counted by `FlexPass.layoutBox`.
     var boxLayoutCount = 0
@@ -256,6 +259,17 @@ public final class LayoutTree {
     // that inline formatting exists.
     private var inlineLevelCount = 0
 
+    // Whether a box may have line baselines or fragments of an earlier
+    // layout to forget: settled once a pass (`FlexPass.run`).
+    var mayHaveLines = false
+
+    // The child `removeChild` took out last and the parent it was in, for
+    // `insertChild` to put it back there with every answer it has, as a
+    // child moved among its siblings is. -1 once anything has changed that
+    // the child, out of the tree, was not told of.
+    private var takenOut = -1
+    private var takenOutOf = -1
+
     // Each node's strut (`setStrut`), allocated only once a node is given
     // one: a tree with no text in it pays nothing for the fact that fonts
     // exist.
@@ -340,7 +354,9 @@ public final class LayoutTree {
     /// How many child-list entries the tree has stepped over in its own
     /// bookkeeping since it was made: building each container's list of
     /// items (through `display: contents` boxes, sorted by `order`), and
-    /// finding a child to take out. The pass's own reads of those lists are
+    /// finding a child to take out; and how many children of a table's rows
+    /// the table pass has looked at to find the cells of its columns. The
+    /// other reads a pass makes of those lists are
     /// not counted. What a test bounds that bookkeeping by, so that work
     /// which should be linear is not quadratic.
     ///
@@ -649,6 +665,8 @@ public final class LayoutTree {
     // too, or has let go of it already, so its place in the parent's list
     // is left as it is.
     private fn destroy(_ index: Int) {
+        // Another node may take the slot.
+        takenOut = -1
         children.free(links[index].childOffset, links[index].childCapacity)
         releaseOrderedBlock(index)
         layoutChildOffsets[index] = -1
@@ -802,17 +820,19 @@ public final class LayoutTree {
         children.set(offset, index, childIndex)
         links[parentIndex].childCount += 1
         links[childIndex].parent = parentIndex
-        if hasTables && (styles[childIndex].display.isTableBox || styles[childIndex].display == .Contents) {
-            // What a table answered is of the container it was in, which
-            // gave it a size or only room, and a row or a cell is one only
-            // where it was (`TablePass`).
+        if takenOut == childIndex && takenOutOf == parentIndex {
+            // Back where it was: what it answered holds. It may not be dirty
+            // all through, and then nor is anything it is under.
+            takenOut = -1
+            if results[childIndex].subtreeMarked != markEpoch {
+                forgetSubtreeMarks(parentIndex)
+            }
+        } else {
+            // What it answered may be of the parent it had, or of having
+            // none, and no key says so: whether its margins collapse with
+            // its parent's, the tracks a subgrid has from the grid around
+            // it, whether a row is a table's.
             markSubtreeDirty(childIndex)
-        }
-
-        // A child that may have been laid out is not dirty all through,
-        // and nor is anything it is now under.
-        if results[childIndex].subtreeMarked != markEpoch {
-            forgetSubtreeMarks(parentIndex)
         }
 
         // The document block may have moved, and a sorted one is now a
@@ -859,7 +879,9 @@ public final class LayoutTree {
         }
 
         links[parentIndex].childCount -= 1
-        links[childIndex].parent = -1
+        links[childIndex].parent = LayoutLinks.takenOut
+        takenOut = childIndex
+        takenOutOf = parentIndex
         // As in `insertChild`: a sorted block naming the child just taken
         // out must not be what the walk reads.
         layoutChildOffsets[parentIndex] = links[parentIndex].childOffset
@@ -888,7 +910,7 @@ public final class LayoutTree {
     }
 
     /// A node's parent, or no node at a root.
-    public fn parent(of node: LayoutNodeId) -> LayoutNodeId => LayoutNodeId(links[validated(node)].parent)
+    public fn parent(of node: LayoutNodeId) -> LayoutNodeId => LayoutNodeId(links[validated(node)].parent.max(other: -1))
 
     // ── Styles and callbacks ────────────────────────────────────────────
 
@@ -2334,6 +2356,23 @@ public final class LayoutTree {
         lineBaselines[index * 2 + 1] = cachedLineBaselines[at + 1]
     }
 
+    // Forgets what a line walk left of a node that is laid out as nothing:
+    // its fragments, its line baselines, its ellipses, and what a clamp or
+    // a cut line made of it.
+    fn forgetLines(_ index: Int) {
+        clearFragments(index)
+        setLineBaselines(index, .nan, .nan)
+        if !lineBoxStyles.isEmpty && lineBoxStyles[index].holdsResults {
+            if lineBoxStyles[index].drawsEllipses {
+                forgetLineEllipses(index)
+            }
+
+            lineBoxStyles[index].isCutAway = false
+            lineBoxStyles[index].continues = false
+            lineBoxStyles[index].lineLimit = 0
+        }
+    }
+
     // Forgets a node's fragments, where it had any.
     fn clearFragments(_ index: Int) {
         if let arena = fragmentArena {
@@ -2863,8 +2902,16 @@ public final class LayoutTree {
         ownerHeight: F32,
         direction: WritingDirection = .Ltr
     ) {
+        let index = validated(node)
+        if links[index].parent == LayoutLinks.takenOut {
+            // Its answers are of the parent it had: see `insertChild`.
+            links[index].parent = -1
+            markSubtreeDirty(index)
+        }
+
+        takenOut = -1
         endMarkEpoch()
-        FlexPass(self).run(validated(node), ownerWidth, ownerHeight, direction)
+        FlexPass(self).run(index, ownerWidth, ownerHeight, direction)
         forgetRunAnswers()
         endMarkEpoch()
     }
@@ -3280,23 +3327,50 @@ public final class LayoutTree {
             && !flags[index].contains(.HasMeasureFunction)
     }
 
-    private fn holdsRowsAlone(_ index: Int) -> Bool {
-        let mode = writingModeAt(index)
+    // Whether every box in a plain row is one too, however deep, and in its
+    // writing mode. The levels are on `walkStack` and not the machine's
+    // stack, as this is asked of a chain before the pass has gone down it
+    // and refused what is past its limit (#195). Every box gone through is
+    // answered for, so that asking a chain at each of its levels goes down
+    // it once.
+    private fn holdsRowsAlone(_ top: Int) -> Bool {
+        let mode = writingModeAt(top)
+        let base = walkStack.count
+        var node = top
         var i = 0
-        while i < layoutChildCount(index) {
-            let child = layoutChildAt(index, i)
-            i += 1
-            let style = styles[child]
-            if style.display == .None || style.positionType == .Absolute {
-                continue
-            }
+        while true {
+            if i < layoutChildCount(node) {
+                let child = layoutChildAt(node, i)
+                i += 1
+                if styles[child].display == .None || styles[child].positionType == .Absolute {
+                    continue
+                }
 
-            if writingModeAt(child) != mode || !isPlainRow(child) || !isRowOfRows(child) {
-                return false
+                let known = rowsOfRows[child]
+                if writingModeAt(child) != mode || !isPlainRow(child) || known == false {
+                    // Nor is any box it is in.
+                    while walkStack.count > base {
+                        rowsOfRows[node] = false
+                        node = LayoutTree.resumeNode(walkStack.removeLast())
+                    }
+
+                    return false
+                }
+
+                if known == none {
+                    walkStack.append(LayoutTree.resume(node, i))
+                    node = child
+                    i = 0
+                }
+            } else if walkStack.count > base {
+                rowsOfRows[node] = true
+                let resume = walkStack.removeLast()
+                node = LayoutTree.resumeNode(resume)
+                i = LayoutTree.resumeChild(resume)
+            } else {
+                return true
             }
         }
-
-        return true
     }
 
     // Forgets what `exchangeOwnerAnswers` put aside and the items'
@@ -3626,6 +3700,7 @@ public final class LayoutTree {
     // current epoch (`LayoutResult.subtreeMarked`) is passed over, which
     // is what keeps styling a tree from the top down linear (#217).
     private fn markSubtreeDirty(_ top: Int) {
+        takenOut = -1
         let epoch = markEpoch
         if results[top].subtreeMarked == epoch {
             return
