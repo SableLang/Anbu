@@ -115,7 +115,7 @@ import `Anbu.Charts.Geo`.
   and a run of them at either end of the list is not touched at all, their
   keys not worked out again unless the keys read a signal (#624). An
   `@switch` is one method that chooses the section by Sable's patterns,
-  `when` guards included, and is found by its subject and its patterns, so
+  `when` guards included (Sable's own `where` is refused), and is found by its subject and its patterns, so
   that each over one subject chooses its own and a pattern changed since
   the build is M346. The build works each out as a value that follows the signals it reads, and works again
   one that reads the code's members after the code refreshes. What
