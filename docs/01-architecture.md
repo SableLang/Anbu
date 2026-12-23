@@ -158,8 +158,9 @@ import `Anbu.Charts.Geo`.
   `MarkupCompiledFiles`, #628), and `HotReloadHost.mount` and
   `loadStyleSheet` take one as they take a path and a text: a release build
   reads no file of its own, and the same program run with a
-  `HotReloadWatcher` over its `ui/` takes a save of each. A component's name is capitalised, as a type's
-  is (M327), is declared by one document of a package, and is not one a
+  `HotReloadWatcher` over its `ui/` takes a save of each. `@component` is the first of a document's
+  headers, and one anywhere else is an error (M203). A component's name is
+  capitalised, as a type's is (M327), is declared by one document of a package, and is not one a
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
   and reloads a component's file when it changes.
