@@ -462,9 +462,11 @@ import `Anbu.Charts.Geo`.
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
 
-  A sheet's mistakes are reported, not passed over (#638): a property
-  nothing in Anbu reads, as a misspelt one is, and a value of plain tokens
-  its property surely does not take (`PropertySupport.knows`, `refuses`).
+  A declaration of a value its property surely does not take
+  (`PropertySupport.refuses`) is left out of the cascade, so a valid one
+  before it stands. A sheet's mistakes are reported, not passed over (#638):
+  such a value, and a property nothing in Anbu reads, as a misspelt one is
+  (`PropertySupport.knows`).
   `@markupCode` fails the build at the file and line of each `.acss` among
   the inputs, and each `<style>` of a document bound against Anbu's
   elements, that has one (`@markup` too, for its own), from a table of what a `Document` reads
@@ -473,7 +475,7 @@ import `Anbu.Charts.Geo`.
   or an id none gives where the program says which classes its code sets
   (`@markupCode(classes: […])`, `SelectorVocabulary`). At run time a
   document with `checksStyleSheets` — a hot reload host's — reports the
-  same in `styles.diagnostics`, and a hot reload keeps the last version of
+  same in `styles.diagnostics`, and the values only a reader can judge, and a hot reload keeps the last version of
   a sheet a save gave a mistake.
 
 Both are data, which is why hot reload of them needs no hot reload of code.
