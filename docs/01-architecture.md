@@ -115,7 +115,7 @@ import `Anbu.Charts.Geo`.
   and a run of them at either end of the list is not touched at all, their
   keys not worked out again unless the keys read a signal (#624). An
   `@switch` is one method that chooses the section by Sable's patterns,
-  `when` guards included, and is found by its subject and its patterns, so
+  `when` guards included (Sable's own `where` is refused), and is found by its subject and its patterns, so
   that each over one subject chooses its own and a pattern changed since
   the build is M346. The build works each out as a value that follows the signals it reads, and works again
   one that reads the code's members after the code refreshes. What
@@ -158,14 +158,17 @@ import `Anbu.Charts.Geo`.
   `MarkupCompiledFiles`, #628), and `HotReloadHost.mount` and
   `loadStyleSheet` take one as they take a path and a text: a release build
   reads no file of its own, and the same program run with a
-  `HotReloadWatcher` over its `ui/` takes a save of each. A component's name is capitalised, as a type's
-  is (M327), is declared by one document of a package, and is not one a
+  `HotReloadWatcher` over its `ui/` takes a save of each. `@component` is the first of a document's
+  headers, and one anywhere else is an error (M203). A component's name is
+  capitalised, as a type's is (M327), is declared by one document of a package, and is not one a
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
   and reloads a component's file when it changes.
   A component's parameters are of any Sable type (`@param model: Quest`,
   `Quest[]`, an enum, `(Int) -> Void`), optional with a `?`, with a
-  default after `=` (#446). The generator writes each as a typed member of
+  default after `=` (#446). As in Sable, the `?` of `(Int) -> String?` is of
+  what the function gives, and `((Int) -> String)?` is an optional function.
+  A parameter a class is written for is not named by a keyword of Sable's. The generator writes each as a typed member of
   the component's code and lists the types the component names with it
   (`MarkupParameterType`), so the markup, read while the program runs,
   finds the program's types by the names it writes, and a reload does too.
