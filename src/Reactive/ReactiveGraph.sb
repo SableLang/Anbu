@@ -50,6 +50,37 @@ public final class ReactiveGraph {
     /// one.
     weak var activeOwner: Owner? = none
 
+    // The effect whose action runs right now, or none: what an effect made
+    // under no owner belongs to, and what `onCleanup` asks. Kept apart from
+    // `activeConsumer`, which `untracked` takes away. Held weakly, as that
+    // one is.
+    weak var activeEffect: Effect? = none
+
+    // How many derivations and comparers are running, one inside another:
+    // while any is, nothing may be written, whoever records what is read.
+    var derivations = 0
+
+    /// How deep what is being built is, for the owners made meanwhile by
+    /// what does not know what it is built in: a component's own document
+    /// inside a piece of another's (`Owner.depth`).
+    package var building = 0
+
+    // How deep an owner made now is: inside what is building or running.
+    var depthInside: Int {
+        get {
+            var depth = building
+            if let owner = activeOwner {
+                depth = depth.max(other: owner.depth + 1)
+            }
+
+            if let running = activeEffect {
+                depth = depth.max(other: running.depth)
+            }
+
+            return depth
+        }
+    }
+
     /// How many batches are open.
     var batchDepth = 0
 
@@ -98,6 +129,10 @@ public final class ReactiveGraph {
     /// tracked or not: what tells whether a read of anything at all — a
     /// compiled markup expression, say — read one, and so may change.
     ///
+    /// A `peek()` is not counted, of any kind of signal, nor is what a
+    /// computed reads to answer one: whoever peeks has said that a change is
+    /// nothing to them.
+    ///
     /// ```sable
     /// let graph = ReactiveGraph()
     /// let count = Signal(1, in: graph)
@@ -105,6 +140,8 @@ public final class ReactiveGraph {
     /// _ = 2 + 3
     /// assert(graph.reads == before)
     /// _ = graph.untracked { count.value }
+    /// assert(graph.reads == before + 1)
+    /// _ = count.peek()
     /// assert(graph.reads == before + 1)
     /// ```
     public internal(set) var reads: Int = 0
@@ -119,20 +156,28 @@ public final class ReactiveGraph {
     /// let count = Signal(7, in: graph)
     /// assert(graph.untracked { count.value } == 7)
     /// ```
-    public fn untracked<T>(_ read: () -> T) -> T {
+    ///
+    /// What `read` throws is thrown on.
+    public fn untracked<T>(_ read: () throws -> T) rethrows -> T {
         let previous = activeConsumer
         activeConsumer = none
         defer {
             activeConsumer = previous
         }
 
-        return read()
+        return try read()
     }
 
     // Whether two values are the same by a comparer somebody gave. What the
     // comparer reads is nobody's dependency: whoever reads or writes the
-    // value did not read it.
+    // value did not read it. It may write none, as a computed may not: it is
+    // run whenever the graph needs to know.
     fn agree<T>(_ a: T, _ b: T, by equals: (T, T) -> Bool) -> Bool {
+        derivations += 1
+        defer {
+            derivations -= 1
+        }
+
         guard let reader = activeConsumer else {
             return equals(a, b)
         }
@@ -145,8 +190,54 @@ public final class ReactiveGraph {
         return equals(a, b)
     }
 
+    // Works out a derivation's value without recording a dependency, and
+    // without counting what is read (`reads`): a `peek()`.
+    fn peeking(_ node: ReactiveNode) {
+        let previous = activeConsumer
+        let counted = reads
+        activeConsumer = none
+        node.updateValueRevision()
+        activeConsumer = previous
+        reads = counted
+    }
+
+    /// Runs `work` once, when what is running now is over: before the next
+    /// run of the effect whose action asks, or as that effect is disposed;
+    /// or, in the body of an `Owner`'s `run`, as the owner is disposed
+    /// (`Owner.onDispose`). Asked for outside both, where nothing would ever
+    /// run it, it stops the program.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// let channel = Signal("a", in: graph)
+    /// var open: String[] = []
+    /// let watch = Effect(on: scheduler) {
+    ///     let name = channel.value
+    ///     open.append(name)
+    ///     graph.onCleanup { open.removeAll(where: { $0 == name }) }
+    /// }
+    /// scheduler.flush()
+    /// channel.value = "b"
+    /// scheduler.flush()
+    /// assert(open == ["b"])
+    /// watch.dispose()
+    /// assert(open.isEmpty)
+    /// ```
+    public fn onCleanup(_ work: @escaping () -> Void) {
+        if let owner = activeOwner {
+            owner.onDispose(work)
+        } else if let running = activeEffect {
+            running.ownerOfRun().onDispose(work)
+        } else {
+            fatalError("a clean-up was asked for where neither an effect nor an owner is running, so nothing would run it")
+        }
+    }
+
     /// Runs `work` as one unit of change: a flush asked for inside it
-    /// happens once, after it returns.
+    /// happens once, after it returns. Gives back what `work` does; where it
+    /// throws, the batch is closed and the flush happens before the error
+    /// goes on.
     ///
     /// What this does *not* have to do is coalesce the writes themselves.
     /// Effects are queued and drained at a defined point in the frame rather
@@ -173,11 +264,18 @@ public final class ReactiveGraph {
     /// assert(runs.peek() == 2)
     /// watch.dispose()
     /// ```
-    public fn batch(_ work: () -> Void) {
+    @discardable
+    public fn batch<T>(_ work: () throws -> T) rethrows -> T {
         batchDepth += 1
-        work()
-        batchDepth -= 1
+        defer {
+            closeBatch()
+        }
 
+        return try work()
+    }
+
+    fn closeBatch() {
+        batchDepth -= 1
         if batchDepth > 0 || deferredFlushes.isEmpty {
             return
         }
