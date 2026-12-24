@@ -40,7 +40,9 @@ at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
    one and not the other (`ControlTypes`). Text dragged from one element to
    another (`Document.startDrag`) has the pointer until it is let go: what it
    is over hears `DragOverEvent` and then `DropEvent`, as for a drag from
-   outside the window.
+   outside the window. A trackpad's pinch, which its platform says as a
+   whole, is a host's `TransformEvent` to dispatch; two fingers on a screen
+   are the recogniser's.
 
 `Anbu.Reactive` sits under all four: an element reads state through it, and a
 change marks what read it as needing the passes again.

@@ -38,6 +38,9 @@ import re
 import sys
 import urllib.request
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import download  # noqa: E402 (tools/conformance/download.py)
+
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_OUT = HERE.parent / "data" / "text"
 
@@ -74,8 +77,7 @@ def get(url):
     if token and url.startswith("https://api.github.com/"):
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request) as response:  # noqa: S310 (https only)
-        return response.read()
+    return download.read(request)
 
 
 def escape(text):
@@ -120,8 +122,7 @@ def main(argv):
     args = parser.parse_args(argv)
     out = args.out.resolve()
     request = urllib.request.Request(URL, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request) as response:  # noqa: S310 (https only)
-        data = response.read()
+    data = download.read(request)
     digest = hashlib.sha256(data).hexdigest()
     if digest != SHA256:
         sys.exit(f"{URL}: SHA-256 {digest}, expected {SHA256}")
