@@ -258,6 +258,10 @@ extension CodeEditor {
     /// not in a read-only editor, not to another version, not where two
     /// overlap.
     ///
+    /// A caret at the end of a range replaced is at the end of the new text
+    /// after, one inside it as far into the new text, and one at its start
+    /// stays there; so is each end of a selection.
+    ///
     /// ```sable
     /// let editor = CodeEditor()
     /// editor.source = "a+b"
@@ -293,22 +297,64 @@ extension CodeEditor {
             return true
         }
 
+        var ends = [other, place]
+        for caret in others {
+            ends.append(caret.other)
+            ends.append(caret.place)
+        }
+
+        // Those in a range that is replaced, which the buffer moves to its
+        // start.
+        var inside: Bool[] = []
+        inside.append(repeating: false, count: ends.count)
         let edit = begin()
         editing = true
         // From the last, so that each made moves none still to be made.
         index = ordered.count - 1
         while index >= 0 {
             let each = ordered[index]
-            var at = store.clamp(each.range.start)
-            if !each.range.isEmpty {
-                at = take(from: at, to: store.clamp(each.range.end))
+            let start = store.clamp(each.range.start)
+            let end = store.clamp(each.range.end)
+            var at = start
+            if start < end {
+                at = take(from: start, to: end)
             }
 
+            var filled = at
             if !each.text.isEmpty {
-                _ = put(each.text, at: at)
+                filled = put(each.text, at: at)
+            }
+
+            if start < end {
+                for one in 0..<ends.count {
+                    if ends[one] >= end {
+                        inside[one] = inside[one] || ends[one] == end
+                        ends[one] = CodeEditor.shifted(ends[one], from: end, to: filled)
+                    } else if ends[one] > start {
+                        inside[one] = true
+                        let within = store.clamp(ends[one])
+                        ends[one] = within < filled ? within : filled
+                    }
+                }
+            } else if start < filled {
+                for one in 0..<ends.count where ends[one] > start {
+                    ends[one] = CodeEditor.shifted(ends[one], from: end, to: filled)
+                }
             }
 
             index -= 1
+        }
+
+        if inside[0] || inside[1] {
+            select(inside[1] ? ends[1] : place, anchor: inside[0] ? ends[0] : other)
+        }
+
+        for one in 0..<others.count {
+            let caret = others[one]
+            let from = one * 2 + 2
+            if inside[from] || inside[from + 1] {
+                caret.select(inside[from + 1] ? ends[from + 1] : caret.place, anchor: inside[from] ? ends[from] : caret.other)
+            }
         }
 
         editing = false
@@ -321,6 +367,73 @@ extension CodeEditor {
         moved()
         return true
     }
+
+    // Where a place is once what ended at `from`, at or before it, ends at
+    // `to`.
+    static fn shifted(_ place: TextPosition, from: TextPosition, to: TextPosition) -> TextPosition {
+        if place.line == from.line {
+            return TextPosition(line: to.line, column: to.column + place.column - from.column)
+        }
+
+        return TextPosition(line: place.line + to.line - from.line, column: place.column)
+    }
+
+    // An edit as the smaller ones that make the same text of it, by a diff
+    // of what it replaces and what it puts there: none where the two are the
+    // same. So a formatter that gives a line or the whole text back leaves
+    // what it did not change, with the caret in it.
+    fn smaller(_ edit: CodeTextEdit) -> CodeTextEdit[] {
+        let start = store.clamp(edit.range.start)
+        let end = store.clamp(edit.range.end)
+        if start >= end || edit.text.isEmpty {
+            return start < end || !edit.text.isEmpty ? [edit] : []
+        }
+
+        let was = CodeBuffer(store.slice(from: start, to: end))
+        let now = CodeBuffer(edit.text)
+        var budget = CodeDiff.defaultBudget
+        var complete = true
+        let changes = CodeDiff.between(was, 0, was.lineCount, now, 0, now.lineCount, false, &budget, &complete)
+        var made: CodeTextEdit[] = []
+        for change in changes {
+            if !change.characters.isEmpty {
+                for each in change.characters {
+                    made.append(CodeEditor.edit(each.original, now.slice(from: each.modified.start, to: each.modified.end), at: start))
+                }
+
+                continue
+            }
+
+            // Whole lines, with the break after them, or before where they
+            // are the last.
+            var from = TextPosition(line: change.originalStart, column: 0)
+            var to = TextPosition(line: change.originalEnd, column: 0)
+            var first = TextPosition(line: change.modifiedStart, column: 0)
+            var last = TextPosition(line: change.modifiedEnd, column: 0)
+            if change.originalEnd == was.lineCount || change.modifiedEnd == now.lineCount {
+                to = CodeEditor.endOfLine(was, change.originalEnd - 1)
+                last = CodeEditor.endOfLine(now, change.modifiedEnd - 1)
+                if change.isInsertion || change.isDeletion {
+                    from = CodeEditor.endOfLine(was, change.originalStart - 1)
+                    first = CodeEditor.endOfLine(now, change.modifiedStart - 1)
+                }
+            }
+
+            made.append(CodeEditor.edit(TextRange(start: from, end: to), now.slice(from: first, to: last), at: start))
+        }
+
+        return made
+    }
+
+    // An edit of a stretch of the text that starts at `start`, in the
+    // text's own places.
+    static fn edit(_ range: TextRange, _ text: String, at start: TextPosition) -> CodeTextEdit {
+        let from = CodeEditor.shifted(range.start, from: .start, to: start)
+        let to = CodeEditor.shifted(range.end, from: .start, to: start)
+        return CodeTextEdit(range: TextRange(start: from, end: to), text: text)
+    }
+
+    static fn endOfLine(_ buffer: CodeBuffer, _ line: Int) -> TextPosition => TextPosition(line: line, column: buffer.length(of: line))
 
     // ---- Hover -----------------------------------------------------------------------
 
@@ -835,7 +948,19 @@ extension CodeEditor {
     }
 
     fn formatted(_ answer: CodeAnswer<CodeTextEdit[]>) {
-        applyEdits(answer.value, version: answer.query.version)
+        // An answer to a text since changed is of other places.
+        if answer.query.version != store.version {
+            return
+        }
+
+        var edits: CodeTextEdit[] = []
+        for edit in answer.value {
+            for each in smaller(edit) {
+                edits.append(each)
+            }
+        }
+
+        applyEdits(edits, version: answer.query.version)
     }
 
     // ---- Code actions ----------------------------------------------------------------
