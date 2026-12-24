@@ -15,7 +15,7 @@ read, never executed.
 | `markup/` | every markup document of Vixen's editor, samples and tests | ~/Projects/Vixen |
 | `utilities/` | every utility-class candidate of Vixen's editor, and what Vixen's own generator makes of each | ~/Projects/Vixen |
 | `tailwind/` | every candidate of Tailwind v4's own utility and variant tests, and the CSS Tailwind makes of each (or its refusal), through `Anbu.Styling.Utilities` | tailwindlabs/tailwindcss |
-| `generated/` | list items' markers and `@counter-style`, as Chrome lays our own fixtures out | Chrome on the machine |
+| `generated/` | list items' markers, `@counter-style` and query containers, as Chrome lays our own fixtures out | Chrome on the machine |
 | `inline/` | shared-line text, the bidirectional order across leaves, `unicode-bidi` and block-in-inline, as Chrome lays our own fixtures out | Chrome on the machine |
 | `scales/` | d3's tick and nice tests, through `Anbu.Charts`' scales | d3/d3-array, d3/d3-scale |
 | `markdown/` | CommonMark 0.31.2's own examples, through `CodeMarkup`'s reader | spec.commonmark.org |
@@ -81,8 +81,8 @@ The script is the source of truth; this table is what it said on 2026-11-29.
 | `tailwind/` | `TAG`, `COMMIT` and `FILES` in `tailwind/fetch.py` | Tailwind CSS v4.3.3, `c2b24dd15fed1c59dd521bd86082f520c9f5ad0d` (2026-12-07): 6366 candidates (2760 with a rule, 3606 refused; 325 skipped as tests of `@utility`, `@custom-variant` or sheets built in code); 5457 agree, 909 differ (820 on purpose, 89 gaps) |
 | `text/` white space | `WPT_REVISION` in `text/fetch.py` | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (2026-12-02): 489 files, 145 width cases from 22 of them, all agree; the other 467 enumerated in `tests/Text/WptWhiteSpaceDifferences.txt` |
 | `generated/` | the Chrome that measured it, named in the file's header | Chrome 161.0.8219.4 (Playwright's headless shell, `measure.py` run with `--chrome`, 2026-12-24): 116 fixtures (#581), 18 of them rows of `tests/GeneratedChromeDifferences.txt` |
-| `inline/` | the Chrome that measured it, named in the file's header | Chromium 158.0.8127.18 (Playwright's headless shell, `measure.py` run with `--chrome`, 2026-12-19; every fixture Chromium 156 measured before came out the same): 154 fixtures, 482 boxes, among them a span's own `::before` and `::after` (#580); the fixtures that differ are `tests/Layout/InlineChromeDifferences.txt`'s rows |
-| `inline/` vertical, `painting/` vertical text | the Chrome that measured it, named in each file's header | Chromium 158.0.8127.18 (Playwright's headless shell): 216 fixtures of layout, 19 of them rows of `tests/Layout/VerticalChromeDifferences.txt`, and 120 of ink: 116 agree, and 4, an upright glyph of a fallback font, are placed on the central baseline where Chrome centres it about its own font's middle (the test adds the difference) |
+| `inline/` | the Chrome that measured it, named in the file's header | Chrome 161.0.8219.4 (Playwright's headless shell, `measure.py` run with `--chrome`, 2026-12-24; every fixture Chromium 158 measured before came out the same): 181 fixtures, 560 boxes, among them a span's own `::before` and `::after` (#580) and the padding and borders of spans across their lines; the fixtures that differ are `tests/Layout/InlineChromeDifferences.txt`'s rows |
+| `inline/` vertical, `painting/` vertical text | the Chrome that measured it, named in each file's header | Chrome 161.0.8219.4 for the layout and Chromium 158.0.8127.18 for the ink (Playwright's headless shells): 224 fixtures of layout, 15 of them rows of `tests/Layout/VerticalChromeDifferences.txt`, and 120 of ink: 116 agree, and 4, an upright glyph of a fallback font, are placed on the central baseline where Chrome centres it about its own font's middle (the test adds the difference) |
 
 The goldens of the image comparisons are not a revision of anything: the
 PNGs under `tests/golden/draw/` are committed, and `sable test --bless`
