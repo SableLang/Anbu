@@ -340,7 +340,9 @@ import `Anbu.Charts.Geo`.
   named after (`self.query`; a `var`, a `@param` or an `@inject`), and runs
   again when that changes — read after each refresh and as the signals it
   reads change, and compared by `BoxedValue.same`, so a refresh that left
-  it as it was starts nothing. It hands its work off (a `Task`) and
+  it as it was starts nothing. `reloadUsers()`, a function the class gets
+  for each resource and a handler too, runs it again for the same request
+  (`AsyncComputed.reload()`): a "Try again". It hands its work off (a `Task`) and
   answers through the load, from any thread; one that throws fails the
   run. Underneath it is `AsyncComputed`, Anbu.Reactive's asynchronous
   derivation, on the build's scheduler (`MarkupCodeLink.resource`): a new
