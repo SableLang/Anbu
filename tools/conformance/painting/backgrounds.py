@@ -7,11 +7,12 @@ gradients and their repeating forms, a transition hint, oklab, a rounded
 padding-box clip, a three-value position and a fixed attachment;
 `backgrounds-inline.html` the inline scene of tests/BackgroundLayerTests.sb,
 a span's gradient across the lines it is broken into, sliced and cloned,
-in tests/fonts/TestMono.ttf. This script serves the repository's root on
+in tests/fonts/TestMono.ttf; and `background-clip-border-area.html` its
+scene of backgrounds drawn where the border is. This script serves the repository's root on
 a loopback port, opens each page in headless Chrome at one device pixel to
 a CSS pixel, in sRGB, and writes the screenshots to
-tests/golden/chrome/backgrounds.png and backgrounds-inline.png (or
-`--out`), which the tests compare the software back end with.
+tests/golden/chrome/backgrounds.png, backgrounds-inline.png and
+background-clip-border-area.png (or `--out`), which the tests compare the software back end with.
 
 Nothing is downloaded: the pages and the font are ours, and Chrome is the
 one on the machine (see shadows.py for where it is looked for). The images
@@ -34,6 +35,7 @@ from shadows import Quiet, ROOT, find_chrome, shoot  # noqa: E402
 PAGES = [
     ("tools/conformance/painting/backgrounds.html", "backgrounds", 230, 140),
     ("tools/conformance/painting/backgrounds-inline.html", "backgrounds-inline", 260, 60),
+    ("tools/conformance/painting/background-clip-border-area.html", "background-clip-border-area", 290, 116),
 ]
 
 
@@ -57,7 +59,7 @@ def main():
     finally:
         server.shutdown()
 
-    print("wrote backgrounds and backgrounds-inline to %s with %s" % (os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %s to %s with %s" % (", ".join(page[1] for page in PAGES), os.path.relpath(args.out, ROOT), chrome))
 
 
 if __name__ == "__main__":
