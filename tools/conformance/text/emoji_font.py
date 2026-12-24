@@ -11,6 +11,7 @@ no emoji font of the system:
     U+1F308  COLR version 1: a square of a gradient from red to blue
     U+2764, U+231A, U+1F469, U+1F4BB, U+1F44D, U+1F3FB, U+1F1E8, U+1F1ED, `1` and
              U+20E3, COLR version 0: a square of one colour each
+    U+1F34E  SVG: a green square, and one in it in the text's own colour
 
 and `ccmp` ligatures, which are what make a sequence one glyph: U+1F469 U+200D
 U+1F4BB, U+1F44D U+1F3FB, U+1F1E8 U+1F1ED and `1` U+FE0F U+20E3, each a square of
@@ -18,6 +19,8 @@ its own colour.
 
 The second draws U+1F600, U+2764, U+231A and `1` as outlines alone, as a symbol
 font does: what decides between emoji and text presentation is tested with both.
+It also has U+65E5 with two ideographic variation sequences (`cmap` format 14):
+with U+E0100 as it is by default, with U+E0101 a wider form.
 
     python3 -I tools/conformance/text/emoji_font.py [--out DIR]
 
@@ -90,10 +93,35 @@ def name_table(family):
     return struct.pack(">3H", 0, len(names), 6 + len(records)) + records + strings
 
 
-def cmap_table(characters):
+def cmap_table(characters, sequences=()):
+    """`sequences` are (character, selector, glyph), the glyph none for the one the character has."""
     groups = b"".join(struct.pack(">3I", c, c, g) for c, g in sorted(characters.items()))
     sub = struct.pack(">HHIII", 12, 0, 16 + len(groups), 0, len(characters)) + groups
-    return struct.pack(">HHHHI", 0, 1, 3, 10, 12) + sub
+    if not sequences:
+        return struct.pack(">HHHHI", 0, 1, 3, 10, 12) + sub
+    records, body, first = b"", b"", 10 + 11 * len(sequences)
+    for character, selector, glyph in sorted(sequences, key=lambda s: s[1]):
+        at = first + len(body)
+        records += selector.to_bytes(3, "big") + struct.pack(">II", *((at, 0) if glyph is None else (0, at)))
+        body += struct.pack(">I", 1) + character.to_bytes(3, "big")
+        body += b"\0" if glyph is None else struct.pack(">H", glyph)
+    varied = struct.pack(">HII", 14, first + len(body), len(sequences)) + records + body
+    head = struct.pack(">HH", 0, 2) + struct.pack(">HHI", 0, 5, 20) + struct.pack(">HHI", 3, 10, 20 + len(varied))
+    return head + varied + sub
+
+
+def svg_table(glyph):
+    """One document: its em is the glyph's, down from the baseline."""
+
+    def rect(box, fill):
+        left, bottom, right, top = box
+        return '<rect x="%d" y="%d" width="%d" height="%d" fill="%s"/>' % (left, -top, right - left, top - bottom, fill)
+
+    text = '<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph%d">%s%s</g></svg>' % (
+        glyph, rect(FULL, "#%02x%02x%02x" % GREEN), rect(INNER, "currentColor"))
+    data = text.encode()
+    listed = struct.pack(">H", 1) + struct.pack(">HHII", glyph, glyph, 14, len(data)) + data
+    return struct.pack(">HII", 0, 10, 0) + listed
 
 
 def gsub_table(ligatures):
@@ -168,7 +196,7 @@ def cbdt_tables(glyph, ppem, width, height, image):
     return struct.pack(">HHI", 3, 0, 1) + strike + array, cbdt
 
 
-def font(family, glyphs, characters, extra):
+def font(family, glyphs, characters, extra, sequences=()):
     """The sfnt of the glyphs, each (advance, outline), and the tables beside them."""
     glyf, loca = b"", b""
     for _, outline in glyphs:
@@ -182,7 +210,7 @@ def font(family, glyphs, characters, extra):
     os2 += struct.pack(">hhHHH", 500, 750, 0, 32, 1)
     tables = {
         b"OS/2": os2,
-        b"cmap": cmap_table(characters),
+        b"cmap": cmap_table(characters, sequences),
         b"glyf": glyf,
         b"head": struct.pack(">IIIIHHQQ4hHHhhh", 0x10000, 0x10000, 0, 0x5F0F3CF5, 3, UNITS, 0, 0, 0, DESCENT, UNITS, ASCENT, 0, 8, 2, 1, 0),
         b"hhea": struct.pack(">IhhhHhhh8hH", 0x10000, ASCENT, DESCENT, 0, max(a for a, _ in glyphs), 0, 0, UNITS, 1, *[0] * 7, len(glyphs)),
@@ -252,6 +280,7 @@ def emoji():
         ((c, h), square(None, 0)),
         ((one, selector, cap), square(None, 2)),
     ]
+    apple_red = add(0x1F34E, boxes(FULL))
     quarters = (RED, GREEN, BLUE, YELLOW)
     cblc, cbdt = cbdt_tables(noto, 32, 40, 32, png(40, 32, (VIOLET, TEAL, ORANGE, GREY)))
     return font("Anbu Test Emoji", glyphs, characters, {
@@ -260,14 +289,16 @@ def emoji():
         b"COLR": colr_table(layered, (rainbow, full)),
         b"CPAL": cpal_table(),
         b"GSUB": gsub_table(ligatures),
+        b"SVG ": svg_table(apple_red),
         b"sbix": sbix_table(len(glyphs), apple, [(16, png(16, 16, quarters)), (32, png(32, 32, quarters))]),
     })
 
 
 def symbols():
     shape = boxes((100, 0, 500, 600))
-    glyphs = [(600, NOTDEF), (600, b"")] + [(600, shape)] * 4
-    return font("Anbu Test Symbols", glyphs, {0x20: 1, 0x31: 2, 0x231A: 3, 0x2764: 4, 0x1F600: 5}, {})
+    glyphs = [(600, NOTDEF), (600, b"")] + [(600, shape)] * 5 + [(900, boxes((100, 0, 800, 600)))]
+    characters = {0x20: 1, 0x31: 2, 0x231A: 3, 0x2764: 4, 0x1F600: 5, 0x65E5: 6}
+    return font("Anbu Test Symbols", glyphs, characters, {}, [(0x65E5, 0xE0100, None), (0x65E5, 0xE0101, 7)])
 
 
 def main():
