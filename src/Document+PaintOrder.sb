@@ -1,0 +1,557 @@
+module Anbu
+
+import Anbu.Layout
+import Sable.Drawing
+
+// The order of CSS 2.1 Appendix E where tree order shows: an `inline` box's
+// background and border, and a float, are drawn over the background and
+// border of a block after them or in them. `Document` draws in tree order
+// (`recordOrdered`), which is the same wherever none of them meets such a
+// block, as in almost every document. So the elements that may
+// (`DocumentStacking.reaching`) are looked at once their boxes, styles or
+// neighbours change, and only the contexts in which one does are drawn, and
+// hit, in passes.
+//
+// Not looked for is a block brought back over one of them, past another
+// that is clear of it, by a negative margin: only the first of a run of
+// blocks clear of it is asked.
+extension Document {
+    // ---- Where the order is split ------------------------------------------
+
+    // Whether any context is drawn in passes, and whether any is hit so.
+    fn splitsPaint() -> Bool => splitState() != none && stacking!.drawnSplits > 0
+
+    fn splitsHits() -> Bool => splitState() != none && !stacking!.splitRoots.isEmpty
+
+    fn splitState() -> DocumentStacking? {
+        if let state = stacking {
+            if state.isStale {
+                findSplits(state)
+            }
+        }
+
+        return stacking
+    }
+
+    // Whether what is in an element is drawn in passes, for a test.
+    package fn splitsOrder(in element: Element) -> Bool => splitsPaint() && element.paint.split == .Draws
+
+    // Marks each element the order of whose content is split
+    // (`PaintStyle.split`).
+    @inline(never)
+    fn findSplits(_ state: DocumentStacking) {
+        state.isStale = false
+        for root in state.splitRoots {
+            root.paint.split = .None
+        }
+
+        state.splitRoots.removeAll(keepingCapacity: true)
+        state.drawnSplits = 0
+        for (_, element) in state.reaching {
+            markSplit(for: element, state)
+        }
+    }
+
+    // Marks the element whose content an `inline` box or a float is painted
+    // among, where it meets a block that tree order puts over it.
+    fn markSplit(for element: Element, _ state: DocumentStacking) {
+        if element.paint.undrawn || !element.layoutId.isValid {
+            return
+        }
+
+        let layer = paintLayer(of: element)
+        if layer != .Inline && layer != .Float {
+            return
+        }
+
+        let reach = PaintReach(element, isFloat: layer == .Float)
+        var met = layer == .Inline ? meets(reach, in: element, from: -2, 0) : .None
+        var node = element
+        while let owner = node.parentLink {
+            if !owner.layoutId.isValid || node.surfaceLink != none {
+                return
+            }
+
+            if met != .Draws {
+                var next = node.position + 1
+                if let box = node as? GeneratedBox {
+                    next = match box.pseudo {
+                        case .Marker => -1
+                        case .Before => 0
+                        default      => owner.childCount + 1
+                    }
+                }
+
+                let found = meets(reach, in: owner, from: next, 0)
+                met = found == .None ? met : found
+            }
+
+            if owner.parentLink == none || owner.surfaceLink != none || owner.paint.clips || !isPassed(paintLayer(of: owner)) {
+                if met == .None || owner.paint.split == .Draws {
+                    return
+                }
+
+                if owner.paint.split == .None {
+                    state.splitRoots.append(owner)
+                }
+
+                if met == .Draws {
+                    state.drawnSplits += 1
+                }
+
+                owner.paint.split = met
+                return
+            }
+
+            node = owner
+        }
+    }
+
+    // Whether the passes go into what is painted there, rather than paint
+    // it as one.
+    fn isPassed(_ layer: PaintLayer) -> Bool => layer == .Block || layer == .Inline
+
+    // Whether, and how, a block in an element, or a float, is under what
+    // reaches: those from the place `from` among its boxes and children on
+    // (`GeneratedPair.ordered`). It ends at the first that is past it: what
+    // follows is further on.
+    fn meets(_ reach: PaintReach, in owner: Element, from: Int, _ depth: Int) -> PaintSplit {
+        if depth >= Document.walkDepth || (owner.childCount == 0 && generated == none) || holdsItems(owner) {
+            return .None
+        }
+
+        var pair: GeneratedPair? = none
+        if generated != none {
+            pair = generated!.pair(of: owner)
+        }
+
+        let mode = layout.writingMode(of: owner.layoutId)
+        let whole = reach.box
+        let end = pair?.after == none ? owner.childCount : owner.childCount + 1
+        var at = pair == none && from < 0 ? 0 : from
+        var met = PaintSplit.None
+        while at < end {
+            guard let child = GeneratedPair.ordered(owner, pair, at) else {
+                at += 1
+                continue
+            }
+
+            at += 1
+            if child.surfaceLink != none || child.paint.undrawn || !child.layoutId.isValid {
+                continue
+            }
+
+            let layer = flowLayer(of: child)
+            if layer == .Atomic {
+                continue
+            }
+
+            if layer == .Float {
+                if !reach.isFloat && touches(reach, child.box) {
+                    return .Draws
+                }
+
+                continue
+            }
+
+            // One with no box of its own (`display: contents`) is nowhere.
+            if layout.flow(of: child.layoutId).display.generatesBox {
+                let isPast = match mode {
+                    case .HorizontalTb => child.box.y >= whole.y + whole.height
+                    case .VerticalRl   => child.box.x + child.box.width <= whole.x
+                    case .VerticalLr   => child.box.x >= whole.x + whole.width
+                }
+
+                if isPast {
+                    return met
+                }
+            }
+
+            if layer == .Block {
+                if touches(reach, child.box) {
+                    if drawsBox(child) {
+                        return .Draws
+                    }
+
+                    met = .Hits
+                }
+
+                if child.paint.clips {
+                    continue
+                }
+            }
+
+            let inside = meets(reach, in: child, from: -2, depth + 1)
+            if inside == .Draws {
+                return .Draws
+            }
+
+            met = inside == .None ? met : inside
+        }
+
+        return met
+    }
+
+    // Whether what reaches is over any of a rectangle: for an `inline` box
+    // on several lines, a fragment of it.
+    fn touches(_ reach: PaintReach, _ rect: RectF) -> Bool {
+        if !Document.overlap(reach.box, rect) {
+            return false
+        }
+
+        let id = reach.element.layoutId
+        let count = !reach.isFloat && layout.hasFragments ? layout.fragmentCount(of: id) : 1
+        if count <= 1 {
+            return true
+        }
+
+        for k in 0..<count {
+            let fragment = layout.fragment(of: id, at: k)
+            if !fragment.isCutAway && Document.overlap(reach.grown(Document.placed(fragment, in: reach.element.box)), rect) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    static fn overlap(_ one: RectF, _ other: RectF) -> Bool =>
+        one.x < other.x + other.width && other.x < one.x + one.width && one.y < other.y + other.height && other.y < one.y + one.height
+
+    // Whether a block has a background, a shadow or a border that shows.
+    fn drawsBox(_ element: Element) -> Bool {
+        let paint = element.paint
+        if paint.hidesOwn {
+            return false
+        }
+
+        if (paint.hasBackground && paint.background.a > 0) || paint.hasBackgroundImage || paint.hasShadows {
+            return true
+        }
+
+        let id = element.layoutId
+        return (layout.resolvedBorder(of: id, .Left) > 0 && paint.borderLeft.a > 0) || (layout.resolvedBorder(of: id, .Top) > 0 && paint.borderTop.a > 0)
+            || (layout.resolvedBorder(of: id, .Right) > 0 && paint.borderRight.a > 0) || (layout.resolvedBorder(of: id, .Bottom) > 0 && paint.borderBottom.a > 0)
+    }
+
+    // The same of an `inline` box, asked as its style is applied, before it
+    // is laid out.
+    @inline(never)
+    fn decoratesInline(_ paint: PaintStyle, _ laid: LayoutStyle) -> Bool {
+        if (paint.inlineBackground && paint.background.a > 0) || paint.hasBackgroundImage || paint.hasShadows {
+            return true
+        }
+
+        for edge in [.Left, .Top, .Right, .Bottom, .Start, .End, .Horizontal, .Vertical, .All] as Edge[9] {
+            let width = laid.border(edge)
+            if width.isResolvable && width.value > 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Takes an element off those that may reach over a block, as its paint
+    // is replaced or it leaves the tree.
+    @inline(never)
+    fn forgetReach(_ element: Element) {
+        element.paint.mayReach = false
+        if let state = stacking {
+            state.reaching.remove(element.layoutId.index)
+            state.isStale = true
+        }
+    }
+
+    // Where in the order an element is painted.
+    fn paintLayer(of element: Element) -> PaintLayer {
+        if let owner = element.parentLink {
+            if holdsItems(owner) {
+                return .Atomic
+            }
+        }
+
+        return flowLayer(of: element)
+    }
+
+    // The same of one whose parent holds no flex or grid items.
+    fn flowLayer(of element: Element) -> PaintLayer {
+        let flow = layout.flow(of: element.layoutId)
+        if flow.position != .Static || formsContext(element) {
+            return .Atomic
+        }
+
+        if flow.float != .None {
+            return .Float
+        }
+
+        if flow.display == .Inline {
+            return element.paint.clips ? .Atomic : .Inline
+        }
+
+        return flow.display.isInlineLevel ? .Atomic : .Block
+    }
+
+    // Whether what is in an element are the items of a flex or grid
+    // container: of it, or of the one round it where it has no box.
+    fn holdsItems(_ element: Element) -> Bool {
+        var owner: Element? = element
+        while let box = owner, box.layoutId.isValid {
+            let display = layout.flow(of: box.layoutId).display
+            if display != .Contents {
+                return display.isFlex || display.isGrid
+            }
+
+            owner = box.parentLink
+        }
+
+        return false
+    }
+
+    // ---- Drawing -------------------------------------------------------------
+
+    // What is in an element: in tree order, or in passes where the order
+    // is split there.
+    fn recordContent(_ element: Element, _ visibility: Visibility, _ depth: Int) {
+        if element.paint.split != .Draws {
+            recordInOrder(element, visibility, depth)
+            return
+        }
+
+        if recordLayer(.Block, of: element, visibility, depth) {
+            recordLayer(.Float, of: element, visibility, depth)
+        }
+
+        recordLayer(.Inline, of: element, visibility, depth)
+    }
+
+    // One pass over what is in an element, as deep as nothing on the way is
+    // painted as one: the backgrounds and borders of the blocks; the floats;
+    // or everything else, the blocks' own text and the atomic boxes among
+    // the lines, in tree order. What a block clips is drawn as one, with the
+    // lines, but for the block's own background and border. Whether a pass
+    // over the blocks went by a float.
+    @discardable
+    fn recordLayer(_ pass: PaintLayer, of element: Element, _ shown: Visibility, _ depth: Int) -> Bool {
+        if depth + 1 >= Document.walkDepth {
+            if pass == .Inline {
+                recordInOrder(element, shown, depth)
+            }
+
+            return false
+        }
+
+        var pair: GeneratedPair? = none
+        if generated != none {
+            pair = generated!.pair(of: element)
+        }
+
+        let lifts = depth == 0 && !overlayStack.isEmpty
+        let isItems = holdsItems(element)
+        let end = pair?.after == none ? element.childCount : element.childCount + 1
+        var floats = false
+        var at = pair == none ? 0 : -2
+        while at < end {
+            guard let child = GeneratedPair.ordered(element, pair, at) else {
+                at += 1
+                continue
+            }
+
+            at += 1
+            if child.surfaceLink != none || child.paint.undrawn || !child.layoutId.isValid || isStacked(child) || (lifts && raised(child)) {
+                continue
+            }
+
+            let layer = isItems ? .Atomic : flowLayer(of: child)
+            if layer == .Atomic || layer == .Float {
+                if layer == pass || (layer == .Atomic && pass == .Inline) {
+                    recordOrdered(child, shown, depth + 1, context: false)
+                }
+
+                floats = floats || layer == .Float
+                continue
+            }
+
+            if pass != .Inline {
+                let visibility = child.visibility(inheriting: shown)
+                if visibility == .Collapsed {
+                    continue
+                }
+
+                if layer == .Block {
+                    if pass == .Block && visibility == .Visible && !child.paint.hidesOwn {
+                        paintBoxOnly(child)
+                    }
+
+                    if child.paint.clips {
+                        continue
+                    }
+                }
+
+                floats = recordLayer(pass, of: child, visibility, depth + 1) || floats
+            } else if child.paint.clips {
+                recordOrdered(child, shown, depth + 1, context: false, withoutBox: true)
+            } else if let level = enter(child, shown, withoutBox: layer == .Block) {
+                recordLayer(pass, of: child, level.visibility, depth + 1)
+                leave(level, child)
+            }
+        }
+
+        return floats
+    }
+
+    // A block's background and border, and its shadows.
+    @inline(never)
+    fn paintBoxOnly(_ element: Element) {
+        let before = recorder.count
+        paintBox(element, element.layoutId, element.box)
+        if recorder.count > before {
+            drawnLast += 1
+        }
+    }
+
+    // What it draws after them, the element counted once for both.
+    @inline(never)
+    fn paintContentOnly(_ element: Element, _ id: LayoutNodeId, _ box: RectF) {
+        let before = recorder.count
+        paintContent(element, id, box)
+        if recorder.count > before && !drawsBox(element) {
+            drawnLast += 1
+        }
+    }
+
+    // ---- Hit testing ---------------------------------------------------------
+
+    // What is in an element under a point, in the order it is drawn
+    // (`recordContent`), the other way round.
+    fn hitContent(_ element: Element, _ point: PointF, _ shown: Visibility, _ depth: Int) -> Element? {
+        if element.paint.split == .None || !splitsHits() {
+            return hitInOrder(element, point, shown, depth)
+        }
+
+        var float: Element? = none
+        var block: Element? = none
+        if let found = hitLayers(of: element, point, shown, depth, &float, &block) {
+            return found
+        }
+
+        return float ?? block
+    }
+
+    // What the last pass (`recordLayer`) draws under a point in an element,
+    // and where that is nothing, what the two before it draw there: the
+    // first float met and the first block, in one walk rather than one for
+    // each pass. It ends at the first thing on the lines, and once it has a
+    // float it asks for no other, nor for a block.
+    fn hitLayers(of element: Element, _ point: PointF, _ shown: Visibility, _ depth: Int, _ float: inout Element?, _ block: inout Element?) -> Element? {
+        if depth + 1 >= Document.walkDepth {
+            return hitInOrder(element, point, shown, depth)
+        }
+
+        var pair: GeneratedPair? = none
+        if generated != none {
+            pair = generated!.pair(of: element)
+        }
+
+        let lifts = depth == 0 && !overlayStack.isEmpty
+        let isItems = holdsItems(element)
+        let end = pair == none ? 0 : -2
+        var at = pair?.after == none ? element.childCount : element.childCount + 1
+        while at > end {
+            at -= 1
+            guard let child = GeneratedPair.ordered(element, pair, at) else {
+                continue
+            }
+
+            if isClear(child, point) {
+                continue
+            }
+
+            if child.surfaceLink != none || !child.layoutId.isValid || isStacked(child) || (lifts && raised(child)) {
+                continue
+            }
+
+            let visibility = child.visibility(inheriting: shown)
+            if passesOver(child, point.x, point.y, visibility) {
+                continue
+            }
+
+            let layer = isItems ? .Atomic : flowLayer(of: child)
+            if layer == .Atomic {
+                if let found = hitOrdered(child, point.x, point.y, visibility, depth + 1, context: false) {
+                    return found
+                }
+
+                continue
+            }
+
+            if layer == .Float {
+                if float == none {
+                    float = hitOrdered(child, point.x, point.y, visibility, depth + 1, context: false)
+                }
+
+                continue
+            }
+
+            if child.paint.clips {
+                if let found = hitOrdered(child, point.x, point.y, visibility, depth + 1, context: false, withoutBox: true) {
+                    return found
+                }
+            } else if child.childCount > 0 || generated != none {
+                if let found = hitLayers(of: child, point, visibility, depth + 1, &float, &block) {
+                    return found
+                }
+            }
+
+            if !isHit(child, point.x, point.y, visibility) {
+                continue
+            }
+
+            if layer == .Inline || (!child.paint.clips && isOnContent(child, point.x, point.y)) {
+                return child
+            }
+
+            if float == none && block == none {
+                block = child
+            }
+        }
+
+        return none
+    }
+
+    // Whether a point is off an element that has nothing in it and is where
+    // its box is: most of what is in a document, and none of it asked more.
+    // One with something in it may be found outside its box.
+    @inline(always)
+    fn isClear(_ element: Element, _ point: PointF) -> Bool {
+        if element.childCount > 0 || Document.inside(element.box, point.x, point.y) {
+            return false
+        }
+
+        return (generated == none || generated!.pair(of: element) == none) && !(element.paint.extras?.stacked ?? false)
+    }
+
+    // Whether a point is on what a block draws over its background: a line
+    // of its own text, or the content box of one that is measured and has
+    // none, a picture say. Asked of one the point is on (`isHit`).
+    fn isOnContent(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        let content = contentBox(element)
+        let left = element.box.x + content.x
+        let top = element.box.y + content.y
+        guard let laid = element.paragraph else {
+            return element.measuring && element.text.isEmpty && Document.inside(RectF(x: left, y: top, width: content.width, height: content.height), x, y)
+        }
+
+        // Along the line and down it, as it is laid out.
+        let isVertical = element.orientation != none
+        let along = isVertical ? y - top : x - left
+        let down = isVertical ? left + content.width - x : y - top
+        for line in laid.lines {
+            if along >= line.x && along < line.x + line.advance && down >= line.top && down < line.top + line.height {
+                return true
+            }
+        }
+
+        return false
+    }
+}

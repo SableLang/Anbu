@@ -136,9 +136,11 @@ import `Anbu.Charts.Geo`.
   ["Gauge"])` names is M301; a capitalised attribute that is no parameter
   or property of a known tag is M302, as is a `change:` of what is no
   property, and a `bind:` of what is none is M324; a child placed in a slot
-  its parent has not is M403. An attribute with a small letter that names
-  no property is one a selector matches, and no mistake. An `@…` an
-  attribute is given whole is checked by the compiler against what it sets
+  its parent has not is M403; an element that what it is in knows by its
+  `id` (`IdentifiedElement`: a `DockingHost`'s `DockPanel`) is M348 with
+  none, and M349 with that of another beside it. An attribute with
+  a small letter that names no property is one a selector matches, and no
+  mistake. An `@…` an attribute is given whole is checked by the compiler against what it sets
   (`MarkupCheck`, in an `if false` that costs nothing): a property (M402)
   and a component's parameter (M415) take a value of their type, a
   subclass or an optional of it, and text or `any Any`, which binding
@@ -146,9 +148,9 @@ import `Anbu.Charts.Geo`.
   over what is no sequence fails where its list is written. What an element
   is, is read from its class (#646): `@markupElement("Gauge", slots:
   ["header"])` names the tags that make one and the slots its `namedHost`
-  has, and its properties are its statics named for them,
-  `levelProperty`, an `ElementProperty<F32>`, and those of what it derives
-  from. Anbu's classes say so, and a program's own may, which has them
+  has, `needsId: true` that it needs an `id`, and its properties are its
+  statics named for them, `levelProperty`, an `ElementProperty<F32>`, and
+  those of what it derives from. Anbu's classes say so, and a program's own may, which has them
   checked as Anbu's are; `elements:` is for a type registered under a name
   no class says, of which only the name is known, and for a name of
   Anbu's the program registers a type of its own under. A document that is not
@@ -256,7 +258,7 @@ import `Anbu.Charts.Geo`.
   way (`makeRow`/`bindRow`, `TreeView.rowBound`) for a program with no
   markup. The controls that take their items as children (`Tabs`,
   `Menu`, `MenuBar`, `Breadcrumb`, `KeyValueList`, `RadioGroup`,
-  `Toolbar`) take no template: markup writes their items with a keyed
+  `Toolbar`, `DockingHost`) take no template: markup writes their items with a keyed
   `@for`, which is a template per item already. Each instance is a build of its own, ending
   with what made it, its components' code with it. A template nothing
   takes is M338, a `let:` its context does not give M340; at the top of a
