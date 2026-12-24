@@ -58,6 +58,11 @@ master's CI runs every test. Locally the default mode is enough: CI also
 runs each test unspecialised (`SABLE_GENERICS=unspecialised`) and with the
 shared-reference checks (`SABLE_CHECK_SHARED=1`).
 
+A failed test names the files it leaves in `target/test-attachments`: the
+images of a golden that did not match, and `trace.html`, each step of the test
+with the element tree, the accessible tree and the frame it came to. A bare
+`expect` or a crash leaves no trace: run the test again with `ANBU_TRACE=1`.
+
 ## Adding a module
 
 1. Make `src/<Name>/` with an index file `src/<Name>/<Name>.sb` holding the
