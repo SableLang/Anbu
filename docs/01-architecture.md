@@ -265,7 +265,8 @@ import `Anbu.Charts.Geo`.
   `Toolbar`, `DockingHost`) take no template: markup writes their items with a keyed
   `@for`, which is a template per item already. Each instance is a build of its own, ending
   with what made it, its components' code with it. A template nothing
-  takes is M338, a `let:` its context does not give M340; at the top of a
+  takes is M338, a `let:` its context does not give M340, and one whose
+  name no expression can read M352; at the top of a
   document, a template is the build's, by name, for a program to give a
   control.
   A component reads a value provided above it with `@inject theme: Theme`
