@@ -43,7 +43,9 @@ import hashlib
 import pathlib
 import re
 import sys
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parent.parent))
+import download  # noqa: E402 (tools/conformance/download.py)
 
 FILES = [
     ("d3-array/v3.2.4", "test/ticks-test.js", "d3f0b86906240b86b7969255eb2cebb781151eb679b74dea6aedfe5c347e4ac8"),
@@ -111,8 +113,7 @@ def days_from_civil(year, month, day):
 
 def fetch(repository, path, digest):
     url = f"https://raw.githubusercontent.com/d3/{repository.split('/')[0]}/{repository.split('/')[1]}/{path}"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read()
+    data = download.read(url)
     actual = hashlib.sha256(data).hexdigest()
     if actual != digest:
         sys.exit(f"{url}: SHA-256 {actual}, expected {digest}")

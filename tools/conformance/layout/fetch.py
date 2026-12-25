@@ -81,6 +81,9 @@ import sys
 import tarfile
 import urllib.request
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import download  # noqa: E402 (tools/conformance/download.py)
+
 # --- The pinned revisions -----------------------------------------------------
 # A full commit sha each. See "Raising the pinned revisions" above.
 
@@ -122,8 +125,7 @@ def fetch_tarball(url, cache_path, use_cache):
         with open(cache_path, "rb") as handle:
             return handle.read(), True
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request) as response:  # noqa: S310 (https only)
-        data = response.read()
+    data = download.read(request)
     if use_cache:
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         tmp = cache_path + ".part"
