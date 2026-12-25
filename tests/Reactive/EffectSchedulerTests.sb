@@ -325,3 +325,192 @@ fn aFlushFromInsideAFlushDoesNotCollectTwice() {
 
     watch.dispose()
 }
+
+// ---- The order of a flush ------------------------------------------------------
+
+@test(arguments: [false, true])
+fn anEffectThatDisposesAnOwnerRunsBeforeTheEffectsOfThatOwner(_ swapped: Bool) {
+    let graph = ReactiveGraph()
+    let scheduler = EffectScheduler(in: graph)
+    let item = Signal<Int?>(3, in: graph, equals: (a, b) => a == b)
+    // Taken out later, so that the last to subscribe takes its place.
+    let first = Effect(on: scheduler) { _ = item.value }
+    let owner = Owner(in: graph)
+    let branch = owner.makeChild()
+    var seen: Int[] = []
+    if !swapped {
+        // Queued and subscribed before the one that guards it.
+        branch.run { _ = Effect(on: scheduler) { seen.append(item.value!) } }
+    }
+
+    owner.run {
+        _ = Effect(on: scheduler) {
+            if item.value == none {
+                branch.dispose()
+            }
+        }
+    }
+
+    if swapped {
+        branch.run { _ = Effect(on: scheduler) { seen.append(item.value!) } }
+    }
+
+    scheduler.flush()
+    first.dispose()
+    item.value = 4
+    scheduler.flush()
+    item.value = none
+    scheduler.flush()
+    expect(seen == [3, 4] && branch.isDisposed)
+    owner.dispose()
+}
+
+@test
+fn anEffectMadeWhileAnotherOwnersEffectsWaitRunsInItsPlaceByDepth() {
+    let graph = ReactiveGraph()
+    let scheduler = EffectScheduler(in: graph)
+    let owner = Owner(in: graph)
+    var order: String[] = []
+    let moved = Effect(on: scheduler) { order.append("moved") }
+    owner.makeChild().makeChild().adopt(moved)
+    owner.makeChild().run { _ = Effect(on: scheduler) { order.append("deep") } }
+    owner.run { _ = Effect(on: scheduler) { order.append("a") } }
+    owner.run { _ = Effect(on: scheduler) { order.append("b") } }
+    let loose = Effect(on: scheduler) { order.append("loose") }
+    expect(scheduler.pendingCount == 5 && scheduler.flush() == 5)
+    expect(order == ["loose", "a", "b", "deep", "moved"], "\(order)")
+    loose.dispose()
+    owner.dispose()
+}
+
+@test
+fn aLongQueueWithSomeDisposedRunsTheRestInOrder() {
+    let graph = ReactiveGraph()
+    let scheduler = EffectScheduler(in: graph)
+    scheduler.maximumRunsPerFlush = 90
+    var order: Int[] = []
+    var all: Effect[] = []
+    for at in 0..<300 {
+        all.append(Effect(on: scheduler) { order.append(at) })
+    }
+
+    for at in 0..<300 where at % 3 == 0 {
+        all[at].dispose()
+    }
+
+    expect(scheduler.pendingCount == 200)
+    expect(scheduler.flush() == 90)
+    // More behind those that wait, once the used-up places are cut off.
+    for at in 300..<310 {
+        all.append(Effect(on: scheduler) { order.append(at) })
+    }
+
+    all[299].dispose()
+    expect(scheduler.flush() == 90 && scheduler.flush() == 29 && scheduler.pendingCount == 0)
+    expect(order == (0..<310).filter({ at in at >= 300 || (at % 3 != 0 && at != 299) }).toArray())
+    for each in all {
+        each.dispose()
+    }
+}
+
+// ---- What a disposed effect keeps --------------------------------------------
+
+final class Load {
+    let bytes: Int[] = Int[](repeating: 0, count: 16)
+}
+
+final class Kept {
+    weak var scheduler: EffectScheduler?
+    weak var load: Load?
+
+    init(_ scheduler: EffectScheduler, _ load: Load) {
+        self.scheduler = scheduler
+        self.load = load
+    }
+}
+
+fn disposedWhileQueued(flushFirst: Bool) -> Kept {
+    let graph = ReactiveGraph()
+    let scheduler = EffectScheduler(in: graph)
+    let count = Signal(0, in: graph)
+    let owner = Owner(in: graph)
+    let load = Load()
+    owner.run { _ = Effect(on: scheduler) { _ = count.value + load.bytes.count } }
+    if flushFirst {
+        scheduler.flush()
+    }
+
+    count.value = 1
+    owner.dispose()
+    expect(scheduler.pendingCount == 0)
+    return Kept(scheduler, load)
+}
+
+@test(arguments: [true, false])
+fn aSchedulerWhoseEffectsAreDisposedIsFreedWithNoFlush(_ flushFirst: Bool) {
+    let kept = disposedWhileQueued(flushFirst: flushFirst)
+    expect(kept.scheduler == none && kept.load == none)
+}
+
+fn capturing(_ scheduler: EffectScheduler) -> (Effect, Kept) {
+    let load = Load()
+    return (Effect(on: scheduler) { _ = load.bytes.count }, Kept(scheduler, load))
+}
+
+@test
+fn aDisposedEffectSomebodyHoldsKeepsNothingItsActionCaptured() {
+    let scheduler = EffectScheduler(in: ReactiveGraph())
+    let (watch, kept) = capturing(scheduler)
+    scheduler.flush()
+    expect(kept.load != none)
+    watch.dispose()
+    expect(kept.load == none && watch.isDisposed)
+}
+
+// ---- What is said of a suspended effect ----------------------------------------
+
+struct Oops: Error { }
+
+@test
+fn aSuspendedEffectIsReportedOnceWithNoHook() {
+    let end = expectExit(3) {
+        let graph = ReactiveGraph()
+        let scheduler = EffectScheduler(in: graph)
+        let count = Signal(1, in: graph)
+        let bad = Effect(on: scheduler, file: "bad.sb", line: 7) {
+            _ = count.value
+            throw Oops()
+        }
+
+        let run = Effect(on: scheduler, file: "run.sb", line: 9) { count.value = count.value + 1 }
+        scheduler.flush()
+        count.value = 0
+        scheduler.flush()
+        Runtime.exit(bad.isSuspended && run.isSuspended ? 3 : 4)
+    }
+
+    // None in the process the body is run in.
+    guard let errors = end?.errors else {
+        return
+    }
+
+    let said = errors.lines().filter { $0.contains("is suspended") }.toArray()
+    expect(said.count == 2, "\(errors)")
+    expect(said.contains(where: { $0.contains("bad.sb:7") && $0.contains("Oops") }), "\(errors)")
+    expect(said.contains(where: { $0.contains("run.sb:9") && $0.contains("kept waking itself") }), "\(errors)")
+}
+
+@test
+fn aHookIsToldInPlaceOfTheReport() {
+    let scheduler = EffectScheduler(in: ReactiveGraph())
+    var said: String[] = []
+    scheduler.suspended = { binding in said.append(binding.suspension!) }
+    let bad = Effect(on: scheduler, file: "bad.sb", line: 7) {
+        throw Oops()
+    }
+
+    expect(bad.suspension == none)
+    scheduler.flush()
+    expect(said.count == 1 && said[0].hasPrefix("the effect made at bad.sb:7 is suspended: it threw"))
+    bad.dispose()
+}
