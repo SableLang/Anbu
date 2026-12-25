@@ -126,7 +126,9 @@ import `Anbu.Charts.Geo`.
   `on:click="@debug.stepOver"` calls the method and `bind:value=
   "@debug.entry"` binds the `Signal` of a `@param debug: Debugger`, of a
   member of the code, or of an `@for`'s item, so a page is given one store
-  and reads, calls and binds it by one name. Any other name is a path into
+  and reads, calls and binds it by one name. A closure the code holds is
+  called by its name alone as well, `on:click="@act"`, one that takes a
+  value with the event's. Any other name is a path into
   the scope, as a `ref`'s is. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
@@ -263,7 +265,8 @@ import `Anbu.Charts.Geo`.
   `Toolbar`, `DockingHost`) take no template: markup writes their items with a keyed
   `@for`, which is a template per item already. Each instance is a build of its own, ending
   with what made it, its components' code with it. A template nothing
-  takes is M338, a `let:` its context does not give M340; at the top of a
+  takes is M338, a `let:` its context does not give M340, and one whose
+  name no expression can read M352; at the top of a
   document, a template is the build's, by name, for a program to give a
   control.
   A component reads a value provided above it with `@inject theme: Theme`
@@ -341,9 +344,12 @@ import `Anbu.Charts.Geo`.
   AsyncLoad<String[]>)` is asked for the member its first parameter is
   named after (`self.query`; a `var`, a `@param` or an `@inject`), and runs
   again when that changes — read after each refresh and as the signals it
-  reads change, and compared by `BoxedValue.same`, so a refresh that left
-  it as it was starts nothing. `reloadUsers()`, a function the class gets
-  for each resource and a handler too, runs it again for the same request
+  reads change, and compared with the last, so a refresh that left it as
+  it was starts nothing: by `BoxedValue.same`, and a struct that is
+  neither `Equatable` nor `Debug` field by field; one that holds a closure,
+  or a union that is not `Equatable`, is never the same, and wants a `==`.
+  `reloadUsers()`, a function the class gets for each resource and a
+  handler too, runs it again for the same request
   (`AsyncComputed.reload()`): a "Try again". It hands its work off (a `Task`) and
   answers through the load, from any thread; one that throws fails the
   run. Underneath it is `AsyncComputed`, Anbu.Reactive's asynchronous
