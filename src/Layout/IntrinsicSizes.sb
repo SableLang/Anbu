@@ -165,17 +165,21 @@ struct IntrinsicSizes {
         let dimension = FlexAxis.dimensionOf(axis)
         let reference = axis.isHorizontal ? ownerWidth : ownerHeight
         let direction = tree.styles[index].writingDirection.resolved(against: ownerDirection)
-        // `min-content` and `max-content` widths are preferred sizes like a
-        // length (#97): a `width: max-content` box contributes its
-        // max-content width under any constraint. `fit-content` under a
-        // min-content constraint is its min-content size, which is what
-        // the walk below measures.
+        // `min-content`, `max-content` and `fit-content(<length>)` widths
+        // are preferred sizes like a length (#97): a `width: max-content`
+        // box contributes its max-content width under any constraint.
+        // `fit-content` under a min-content constraint is its min-content
+        // size, which is what the walk below measures.
         let unit = StyleResolution.processedDimension(tree.styles[index], dimension).unit
-        let preferred = unit == .Point || (dimension == .Width && (unit == .MinContent || unit == .MaxContent))
+        let preferred = unit == .Point || (dimension == .Width && (unit == .MinContent || unit == .MaxContent || unit == .FitContentPoint))
             ? pass.resolvedDimension(index, dimension, reference, ownerWidth, direction)
             : .nan
         var contribution = preferred
-        if preferred.isNaN {
+        if preferred.isNaN && tree.styles[index].aspectRatio > 0 {
+            contribution = contributionOfRatio(index, axis, direction, ownerWidth, ownerHeight, probeWidth, currentDepth)
+        }
+
+        if contribution.isNaN {
             contribution = minContentSize(
                 index,
                 axis,
@@ -198,6 +202,57 @@ struct IntrinsicSizes {
         }
 
         return contribution.isNaN || contribution < 0 ? 0 : contribution
+    }
+
+    // The contribution of a box that has its size on the axis from its ratio
+    // (CSS Sizing 4 § 4.1): its width across the height it states, and its
+    // height across the width it states, is stretched to or has for its
+    // content. Each is within its bounds, and no less than its content where
+    // that holds it open. NaN where the ratio gives it no width.
+    //
+    // It lays the box out, which leaves nothing of itself behind.
+    @inline(never)
+    private fn contributionOfRatio(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ probeWidth: F32,
+        _ currentDepth: Int
+    ) -> F32 {
+        let flow = BlockPass(pass)
+        let known = tree.results[index]
+        let box = flow.resolveChildBox(index, direction, ownerWidth, ownerHeight)
+        if axis.isHorizontal {
+            let stated = pass.resolvedDimension(index, .Height, ownerHeight, ownerWidth, direction)
+            tree.results[index] = known
+            return stated.isNaN ? stated : LayoutMath.clamped(box.width, minimum: box.minWidth, maximum: box.maxWidth)
+        }
+
+        if currentDepth >= LayoutLimits.maximumLayoutDepth {
+            return .nan
+        }
+
+        var width = box.width
+        if width.isNaN {
+            tree.minContentReadProbe = true
+            let room = probeWidth - StyleResolution.marginForAxis(tree.styles[index], .Row, ownerWidth)
+            if room.isNaN || !isStretchedAcross(index, direction) {
+                let sizing = ContentSizing(pass)
+                width = sizing.maxContentWidth(index, ownerWidth, ownerHeight, direction)
+                if width > room {
+                    width = LayoutMath.larger(room, sizing.minContentWidth(index, ownerWidth, ownerHeight, direction))
+                }
+            } else {
+                width = LayoutMath.larger(0, room)
+            }
+        }
+
+        width = LayoutMath.clamped(width, minimum: box.minWidth, maximum: box.maxWidth)
+        let height = flow.heightOfRatio(index, box, width, direction, ownerWidth, ownerHeight, currentDepth)
+        tree.results[index] = known
+        return height
     }
 
     // `minContentSize` worked out. `VerticalFlow` asks it of a box it has
@@ -404,6 +459,10 @@ struct IntrinsicSizes {
                 )
             }
 
+            if wantRow && adds && style.display.isFlex && !StyleResolution.processedFlexBasis(tree.styles[child]).isAuto {
+                contribution = withinDeclaredBasis(child, contribution, direction, innerWidth)
+            }
+
             contribution += StyleResolution.marginForAxis(tree.styles[child], axis, innerWidth)
             // A wrapping container can put every item on a line of its
             // own, so its min-content main size is its widest item's; a
@@ -434,9 +493,40 @@ struct IntrinsicSizes {
             total += StyleResolution.gapForAxis(style, axis, gapBasis) * ((inFlowCount - 1) as F32)
         }
 
-        return total
+        // Negative margins take from the content, which is no smaller than
+        // nothing: the edges stay.
+        return LayoutMath.larger(total, 0)
             + StyleResolution.flexStartContentInset(style, axis, direction, ownerWidth)
             + StyleResolution.flexEndContentInset(style, axis, direction, ownerWidth)
+    }
+
+    // What an item with a flex basis contributes to the narrowest row of one
+    // line: its min-content contribution, no more than its base where it
+    // cannot grow and no less where it cannot shrink, within its bounds (CSS
+    // Flexbox 1 § 9.9.3).
+    @inline(never)
+    private fn withinDeclaredBasis(
+        _ index: Int,
+        _ contribution: F32,
+        _ ownerDirection: WritingDirection,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let direction = tree.styles[index].writingDirection.resolved(against: ownerDirection)
+        let basis = pass.declaredFlexBasis(index, .Row, direction, .nan, ownerWidth)
+        if basis.isNaN {
+            return contribution
+        }
+
+        var bounded = contribution
+        if StyleResolution.resolveFlexGrow(tree.styles[index], isRoot: false) == 0 {
+            bounded = LayoutMath.smaller(bounded, basis)
+        }
+
+        if StyleResolution.resolveFlexShrink(tree.styles[index], isRoot: false) == 0 {
+            bounded = LayoutMath.larger(bounded, basis)
+        }
+
+        return pass.boundAxisWithinMinAndMax(index, direction, .Row, bounded, .nan, ownerWidth)
     }
 
     // Whether size containment has the box sized without its contents on an
@@ -503,7 +593,8 @@ struct IntrinsicSizes {
     }
 
     // Whether a flex container has an item that is as tall as its width
-    // makes it: a leaf that is measured, a box with a percentage edge, a
+    // makes it: a leaf that is measured, a box with a percentage edge or a
+    // ratio, a
     // block container, a grid or a table with something in it, a row that
     // wraps, or a flex container that has one in turn.
     //
@@ -533,6 +624,10 @@ struct IntrinsicSizes {
         for i in 0..<tree.layoutChildCount(index) {
             let child = tree.layoutChildAt(index, i)
             if tree.flags[child].contains(.HasMeasureFunction) || tree.styles[child].readsContainingBlock {
+                return true
+            }
+
+            if tree.styles[child].aspectRatio > 0 && tree.styles[child].size(.Height).unit != .Point && pass.isInFlow(child) {
                 return true
             }
 
@@ -623,7 +718,9 @@ struct IntrinsicSizes {
 
     // Whether a node is an item of a column that it is as wide as.
     private fn isStretchedAcross(_ index: Int, _ direction: WritingDirection) -> Bool {
-        let parent = tree.links[index].parent
+        // The box it is an item of, which a `display: contents` one
+        // between them is not (CSS Display 3 § 3.1.1).
+        let parent = tree.layoutParent(index)
         if parent < 0 || !tree.styles[parent].display.isFlex || tree.styles[parent].flexDirection.isHorizontal {
             return false
         }
