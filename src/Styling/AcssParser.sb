@@ -13,7 +13,9 @@ import Sable.Text
 /// dropped as far as the `;` that ends it, a rule that cannot be read as far
 /// as the end of its block, and the rest of the sheet parses. What was
 /// dropped is still in the tree, as `SkippedTokens`, with a diagnostic
-/// saying why; nothing is thrown away and nothing is approximated.
+/// saying why; nothing is thrown away and nothing is approximated. A `;`
+/// ends such a rule in a block only: at the top level it is a part of the
+/// next rule's selector, as in a browser, and `.a { } ; .b { }` has no `.b`.
 ///
 /// It calls itself for each bracket and block, and so does what reads the
 /// tree: `AcssTokenizer.deepest` is how deep they go.
@@ -22,7 +24,7 @@ import Sable.Text
 /// `@property` have nodes of their own, and every other at-rule is an
 /// `UnknownAtRule` with its prelude and its block kept whole. An at-rule
 /// whose prelude does not fit its shape becomes an `UnknownAtRule` too,
-/// rather than being guessed at.
+/// rather than being guessed at, and a diagnostic says what was expected.
 ///
 /// A declaration's value stays a list of component values. Reading it is the
 /// per-property parser's work, which this hands the tokens to.
@@ -44,6 +46,10 @@ public struct AcssParser {
     let starts: Int[]
     var at: Int = 0
     var reuse: SyntaxReuse
+
+    // What the at-rule being read should have had where it did not fit its
+    // shape ('refused'); empty where a token of it already says so.
+    var expected: String = ""
 
     init(_ text: String, _ reuse: SyntaxReuse) {
         var tokenizer = AcssTokenizer(text)
@@ -110,9 +116,11 @@ public struct AcssParser {
         return kind(ahead) == .DelimToken && token(ahead).text == text
     }
 
-    // Whether the token ahead is an identifier of that word, whatever case.
+    // Whether the token ahead is an identifier of that word, whatever case
+    // and however written: an escape is what it stands for (css-syntax-3
+    // § 4.3.12).
     fn isWord(_ ahead: Int, _ word: String) -> Bool {
-        return kind(ahead) == .IdentToken && AcssTokenizer.asciiEquals(token(ahead).text, word)
+        return kind(ahead) == .IdentToken && AcssTokenizer.asciiEquals(AcssText.unescape(token(ahead).text), word)
     }
 
     mutating fn take() -> GreenNode {
@@ -131,8 +139,17 @@ public struct AcssParser {
         return tokens[tokens.count - 1]
     }
 
-    fn missing(_ kind: AcssKind, _ descriptor: DiagnosticDescriptor, _ arguments: String[:] = []) -> GreenNode {
-        return .missing(kind.raw, diagnostics: [SyntaxDiagnostic(descriptor, TextSpan(start: 0, length: 0), arguments)])
+    // The closing token the input ends before.
+    static fn missing(_ kind: AcssKind) -> GreenNode {
+        return .missing(kind.raw, diagnostics: [])
+    }
+
+    // A token with a diagnostic over its text. What the input never closes
+    // is reported so where it opens, as the end of the input says nothing of
+    // where the mistake is.
+    static fn marked(_ token: GreenNode, _ descriptor: DiagnosticDescriptor, _ arguments: String[:] = []) -> GreenNode {
+        let span = TextSpan(start: token.leadingWidth, length: token.text.utf8Count)
+        return token.adding(diagnostics: [SyntaxDiagnostic(descriptor, span, arguments)])
     }
 
     // ---- Component values (css-syntax-3 § 5.4.7) --------------------------
@@ -165,21 +182,23 @@ public struct AcssParser {
 
         at += 1
         if kind == .FunctionToken {
-            let (values, close) = AcssParser.enclosed(tokens, &at, .CloseParenToken, AcssDiagnostics.unclosedFunction)
-            return FunctionValueSyntax.make(name: token, values: values, closeParen: close)
+            let (values, close) = AcssParser.enclosed(tokens, &at, .CloseParenToken)
+            let name = close == none ? AcssParser.marked(token, AcssDiagnostics.unclosedFunction) : token
+            return FunctionValueSyntax.make(name: name, values: values, closeParen: close ?? AcssParser.missing(.CloseParenToken))
         }
 
         if let closer = AcssTokenizer.closer(of: kind) {
-            let (values, close) = AcssParser.enclosed(tokens, &at, closer, AcssDiagnostics.unclosedBlock)
-            return SimpleBlockSyntax.make(`open`: token, values: values, close: close)
+            let (values, close) = AcssParser.enclosed(tokens, &at, closer)
+            let opener = close == none ? AcssParser.marked(token, AcssDiagnostics.unclosedBlock) : token
+            return SimpleBlockSyntax.make(`open`: opener, values: values, close: close ?? AcssParser.missing(closer))
         }
 
         return PreservedTokenSyntax.make(token: token)
     }
 
     // The component values up to the closing bracket, and that bracket — or
-    // a missing one, which is what the end of the input gives.
-    static fn enclosed(_ tokens: GreenNode[:], _ at: inout Int, _ closer: AcssKind, _ descriptor: DiagnosticDescriptor) -> (GreenNode, GreenNode) {
+    // none, where the input ends before it.
+    static fn enclosed(_ tokens: GreenNode[:], _ at: inout Int, _ closer: AcssKind) -> (GreenNode, GreenNode?) {
         var values: GreenNode[] = []
         while at < tokens.count {
             let kind = AcssKind.of(tokens[at].kind) ?? .EndOfFileToken
@@ -200,8 +219,7 @@ public struct AcssParser {
             values.append(value)
         }
 
-        let missing = GreenNode.missing(closer.raw, diagnostics: [SyntaxDiagnostic(descriptor, TextSpan(start: 0, length: 0))])
-        return (.list(values), missing)
+        return (.list(values), none)
     }
 
     // The component values from here to where 'stop' says, at the top
@@ -432,6 +450,28 @@ public struct AcssParser {
         return SkippedTokensSyntax.make(tokens: .list(marked))
     }
 
+    // What a block holds that is no item of one, most often a declaration
+    // without its ':'. Named as it is written, as far as its first line and
+    // no further than a message has room for.
+    fn neither(_ all: GreenNode[]) -> GreenNode {
+        var written = ""
+        for token in all {
+            if AcssKind.of(token.kind) == .SemicolonToken && !written.isEmpty {
+                break
+            }
+
+            let piece = written.isEmpty ? token.text : token.fullText
+            if piece.contains("\n") || written.utf8Count + piece.utf8Count > 60 {
+                written += "…"
+                break
+            }
+
+            written += piece
+        }
+
+        return skipped(all, AcssDiagnostics.neitherDeclarationNorRule, [written])
+    }
+
     // A rule: an at-rule, or a style rule with a selector list. One with no
     // block is invalid as a whole; in a block it ends before the '}' that
     // closes that block, so that what follows the block is not part of it.
@@ -440,7 +480,9 @@ public struct AcssParser {
             return atRule(nested: nested)
         }
 
-        let prelude = raw({ AcssParser.endsPrelude($0, nested: nested) })
+        // Only in a block does a ';' end a style rule's prelude: at the top
+        // level it is a part of it, which makes it no selector.
+        let prelude = raw({ $0 == .OpenBraceToken || (nested && AcssParser.endsDeclaration($0)) })
         if kind() != .OpenBraceToken {
             var all = prelude
             if kind() == .SemicolonToken {
@@ -451,7 +493,7 @@ public struct AcssParser {
                 all.append(take())
             }
 
-            return skipped(all, AcssDiagnostics.ruleWithoutBlock)
+            return nested ? neither(all) : skipped(all, AcssDiagnostics.ruleWithoutBlock)
         }
 
         let selectors = SelectorParser.list(prelude, relative: nested)
@@ -470,12 +512,20 @@ public struct AcssParser {
             }
 
             if kind == .EndOfFileToken {
-                let close = missing(.CloseBraceToken, AcssDiagnostics.unclosedRuleBlock)
-                return BlockSyntax.make(openBrace: opener, items: .list(items), closeBrace: close)
+                return AcssParser.unclosed(opener, items)
             }
 
             items.append(blockItem())
         }
+    }
+
+    // A block the input ends before its '}'.
+    static fn unclosed(_ opener: GreenNode, _ items: GreenNode[]) -> GreenNode {
+        return BlockSyntax.make(
+            openBrace: AcssParser.marked(opener, AcssDiagnostics.unclosedRuleBlock),
+            items: .list(items),
+            closeBrace: AcssParser.missing(.CloseBraceToken)
+        )
     }
 
     // The block of an '@keyframes': its rules are stops, whose preludes are
@@ -492,8 +542,7 @@ public struct AcssParser {
             }
 
             if kind == .EndOfFileToken {
-                let close = missing(.CloseBraceToken, AcssDiagnostics.unclosedRuleBlock)
-                return BlockSyntax.make(openBrace: opener, items: .list(items), closeBrace: close)
+                return AcssParser.unclosed(opener, items)
             }
 
             if kind == .SemicolonToken || kind == .AtKeywordToken || startsDeclaration() {
@@ -517,7 +566,7 @@ public struct AcssParser {
                 all.append(take())
             }
 
-            return skipped(all, AcssDiagnostics.ruleWithoutBlock)
+            return neither(all)
         }
 
         return KeyframeRuleSyntax.make(selectors: .list(prelude), block: block())
@@ -550,7 +599,7 @@ public struct AcssParser {
             return false
         }
 
-        if token().text.hasPrefix("--") {
+        if AcssText.unescape(token().text).hasPrefix("--") {
             return true
         }
 
@@ -596,7 +645,7 @@ public struct AcssParser {
         var important: GreenNode? = none
         if all.count >= 2 {
             if let keyword = AcssParser.preserved(all[all.count - 1]), let bang = AcssParser.preserved(all[all.count - 2]) {
-                if AcssKind.of(keyword.kind) == .IdentToken && AcssTokenizer.asciiEquals(keyword.text, "important")
+                if AcssKind.of(keyword.kind) == .IdentToken && AcssTokenizer.asciiEquals(AcssText.unescape(keyword.text), "important")
                     && AcssKind.of(bang.kind) == .DelimToken && bang.text == "!" {
                     important = ImportantSyntax.make(bang: bang, keyword: keyword)
                     all.removeLast()
@@ -723,8 +772,25 @@ public struct AcssParser {
         // Its prelude did not fit its shape, or nobody has heard of it:
         // either way it is kept whole rather than guessed at.
         at = start
-        let unknown = take()
+        var unknown = take()
+        if AcssParser.hasOwnShape(name) && !expected.isEmpty {
+            unknown = AcssParser.marked(unknown, AcssDiagnostics.malformedAtRule, [name, expected])
+        }
+
         return unknownAtRule(unknown, nested: nested)
+    }
+
+    // None, for an at-rule whose prelude does not fit its shape, once it is
+    // kept what was expected.
+    mutating fn refused(_ expected: String) -> GreenNode? {
+        self.expected = expected
+        return none
+    }
+
+    // The same, where a block has to start and does not.
+    mutating fn withoutBlock(_ takes: String) -> GreenNode? {
+        let ended = kind() == .SemicolonToken || kind() == .CloseBraceToken || kind() == .EndOfFileToken
+        return refused(ended ? "it has no '{' block" : "'\(token().text)' does not go there: \(takes)")
     }
 
     /// Whether Anbu has a node of its own for the at-rule of that name —
@@ -776,7 +842,7 @@ public struct AcssParser {
     mutating fn media(_ keyword: GreenNode, nested: Bool) -> GreenNode? {
         let queries = mediaQueryList(nested: nested)
         if kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes media queries and a block")
         }
 
         return MediaRuleSyntax.make(atKeyword: keyword, queries: queries, block: block())
@@ -788,7 +854,7 @@ public struct AcssParser {
         }
 
         if kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes one condition and a block")
         }
 
         return SupportsRuleSyntax.make(atKeyword: keyword, condition: condition, block: block())
@@ -799,7 +865,7 @@ public struct AcssParser {
     mutating fn importRule(_ keyword: GreenNode, nested: Bool) -> GreenNode? {
         let prelude = values({ AcssParser.endsPrelude($0, nested: nested) })
         if kind() == .OpenBraceToken {
-            return none
+            return refused("it takes no block")
         }
 
         var semicolon: GreenNode? = none
@@ -813,21 +879,28 @@ public struct AcssParser {
     mutating fn layer(_ keyword: GreenNode, nested: Bool) -> GreenNode? {
         var names: GreenNode[] = []
         if kind() == .IdentToken {
-            names.append(layerName())
-            while kind() == .CommaToken {
-                names.append(take())
+            while true {
                 if kind() != .IdentToken {
+                    return refused("a layer's name was expected after ','")
+                }
+
+                guard let name = layerName() else {
                     return none
                 }
 
-                names.append(layerName())
+                names.append(name)
+                if kind() != .CommaToken {
+                    break
+                }
+
+                names.append(take())
             }
         }
 
         if kind() == .OpenBraceToken {
             // 'a, b { … }' names more than one layer, which no block may.
             if names.count > 1 {
-                return none
+                return refused("one with a block names one layer")
             }
 
             let name = names.isEmpty ? none : names[0]
@@ -835,25 +908,34 @@ public struct AcssParser {
         }
 
         if names.isEmpty {
-            return none
+            return refused("a layer's name or a '{' block was expected")
         }
 
         var semicolon: GreenNode? = none
         if kind() == .SemicolonToken {
             semicolon = take()
         } else if kind() != .EndOfFileToken && !(nested && kind() == .CloseBraceToken) {
-            return none
+            return refused("'\(token().text)' does not go there: its names have a ',' between them")
         }
 
         return LayerStatementRuleSyntax.make(atKeyword: keyword, names: .list(names), semicolon: semicolon)
     }
 
     // 'base', or 'framework.theme' — identifiers a '.' apart, with nothing
-    // between them.
-    mutating fn layerName() -> GreenNode {
-        var all = [take()]
-        while isDelim(0, ".") && kind(1) == .IdentToken && !AcssParser.spacedBefore(token(0)) && !AcssParser.spacedBefore(token(1)) {
+    // between them. The CSS-wide keywords are reserved, in any part of a name
+    // (css-cascade-5 § 6.4.2).
+    mutating fn layerName() -> GreenNode? {
+        var all: GreenNode[] = []
+        while true {
+            if CssWideKeyword.of(AcssText.unescape(token().text)) != none {
+                return refused("'\(token().text)' is a keyword of CSS, which no layer may be named")
+            }
+
             all.append(take())
+            if !isDelim(0, ".") || kind(1) != .IdentToken || AcssParser.spacedBefore(token(0)) || AcssParser.spacedBefore(token(1)) {
+                break
+            }
+
             all.append(take())
         }
 
@@ -871,26 +953,28 @@ public struct AcssParser {
         if isWord(0, "to") {
             toKeyword = take()
             if kind() != .OpenParenToken {
-                return none
+                return refused("selectors in parentheses were expected after 'to'")
             }
 
             end = scopeBoundary()
         }
 
         if kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes '(<selectors>)', 'to (<selectors>)', or both, and a block")
         }
 
         return ScopeRuleSyntax.make(atKeyword: keyword, start: start, toKeyword: toKeyword, end: end, block: block())
     }
 
     mutating fn scopeBoundary() -> GreenNode {
-        let opener = take()
+        var opener = take()
         let inner = raw({ $0 == .CloseParenToken })
         let selectors = SelectorParser.list(inner, relative: true)
-        var close = missing(.CloseParenToken, AcssDiagnostics.unclosedScopeBoundary)
+        var close = AcssParser.missing(.CloseParenToken)
         if kind() == .CloseParenToken {
             close = take()
+        } else {
+            opener = AcssParser.marked(opener, AcssDiagnostics.unclosedScopeBoundary)
         }
 
         return ScopeBoundarySyntax.make(openParen: opener, selectors: selectors, closeParen: close)
@@ -912,7 +996,7 @@ public struct AcssParser {
         }
 
         if kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes conditions and a block")
         }
 
         return ContainerRuleSyntax.make(atKeyword: keyword, conditions: .list(all), block: block())
@@ -921,9 +1005,9 @@ public struct AcssParser {
     // '[ <container-name> ]? <container-query>?', and at least one of them.
     mutating fn containerCondition() -> GreenNode? {
         var name: GreenNode? = none
-        if kind() == .IdentToken && !AcssParser.isConditionWord(token().text) {
-            if !AcssParser.isContainerName(token().text) {
-                return none
+        if kind() == .IdentToken && !AcssParser.isConditionWord(AcssText.unescape(token().text)) {
+            if !AcssParser.isContainerName(AcssText.unescape(token().text)) {
+                return refused("'\(token().text)' is a keyword, which no container may be named")
             }
 
             name = take()
@@ -939,13 +1023,13 @@ public struct AcssParser {
         }
 
         if name == none && query == none {
-            return none
+            return refused("a container's name or a condition in parentheses was expected")
         }
 
         // Whatever follows has to end this condition: 'name screen' and
         // 'foo foo' are not a name and a query.
         if kind() != .CommaToken && kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes a name, a condition in parentheses, or both, and a block")
         }
 
         return ContainerConditionSyntax.make(name: name, query: query)
@@ -998,13 +1082,13 @@ public struct AcssParser {
     }
 
     mutating fn property(_ keyword: GreenNode) -> GreenNode? {
-        if kind() != .IdentToken || !token().text.hasPrefix("--") {
-            return none
+        if kind() != .IdentToken || !AcssText.unescape(token().text).hasPrefix("--") {
+            return refused("it names a custom property, which starts with '--'")
         }
 
         let name = take()
         if kind() != .OpenBraceToken {
-            return none
+            return withoutBlock("it takes one name and a block")
         }
 
         return PropertyRuleSyntax.make(atKeyword: keyword, name: name, block: block())
@@ -1052,8 +1136,11 @@ public struct AcssParser {
         let written = values({ $0 == .CommaToken || AcssParser.endsPrelude($0, nested: nested) })
         let start = written.leadingWidth
         let span = TextSpan(start: start, length: written.width - start)
+        let text = written.fullText.trimmed()
         let error = ConditionErrorSyntax.make(values: written).adding(diagnostics: [
-            SyntaxDiagnostic(AcssDiagnostics.badMediaQuery, span, [written.fullText.trimmed()]),
+            text.isEmpty
+            ? SyntaxDiagnostic(AcssDiagnostics.missingMediaQuery, span)
+            : SyntaxDiagnostic(AcssDiagnostics.badMediaQuery, span, [text]),
         ])
         return MediaQuerySyntax.make(modifier: none, type: none, andKeyword: none, condition: error)
     }
@@ -1068,7 +1155,7 @@ public struct AcssParser {
         // 'not (color)' is a condition; 'not print' is a modifier and a type.
         if (isWord(0, "not") || isWord(0, "only")) && kind(1) == .IdentToken {
             let modifier = take()
-            if !AcssParser.isMediaType(token().text) {
+            if !AcssParser.isMediaType(AcssText.unescape(token().text)) {
                 return none
             }
 
@@ -1077,7 +1164,7 @@ public struct AcssParser {
         }
 
         if kind() == .IdentToken && !isWord(0, "not") {
-            if !AcssParser.isMediaType(token().text) {
+            if !AcssParser.isMediaType(AcssText.unescape(token().text)) {
                 return none
             }
 
@@ -1134,7 +1221,7 @@ public struct AcssParser {
                     tokens[at] = keyword.adding(diagnostics: [SyntaxDiagnostic(AcssDiagnostics.mixedCondition, span)])
                 }
 
-                return none
+                return refused("")
             }
 
             let keyword = take()
@@ -1164,11 +1251,11 @@ public struct AcssParser {
         }
 
         if kind() != .OpenParenToken {
-            return none
+            return refused("a condition in parentheses was expected")
         }
 
         let start = at
-        let opener = take()
+        var opener = take()
         // '(' and then '(', a function or 'not' is another condition, where
         // the ')' comes after it; anything else is a feature or a
         // declaration, which stays component values.
@@ -1183,9 +1270,11 @@ public struct AcssParser {
         }
 
         let values = self.values({ $0 == .CloseParenToken })
-        var close = missing(.CloseParenToken, AcssDiagnostics.unclosedCondition)
+        var close = AcssParser.missing(.CloseParenToken)
         if kind() == .CloseParenToken {
             close = take()
+        } else {
+            opener = AcssParser.marked(opener, AcssDiagnostics.unclosedCondition)
         }
 
         return ConditionLeafSyntax.make(openParen: opener, values: values, closeParen: close)
