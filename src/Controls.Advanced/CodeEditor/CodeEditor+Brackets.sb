@@ -3,6 +3,7 @@ module Anbu.Controls.Advanced
 import Anbu
 import Anbu.Draw
 import Sable.Drawing
+import Sable.Collections
 
 // A `CodeEditor`'s brackets and quotes (#426), from its language's
 // punctuation (`language`, `CodeLanguageConfiguration`): the bracket that
@@ -19,8 +20,15 @@ import Sable.Drawing
 // is drawn as two cells in the selection's colour, half as strong, until
 // there are decorations (#427). A bracket in a string or a comment, as the
 // tokenizer has it, is text: none matches it. Only a line with a bracket
-// that would change the answer is tokenized, once. `bracketPairColors`
-// colours them by their depth (`CodeBracketTokenizer`).
+// is tokenized, once. `bracketPairColors` colours them by their depth
+// (`CodeBracketTokenizer`), and which belong together is one rule there and
+// here: a closing bracket closes the nearest open one of its kind, and what
+// was left open inside that with it.
+//
+// **A pair that closed itself is remembered** while a caret is in it
+// (`closedPairs`), and Backspace takes both characters only there: a pair
+// typed by hand, or a string's closing quote before another's opening one,
+// loses the one before the caret, as in Monaco.
 extension CodeEditor {
     /// Its language's punctuation: its comments, brackets and the pairs
     /// that close themselves. `CodeLanguageConfiguration.plain`, which does
@@ -232,7 +240,8 @@ extension CodeEditor {
 
         let given = language
         let selecting = anySelected
-        if !selecting && given.isAutoClosing(typed) && everyCaret({ at in self.character(at: at) == typed }) {
+        let quotes = given.autoClosing(of: typed) == typed
+        if !selecting && given.isAutoClosing(typed) && everyCaret({ at in self.character(at: at) == typed && !(quotes && self.isEscaped(at)) }) {
             moveCarets(.Forward, extending: false)
             return true
         }
@@ -251,18 +260,17 @@ extension CodeEditor {
                 return false
             }
 
-            let edit = begin()
-            replaceCarets(each("\(typed)\(closer)"), typed: false)
+            replaceCarets(each("\(typed)\(closer)"), typed: false, back: 1)
             var id = -1
             while id < others.count {
                 let at = placeOf(id)
-                let back = at.at(column: at.column - 1)
-                setCaret(id, back, anchor: back)
+                if isBetweenPair(at, given) {
+                    closedPairs.append(store.track(TextRange(start: at.at(column: at.column - 1), end: at.at(column: at.column + 1)), stickiness: .NeverGrows))
+                }
+
                 id += 1
             }
 
-            commit(edit, typing: false)
-            layersChanged()
             return true
         }
 
@@ -273,18 +281,19 @@ extension CodeEditor {
         return false
     }
 
-    // Backspace with nothing selected: between a pair the language closes,
-    // the two go together; in a line's indent of spaces alone, back to the
-    // tab stop before, as Xcode and Visual Studio take it, not a space at
-    // a time. Whether it was one of these at every caret; else a character
-    // goes, as it does otherwise.
+    // Backspace with nothing selected: between a pair that closed itself,
+    // the two go together, unless a screen reader is used, for which none
+    // does; in a line's indent of spaces alone, back to the tab stop
+    // before, as Xcode and Visual Studio take it, not a space at a time.
+    // Whether it was one of these at every caret; else a character goes, as
+    // it does otherwise.
     fn erasedBack() -> Bool {
         if isReadOnly || anySelected {
             return false
         }
 
         let given = language
-        if given.autoCloses && everyCaret({ at in self.isBetweenPair(at, given) }) {
+        if !closedPairs.isEmpty && !optimizedForScreenReader && betweenClosedPairs(given) {
             takeOut(caretOrder().map { id in
                 let at = self.placeOf(id)
                 return TextRange(start: at.at(column: at.column - 1), end: at.at(column: at.column + 1))
@@ -320,6 +329,49 @@ extension CodeEditor {
         return character(at: at) == closer
     }
 
+    // Whether every caret is between the two characters of a pair that
+    // closed itself, with nothing else in it.
+    fn betweenClosedPairs(_ given: CodeLanguageConfiguration) -> Bool {
+        var empty = Set<TextPosition>()
+        for mark in closedPairs {
+            let range = mark.range
+            if range.start.line == range.end.line && range.end.column == range.start.column + 2 {
+                empty.insert(range.start)
+            }
+        }
+
+        return everyCaret({ at in at.column > 0 && empty.contains(at.at(column: at.column - 1)) && self.isBetweenPair(at, given) })
+    }
+
+    // The pairs that closed themselves forgotten where no caret is in them
+    // any more: coming back to one, it is as one typed by hand.
+    fn leaveClosedPairs() {
+        // The carets are in the order of the text and apart, so the first
+        // past a pair's start says whether any is in it.
+        let order = others.isEmpty ? [-1] : caretOrder()
+        var kept: TrackedRange[] = []
+        for mark in closedPairs {
+            var low = 0
+            var high = order.count
+            while low < high {
+                let middle = (low + high) / 2
+                if placeOf(order[middle]) <= mark.range.start {
+                    low = middle + 1
+                } else {
+                    high = middle
+                }
+            }
+
+            if low < order.count && placeOf(order[low]) < mark.range.end {
+                kept.append(mark)
+            } else {
+                store.untrack(mark)
+            }
+        }
+
+        closedPairs = kept
+    }
+
     // Whether a place is after a line's first character and has only
     // spaces before it.
     fn isInIndent(_ at: TextPosition) -> Bool {
@@ -344,31 +396,106 @@ extension CodeEditor {
     }
 
     // Whether a pair may close itself at a place: what is after it is
-    // nothing, whitespace or a closing character, and a quote is not
-    // after a word or another quote.
+    // nothing, whitespace or a closing character, a quote that opens a
+    // string being none, and a quote is not after a word or another quote.
     fn closes(_ at: TextPosition, _ opener: Char, _ given: CodeLanguageConfiguration) -> Bool {
         if let next = character(at: at) {
             let before = [';', ':', '.', ',', '=', '>', ')', ']', '}']
-            if !next.isWhitespace && !before.contains(next) && !given.isAutoClosing(next) {
-                return false
+            if !next.isWhitespace && !before.contains(next) {
+                if !given.isAutoClosing(next) || (given.autoClosing(of: next) == next && opensString(at, next)) {
+                    return false
+                }
             }
         }
 
-        if given.autoClosing(of: opener) == opener && at.column > 0 {
-            if let previous = character(at: at.at(column: at.column - 1)) {
-                if previous == opener || CodeBuffer.classes(store.line(at.line))[at.column - 1] == .Word {
-                    return false
+        if given.autoClosing(of: opener) == opener {
+            if at.column > 0 {
+                if let previous = character(at: at.at(column: at.column - 1)) {
+                    if previous == opener || CodeBuffer.classes(store.line(at.line))[at.column - 1] == .Word {
+                        return false
+                    }
                 }
             }
 
             // Nor inside a string or a comment, where it ends the one or is
             // an apostrophe in the other.
-            if !CodeBracketTokenizer.isCode(scope(at: at.at(column: at.column - 1))) {
+            if !takesCode(at) || (character(at: at) == opener && isEscaped(at)) {
                 return false
             }
         }
 
         return true
+    }
+
+    // Whether text put in at a place would be code, not part of a string or
+    // a comment: as the tokenizer has a space there. What it says of the
+    // characters beside the place does not tell, since a comment's last one
+    // is in it and a line's first has none before it.
+    fn takesCode(_ at: TextPosition) -> Bool {
+        let text = store.line(at.line)
+        return isCode(text.slice(from: 0, to: at.column) + " " + text.slice(from: at.column, to: store.length(of: at.line)), at.column, line: at.line)
+    }
+
+    // Whether a character of a text is code to the tokenizer, were the text
+    // in a line's place.
+    fn isCode(_ text: String, _ column: Int, line: Int) -> Bool {
+        var tokens: CodeToken[] = []
+        _ = colouring.tokenize(text, state: lineStates.state(at: line, colouring, store), into: &tokens)
+        for token in tokens {
+            if token.end > column {
+                return CodeBracketTokenizer.isCode(token.scope)
+            }
+        }
+
+        return true
+    }
+
+    // Whether the quote at a place opens a string rather than ends one.
+    // Where the tokenizer knows no strings, one after an even number of them
+    // on its line does.
+    fn opensString(_ at: TextPosition, _ quote: Char) -> Bool {
+        if !takesCode(at) {
+            return false
+        }
+
+        if !CodeBracketTokenizer.isCode(scope(at: at)) {
+            return true
+        }
+
+        var before = 0
+        var column = 0
+        for character in store.line(at.line) {
+            if column == at.column {
+                break
+            }
+
+            before += character == quote ? 1 : 0
+            column += 1
+        }
+
+        return before % 2 == 0
+    }
+
+    // Whether a quote typed at a place, before the one that ends a string,
+    // is escaped by a backslash there and ends nothing. In a string that
+    // knows no escapes, a verbatim one, it ends it still. Where the tokenizer
+    // knows no strings, one after an odd number of backslashes is.
+    fn isEscaped(_ at: TextPosition) -> Bool {
+        guard at.column > 0, let quote = character(at: at), character(at: at.at(column: at.column - 1)) == '\\' else {
+            return false
+        }
+
+        let before = store.line(at.line).slice(from: 0, to: at.column)
+        if !CodeBracketTokenizer.isCode(scope(at: at)) {
+            return !isCode("\(before)\(quote) ", at.column + 1, line: at.line)
+        }
+
+        var slashes = 0
+        for character in before {
+            slashes = character == '\\' ? slashes + 1 : 0
+        }
+
+        return slashes % 2 == 1
     }
 
     // Every selection wrapped in a pair, and the text inside it still
@@ -392,7 +519,8 @@ extension CodeEditor {
     // on its line, which has the first one's bracket before it. Whether any
     // line's indent changed; where none did, it goes in as typed.
     fn outdent(closing typed: Char, _ given: CodeLanguageConfiguration) -> Bool {
-        guard let opener = given.opening(of: typed) else {
+        let kind = -CodeBracketTokenizer.kind(of: typed, given.brackets)
+        if kind <= 0 {
             return false
         }
 
@@ -415,7 +543,7 @@ extension CodeEditor {
 
             line = at.line
             var indent = ""
-            if let found = scanBack(at, opener, typed) {
+            if let found = openingBracket(before: at, kind) {
                 indent = store.line(found.line).slice(from: 0, to: store.indent(of: found.line))
             } else {
                 // A stop of the line's, which may go on past the caret.
@@ -583,45 +711,59 @@ extension CodeEditor {
             return none
         }
 
-        if (given.closing(of: character) != none || given.opening(of: character) != none) && !CodeBracketTokenizer.isCode(scope(at: at)) {
+        let kind = CodeBracketTokenizer.kind(of: character, given.brackets)
+        if kind == 0 || !CodeBracketTokenizer.isCode(scope(at: at)) {
             return none
         }
 
-        if let closer = given.closing(of: character) {
-            if let found = scanForward(at.at(column: at.column + 1), character, closer) {
-                return (at, found)
-            }
-
+        guard let found = kind > 0 ? closingBracket(of: at, kind) : openingBracket(before: at, -kind) else {
             return none
         }
 
-        if let opener = given.opening(of: character) {
-            if let found = scanBack(at, opener, character) {
-                return (at, found)
-            }
-        }
-
-        return none
+        return (at, found)
     }
 
-    // The closing bracket that matches an opening one, from just after it.
-    fn scanForward(_ from: TextPosition, _ opener: Char, _ closer: Char) -> TextPosition? {
-        var depth = 1
+    // The bracket that closes the opening one of a kind at a place
+    // (`CodeBracketTokenizer.kind(of:_:)`): the next of its kind that closes
+    // none opened since. None where one of another kind closes what is
+    // around it first, and it with that.
+    fn closingBracket(of at: TextPosition, _ kind: Int) -> TextPosition? {
+        let brackets = language.brackets
+        // The ones opened since, and how many there are of each kind.
+        var open: Int[] = []
+        var counts: Int[] = []
+        counts.append(repeating: 0, count: brackets.count + 1)
+        // How many of each are open around it, looked for at the first one
+        // closed that is none of these: balanced brackets have none.
+        var around: Int[]? = none
         var budget = CodeEditor.bracketSearchLimit
-        var line = from.line
-        var start = from.column
+        var line = at.line
+        var start = at.column + 1
         var tokens: CodeToken[] = []
         while line < store.lineCount {
             var column = 0
             var index = -1
             for character in store.line(line) {
                 if column >= start {
-                    if character == opener || character == closer {
-                        let at = TextPosition(line: line, column: column)
-                        if CodeBracketTokenizer.isCode(scope(at: at, &tokens, &index)) {
-                            depth += character == opener ? 1 : -1
-                            if depth == 0 {
-                                return at
+                    let found = CodeBracketTokenizer.kind(of: character, brackets)
+                    if found != 0 && CodeBracketTokenizer.isCode(scope(at: TextPosition(line: line, column: column), &tokens, &index)) {
+                        if found > 0 {
+                            open.append(found)
+                            counts[found] += 1
+                        } else if counts[-found] > 0 {
+                            while let last = open.popLast() {
+                                counts[last] -= 1
+                                if last == -found {
+                                    break
+                                }
+                            }
+                        } else if found == -kind {
+                            return TextPosition(line: line, column: column)
+                        } else {
+                            let outer = around ?? openCounts(at)
+                            around = outer
+                            if outer[-found] > 0 {
+                                return none
                             }
                         }
                     }
@@ -642,27 +784,48 @@ extension CodeEditor {
         return none
     }
 
-    // The opening bracket that matches a closing one, from just before a
-    // place.
-    fn scanBack(_ before: TextPosition, _ opener: Char, _ closer: Char) -> TextPosition? {
-        var depth = 1
+    // The opening bracket that a closing one of a kind at a place closes:
+    // the nearest of its kind still open there. Looked for going back, past
+    // the pairs between and what was left open; where the brackets between
+    // are mixed up, what is before them decides, and the text is read
+    // forwards.
+    fn openingBracket(before at: TextPosition, _ kind: Int) -> TextPosition? {
+        let brackets = language.brackets
+        // The ones closed since whose opening one is not met yet, and how
+        // many there are of each kind.
+        var closed: Int[] = []
+        var counts: Int[] = []
+        counts.append(repeating: 0, count: brackets.count + 1)
         var budget = CodeEditor.bracketSearchLimit
-        var line = before.line
-        var end = before.column
+        var line = at.line
+        var end = at.column
         var tokens: CodeToken[] = []
         while line >= 0 {
             var index = -1
             let characters = CodeBuffer.characters(store.line(line))
             var column = (end < characters.count ? end : characters.count) - 1
             while column >= 0 {
-                let character = characters[column]
-                if character == opener || character == closer {
-                    let at = TextPosition(line: line, column: column)
-                    if CodeBracketTokenizer.isCode(scope(at: at, &tokens, &index)) {
-                        depth += character == closer ? 1 : -1
-                        if depth == 0 {
-                            return at
+                let found = CodeBracketTokenizer.kind(of: characters[column], brackets)
+                let place = TextPosition(line: line, column: column)
+                if found != 0 && CodeBracketTokenizer.isCode(scope(at: place, &tokens, &index)) {
+                    if found < 0 {
+                        closed.append(-found)
+                        counts[-found] += 1
+                    } else if closed.isEmpty {
+                        if found == kind {
+                            return place
                         }
+                    } else if closed[closed.count - 1] == found {
+                        closed.removeLast()
+                        counts[found] -= 1
+                    } else if found == kind || counts[found] > 0 {
+                        for each in openBrackets(at).reversed() {
+                            if each.0 == kind {
+                                return each.1
+                            }
+                        }
+
+                        return none
                     }
                 }
 
@@ -679,6 +842,73 @@ extension CodeEditor {
         }
 
         return none
+    }
+
+    // The brackets open at a place, the innermost last, each its kind and
+    // where it is, read from `bracketSearchLimit` characters before it on.
+    fn openBrackets(_ at: TextPosition) -> (Int, TextPosition)[] {
+        let brackets = language.brackets
+        let limit = CodeEditor.bracketSearchLimit
+        var open: (Int, TextPosition)[] = []
+        var counts: Int[] = []
+        counts.append(repeating: 0, count: brackets.count + 1)
+        var line = at.line
+        var start = at.column > limit ? at.column - limit : 0
+        var read = at.column
+        while line > 0 && read < limit {
+            line -= 1
+            read += store.length(of: line) + 1
+        }
+
+        if line < at.line {
+            start = 0
+        }
+
+        var tokens: CodeToken[] = []
+        while line <= at.line {
+            var column = 0
+            var index = -1
+            for character in store.line(line) {
+                if line == at.line && column >= at.column {
+                    break
+                }
+
+                let found = column < start ? 0 : CodeBracketTokenizer.kind(of: character, brackets)
+                let place = TextPosition(line: line, column: column)
+                column += 1
+                if found == 0 || !CodeBracketTokenizer.isCode(scope(at: place, &tokens, &index)) {
+                    continue
+                }
+
+                if found > 0 {
+                    open.append((found, place))
+                    counts[found] += 1
+                } else if counts[-found] > 0 {
+                    while let last = open.popLast() {
+                        counts[last.0] -= 1
+                        if last.0 == -found {
+                            break
+                        }
+                    }
+                }
+            }
+
+            line += 1
+            start = 0
+        }
+
+        return open
+    }
+
+    // How many of each kind of bracket are open at a place.
+    fn openCounts(_ at: TextPosition) -> Int[] {
+        var counts: Int[] = []
+        counts.append(repeating: 0, count: language.brackets.count + 1)
+        for each in openBrackets(at) {
+            counts[each.0] += 1
+        }
+
+        return counts
     }
 
     // The bracket at the caret and its match, two cells in the selection's
