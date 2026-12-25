@@ -36,8 +36,10 @@ public final class LayoutTree {
     var styles: LayoutStyle[] = []
 
     // The comparisons in the nodes' styles, by node, each held for as long as
-    // the style is a node's (`LengthComparisons`).
+    // the style is a node's (`LengthComparisons`); and those in their grid
+    // styles.
     var comparisons: [Int: Int[]] = [:]
+    var gridComparisons: [Int: Int[]] = [:]
     var results: LayoutResult[] = []
     var links: LayoutLinks[] = []
     var flags: LayoutNodeState[] = []
@@ -291,6 +293,18 @@ public final class LayoutTree {
     private var ownerAnswers: OwnerAnswers[] = []
     private var firstOwnerAnswers: [Int: Int] = [:]
 
+    // The measurements of this run that left their node's ring, which holds
+    // `LayoutLimits.maximumCachedMeasurements` for each owner. Few nodes are
+    // asked more; those in a nest of columns that wrap are, by turns, and
+    // each question that was asked again asked all that is inside again, a
+    // few times as much for every level (#2015).
+    private var asideAnswers: [MeasureQuestion: SetAsideAnswer] = [:]
+
+    // The node whose height and ratio are taken out of its style while it is
+    // asked (`IntrinsicSizes.minContentSize`), or -1: what it answered with
+    // them is no answer.
+    var openedNode: Int = -1
+
     // The baselines this run has laid grid items out for, by node.
     private var itemBaselines: [Int: ItemBaseline] = [:]
 
@@ -461,6 +475,21 @@ public final class LayoutTree {
     /// ```
     public var boxLayouts: Int => boxLayoutCount
 
+    /// How many boxes the pass has gone to since the tree was made to turn
+    /// those in a vertical flow into its terms, and back after it
+    /// (`setWritingMode`). What a test bounds that work by, as `boxLayouts`
+    /// does the layouts: a horizontal subtree that has never held a vertical
+    /// box is not looked into.
+    ///
+    /// ```sable
+    /// let tree = LayoutTree()
+    /// let root = tree.createNode()
+    /// tree.addChild(root, tree.createNode())
+    /// tree.calculateLayout(root, ownerWidth: 100, ownerHeight: 100)
+    /// assert(tree.verticalSteps == 0)
+    /// ```
+    public var verticalSteps: Int => vertical?.steps ?? 0
+
     /// How many boxes the pass has looked at since the tree was made to find
     /// the absolute ones under a containing block. What a test bounds that
     /// work by, as `boxLayouts` does the layouts: a subtree that has never
@@ -532,6 +561,10 @@ public final class LayoutTree {
     // pays for vertical flows nothing but the emptiness test. Last, so
     // that no field the passes read moves for it.
     var writingModes: WritingMode[] = []
+
+    // How many nodes have a vertical one. With the last of them
+    // `writingModes` is emptied.
+    var verticalCount = 0
 
     // The rest of what vertical flows need, made once something asks.
     var vertical: VerticalStore? = none
@@ -730,7 +763,7 @@ public final class LayoutTree {
         }
 
         if !writingModes.isEmpty {
-            writingModes[index] = .HorizontalTb
+            forgetWritingMode(index)
         }
 
         vertical?.clear(index)
@@ -817,6 +850,10 @@ public final class LayoutTree {
         links[childIndex].parent = parentIndex
         if styles[childIndex].positionType == .Absolute || flags[childIndex].contains(.MayHoldAbsolute) {
             noteAbsoluteBelow(parentIndex)
+        }
+
+        if flags[childIndex].contains(.MayHoldVertical) {
+            noteVertical(parentIndex)
         }
 
         if takenOut == childIndex && takenOutOf == parentIndex {
@@ -955,6 +992,54 @@ public final class LayoutTree {
             || styles[index].alignContent != style.alignContent || styles[index].containment != style.containment
     }
 
+    // What of its containment has an effect on a box, which depends on what
+    // kind of box it is. Everything that reads containment asks here.
+    @inline(always)
+    fn containment(of index: Int) -> Containment =>
+        styles[index].containment.isEmpty ? .None : effectiveContainment(index)
+
+    // None has on a row of a table and on an inline box that is broken over
+    // lines, and size containment has none on a table or a cell (CSS
+    // Containment 2 § 3.1, § 3.3, § 3.5). An inline box in a flex or a grid
+    // container is an item of it, and a leaf that is no text stands on its
+    // line whole.
+    @inline(never)
+    private fn effectiveContainment(_ index: Int) -> Containment {
+        let stated = styles[index].containment
+        let display = styles[index].display
+        if display == .TableRow {
+            return .None
+        }
+
+        if display.isTableBox {
+            return (stated.contains(.Layout) ? .Layout : .None)
+                | (stated.contains(.Paint) ? .Paint : .None)
+                | (stated.contains(.FormattingContext) ? .FormattingContext : .None)
+        }
+
+        if display == .Inline
+            && styles[index].positionType != .Absolute
+            && styles[index].float == .None
+            && (!flags[index].contains(.HasMeasureFunction) || hasTextFunction(index)) {
+            let parent = layoutParent(index)
+            return parent >= 0 && styles[parent].display.isFlow ? .None : stated
+        }
+
+        return stated
+    }
+
+    // Whether a box is the containing block of its absolutely positioned
+    // descendants: a positioned box, and one with layout or paint
+    // containment whatever its `position` (CSS Containment 2 § 3.3, § 3.5).
+    // Every pass ends on this test before it lays those descendants out, and
+    // `AbsolutePass` reads it to stop descending.
+    @inline(always)
+    fn isAbsoluteContainingBlock(_ index: Int) -> Bool =>
+        styles[index].positionType != .Static || containment(of: index).isAbsoluteContainingBlock
+
+    // The same of a node, for the document.
+    package fn isAbsoluteContainingBlock(_ node: LayoutNodeId) -> Bool => isAbsoluteContainingBlock(validated(node))
+
     // Whether the floats in a node are its own, and those outside it are
     // beside its box and not beside its lines.
     package fn opensFloats(_ node: LayoutNodeId) -> Bool => BlockPass(FlexPass(self)).opensFloatContext(validated(node))
@@ -1086,8 +1171,24 @@ public final class LayoutTree {
 
     @inline(never)
     private fn exchangeComparisons(_ index: Int) {
-        let next = styles[index].comparisons
-        if next.isEmpty && comparisons.isEmpty {
+        LayoutTree.exchange(&comparisons, index, styles[index].comparisons)
+    }
+
+    // The same of its grid style.
+    @inline(always)
+    private fn holdGridComparisons(_ index: Int) {
+        if LengthComparisons.areUsed.load(ordering: .Relaxed) {
+            exchangeGridComparisons(index)
+        }
+    }
+
+    @inline(never)
+    private fn exchangeGridComparisons(_ index: Int) {
+        LayoutTree.exchange(&gridComparisons, index, gridStyles[index].comparisons)
+    }
+
+    private static fn exchange(_ held: inout [Int: Int[]], _ index: Int, _ next: Int[]) {
+        if next.isEmpty && held.isEmpty {
             return
         }
 
@@ -1095,17 +1196,21 @@ public final class LayoutTree {
             LengthComparisons.hold(next, 1)
         }
 
-        if let last = comparisons.remove(index) {
+        if let last = held.remove(index) {
             LengthComparisons.hold(last, -1)
         }
 
         if !next.isEmpty {
-            comparisons[index] = next
+            held[index] = next
         }
     }
 
     deinit {
         for (_, numbers) in comparisons {
+            LengthComparisons.hold(numbers, -1)
+        }
+
+        for (_, numbers) in gridComparisons {
             LengthComparisons.hold(numbers, -1)
         }
     }
@@ -1362,9 +1467,38 @@ public final class LayoutTree {
             return
         }
 
-        writingModes[index] = mode
+        if mode.isVertical {
+            verticalCount += writingModes[index].isVertical ? 0 : 1
+            writingModes[index] = mode
+            noteVertical(index)
+        } else {
+            forgetWritingMode(index)
+        }
+
         markSubtreeDirty(index)
         markDirtyAndPropagate(links[index].parent)
+    }
+
+    // Makes a node horizontal. With the last vertical one the modes go too,
+    // so that the tree is again one that never had any.
+    @inline(never)
+    private fn forgetWritingMode(_ index: Int) {
+        verticalCount -= writingModes[index].isVertical ? 1 : 0
+        writingModes[index] = .HorizontalTb
+        if verticalCount == 0 {
+            writingModes = []
+        }
+    }
+
+    // Marks a node and those above it as holding a vertical box, up to the
+    // first that is marked, above which all are.
+    @inline(never)
+    private fn noteVertical(_ index: Int) {
+        var at = index
+        while at >= 0 && !flags[at].contains(.MayHoldVertical) {
+            flags[at] = flags[at] | .MayHoldVertical
+            at = links[at].parent
+        }
     }
 
     /// Which baseline a container's line boxes are aligned by: `Auto`
@@ -2529,11 +2663,15 @@ public final class LayoutTree {
 
     // Forgets a node's fragments, where it had any.
     fn clearFragments(_ index: Int) {
-        if let arena = fragmentArena {
-            if arena.count(index) > 0 {
-                arena.release(index)
-            }
+        if flags[index].contains(.MayHaveFragments) {
+            releaseFragments(index)
         }
+    }
+
+    @inline(never)
+    private fn releaseFragments(_ index: Int) {
+        flags[index] = flags[index] & ~LayoutNodeState.MayHaveFragments
+        fragmentArena?.release(index)
     }
 
     /// The grid properties a node was given, or the initial ones.
@@ -2562,6 +2700,7 @@ public final class LayoutTree {
         // The subgrids of a grid that is placed elsewhere have other tracks.
         let movesAlone = subgridListCount == 0 && gridStyles[index].differsInPlaceAlone(from: gridStyle)
         gridStyles[index] = gridStyle
+        holdGridComparisons(index)
         if movesAlone {
             markMoved(index)
             return
@@ -2581,6 +2720,7 @@ public final class LayoutTree {
     private fn forgetGridStyle(_ index: Int) {
         countSubgridLists(gridStyles[index], -1)
         gridStyles[index] = GridStyle()
+        holdGridComparisons(index)
         if !subgridFrames.isEmpty {
             subgridFrames[index] = GridSubgridFrame()
         }
@@ -2629,7 +2769,7 @@ public final class LayoutTree {
 
         if axes == 0
             || styles[index].positionType == .Absolute
-            || styles[index].containment.isIndependentFormattingContext {
+            || containment(of: index).isIndependentFormattingContext {
             return 0
         }
 
@@ -3539,6 +3679,8 @@ public final class LayoutTree {
         }
 
         if others == OwnerAnswers.maximumOthers {
+            // Those longest unread make room, and are found one by one.
+            setAnswersAside(index, ownerAnswers[last])
             ownerAnswers[last] = leaving
         } else {
             leaving.next = first
@@ -3547,6 +3689,93 @@ public final class LayoutTree {
         }
 
         return 0
+    }
+
+    var keepsAnswersAside: Bool => !asideAnswers.isEmpty
+
+    // Keeps what is in a node's ring, full, for the run, before it is
+    // written over.
+    @inline(never)
+    fn setRingAside(_ index: Int) {
+        if !keepsAside(index) {
+            return
+        }
+
+        let result = results[index]
+        for i in 0..<(result.nextCachedMeasurementsIndex as Int) {
+            let at = (index * LayoutTree.baselineSlots + i) * 2
+            asideAnswers[MeasureQuestion(index, result, frame, result.cachedMeasurements[i])] = SetAsideAnswer(
+                measurement: result.cachedMeasurements[i],
+                firstBaseline: lineBaselines.isEmpty ? .nan : cachedLineBaselines[at],
+                lastBaseline: lineBaselines.isEmpty ? .nan : cachedLineBaselines[at + 1]
+            )
+        }
+    }
+
+    // The same of a set given under another owner.
+    private fn setAnswersAside(_ index: Int, _ answers: OwnerAnswers) {
+        if !keepsAside(index) {
+            return
+        }
+
+        var result = results[index]
+        result.lastReadOwnerDirection = answers.ownerDirection
+        result.lastOwnerWidth = answers.ownerWidth
+        result.lastOwnerHeight = answers.ownerHeight
+        for i in 0..<(answers.count as Int) {
+            asideAnswers[MeasureQuestion(index, result, answers.frame, answers.measurements[i])] = SetAsideAnswer(
+                measurement: answers.measurements[i],
+                firstBaseline: answers.baselines[i * 2],
+                lastBaseline: answers.baselines[i * 2 + 1]
+            )
+        }
+    }
+
+    // Not of a box whose answers are of more than the question and its
+    // owner, as in `FlexPass.changeOwner`.
+    private fn keepsAside(_ index: Int) -> Bool =>
+        index != openedNode && !flags[index].contains(.SharesFloats) && styles[index].display != .TableRow
+
+    // The answer this run has set aside for a question, put back in the
+    // node's ring, and where in it; or -1.
+    @inline(never)
+    fn recall(
+        _ index: Int,
+        _ width: F32,
+        _ height: F32,
+        _ widthMode: MeasureMode,
+        _ heightMode: MeasureMode,
+        _ unowned: Bool
+    ) -> Int {
+        if !keepsAside(index) {
+            return -1
+        }
+
+        var asked = CachedMeasurement()
+        asked.availableWidth = width
+        asked.availableHeight = height
+        asked.widthMeasureMode = widthMode
+        asked.heightMeasureMode = heightMode
+        asked.heightOfNothing = unowned
+        if let known = asideAnswers[MeasureQuestion(index, results[index], frame, asked)] {
+            var at = results[index].nextCachedMeasurementsIndex as Int
+            if at == LayoutLimits.maximumCachedMeasurements {
+                setRingAside(index)
+                at = 0
+            }
+
+            results[index].cachedMeasurements[at] = known.measurement
+            results[index].nextCachedMeasurementsIndex = (at + 1) as U8
+            if !lineBaselines.isEmpty {
+                let slot = (index * LayoutTree.baselineSlots + at) * 2
+                cachedLineBaselines[slot] = known.firstBaseline
+                cachedLineBaselines[slot + 1] = known.lastBaseline
+            }
+
+            return at
+        }
+
+        return -1
     }
 
     // Not within a tolerance: the widths a box is asked under differ in
@@ -3650,7 +3879,7 @@ public final class LayoutTree {
         }
     }
 
-    // Forgets what `exchangeOwnerAnswers` put aside and the items'
+    // Forgets what `exchangeOwnerAnswers` and `setRingAside` kept and the items'
     // baselines: another run may ask the same of a tree that has changed.
     // The room they took is kept for that run where it is little, so that
     // laying out a tree again allocates nothing.
@@ -3659,6 +3888,10 @@ public final class LayoutTree {
             let keeps = ownerAnswers.count <= OwnerAnswers.maximumKeptRoom
             ownerAnswers.removeAll(keepingCapacity: keeps)
             firstOwnerAnswers.removeAll(keepingCapacity: keeps)
+        }
+
+        if !asideAnswers.isEmpty {
+            asideAnswers.removeAll(keepingCapacity: asideAnswers.count <= OwnerAnswers.maximumKeptRoom)
         }
 
         if !itemBaselines.isEmpty {

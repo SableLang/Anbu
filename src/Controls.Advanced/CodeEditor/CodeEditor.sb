@@ -299,10 +299,11 @@ public final class CodeEditor: Control, TextInputTarget {
 
     /// How many digits the gutter has room for at least
     /// (`lineNumbersMinChars`): 5, as Monaco's, so that it is as wide for
-    /// any file under a hundred thousand lines; never under 1.
+    /// any file under a hundred thousand lines; from 1 to 300, as
+    /// Monaco's.
     public static let lineNumbersMinCharsProperty = ElementProperty<Int>(
         "lineNumbersMinChars", on: CodeEditor.self, defaultValue: 5,
-        coerce: (value: Int) => value < 1 ? 1 : value)
+        coerce: (value: Int) => value < 1 ? 1 : (value > 300 ? 300 : value))
 
     /// The columns a vertical line is drawn at (`rulers`); none by default.
     public static let rulersProperty = ElementProperty<Int[]>("rulers", on: CodeEditor.self, defaultValue: [])
@@ -616,6 +617,19 @@ public final class CodeEditor: Control, TextInputTarget {
     var filling: Bool = false
     var placeholding: Bool = false
     var editing: Bool = false
+
+    // The edit of the buffer being made (`beginStep`): the version it will
+    // be, which tells it from one made by what hears it, and the text it
+    // takes out. The first version of the edits under way, one inside the
+    // other, and the changes heard since that one.
+    var stepVersion: Int = 0
+    var stepRemoved: String = ""
+    var stepFirst: Int = 0
+    var sinceStep: CodeChange[] = []
+
+    // What follows the buffer's edits before the editor tells anyone of one:
+    // a merge editor, whose lines are then those of the text as it is.
+    var follower: ((CodeChange) -> Void)? = none
     var composing: String = ""
     var composingAt: Int = 0
 
@@ -966,7 +980,7 @@ public final class CodeEditor: Control, TextInputTarget {
         } else if property === CodeEditor.wordWrapProperty || property === CodeEditor.wordWrapColumnProperty || property === CodeEditor.wrappingIndentProperty || property === CodeEditor.tabSizeProperty {
             refresh()
         } else if property === CodeEditor.isReadOnlyProperty {
-            state = isReadOnly ? state | .ReadOnly : state & ~ElementState.ReadOnly
+            setState(.ReadOnly, isReadOnly)
             if isReadOnly {
                 cancelComposition()
                 if completing {
@@ -1676,6 +1690,31 @@ public final class CodeEditor: Control, TextInputTarget {
     // said of text that is gone goes, and the folds collapsed are checked.
     fn bufferChanged(_ change: CodeChange) {
         shownGeneration += 1
+        if let follow = follower {
+            follow(change)
+        }
+
+        // Whether it is the one being made here, or made while one is by
+        // something that hears it.
+        let isOwn = change.version == stepVersion
+        let isBetween = !isOwn && (stepFirst > 0 || editing)
+        if stepFirst > 0 && change.version > stepFirst {
+            sinceStep.append(change)
+        }
+
+        if isOwn {
+            if let edit = pending {
+                edit.steps.append(CodeEditStep(start: change.range.start, removed: stepRemoved, inserted: change.text))
+            }
+        } else if isBetween {
+            // What was recorded is of another text, and so is what is being
+            // recorded now.
+            run = none
+            pending?.isSpoiled = true
+            store.recordingInto = none
+            newEra()
+        }
+
         if holdsCells {
             dropCells()
         }
@@ -1748,7 +1787,8 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         CodeEditor.sourceProperty.readAgain(on: self)
-        if editing {
+        // What makes the edit shows it once it is done.
+        if editing || isOwn || isBetween {
             EventRouter.raise(CodeChangedEvent(change: change, lineCount: store.lineCount), at: self)
             return
         }
@@ -2293,8 +2333,16 @@ public final class CodeEditor: Control, TextInputTarget {
 
     /// The place nearest a point of the document, in the text: the nearer
     /// side of the character under it, and never past the end of the row
-    /// it is on.
+    /// it is on. The point is of the surface the editor is on, as a pointer
+    /// event's is, through the transforms it is drawn through
+    /// (`Element.localPoint(_:)`); `toScreen(_:)` is before any.
     public fn toPosition(x: F32, y: F32) -> TextPosition {
+        let point = localPoint(PointF(x: x, y: y))
+        return toPosition(local: point.x, point.y)
+    }
+
+    // The same of a point of the editor's own space.
+    fn toPosition(local x: F32, _ y: F32) -> TextPosition {
         let origin = scroller.content.bounds
         let cell = rowHeight
         var row = Int(((y - origin.y) / (cell > 0 ? cell : 1)).floor())
@@ -2928,6 +2976,11 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        if edit.isSpoiled {
+            run = none
+            return
+        }
+
         edit.placeAfter = place
         edit.otherAfter = other
         if !others.isEmpty {
@@ -3002,41 +3055,61 @@ public final class CodeEditor: Control, TextInputTarget {
     // Puts text into the buffer, written into the edit being recorded;
     // where it ends.
     fn put(_ text: String, at: TextPosition) -> TextPosition {
-        let start = store.clamp(at)
-        let end = store.insert(text, at: start)
-        if let edit = pending {
-            edit.steps.append(CodeEditStep(start: start, removed: "", inserted: store.slice(from: start, to: end)))
+        let step = beginStep(removing: "")
+        return endStep(step, store.insert(text, at: store.clamp(at)))
+    }
+
+    // An edit of the buffer about to be made here, and the text it takes
+    // out: what `endStep` is given back. The step is recorded as the editor
+    // hears it, before what something else makes of the text then.
+    fn beginStep(removing removed: String) -> (Int, String) {
+        let outer = (stepVersion, stepRemoved)
+        stepVersion = store.version + 1
+        stepRemoved = removed
+        if stepFirst == 0 {
+            stepFirst = stepVersion
+            sinceStep.removeAll(keepingCapacity: true)
         }
 
-        return end
+        return outer
+    }
+
+    // The edit begun is made, and ended at a place: where that is now, after
+    // what was edited by those that heard it.
+    fn endStep(_ outer: (Int, String), _ end: TextPosition) -> TextPosition {
+        let own = stepVersion
+        if stepFirst == own {
+            stepFirst = 0
+        }
+
+        (stepVersion, stepRemoved) = outer
+        return sinceStep.isEmpty ? end : store.clamp(CodeEditor.carried(end, through: sinceStep, after: own))
+    }
+
+    // Where a place goes through the changes later than a version.
+    static fn carried(_ place: TextPosition, through changes: CodeChange[], after version: Int = 0) -> TextPosition {
+        var at = place
+        for change in changes where change.version > version {
+            at = TrackedRange.moved(at, change, sticks: true)
+        }
+
+        return at
     }
 
     // Takes text out of the buffer, written into the edit being recorded;
     // where the hole is.
     fn take(from start: TextPosition, to finish: TextPosition) -> TextPosition {
         let removed = pending != none ? store.slice(from: start, to: finish) : ""
-        let at = store.delete(from: start, to: finish)
-        if let edit = pending {
-            if !removed.isEmpty {
-                edit.steps.append(CodeEditStep(start: at, removed: removed, inserted: ""))
-            }
-        }
-
-        return at
+        let step = beginStep(removing: removed)
+        return endStep(step, store.delete(from: start, to: finish))
     }
 
     // Puts text in place of what is between two places as one edit of the
     // buffer, written into the edit being recorded; where it ends.
     fn swap(from start: TextPosition, to finish: TextPosition, for text: String) -> TextPosition {
         let removed = pending != none ? store.slice(from: start, to: finish) : ""
-        let end = store.replace(from: start, to: finish, with: text)
-        if let edit = pending {
-            // As the buffer has it, whose line breaks are all `\n`.
-            let inserted = text.contains("\r") ? store.slice(from: start, to: end) : text
-            edit.steps.append(CodeEditStep(start: start, removed: removed, inserted: inserted))
-        }
-
-        return end
+        let step = beginStep(removing: removed)
+        return endStep(step, store.replace(from: start, to: finish, with: text))
     }
 
     // Whether an edit recorded is of a text that is no longer there: the
@@ -3112,6 +3185,10 @@ public final class CodeEditor: Control, TextInputTarget {
 
         editing = true
         store.recordingInto = findUndoManager() ?? ownStack
+        store.replaying = forward ? .Redo : .Undo
+        // What was edited by those that heard the steps, which the places of
+        // the steps left are carried through.
+        var between: CodeChange[] = []
         let count = edit.steps.count
         holdEdits(count > 1)
         var index = 0
@@ -3119,10 +3196,17 @@ public final class CodeEditor: Control, TextInputTarget {
             let step = edit.steps[forward ? index : count - 1 - index]
             let gone = forward ? step.removed : step.inserted
             let back = forward ? step.inserted : step.removed
-            if gone.isEmpty {
-                store.insert(back, at: step.start)
-            } else {
-                store.replace(from: step.start, to: CodeEditor.end(of: gone, from: step.start), with: back)
+            let start = CodeEditor.carried(step.start, through: between)
+            let end = CodeEditor.end(of: gone, from: start)
+            if !between.isEmpty && store.slice(from: start, to: end) != gone {
+                // Edited since as well: what is left stays as it is.
+                break
+            }
+
+            let own = beginStep(removing: gone)
+            _ = endStep(own, gone.isEmpty ? store.insert(back, at: start) : store.replace(from: start, to: end, with: back))
+            if !sinceStep.isEmpty {
+                between.append(contentsOf: sinceStep)
             }
 
             index += 1
@@ -3130,10 +3214,17 @@ public final class CodeEditor: Control, TextInputTarget {
 
         releaseEdits(count > 1)
         store.recordingInto = none
+        store.replaying = none
         editing = false
-        place = store.clamp(forward ? edit.placeAfter : edit.placeBefore)
-        other = store.clamp(forward ? edit.otherAfter : edit.otherBefore)
-        let rest = forward ? edit.othersAfter : edit.othersBefore
+        place = store.clamp(CodeEditor.carried(forward ? edit.placeAfter : edit.placeBefore, through: between))
+        other = store.clamp(CodeEditor.carried(forward ? edit.otherAfter : edit.otherBefore, through: between))
+        var rest = forward ? edit.othersAfter : edit.othersBefore
+        if !between.isEmpty {
+            for at in 0..<rest.count {
+                rest[at] = CodeSelection(anchor: CodeEditor.carried(rest[at].anchor, through: between), caret: CodeEditor.carried(rest[at].caret, through: between))
+            }
+        }
+
         if !others.isEmpty || !rest.isEmpty {
             restoreOthers(rest)
         }
@@ -3540,8 +3631,9 @@ public final class CodeEditor: Control, TextInputTarget {
         composing = args.text
         shownGeneration += 1
         let scalars = args.text.count
-        composingAt = args.caretStart < 0 ? 0 : (args.caretStart > scalars ? scalars : args.caretStart)
-        let room = args.caretStart < 0 ? 0 : scalars - composingAt
+        // No caret is at the end of what is composed.
+        composingAt = args.caretStart < 0 || args.caretStart > scalars ? scalars : args.caretStart
+        let room = scalars - composingAt
         composingSelected = args.caretLength < 0 ? 0 : (args.caretLength > room ? room : args.caretLength)
         sizeContent()
         panel.realise()
@@ -3772,7 +3864,7 @@ public final class CodeEditor: Control, TextInputTarget {
                 document.takeSelection(for: self)
             }
 
-            if folded(event.source, x: args.x) {
+            if folded(event.source, x: args.x, y: args.y) {
                 event.handled = true
                 return
             }
@@ -3889,12 +3981,12 @@ public final class CodeEditor: Control, TextInputTarget {
 
     // Whether something under a press is a gutter row's arrow, and it
     // folded: not its number, nor its glyph (#549).
-    fn folded(_ source: Element?, x: F32) -> Bool {
+    fn folded(_ source: Element?, x: F32, y: F32) -> Bool {
         guard let row = gutterRow(source) else {
             return false
         }
 
-        return gutterPart(at: x, of: row) == .Fold && toggleFold(row.index)
+        return gutterPart(atX: x, y: y, of: row) == .Fold && toggleFold(row.index)
     }
 
     fn tapped(_ event: RoutedEvent<TapEvent>) {

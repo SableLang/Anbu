@@ -28,10 +28,13 @@ module Anbu.Layout
 // fit into the room the parent actually has rather than an estimate of it.
 //
 // The block axis has one content size, not two: CSS Sizing 3 § 3.1 makes
-// all three keywords the automatic size there, and they differ from `auto`
-// only in not being stretched. So `size` answers NaN for a height, the
-// passes size the box as `auto`, and `isUnstretchable` is what alignment
-// asks.
+// all three keywords the automatic size there. As a height they differ from
+// `auto` only in not being stretched, so `size` answers NaN, the passes size
+// the box as `auto`, and `isUnstretchable` is what alignment asks. As a
+// minimum or a maximum height each is a bound, the height of the content,
+// which is known once the width is: the box is held to it where it is laid
+// out (`boundedHeight`), and a column, which shares its height out before
+// that, asks for it first (`itemHeight`).
 //
 // The answers are kept per node for one run of the pass (`ContentSizeMemo`)
 // against the containing block they were asked under: a parent asks a
@@ -141,6 +144,110 @@ struct ContentSizing {
         return size(child, dimension, basis, reference, ownerWidth, ownerHeight, direction)
     }
 
+    // Whether a content keyword bounds a box's height. Not that of a box
+    // with an aspect ratio, whose automatic height is of its width: Chrome
+    // leaves it as tall as that, or as it states.
+    fn boundsHeight(_ index: Int) -> Bool {
+        let style = tree.styles[index]
+        return (style.minimumSize(.Height).isContentKeyword || style.maximumSize(.Height).isContentKeyword)
+            && !(style.aspectRatio > 0)
+    }
+
+    // The height, a margin box, that a box told to be `offered` tall is laid
+    // out at: no more than its content where its maximum is a content
+    // keyword, and no less where its minimum is. A minimum it states as a
+    // length holds against such a maximum, and a length as its maximum is
+    // applied before such a minimum.
+    @inline(never)
+    fn boundedHeight(
+        _ index: Int,
+        _ offered: F32,
+        _ availableWidth: F32,
+        _ widthMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        let style = tree.styles[index]
+        let margin = StyleResolution.marginForAxis(style, .Column, ownerWidth)
+        let content = height(index, availableWidth, widthMode, ownerWidth, ownerHeight, direction)
+        if offered.isNaN || content.isNaN {
+            return offered
+        }
+
+        var height = offered - margin
+        if style.maximumSize(.Height).isContentKeyword {
+            let minimum = StyleResolution.resolvedMinDimension(style, .Height, ownerHeight, ownerWidth, direction)
+            height = LayoutMath.smaller(height, minimum > content ? minimum : content)
+        }
+
+        if style.minimumSize(.Height).isContentKeyword {
+            let maximum = StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
+            height = LayoutMath.larger(maximum < height ? maximum : height, content)
+        }
+
+        return height + margin
+    }
+
+    // How tall the content of a column's item is, at the width the column
+    // gives it: the one it states, the column's where it is stretched
+    // across it, and else that of its content.
+    @inline(never)
+    fn itemHeight(_ index: Int, _ ownerWidth: F32, _ direction: WritingDirection) -> F32 {
+        let style = tree.styles[index]
+        let margin = StyleResolution.marginForAxis(style, .Row, ownerWidth)
+        var width = pass.resolvedDimension(index, .Width, ownerWidth, ownerWidth, direction)
+        if width.isNaN {
+            width = ownerWidth - margin
+            if width.isNaN || !IntrinsicSizes(pass).isStretchedAcross(index, direction) {
+                width = fitContent(index, width, ownerWidth, .nan, direction)
+            }
+        }
+
+        let bounded = pass.boundAxis(index, .Row, direction, width, ownerWidth, ownerWidth)
+        return height(index, bounded + margin, .StretchFit, ownerWidth, .nan, direction)
+    }
+
+    // How tall its content is at the width it is offered, as a border box.
+    private fn height(
+        _ index: Int,
+        _ availableWidth: F32,
+        _ widthMode: SizingMode,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        // Of a definite width it is kept; a percentage of its owner's width
+        // is in no key.
+        let isKept = widthMode == .StretchFit && !tree.styles[index].writesPercentageEdge
+        let key = ContentSizeKey(index, availableWidth, ownerHeight)
+        if isKept {
+            let known = tree.contentSizeMemo(key).heightAtWidth
+            if !known.isNaN {
+                return known
+            }
+        }
+
+        let height = probe(
+            index,
+            .Height,
+            availableWidth,
+            widthMode,
+            .nan,
+            .MaxContent,
+            ownerWidth,
+            ownerHeight,
+            direction
+        )
+        if isKept {
+            var memo = tree.contentSizeMemo(key)
+            memo.heightAtWidth = height
+            tree.keepContentSizes(key, memo)
+        }
+
+        return height
+    }
+
     // Whether a size that resolved to nothing is nevertheless not `auto`
     // for alignment: a content keyword on either axis is a size, if on the
     // block axis an automatic one, so `align-self: stretch` and
@@ -178,7 +285,7 @@ struct ContentSizing {
     // (`taffy_issue_1151_negative_margin`), as its intrinsic widths take
     // the larger of the two, and grid's contributions here do the same.
     fn maxContentWidth(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32, _ direction: WritingDirection) -> F32 {
-        let key = ContentSizeKey(index, ownerWidth, ownerHeight)
+        let key = widthKey(index, ownerWidth, ownerHeight)
         var memo = tree.contentSizeMemo(key)
         if memo.maxContentWidth.isNaN {
             let most = probe(index, .Width, .nan, .MaxContent, .nan, .MaxContent, ownerWidth, ownerHeight, direction)
@@ -191,9 +298,28 @@ struct ContentSizing {
         return memo.maxContentWidth
     }
 
+    // What the box's content widths are kept under. They are of its
+    // containing block where a percentage of its own says so, its width and
+    // the bounds of it aside, which are taken out to ask; otherwise one
+    // answer does for all. A box in a keyword box is asked under several in
+    // turn, unknown and known, and each of them asked the ones in it again:
+    // a nest of blocks as wide as their content took three times as long
+    // for every one around it (#1952).
+    private fn widthKey(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32) -> ContentSizeKey {
+        let style = tree.styles[index]
+        let reads = !tree.writingModes.isEmpty
+            || style.writesPercentageEdge
+            || ContentSizing.isOfOwner(style.size(.Height))
+            || ContentSizing.isOfOwner(style.minimumSize(.Height))
+            || ContentSizing.isOfOwner(style.maximumSize(.Height))
+        return ContentSizeKey(index, reads ? ownerWidth : .nan, reads ? ownerHeight : .nan)
+    }
+
+    private static fn isOfOwner(_ height: StyleLength) -> Bool => height.unit == .Percent || height.isStretch
+
     // Its min-content width, the same way.
     fn minContentWidth(_ index: Int, _ ownerWidth: F32, _ ownerHeight: F32, _ direction: WritingDirection) -> F32 {
-        let key = ContentSizeKey(index, ownerWidth, ownerHeight)
+        let key = widthKey(index, ownerWidth, ownerHeight)
         var memo = tree.contentSizeMemo(key)
         if memo.minContentWidth.isNaN {
             // `IntrinsicSizes` and not a probe at zero room: the pass
