@@ -14,7 +14,10 @@ extension CodeBuffer {
     /// Where a search first matches at or after a place, going on from the
     /// start past the end; none where it does not match, or is empty
     /// (`CodeSearch.isEmpty`). Within a range, only a match inside it, going
-    /// on from its start past its end — find in the selection.
+    /// on from its start past its end — find in the selection. A regex is
+    /// matched there as though the text ended where the range does: `\w+` in
+    /// the first half of a word is that half. An empty match right after
+    /// another match is not one, as for `ranges(of:within:)`.
     ///
     /// ```sable
     /// let buffer = CodeBuffer("let total = 1\ntotal += 1\nsubtotal")
@@ -49,7 +52,7 @@ extension CodeBuffer {
         var line = from.line
         var low = from.column
         while line <= bounds.end.line {
-            if let found = firstMatch(search, line, low, rows[line].count, scope) {
+            if let found = countedMatch(search, line, low, rows[line].count, scope) {
                 return found
             }
 
@@ -59,7 +62,7 @@ extension CodeBuffer {
 
         line = bounds.start.line
         while line <= from.line {
-            if let found = firstMatch(search, line, 0, line == from.line ? from.column - 1 : rows[line].count, scope) {
+            if let found = countedMatch(search, line, 0, line == from.line ? from.column - 1 : rows[line].count, scope) {
                 return found
             }
 
@@ -71,7 +74,8 @@ extension CodeBuffer {
 
     /// Where a search last matches before a place — starting before it —
     /// going back from the end past the start; none where it does not
-    /// match. Within a range, as `nextRange` has it.
+    /// match: one of those `ranges(of:within:)` has. Within a range, as
+    /// `nextRange` has it.
     ///
     /// ```sable
     /// let buffer = CodeBuffer("a1 a2\na3")
@@ -86,8 +90,10 @@ extension CodeBuffer {
 
         let bounds = boundsOf(scope)
         let from = startIn(bounds, place)
-        if usesJoined(search) {
-            let all = joinedMatches(search, scope)
+        // Which of a text of several lines' matches there are depends on
+        // those before them.
+        if usesJoined(search) || search.parts.count > 1 {
+            let all = ranges(of: search, within: scope)
             var index = all.count - 1
             while index >= 0 {
                 if all[index].start < from {
@@ -151,10 +157,13 @@ extension CodeBuffer {
     }
 
     /// What a match is replaced with: the template as it is, but for a
-    /// regex, where `$1` or `${name}` is what that group matched, `$0`
-    /// the whole match and `$$` a `$` (`RegexCaptures.expand`), and `\n`,
+    /// regex, where `$1`, `$name` or `${name}` is what that group matched,
+    /// `$0` the whole match and `$$` a `$` (`RegexCaptures.expand`), and `\n`,
     /// `\t` and `\\` are a line feed, a tab and a backslash, as Monaco has
-    /// them. The range is one the search found.
+    /// them. A group's number is as many of the digits as there is a group
+    /// of: `$1px` is the first group and `px`, and `$10` the first and a `0`
+    /// where there are fewer than ten. A `$` before a group there is not,
+    /// as in `$HOME`, is itself. The range is one the search found.
     ///
     /// ```sable
     /// let buffer = CodeBuffer("let total = count")
@@ -292,19 +301,27 @@ extension CodeBuffer {
     // The same, given a cursor along the line, left where the match starts:
     // one search after another goes on from there.
     fn firstMatch(_ search: CodeSearch, _ line: Int, _ low: Int, _ high: Int, _ scope: TextRange?, _ cursor: inout CodeLineCursor) -> TextRange? {
-        let text = cursor.text
-        let length = cursor.length
-        if high < low || low > length {
-            return none
-        }
-
         if search.parts.count > 1 {
-            return partsMatch(search, line, low, high, scope)
+            return high < low || low > cursor.length ? none : partsMatch(search, line, low, high, scope)
         }
 
-        let piece = Substring(text)
+        // Only what is inside the scope is matched against, so that a match
+        // ends where it does at the latest.
         var column = low
-        while column <= high && column <= length {
+        var last = cursor.length
+        if let given = scope {
+            if line == given.start.line && column < given.start.column {
+                column = given.start.column
+            }
+
+            if line == given.end.line && last > given.end.column {
+                last = given.end.column
+            }
+        }
+
+        let text = cursor.text
+        let piece = cursor.upTo(last)
+        while column <= high && column <= last {
             let from = String.Index(utf8Offset: cursor.offset(of: column))
             var span: Range<String.Index>? = none
             if let regex = search.regex {
@@ -323,33 +340,52 @@ extension CodeBuffer {
             }
 
             let end = start + (cursor.ascii ? hit.upperBound.utf8Offset - hit.lowerBound.utf8Offset : text.distance(from: hit.lowerBound, to: hit.upperBound))
-            let range = TextRange(start: TextPosition(line: line, column: start), end: TextPosition(line: line, column: end))
-            if (!search.wholeWord || CodeBuffer.isWhole(text, hit)) && CodeBuffer.inside(range, scope) {
-                return range
+            if !search.wholeWord || CodeBuffer.isWhole(text, hit) {
+                return TextRange(start: TextPosition(line: line, column: start), end: TextPosition(line: line, column: end))
             }
 
+            // None that starts inside a word is whole: the next that does not
+            // is gone on from, rather than each match of the rest of it made.
+            CodeWork.add(hit.upperBound.utf8Offset - hit.lowerBound.utf8Offset)
             column = start + 1
+            while column < last && CodeBuffer.joins(text, at: cursor.offset(of: column)) {
+                column += 1
+            }
         }
 
         return none
     }
 
-    // The last match starting on a line at a column up to `high`, in the
-    // order `collect` finds them.
-    fn lastMatch(_ search: CodeSearch, _ line: Int, _ high: Int, _ scope: TextRange?) -> TextRange? {
-        var last: TextRange? = none
-        var column = 0
-        var cursor = CodeLineCursor(rows[line])
-        while column <= high {
-            guard let hit = firstMatch(search, line, column, high, scope, &cursor) else {
-                break
+    // The first match starting on a line at a column from `low` to `high`
+    // that `ranges` has or would have from there: an empty one right after
+    // another match of the line passed over.
+    fn countedMatch(_ search: CodeSearch, _ line: Int, _ low: Int, _ high: Int, _ scope: TextRange?) -> TextRange? {
+        var from = low
+        while let hit = firstMatch(search, line, from, high, scope) {
+            if !hit.isEmpty || !matches(of: search, on: line, scope).contains(where: { each in !each.isEmpty && each.end == hit.start }) {
+                return hit
             }
 
-            last = hit
-            column = hit.isEmpty || hit.end.line != line ? hit.start.column + 1 : hit.end.column
+            from = hit.start.column + 1
         }
 
-        return last
+        return none
+    }
+
+    // Every match of a line, as `ranges` has them.
+    fn matches(of search: CodeSearch, on line: Int, _ scope: TextRange?) -> TextRange[] {
+        var found: TextRange[] = []
+        _ = collect(search, from: TextPosition(line: line, column: 0), toLine: line + 1, scope, into: &found, limit: -1)
+        return found
+    }
+
+    // The last match of a line that starts at a column up to `high`.
+    fn lastMatch(_ search: CodeSearch, _ line: Int, _ high: Int, _ scope: TextRange?) -> TextRange? {
+        if high < 0 {
+            return none
+        }
+
+        return matches(of: search, on: line, scope).last(where: { each in each.start.column <= high })
     }
 
     // A text of several lines matched from a line: its first line must end
@@ -393,9 +429,9 @@ extension CodeBuffer {
     fn usesJoined(_ search: CodeSearch) -> Bool => search.isMultiline && search.regex != none
 
     // Every match of a regex against the lines joined with `\n`, turned
-    // into places: whole where the search wants it and inside the scope.
-    // The whole text each time, so a pattern that crosses lines costs a
-    // walk of the file, as it does in Monaco.
+    // into places: whole where the search wants it and inside the scope,
+    // where the text ends for it. The whole text each time, so a pattern
+    // that crosses lines costs a walk of the file, as it does in Monaco.
     fn joinedMatches(_ search: CodeSearch, _ scope: TextRange?) -> TextRange[] {
         var found: TextRange[] = []
         guard let regex = search.regex else {
@@ -404,18 +440,50 @@ extension CodeBuffer {
 
         let all = rows.toArray()
         let joined = all.joined(separator: "\n")
+        var piece = Substring(joined)
+        var at = joined.startIndex
+        if scope != none {
+            let bounds = boundsOf(scope)
+            var line = 0
+            var base = 0
+            var cursor = CodeLineCursor(all[0])
+            let start = seek(bounds.start, &line, &base, &cursor)
+            at = String.Index(utf8Offset: base + start)
+            let end = seek(bounds.end, &line, &base, &cursor)
+            piece = joined[joined.startIndex..<String.Index(utf8Offset: base + end)]
+        }
+
         // The line come to, where it starts in the text joined, and the
         // place along it: the matches are in the order of the text, so one
         // walk of it finds them all.
         var line = 0
         var base = 0
         var cursor = CodeLineCursor(all[0])
-        for hit in regex.matches(in: joined) {
-            let start = CodeBuffer.place(of: hit.range.lowerBound.utf8Offset, all, &line, &base, &cursor)
-            let end = CodeBuffer.place(of: hit.range.upperBound.utf8Offset, all, &line, &base, &cursor)
-            let range = TextRange(start: start, end: end)
-            if (!search.wholeWord || CodeBuffer.isWhole(joined, hit.range)) && CodeBuffer.inside(range, scope) {
-                found.append(range)
+        // Where the last match that is not empty ended.
+        var lastEnd = -1
+        while let hit = regex.firstMatch(in: piece, from: at) {
+            let isEmpty = hit.lowerBound == hit.upperBound
+            let whole = !search.wholeWord || CodeBuffer.isWhole(joined, hit)
+            if whole && !(isEmpty && hit.lowerBound.utf8Offset == lastEnd) {
+                let start = CodeBuffer.place(of: hit.lowerBound.utf8Offset, all, &line, &base, &cursor)
+                let end = CodeBuffer.place(of: hit.upperBound.utf8Offset, all, &line, &base, &cursor)
+                found.append(TextRange(start: start, end: end))
+                if !isEmpty {
+                    lastEnd = hit.upperBound.utf8Offset
+                    at = hit.upperBound
+                    continue
+                }
+            }
+
+            // On from a character after its start, or where it was no whole
+            // word, from the next place that is not inside one.
+            if hit.lowerBound >= piece.endIndex {
+                break
+            }
+
+            at = joined.index(after: hit.lowerBound)
+            while !whole && at < piece.endIndex && CodeBuffer.joins(joined, at: at.utf8Offset) {
+                at = joined.index(after: at)
             }
         }
 
