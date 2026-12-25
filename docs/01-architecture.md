@@ -126,7 +126,9 @@ import `Anbu.Charts.Geo`.
   `on:click="@debug.stepOver"` calls the method and `bind:value=
   "@debug.entry"` binds the `Signal` of a `@param debug: Debugger`, of a
   member of the code, or of an `@for`'s item, so a page is given one store
-  and reads, calls and binds it by one name. Any other name is a path into
+  and reads, calls and binds it by one name. A closure the code holds is
+  called by its name alone as well, `on:click="@act"`, one that takes a
+  value with the event's. Any other name is a path into
   the scope, as a `ref`'s is. An expression written since the program was built, in a
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
