@@ -11,7 +11,9 @@ import Sable.Drawing
 /// than `indexThreshold` points is binned once over its data's extent (1024
 /// by 512 bins), and a pan or zoom counts the bins in view, each at its
 /// middle: O(bins), not O(points), at the cost of placing a point up to
-/// half a bin from where it is.
+/// half a bin from where it is. Zoomed in so far that a bin is bigger than a
+/// cell, bins of half the size are counted, and closer than that each point
+/// of the bins in view, where it is.
 ///
 /// ```sable
 /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "scatter", datasetIndex: 0)], dataset: [ChartData(columns: [("x", [1, 1, 9]), ("y", [1, 1, 9])])]))
@@ -93,8 +95,25 @@ public struct DensityGrid {
         // A large series through its bins, built once: a pan costs the bins
         // in view, not the points.
         if linear && series.count >= DensityGrid.indexThreshold && !context.inverted {
-            countBins(series, xa, xb, ya, yb)
-            return
+            if series.density == none {
+                series.density = DensityIndex(across: 1024, down: 512)
+            }
+
+            let index = series.density!
+            if index.binsFit(series, xb, yb, in: F64(cell)) {
+                countBins(index, series, xa, xb, ya, yb)
+                return
+            }
+
+            if index.isAskedAgain(series) {
+                if let finer = index.finer(series, xb, yb, in: F64(cell)) {
+                    countBins(finer, series, xa, xb, ya, yb)
+                } else {
+                    countOrdered(index, series, xa, xb, ya, yb)
+                }
+
+                return
+            }
         }
 
         for row in 0..<series.count {
@@ -144,12 +163,47 @@ public struct DensityGrid {
     /// its data's extent rather than point by point.
     public static let indexThreshold = 100_000
 
-    mutating fn countBins(_ series: ChartSeries, _ xa: F64, _ xb: F64, _ ya: F64, _ yb: F64) {
-        if series.density == none {
-            series.density = DensityIndex(across: 1024, down: 512)
+    // The bins from the one a value is in to the one another is in, and one
+    // more on either side, as a place is rounded.
+    static fn reach(_ a: F64, _ b: F64, _ low: F64, _ high: F64, _ bins: Int) -> (Int, Int) {
+        if !(high > low) {
+            return (0, bins - 1)
         }
 
-        let index = series.density!
+        let first = ChartNumber.whole(DensityIndex.place(a < b ? a : b, low, high, bins).floor() - 1, in: 0...(bins - 1))
+        let last = ChartNumber.whole(DensityIndex.place(a < b ? b : a, low, high, bins).floor() + 1, in: 0...(bins - 1), missing: bins - 1)
+        return (first, last)
+    }
+
+    // Counts the points of the bins that reach into the plot, each where it
+    // is.
+    mutating fn countOrdered(_ index: DensityIndex, _ series: ChartSeries, _ xa: F64, _ xb: F64, _ ya: F64, _ yb: F64) {
+        index.order(series)
+        let (firstColumn, lastColumn) = DensityGrid.reach((F64(origin.x) - xa) / xb, (F64(extent.x) - xa) / xb, index.xLow, index.xHigh, index.across)
+        let (firstLine, lastLine) = DensityGrid.reach((F64(origin.y) - ya) / yb, (F64(extent.y) - ya) / yb, index.yLow, index.yHigh, index.down)
+        for line in firstLine...lastLine {
+            // The bins of a line are beside one another, and so are their rows.
+            let from = Int(index.starts[line * index.across + firstColumn])
+            let to = Int(index.starts[line * index.across + lastColumn + 1])
+            for slot in from..<to {
+                let row = Int(index.ordered[slot])
+                let x = F32(xa + xb * series.x(at: row))
+                let y = F32(ya + yb * series.value(at: row))
+                // A point on the plot's far edge is in its last cell.
+                let column = x == extent.x ? columns - 1 : DensityGrid.cell(x, from: origin.x, size: cell, of: columns)
+                let down = y == extent.y ? rows - 1 : DensityGrid.cell(y, from: origin.y, size: cell, of: rows)
+                if column < 0 || down < 0 {
+                    continue
+                }
+
+                let at = down * columns + column
+                counts[at] += 1
+                most = counts[at] > most ? counts[at] : most
+            }
+        }
+    }
+
+    mutating fn countBins(_ index: DensityIndex, _ series: ChartSeries, _ xa: F64, _ xb: F64, _ ya: F64, _ yb: F64) {
         index.follow(series)
         // The bins in view: those whose middle falls inside the plot.
         let left = (F64(origin.x) - xa) / xb
@@ -179,13 +233,30 @@ public struct DensityGrid {
         }
 
         // Each bin column's cell column, once a pan, so the loop over the
-        // bins is integers only.
+        // bins is integers only. A column whose middle is not in the plot is
+        // left out: those are at the ends.
         cellOf.removeAll(keepingCapacity: true)
+        let columns = columns
+        var begin = firstColumn
         for column in firstColumn...lastColumn {
             let x = F32(xa + xb * index.middleX(column))
-            cellOf.append(DensityGrid.cell(x, from: origin.x, size: cell, of: columns))
+            let place = DensityGrid.cell(x, from: origin.x, size: cell, of: columns)
+            if place >= 0 {
+                cellOf.append(place)
+            } else if cellOf.isEmpty {
+                begin = column + 1
+            }
         }
 
+        // Held here alone while they are gone through, rather than looked up
+        // in the grid and the index a bin.
+        var cells: Int[] = []
+        var held: I32[] = []
+        var filled: U16[] = []
+        Memory.swap(&cells, &counts)
+        Memory.swap(&held, &index.held)
+        Memory.swap(&filled, &index.filled)
+        var peak = most
         for line in firstLine...lastLine {
             let y = F32(ya + yb * index.middleY(line))
             let row = DensityGrid.cell(y, from: origin.y, size: cell, of: rows)
@@ -193,20 +264,21 @@ public struct DensityGrid {
                 continue
             }
 
-            let base = line * index.across + firstColumn
             let rowBase = row * columns
-            for offset in 0..<cellOf.count {
-                let here = Int(index.counts[base + offset])
-                let cellColumn = cellOf[offset]
-                if here == 0 || cellColumn < 0 {
-                    continue
-                }
-
-                let at = rowBase + cellColumn
-                counts[at] += here
-                most = counts[at] > most ? counts[at] : most
+            let from = Int(index.lines[line])
+            let to = Int(index.lines[line + 1])
+            for slot in DensityIndex.first(of: filled, in: from..<to, from: begin)..<DensityIndex.first(of: filled, in: from..<to, from: begin + cellOf.count) {
+                let at = rowBase + cellOf[Int(filled[slot]) - begin]
+                let sum = cells[at] + Int(held[slot])
+                cells[at] = sum
+                peak = sum > peak ? sum : peak
             }
         }
+
+        most = peak
+        Memory.swap(&cells, &counts)
+        Memory.swap(&held, &index.held)
+        Memory.swap(&filled, &index.filled)
     }
 
     /// How many points fell in a cell.
