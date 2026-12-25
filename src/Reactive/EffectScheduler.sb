@@ -1,6 +1,6 @@
 module Anbu.Reactive
 
-import Sable.Collections
+import Sable.IO
 
 /// The queue of effects waiting to run, drained at a defined point in the
 /// frame.
@@ -16,10 +16,19 @@ import Sable.Collections
 /// finishes, for the signals a layout handler wrote.
 ///
 /// A flush is also where work done off the owning thread is let in, which
-/// is what `postBox` and `onPosted` are for. **`postBox.post()` is the only
-/// thing here that is safe to call from another thread**; everything else
-/// on this type, and everything else in this module, is the graph's thread's
-/// alone.
+/// is what `postBox` and `onPosted` are for. The members of `postBox` are
+/// safe to call from any thread; everything on this type is the graph's
+/// thread's alone (`Reactive.sb` says what of the module is whose).
+///
+/// The effects of one flush run outermost first: one made under an `Owner`,
+/// or in another effect's action, runs after those outside it, and of those
+/// as deep as each other the first queued runs first. So an effect that
+/// disposes an owner when a condition fails does so before the effects of
+/// that owner read what the condition ruled out.
+///
+/// **A host that sleeps** until there is input gives `onWake` a call, and flushes when
+/// it is called: a load answered on another thread, or a signal a timer
+/// wrote, is otherwise not seen until something else causes a flush.
 ///
 /// ```sable
 /// let graph = ReactiveGraph()
@@ -51,7 +60,7 @@ public final class EffectScheduler {
     /// something has arrived; `onPosted` is what collects it.
     public let postBox = PostBox()
 
-    let queue = Deque<Effect>()
+    let queue = EffectQueue()
     var collectors: (() -> Bool)[] = []
     var flushId = 0
 
@@ -71,12 +80,15 @@ public final class EffectScheduler {
     ///
     /// Distinct from `maximumRunsPerEffect`: this one is about a
     /// legitimately enormous amount of pending work rather than a single
-    /// effect misbehaving, and so it defers rather than suspends.
+    /// effect misbehaving, and so it defers rather than suspends: `onWake` is
+    /// called, and `pendingCount` says how many are left.
     public var maximumRunsPerFlush = 100_000
 
     /// Told about every effect this scheduler suspends, whether it threw or
     /// re-dirtied itself. The effect says which: `failure` is none when the
-    /// runaway detector fired.
+    /// runaway detector fired, and `Effect.suspension` puts either in a
+    /// sentence. For none, the default, that sentence is written to standard
+    /// error: a binding that stops is never nobody's news.
     ///
     /// The single point every suspension passes through, which is what makes
     /// this a hook rather than a line at a call site. A suspended effect is
@@ -87,6 +99,35 @@ public final class EffectScheduler {
     /// Called during `flush()`, with the graph in the middle of a drain, so a
     /// sink records and returns rather than writing signals.
     public var suspended: ((Effect) -> Void)? = none
+
+    /// Calls `call` when there is something to flush where there was not: by the
+    /// first `PostBox.post` since the last flush, on the thread that posts;
+    /// by the first effect queued while none was, outside a flush; and by a
+    /// flush that leaves effects for the next. Once for however much comes
+    /// after, until a flush has taken it; at once, where something waits as
+    /// it is given. In place of what was given before; none for nothing.
+    ///
+    /// It is called from any thread and possibly in the middle of a write,
+    /// so it only wakes the host — signals its event loop — and never
+    /// flushes by itself.
+    ///
+    /// ```sable
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// let woken = Atomic(0)
+    /// scheduler.onWake { _ = woken.add(1) }
+    /// scheduler.postBox.post()
+    /// scheduler.postBox.post()
+    /// assert(woken.load() == 1)
+    /// scheduler.flush()
+    /// scheduler.postBox.post()
+    /// assert(woken.load() == 2)
+    /// ```
+    public fn onWake(_ call: @Sendable (() -> Void)?) {
+        postBox.wakes(with: call)
+        if queue.count > 0 || postBox.postCount > 0 {
+            postBox.wake()
+        }
+    }
 
     /// Whether a flush is running right now.
     public private(set) var isFlushing = false
@@ -123,21 +164,24 @@ public final class EffectScheduler {
         }
 
         var runs = 0
-        while !queue.isEmpty {
-            if runs == maximumRunsPerFlush {
-                // The remainder is deferred rather than dropped: it stays
-                // queued for the next flush.
+        // The remainder of a budget that ran out is deferred rather than
+        // dropped: it stays queued for the next flush.
+        while runs != maximumRunsPerFlush {
+            guard let next = queue.removeFirst() else {
                 break
             }
 
-            if let next = queue.removeFirst() {
-                if next.runFromScheduler(self, flushId: flushId) {
-                    runs += 1
-                }
+            next.isQueued = false
+            if next.runFromScheduler(self, flushId: flushId) {
+                runs += 1
             }
         }
 
         isFlushing = false
+        if queue.count > 0 {
+            postBox.wake()
+        }
+
         return runs
     }
 
@@ -198,12 +242,18 @@ public final class EffectScheduler {
 
     fn enqueue(_ queued: Effect) {
         queue.append(queued)
+        if queue.count == 1 && !isFlushing {
+            postBox.wake()
+        }
     }
 
-    /// Tells `suspended` about an effect that has just stopped.
+    /// Tells `suspended`, or standard error, about an effect that has just
+    /// stopped.
     fn report(_ stopped: Effect) {
         if let sink = suspended {
             sink(stopped)
+        } else if let words = stopped.suspension {
+            Console.writeErrorLine(words)
         }
     }
 }
