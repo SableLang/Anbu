@@ -5,7 +5,9 @@ module Anbu.Styling
 ///
 /// Every selector is read once when it is loaded, and what is learnt is one
 /// entry per *name*: whether a rule testing that name matches the element
-/// itself, and how far it reaches if it does not. `.row:hover .cell` says that
+/// itself, and how far it reaches if it does not; and one entry per state, so
+/// that a pointer passing over a page costs what the `:hover` rules cost and
+/// not what the `:checked` ones do. `.row:hover .cell` says that
 /// a state change on something called `row` reaches its descendants, narrowed
 /// to the ones called `cell`; `.selected + .row` says that a class change
 /// reaches the siblings. Nothing about the element being changed is known
@@ -30,9 +32,12 @@ module Anbu.Styling
 /// let row = tree.createElement("row", classes: ["row"])
 /// let cell = tree.createElement("cell", parent: row, classes: ["cell"])
 /// var roots: StyleNodeId[] = []
-/// invalidator.collect(tree, row, changed: [], stateChanged: true, into: &roots)
+/// invalidator.collect(tree, row, changed: [], states: .Hover, into: &roots)
 /// // The row itself and the cell its ':hover' reaches, and nothing else.
 /// assert(roots == [row, cell] as StyleNodeId[])
+/// // No rule asks about ':checked'.
+/// invalidator.collect(tree, row, changed: [], states: .Checked, into: &roots)
+/// assert(roots == [row] as StyleNodeId[])
 /// ```
 public final class StyleInvalidator {
     let table: SelectorTable
@@ -40,35 +45,76 @@ public final class StyleInvalidator {
     var rulesRead: Int = 0
     var boundariesRead: Int = 0
 
-    /// Whether a state change anywhere reaches descendants, siblings,
-    /// ancestors, or everything — read off every selector loaded so far.
-    public var stateReachesDescendants: Bool = false
+    // How far a change to each state reaches, in the order of
+    // `ElementState.named`.
+    var stateEntries: Reach[] = []
 
-    /// Whether a state change reaches later siblings.
-    public var stateReachesSiblings: Bool = false
+    // The names at the far end of a selector, where there are more than `few`
+    // of them: kept once for the selector, however many of its names reach
+    // them, as a copy in each would take room with the square of its length.
+    var farSets: [Int: Bool][] = []
+    static let few: Int = 8
 
-    /// Whether a state change reaches earlier siblings, which only an
-    /// `:nth-last-child(… of S)` testing a state in `S` can make true: it
-    /// moves the index, counted from the end, of every sibling before the
-    /// element.
-    public var stateReachesEarlierSiblings: Bool = false
-
-    /// Whether a state change reaches an ancestor, which only a `:has()` can
-    /// make true.
-    public var stateReachesAncestors: Bool = false
-
-    /// Whether what a state change reaches cannot be narrowed by name.
-    public var stateReachesEverything: Bool = false
+    // The far end last added to the ancestors' names.
+    var ancestorFar: Int = -1
 
     var ancestorFeatures: [Int: Bool] = [:]
     var ancestorReachesEverything: Bool = false
-    var stateFeatures: [Int: Bool] = [:]
     var features: [Int: Bool] = [:]
     var named: Int[] = []
+
+    /// Whether a change to any state reaches descendants, read off every
+    /// selector loaded so far.
+    public var stateReachesDescendants: Bool => stateEntries.contains(where: { $0.descendants })
+
+    /// Whether a change to any state reaches later siblings.
+    public var stateReachesSiblings: Bool => stateEntries.contains(where: { $0.siblings })
+
+    /// Whether a change to any state reaches earlier siblings, which only an
+    /// `:nth-last-child(… of S)` testing a state in `S` can make true: it
+    /// moves the index, counted from the end, of every sibling before the
+    /// element.
+    public var stateReachesEarlierSiblings: Bool => stateEntries.contains(where: { $0.earlierSiblings })
+
+    /// Whether a change to any state reaches an ancestor, which only a
+    /// `:has()` can make true.
+    public var stateReachesAncestors: Bool => stateEntries.contains(where: { $0.ancestors })
+
+    /// Whether what a change to any state reaches cannot be narrowed by name.
+    public var stateReachesEverything: Bool => stateEntries.contains(where: { $0.everything })
+
+    /// How many names it holds of what a change may reach, all told: what a
+    /// test counts to say that a selector takes room in line with its length.
+    ///
+    /// ```sable
+    /// let engine = StyleEngine()
+    /// engine.load(".a .b { color: red }")
+    /// engine.updater.invalidator.read(engine.rules)
+    /// assert(engine.updater.invalidator.held == 1)
+    /// ```
+    public var held: Int {
+        get {
+            var count = ancestorFeatures.count
+            for (_, entry) in entries {
+                count += entry.features.count + entry.far.count
+            }
+
+            for entry in stateEntries {
+                count += entry.features.count + entry.far.count
+            }
+
+            for names in farSets {
+                count += names.count
+            }
+
+            return count
+        }
+    }
 
     /// An invalidator over one table of compiled selectors.
     public init(table: SelectorTable) {
         self.table = table
+        stateEntries = Reach[](repeating: Reach(), count: ElementState.named.count)
     }
 
     // The same reading as another's, over a table with the same selectors
@@ -79,14 +125,11 @@ public final class StyleInvalidator {
         entries = other.entries
         rulesRead = other.rulesRead
         boundariesRead = other.boundariesRead
-        stateReachesDescendants = other.stateReachesDescendants
-        stateReachesSiblings = other.stateReachesSiblings
-        stateReachesEarlierSiblings = other.stateReachesEarlierSiblings
-        stateReachesAncestors = other.stateReachesAncestors
-        stateReachesEverything = other.stateReachesEverything
+        stateEntries = other.stateEntries
+        farSets = other.farSets
+        ancestorFar = other.ancestorFar
         ancestorFeatures = other.ancestorFeatures
         ancestorReachesEverything = other.ancestorReachesEverything
-        stateFeatures = other.stateFeatures
     }
 
     /// Reads the rules that have been added since it last looked.
@@ -117,25 +160,15 @@ public final class StyleInvalidator {
         var at = selector.start
         while at < selector.start + selector.count {
             let compound = table.compound(at)
-            named.removeAll(keepingCapacity: true)
-            names(of: compound, into: &named)
-            for name in named {
-                var entry = take(name)
+            reaching(compound, { entry in
                 entry.descendants = true
                 entry.siblings = true
                 entry.everything = true
-                entries[name] = entry
-            }
-
-            if hasStateTest(compound) {
-                stateReachesDescendants = true
-                stateReachesSiblings = true
-                stateReachesEverything = true
-            }
+            })
 
             let next = at + 1
-            readHas(compound, [:])
-            readOf(compound, next < selector.start + selector.count ? table.compound(next).combinator : none, [:])
+            readHas(compound, Far())
+            readOf(compound, next < selector.start + selector.count ? table.compound(next).combinator : none, Far())
             at = next
         }
     }
@@ -144,46 +177,42 @@ public final class StyleInvalidator {
     /// duplicates and in tree order.
     ///
     /// `changed` is the interned names that were added or removed — a class, an
-    /// attribute name, an id — and `stateChanged` says whether the element's
-    /// `ElementState` moved. The element itself is always in the answer: a
+    /// attribute name, an id — and `states` the conditions of its
+    /// `ElementState` that began or ceased to hold. The element itself is always in the answer: a
     /// change to what it is called can always change what matches it.
     public fn collect<Nodes: StyleNodes>(
         _ nodes: Nodes,
         _ element: StyleNodeId,
         changed: Int[:],
-        stateChanged: Bool,
+        states: ElementState = .None,
         into roots: inout StyleNodeId[]
     ) {
         roots.removeAll(keepingCapacity: true)
         roots.append(element)
 
-        var descendants = stateChanged && stateReachesDescendants
-        var siblings = stateChanged && stateReachesSiblings
-        var earlier = stateChanged && stateReachesEarlierSiblings
-        var everything = stateChanged && stateReachesEverything
-        var ancestors = stateChanged && stateReachesAncestors
-        // Kept and emptied rather than made per change.
-        features.removeAll(keepingCapacity: true)
-        if stateChanged {
-            for (name, _) in stateFeatures {
-                features[name] = true
+        // Gathered from the entry of each thing that changed. The names are
+        // taken as they are where only one has any, and put together in a
+        // dictionary kept for that where more do.
+        var reach = Reach()
+        var sources = 0
+        if !states.isEmpty {
+            for at in 0..<stateEntries.count {
+                if states.contains(ElementState.named[at].0) {
+                    gather(stateEntries[at], &reach, &sources)
+                }
             }
         }
 
         for name in changed {
-            guard let entry = entries[name] else {
-                continue
-            }
-
-            descendants = descendants || entry.descendants
-            siblings = siblings || entry.siblings
-            earlier = earlier || entry.earlierSiblings
-            everything = everything || entry.everything
-            ancestors = ancestors || entry.ancestors
-            for (feature, _) in entry.features {
-                features[feature] = true
+            if let entry = entries[name] {
+                gather(entry, &reach, &sources)
             }
         }
+
+        let descendants = reach.descendants
+        let siblings = reach.siblings
+        let everything = reach.everything
+        let features = reach.features
 
         if descendants {
             subtree(nodes, element, features, everything, &roots, includeSelf: false)
@@ -200,7 +229,7 @@ public final class StyleInvalidator {
             }
         }
 
-        if earlier {
+        if reach.earlierSiblings {
             // ':nth-last-child(… of S)' counts from the end, so whether the
             // element matches 'S' moves the index of every sibling before it.
             let parent = nodes.parent(of: element)
@@ -214,13 +243,15 @@ public final class StyleInvalidator {
             }
         }
 
-        if ancestors {
+        if reach.ancestors {
             // Every ancestor, and then the whole document narrowed by the far
             // end's names. The first half is the ':has()' itself — only an
             // ancestor can carry one this element satisfies. The second half
             // is everything hanging off such an ancestor: '.card:has(.error)
             // .title' restyles a title that is a *sibling* of the changed
-            // field, and no walk rooted at the change can reach it.
+            // field, and no walk rooted at the change can reach it. The root
+            // is above everything and below nothing, so a change to it is
+            // looked for only where a ':has()' may ask of what is above it.
             var top = element
             var ancestor = nodes.parent(of: element)
             while ancestor.isValid {
@@ -229,7 +260,7 @@ public final class StyleInvalidator {
                 ancestor = nodes.parent(of: ancestor)
             }
 
-            if top != element {
+            if top != element || reach.above {
                 subtree(nodes, top, ancestorFeatures, ancestorReachesEverything, &roots, includeSelf: true)
             }
         }
@@ -251,6 +282,51 @@ public final class StyleInvalidator {
         while roots.count > unique {
             roots.removeLast()
         }
+    }
+
+    // Adds what one entry reaches to what the change does.
+    fn gather(_ entry: Reach, _ reach: inout Reach, _ sources: inout Int) {
+        reach.descendants = reach.descendants || entry.descendants
+        reach.siblings = reach.siblings || entry.siblings
+        reach.earlierSiblings = reach.earlierSiblings || entry.earlierSiblings
+        reach.ancestors = reach.ancestors || entry.ancestors
+        reach.above = reach.above || entry.above
+        reach.everything = reach.everything || entry.everything
+        if reach.everything {
+            // Nothing is narrowed by name then.
+            return
+        }
+
+        if !entry.features.isEmpty {
+            put(entry.features, &reach, &sources)
+        }
+
+        for set in entry.far {
+            put(farSets[set], &reach, &sources)
+        }
+    }
+
+    fn put(_ names: [Int: Bool], _ reach: inout Reach, _ sources: inout Int) {
+        sources += 1
+        if sources == 1 {
+            reach.features = names
+            return
+        }
+
+        if sources == 2 {
+            // Kept and emptied rather than made per change.
+            features.removeAll(keepingCapacity: true)
+            for (name, _) in reach.features {
+                features[name] = true
+            }
+        }
+
+        reach.features = [:]
+        for (name, _) in names {
+            features[name] = true
+        }
+
+        reach.features = features
     }
 
     fn subtree<Nodes: StyleNodes>(
@@ -356,16 +432,14 @@ public final class StyleInvalidator {
         // element, and a name anywhere else reaches whatever the last compound
         // describes.
         let rightmost = selector.start + selector.count - 1
-        let far = describe(table.compound(rightmost))
+        let far = far(describe(table.compound(rightmost)))
         var at = selector.start
         while at <= rightmost {
             let compound = table.compound(at)
             let isRightmost = at == rightmost
             // The combinator is recorded on the compound it *follows*, so the
             // reach of this one is decided by the next one's.
-            let reach = isRightmost ? none : table.compound(at + 1).combinator
-            let sideways = reach == .NextSibling || reach == .LaterSibling
-            readNames(compound, reach, far, carriesOn: sideways && selector.count > at - selector.start + 2)
+            readNames(compound, isRightmost ? none : table.compound(at + 1).combinator, far)
             at += 1
         }
 
@@ -405,16 +479,15 @@ public final class StyleInvalidator {
     // it (none for the rightmost, whose names reach only the element). A name
     // in an argument reaches as far as the compound holding it, and one in an
     // argument's own earlier compound — ':is(.on *)' — as far as the
-    // combinator after it there, as a state does ('readStates'). `carriesOn`
-    // says that a sibling this reaches is not the end of the selector.
-    // ':has()' is the upward reading's, in 'readHas'.
-    fn readNames(_ compound: CompoundSelector, _ reach: Combinator?, _ far: [Int: Bool], carriesOn: Bool = false) {
+    // combinator after it there, as a state does ('readStates'). ':has()' is
+    // the upward reading's, in 'readHas'.
+    fn readNames(_ compound: CompoundSelector, _ reach: Combinator?, _ far: Far) {
         var part = 0
         while part < compound.count {
             let simple = table.simple(compound.start + part)
             part += 1
             if simple.namesSomething || simple.kind == .Attribute || simple.kind == .Lang {
-                nameReaches(simple.nameId, reach, far, carriesOn: carriesOn)
+                nameReaches(simple.nameId, reach, far)
             }
 
             if simple.kind == .Lang {
@@ -439,7 +512,7 @@ public final class StyleInvalidator {
 
                     let isLast = inner == nested.count
                     let next = isLast ? reach : table.compound(nested.start + inner).combinator
-                    readNames(within, next, far, carriesOn: isLast && carriesOn)
+                    readNames(within, next, far)
                 }
             }
         }
@@ -448,7 +521,7 @@ public final class StyleInvalidator {
     // Every ':lang()' at any depth of a compound in a ':has()': an element
     // whose language decides it takes the language from above, and so may
     // the element that has it be below the attribute that moved.
-    fn languageReaches(_ compound: CompoundSelector, _ far: [Int: Bool]) {
+    fn languageReaches(_ compound: CompoundSelector, _ far: Far) {
         var part = 0
         while part < compound.count {
             let simple = table.simple(compound.start + part)
@@ -470,7 +543,7 @@ public final class StyleInvalidator {
         }
     }
 
-    fn nameReaches(_ name: Int, _ reach: Combinator?, _ far: [Int: Bool], carriesOn: Bool = false) {
+    fn nameReaches(_ name: Int, _ reach: Combinator?, _ far: Far) {
         guard let combinator = reach else {
             return
         }
@@ -480,31 +553,60 @@ public final class StyleInvalidator {
         }
 
         var entry = take(name)
-        match combinator {
-            case .Descendant, .Child, .Part => entry.descendants = true
-            case .NextSibling, .LaterSibling => {
-                entry.siblings = true
-                entry.descendants = entry.descendants || carriesOn
-            }
-        }
-
-        // A rule reaching sideways can carry on downward afterwards — in
-        // '.a + .b .c' the '.a' reaches a sibling's descendants — so either
-        // way it contributes the far end's names.
-        if far.isEmpty {
-            entry.everything = true
-        } else {
-            for (feature, _) in far {
-                entry.features[feature] = true
-            }
-        }
-
+        StyleInvalidator.reaches(&entry, combinator, far)
         entries[name] = entry
+    }
+
+    // What a change to a name or a state reaches by the combinator after the
+    // compound that tests it, as far as the names at the far end. Only the
+    // first combinator decides the walk: the sibling walk takes each sibling's
+    // subtree and the descendant walk everything below, so in '.a + .b .c' the
+    // '.a' reaches the siblings, and nothing in the element itself.
+    static fn reaches(_ entry: inout Reach, _ combinator: Combinator, _ far: Far) {
+        match combinator {
+            case .Descendant, .Child, .Part  => entry.descendants = true
+            case .NextSibling, .LaterSibling => entry.siblings = true
+        }
+
+        entry.narrow(to: far)
+    }
+
+    // Has the entry of each name and each state a compound tests, those of its
+    // arguments with them, say what a change to it reaches.
+    fn reaching(_ compound: CompoundSelector, _ say: (inout Reach) -> Void) {
+        named.removeAll(keepingCapacity: true)
+        names(of: compound, into: &named)
+        for name in named {
+            var entry = take(name)
+            say(&entry)
+            entries[name] = entry
+        }
+
+        let tested = states(of: compound)
+        if tested.isEmpty {
+            return
+        }
+
+        for at in 0..<stateEntries.count {
+            if tested.contains(ElementState.named[at].0) {
+                say(&stateEntries[at])
+            }
+        }
+    }
+
+    // The names at the far end of a selector as what its entries hold.
+    fn far(_ names: [Int: Bool]) -> Far {
+        if names.count <= StyleInvalidator.few {
+            return Far(names: names)
+        }
+
+        farSets.append(names)
+        return Far(names: names, set: farSets.count - 1)
     }
 
     // Every ':has()' in a compound, and in the selectors nested in it:
     // ':is(:has(.error))' depends on the subtree as much as ':has(.error)'.
-    fn readHas(_ compound: CompoundSelector, _ far: [Int: Bool]) {
+    fn readHas(_ compound: CompoundSelector, _ far: Far) {
         var part = 0
         while part < compound.count {
             let simple = table.simple(compound.start + part)
@@ -515,17 +617,8 @@ public final class StyleInvalidator {
                 while inner < nested.count {
                     let within = table.compound(nested.start + inner)
                     if simple.kind == .Has {
-                        named.removeAll(keepingCapacity: true)
-                        names(of: within, into: &named)
-                        for name in named {
-                            var entry = take(name)
-                            entry.ancestors = true
-                            entries[name] = entry
-                        }
-
-                        if hasStateTest(within) {
-                            stateReachesAncestors = true
-                        }
+                        reaching(within, { $0.ancestors = true })
+                        readAbove(within)
                     } else {
                         readHas(within, far)
                     }
@@ -537,10 +630,11 @@ public final class StyleInvalidator {
             }
 
             if simple.kind == .Has {
-                if far.isEmpty {
+                if far.names.isEmpty {
                     ancestorReachesEverything = true
-                } else {
-                    for (name, _) in far {
+                } else if far.set < 0 || far.set != ancestorFar {
+                    ancestorFar = far.set
+                    for (name, _) in far.names {
                         ancestorFeatures[name] = true
                     }
                 }
@@ -550,17 +644,47 @@ public final class StyleInvalidator {
         }
     }
 
+    // What a compound in a ':has()' asks of the elements above the one it is
+    // tested against, in a selector nested in it: ':has(.x:not(.dark *))'
+    // depends on a '.dark' that may be above the element with the ':has()' as
+    // well, and be the root.
+    fn readAbove(_ compound: CompoundSelector) {
+        for part in 0..<compound.count {
+            let simple = table.simple(compound.start + part)
+            for argument in 0..<simple.nestedCount {
+                let nested = table.nested(simple.nestedStart + argument)
+                for inner in 0..<nested.count {
+                    let within = table.compound(nested.start + inner)
+                    if inner + 1 < nested.count {
+                        // A sibling's is no root's.
+                        let joint = table.compound(nested.start + inner + 1).combinator
+                        if joint != .NextSibling && joint != .LaterSibling {
+                            reaching(within, { $0.above = true })
+                        }
+                    }
+
+                    readAbove(within)
+                }
+            }
+        }
+    }
+
     // Every ':nth-child(… of S)' and ':nth-last-child(… of S)' in a compound,
     // and in the selectors nested in it, `reach` being the combinator that
     // follows the compound holding it (none for the rightmost). What decides
     // whether an element is counted is the last compound of each selector of
     // 'S', so a change to one of its names or states reaches the siblings
     // after the element ('nth-child') or before it ('nth-last-child'), and
-    // their subtrees, narrowed by the far end's names. Where the compound is
-    // followed by a sibling combinator, what it reaches from a sibling before
-    // the element is the element and its later siblings again, with their
-    // subtrees: so both ways, and below. ':has()' is the upward reading's.
-    fn readOf(_ compound: CompoundSelector, _ reach: Combinator?, _ far: [Int: Bool]) {
+    // their subtrees, narrowed by the far end's names. A compound joined to
+    // the last by '+' and '~' decides whether a sibling after the element is
+    // counted, which moves the index of that one and those after it, or, from
+    // the end, of every sibling before it, the element among them: so what is
+    // below the element too, where the selector goes on. Where the compound
+    // that holds it is followed by a sibling combinator, what it reaches from
+    // a sibling before the element is the element and its later siblings
+    // again, with their subtrees: so both ways, and below. ':has()' is the
+    // upward reading's.
+    fn readOf(_ compound: CompoundSelector, _ reach: Combinator?, _ far: Far) {
         var part = 0
         while part < compound.count {
             let simple = table.simple(compound.start + part)
@@ -570,38 +694,22 @@ public final class StyleInvalidator {
                 var argument = 0
                 while argument < simple.nestedCount {
                     let nested = table.nested(simple.nestedStart + argument)
-                    if nested.count > 0 {
-                        let counted = table.compound(nested.start + nested.count - 1)
-                        named.removeAll(keepingCapacity: true)
-                        names(of: counted, into: &named)
-                        for name in named {
-                            var entry = take(name)
-                            entry.siblings = entry.siblings || !last || sideways
+                    var at = nested.count - 1
+                    while at >= 0 {
+                        let isLast = at == nested.count - 1
+                        reaching(table.compound(nested.start + at), { entry in
+                            entry.siblings = entry.siblings || !last || !isLast || sideways
                             entry.earlierSiblings = entry.earlierSiblings || last
-                            entry.descendants = entry.descendants || (last && sideways)
-                            if far.isEmpty {
-                                entry.everything = true
-                            } else {
-                                for (feature, _) in far {
-                                    entry.features[feature] = true
-                                }
-                            }
+                            entry.descendants = entry.descendants || (last && reach != none)
+                            entry.narrow(to: far)
+                        })
 
-                            entries[name] = entry
+                        let joint = table.compound(nested.start + at).combinator
+                        if joint != .NextSibling && joint != .LaterSibling {
+                            break
                         }
 
-                        if hasStateTest(counted) {
-                            stateReachesSiblings = stateReachesSiblings || !last || sideways
-                            stateReachesEarlierSiblings = stateReachesEarlierSiblings || last
-                            stateReachesDescendants = stateReachesDescendants || (last && sideways)
-                            if far.isEmpty {
-                                stateReachesEverything = true
-                            } else {
-                                for (name, _) in far {
-                                    stateFeatures[name] = true
-                                }
-                            }
-                        }
+                        at -= 1
                     }
 
                     argument += 1
@@ -637,12 +745,12 @@ public final class StyleInvalidator {
     // takes each sibling's subtree and the descendant walk everything below,
     // so whatever comes after is inside one or the other. ':has()' is the
     // upward reading's, in 'readHas'.
-    fn readStates(_ compound: CompoundSelector, _ reach: Combinator?, _ far: [Int: Bool]) {
+    fn readStates(_ compound: CompoundSelector, _ reach: Combinator?, _ far: Far) {
         var part = 0
         while part < compound.count {
             let simple = table.simple(compound.start + part)
             if simple.kind == .State {
-                stateReaches(reach, far)
+                stateReaches(simple.state, reach, far)
             } else if simple.kind != .Has {
                 var argument = 0
                 while argument < simple.nestedCount {
@@ -663,20 +771,14 @@ public final class StyleInvalidator {
         }
     }
 
-    fn stateReaches(_ reach: Combinator?, _ far: [Int: Bool]) {
-        if reach == .Descendant || reach == .Child || reach == .Part {
-            stateReachesDescendants = true
-        } else if reach == .NextSibling || reach == .LaterSibling {
-            stateReachesSiblings = true
-        } else {
+    fn stateReaches(_ tested: ElementState, _ reach: Combinator?, _ far: Far) {
+        guard let combinator = reach else {
             return
         }
 
-        if far.isEmpty {
-            stateReachesEverything = true
-        } else {
-            for (name, _) in far {
-                stateFeatures[name] = true
+        for at in 0..<stateEntries.count {
+            if tested.contains(ElementState.named[at].0) {
+                StyleInvalidator.reaches(&stateEntries[at], combinator, far)
             }
         }
     }
@@ -732,35 +834,25 @@ public final class StyleInvalidator {
         return narrowed ? names : [:]
     }
 
-    // Whether a compound tests a state anywhere, its nested selectors
-    // included: ':enabled' is ':not(:disabled)'.
-    fn hasStateTest(_ compound: CompoundSelector) -> Bool {
-        var at = 0
-        while at < compound.count {
+    // The states a compound tests anywhere, its nested selectors included:
+    // ':enabled' is ':not(:disabled)'.
+    fn states(of compound: CompoundSelector) -> ElementState {
+        var found = ElementState.None
+        for at in 0..<compound.count {
             let simple = table.simple(compound.start + at)
             if simple.kind == .State {
-                return true
+                found = found | simple.state
             }
 
-            var argument = 0
-            while argument < simple.nestedCount {
+            for argument in 0..<simple.nestedCount {
                 let nested = table.nested(simple.nestedStart + argument)
-                var inner = 0
-                while inner < nested.count {
-                    if hasStateTest(table.compound(nested.start + inner)) {
-                        return true
-                    }
-
-                    inner += 1
+                for inner in 0..<nested.count {
+                    found = found | states(of: table.compound(nested.start + inner))
                 }
-
-                argument += 1
             }
-
-            at += 1
         }
 
-        return false
+        return found
     }
 
     /// Every name a compound tests, for the entry a change to that name
@@ -814,9 +906,18 @@ public final class StyleInvalidator {
         return Reach()
     }
 
-    /// How far a change to one name reaches. Whether anything *matches* the
-    /// element itself is not recorded: the element is always restyled,
-    /// because a change to what it is called can always change what matches it.
+    // The names an element at the far end of a selector must have one of,
+    // none where it cannot be told by name; and which of `farSets` they are,
+    // -1 for the few that each entry has for itself.
+    struct Far {
+        var names: [Int: Bool] = [:]
+        var set: Int = -1
+    }
+
+    /// How far a change to one name or one state reaches. Whether anything
+    /// *matches* the element itself is not recorded: the element is always
+    /// restyled, because a change to what it is called can always change what
+    /// matches it.
     ///
     /// A value, so that an invalidator copied from another
     /// (`init(copying:table:)`) shares the entries until either changes one.
@@ -825,9 +926,29 @@ public final class StyleInvalidator {
         var siblings: Bool = false
         var earlierSiblings: Bool = false
         var ancestors: Bool = false
+
+        // Whether a ':has()' may ask it of an element above its own.
+        var above: Bool = false
         var everything: Bool = false
+
+        // The names what it reaches has one of, and the sets of them
+        // (`farSets`) with more.
         var features: [Int: Bool] = [:]
+        var far: Int[] = []
 
         init() { }
+
+        // What it reaches may be at this far end too.
+        mutating fn narrow(to end: Far) {
+            if end.names.isEmpty {
+                everything = true
+            } else if end.set < 0 {
+                for (name, _) in end.names {
+                    features[name] = true
+                }
+            } else if far.last != end.set {
+                far.append(end.set)
+            }
+        }
     }
 }
