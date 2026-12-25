@@ -366,12 +366,20 @@ public final class Document: ContainerBoxes {
     // and which chain each resolution comes to (-1 for the default chain),
     // by `FontResolution.key`. Made as elements ask, forgotten when the
     // collection or the default chain changes. What reads the font
-    // properties, made when a collection is first used; and each element's
-    // computed `font-weight` by its node (`family(of:_:)`).
+    // properties, made when one is first asked.
     var collection: FontCollection? = none
     var familyChains: FontChain[] = []
     var familyBases: Int[] = []
     var familyOf: [Int: Int] = [:]
+
+    // The chains made of another by moving its fonts along their axes
+    // (`font-variation-settings`, `font-optical-sizing`); which of the
+    // chains have a font with an optical size, by their numbers; and whether
+    // a font of the default chain has any axis, and that one.
+    var placedOf: [FontPlacement: Int] = [:]
+    var opticalFamilies: [Int: Bool] = [:]
+    var defaultHasAxes: Bool = false
+    var defaultHasOptical: Bool = false
 
     // The chain that has the system's emoji after a chain's own fonts, by the
     // number of the chain, which is itself where there are none to add; and
@@ -394,7 +402,6 @@ public final class Document: ContainerBoxes {
     // Whether the root's writing mode is vertical, and `vi` so of the
     // viewport's height.
     var rootVertical: Bool = false
-    var fontWeights: Int[] = []
 
     deinit {
         styles.dropSupport()
@@ -704,6 +711,8 @@ public final class Document: ContainerBoxes {
         get => fontChain
         set {
             fontChain = newValue
+            defaultHasAxes = newValue?.fonts.contains(where: { !$0.axes.isEmpty }) ?? false
+            defaultHasOptical = newValue?.hasOpticalSizes ?? false
             svgOptions = none
             // Each family's chain ends in these, the handles of every other
             // font follow theirs, and `lh` and `ch` are measured by them.
@@ -764,6 +773,8 @@ public final class Document: ContainerBoxes {
         familyChains = []
         familyBases = []
         familyOf = [:]
+        placedOf = [:]
+        opticalFamilies = [:]
         emojiFamilyOf = [:]
         plainFamilyOf = [:]
         familyUnits = []
@@ -865,15 +876,7 @@ public final class Document: ContainerBoxes {
         if let face = faces.emojiFace() {
             let address = face.font.data.withPointer { $0.address }
             if Document.place(of: address, face.font.collectionIndex, face.variations, in: own) == none {
-                var variations: FontVariation[][] = []
-                for index in 0..<own.count {
-                    variations.append(own.variations(at: index))
-                }
-
-                var all = own.fonts
-                all.append(face.font)
-                variations.append(face.variations)
-                made = addChain(FontChain(all, variations: variations))
+                made = addChain(own.followed(by: FontChain([face.font], variations: [face.variations])))
                 plainFamilyOf[made] = family
                 emojiFamilyOf[made] = made
             }
@@ -974,13 +977,9 @@ public final class Document: ContainerBoxes {
         return familyBases[family]
     }
 
-    // The chain an element with this style is shaped in: -1 for the
-    // default one.
-    fn family(of style: ComputedStyle, _ element: Element) -> Int {
-        guard let fonts = collection else {
-            return -1
-        }
-
+    // The chain an element with this style is shaped in at the size: -1 for
+    // the default one.
+    fn family(of style: ComputedStyle, _ size: F32) -> Int {
         if fontResolution == none {
             fontResolution = FontResolution(styles)
         }
@@ -989,28 +988,15 @@ public final class Document: ContainerBoxes {
             return -1
         }
 
-        // Its parent's computed weight and the value it was read from, as
-        // the parent's last style pass left them: the value plus one above
-        // the weight's ten bits, by the parent's node.
-        var parentWeight = 400
-        var parentValue: Int? = none
-        if let parent = element.parentLink {
-            let at = parent.node.index
-            if at >= 0 && at < fontWeights.count {
-                parentWeight = fontWeights[at] & 0x3FF
-                let read = fontWeights[at] >> 10
-                parentValue = read == 0 ? none : read - 1
-            }
-        }
+        let request = reader.resolve(style)
+        let family = matched(request, reader)
+        let isOptical = request.sizesOptically && (family < 0 ? defaultHasOptical : opticalFamilies[family] ?? false)
+        return !isOptical && request.variations.isEmpty ? family : placed(family, request, isOptical ? size : none)
+    }
 
-        let resolved = reader.resolve(style, parentWeight: parentWeight, parentValue: parentValue)
-        let at = element.node.index
-        while fontWeights.count <= at {
-            fontWeights.append(400)
-        }
-
-        fontWeights[at] = ((resolved.weightValue ?? -1) + 1) << 10 | resolved.traits.weight
-        guard var families = resolved.families else {
+    // The chain of the families and the traits asked for.
+    private fn matched(_ request: FontRequest, _ reader: FontResolution) -> Int {
+        guard let fonts = collection, var families = request.families else {
             return -1
         }
 
@@ -1019,31 +1005,69 @@ public final class Document: ContainerBoxes {
             families = styles.values.intern(text: styles.values.text(of: families))
         }
 
-        let key = FontResolution.key(families, resolved.traits)
+        let key = FontResolution.key(families, request)
         if let found = familyOf[key] {
             return found
         }
 
         var found = -1
         let names = reader.families(of: families)
-        if let matched = fonts.chain(names, resolved.traits) {
-            var all = matched.fonts
-            var variations: FontVariation[][] = []
-            for index in 0..<matched.count {
-                variations.append(matched.variations(at: index))
+        if let matched = fonts.chain(names, request.traits, thickens: request.thickens, slants: request.slants) {
+            let chain = fontChain == none ? matched : matched.followed(by: fontChain!)
+            found = addChain(chain)
+            if chain.hasOpticalSizes {
+                opticalFamilies[found] = true
             }
-
-            if let fallback = fontChain {
-                all.append(contentsOf: fallback.fonts)
-                for index in 0..<fallback.count {
-                    variations.append(fallback.variations(at: index))
-                }
-            }
-
-            found = addChain(FontChain(all, variations: variations))
         }
 
         familyOf[key] = found
+        return found
+    }
+
+    // A chain with its fonts put where the style says on their axes: itself
+    // where none of them has the axis. An optical size is kept to a quarter
+    // of a pixel and to the axis, as one that is animated makes a chain for
+    // each size there is.
+    @inline(never)
+    private fn placed(_ family: Int, _ request: FontRequest, _ size: F32?) -> Int {
+        guard let chain = chain(for: family) else {
+            return family
+        }
+
+        var optical: F32? = none
+        if let given = size {
+            var least = F32.infinity
+            var most: F32 = 0
+            for font in chain.fonts {
+                for axis in font.axes {
+                    if axis.tag == "opsz" {
+                        least = least.minimum(axis.minimum)
+                        most = most.maximum(axis.maximum)
+                    }
+                }
+            }
+
+            optical = ((given * 4).rounded() / 4).maximum(least).minimum(most)
+        }
+
+        let key = FontPlacement { family: family, variations: request.variations, opticalSize: optical }
+        if let found = placedOf[key] {
+            return found
+        }
+
+        let moved = chain.varied(to: request.variations, opticalSize: optical)
+        var found = family
+        for index in 0..<chain.count {
+            if moved.variations(at: index) != chain.variations(at: index) {
+                found = -2
+            }
+        }
+
+        if found == -2 {
+            found = addChain(moved)
+        }
+
+        placedOf[key] = found
         return found
     }
 
@@ -2473,7 +2497,6 @@ public final class Document: ContainerBoxes {
     fn compact() {
         let moves = styles.compact()
         var kept = 0
-        var weights = 0
         for from in 0..<bySlot.count {
             let to = moves[from]
             if to >= 0 {
@@ -2482,16 +2505,10 @@ public final class Document: ContainerBoxes {
                     bySlot.swapAt(to, from)
                     bySlot[to]?.node = StyleNodeId(to)
                 }
-
-                if from < fontWeights.count {
-                    fontWeights[to] = fontWeights[from]
-                    weights = to + 1
-                }
             }
         }
 
         bySlot.removeLast(bySlot.count - kept)
-        fontWeights.removeLast(fontWeights.count - weights)
     }
 
     /// How many elements the last style pass gave a new layout style or
@@ -3345,7 +3362,7 @@ public final class Document: ContainerBoxes {
                 continue
             }
 
-            placed.append(lines.line(from: piece.start, to: piece.end, origin: piece.origin, hyphenated: piece.isHyphenated, isCut: piece.elidedFrom >= 0))
+            placed.append(lines.line(from: piece.start, to: piece.end, origin: piece.origin, hyphenated: piece.isHyphenated, isCut: piece.elidedFrom >= 0, isBroken: piece.isBroken))
             pens.append(piece.origin)
             if piece.origin != 0 {
                 offEdge = true
@@ -3476,6 +3493,7 @@ public final class Document: ContainerBoxes {
                 || piece.elidedFrom >= 0
                 || line.elidedFrom != none
                 || (piece.isHyphenated && !line.isHyphenated)
+                || piece.isBroken != line.isCut
                 || (line.isHyphenated && !piece.isHyphenated && piece.end == laid.shaped.text.utf8Count)
                 || piece.origin != (pens.isEmpty ? 0 : pens[k])
                 || line.baseline != origin.y
@@ -4575,7 +4593,7 @@ public final class Document: ContainerBoxes {
                     at += 1
                 }
 
-                let handle = FontHandle(U64(base + font + 1))
+                let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
                 if withText {
                     runText(glyphs, runStart, at, line.range.upperBound.utf8Offset, laid.shaped.text)
                     recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer)
@@ -6437,7 +6455,7 @@ public final class Document: ContainerBoxes {
                     at += 1
                 }
 
-                let handle = FontHandle(U64(base + font + 1))
+                let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
                 if withText {
                     runText(glyphs, runStart, at, laid.lines[line].range.upperBound.utf8Offset, laid.shaped.text)
                     recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer)
@@ -8820,8 +8838,8 @@ public final class Document: ContainerBoxes {
             fontSize *= scaleOfText
         }
 
-        if collection != none || element.family >= 0 {
-            let family = self.family(of: style, element)
+        if collection != none || element.family >= 0 || defaultHasAxes {
+            let family = self.family(of: style, fontSize)
             if family != (plainFamilyOf[element.family] ?? element.family) {
                 element.family = family
                 element.shaped = none
@@ -9231,9 +9249,8 @@ public final class Document: ContainerBoxes {
     // as the text leaves' lines are (`InlineParagraph.grid`): a small leaf
     // beside a large one then sits where Chrome puts it.
     //
-    // Under a `line-height` other than `normal` the leading is that line
-    // height less the content area, split as Chrome splits it
-    // (`LineHeight.extent`).
+    // The leading — the line height less the content area, or the font's
+    // line gap — is split as Chrome splits it (`LineHeight.extent`).
     //
     // All of it about the baseline its line has (`applyWritingMode`).
     fn strutOf(_ size: F32, _ height: LineHeight, _ baseline: DominantBaseline, _ family: Int) -> StrutMetrics {
@@ -9254,23 +9271,12 @@ public final class Document: ContainerBoxes {
         // The same as an `ex`, which is read once a chain.
         let xHeight = fontUnits(family, none).ex * size
 
-        if height != .Normal {
-            let extent = height.extent(font, fontSize: size, grid: fontGrid)
-            return StrutMetrics(
-                ascent: extent.above,
-                descent: extent.below,
-                textAscent: font.ascent,
-                textDescent: font.descent,
-                xHeight: xHeight,
-                subOffset: size / 5 + 1,
-                superOffset: size / 3 + 1
-            )
-        }
-
-        return .of(
-            ascent: font.ascent,
-            descent: font.descent,
-            lineHeight: font.lineHeight,
+        let extent = height.extent(font, fontSize: size, grid: fontGrid)
+        return StrutMetrics(
+            ascent: extent.above,
+            descent: extent.below,
+            textAscent: font.ascent,
+            textDescent: font.descent,
             xHeight: xHeight,
             subOffset: size / 5 + 1,
             superOffset: size / 3 + 1
