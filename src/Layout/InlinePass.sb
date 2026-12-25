@@ -105,10 +105,11 @@ struct InlinePass {
 
     // One past the last child of the run that starts at `start`.
     //
-    // A hidden or out-of-flow child does not end a run — two inline-level
-    // boxes with a hidden one between them still share a line — but a run
-    // does not END on one either, or it would hand it the anonymous box's
-    // static position rather than the place after it. A float does not
+    // A hidden or out-of-flow child does not end a run: two inline-level
+    // boxes with a hidden one between them still share a line. A run may
+    // END on an out-of-flow box that is inline-level, whose static position
+    // is on the line after what is before it (CSS 2.1 § 10.3.7), but not on
+    // a block-level one, whose place is below the run. A float does not
     // end a run: § 9.5.1's rules 5 and 6 put it at the top of the line it
     // was written on, so it belongs to the run, and a trailing float sits
     // on the run's last line.
@@ -119,7 +120,15 @@ struct InlinePass {
         while i < childCount {
             let style = tree.styles[tree.layoutChildAt(index, i)]
             i += 1
-            if style.display == .None || style.positionType == .Absolute {
+            if style.display == .None {
+                continue
+            }
+
+            if style.positionType == .Absolute {
+                if style.display.isInlineLevel {
+                    end = i
+                }
+
                 continue
             }
 
@@ -358,17 +367,15 @@ struct InlinePass {
             }
         }
 
-        let alignOffset = style.alignContent.stretches
-            ? 0
-            : BlockPass(pass).alignContent(index, outerHeight - intrinsicHeight, direction, performLayout)
+        let alignOffset = BlockPass(pass).contentOffset(index, outerHeight - intrinsicHeight, direction, performLayout)
         tree.setLineBaselines(index, walk.firstBaseline + alignOffset, walk.lastBaseline + alignOffset)
         if !performLayout {
             return
         }
 
-        layoutFlattenedAbsolutes(index, widthSizingMode, direction, currentDepth)
+        layoutFlattenedAbsolutes(index, direction, currentDepth)
         if style.isAbsoluteContainingBlock || currentDepth == 1 {
-            _ = AbsolutePass(pass).layoutDescendants(index, index, widthSizingMode, direction, currentDepth, 0, 0)
+            _ = AbsolutePass(pass).layoutDescendants(index, index, direction, currentDepth, 0, 0)
         }
     }
 
@@ -389,10 +396,13 @@ struct InlinePass {
     // nested span that is.
     fn layoutFlattenedAbsolutes(
         _ container: Int,
-        _ widthSizingMode: SizingMode,
         _ direction: WritingDirection,
         _ currentDepth: Int
     ) {
+        if !tree.flags[container].contains(.MayHoldAbsolute) {
+            return
+        }
+
         // Not past the depth the pass refuses a box at: an absolute box in
         // a span there is refused by `AbsolutePass` from the level above,
         // and a deep chain of spans stops here rather than at the bottom
@@ -413,7 +423,6 @@ struct InlinePass {
                 _ = AbsolutePass(pass).layoutDescendants(
                     child,
                     child,
-                    widthSizingMode,
                     childDirection,
                     currentDepth + 1,
                     0,
@@ -421,7 +430,7 @@ struct InlinePass {
                 )
             }
 
-            layoutFlattenedAbsolutes(child, widthSizingMode, childDirection, currentDepth + 1)
+            layoutFlattenedAbsolutes(child, childDirection, currentDepth + 1)
         }
     }
 
@@ -434,8 +443,13 @@ struct InlinePass {
     // A span it flattens is gone into rather than recursed into: where to
     // go on from in each span it is inside is on the tree's `walkStack`,
     // so a deep chain of spans is not the machine stack's (#195).
-    fn buildItems(_ index: Int, _ childStart: Int, _ childEnd: Int) -> Int {
+    //
+    // `direction` is the container's: each inline box's own is worked out
+    // on the way down, and `scratch.holdsTurned` says whether any is
+    // another.
+    fn buildItems(_ index: Int, _ childStart: Int, _ childEnd: Int, _ direction: WritingDirection) -> Int {
         let start = scratch.itemTop
+        scratch.holdsTurned = false
         // Read once: a tree that gives no text callback asks no child.
         let splitsText = tree.textFunctionCount > 0
         let base = tree.walkStack.count
@@ -453,8 +467,10 @@ struct InlinePass {
                 }
 
                 scratch.appendItem(InlineItem(node, .Close, inside))
+                let closed = inside
                 inside = scratch.items[inside].box as Int
                 let resume = tree.walkStack.removeLast()
+                scratch.items[scratch.itemTop - 1].rightToLeft = scratch.items[closed].rightToLeft
                 node = LayoutTree.resumeNode(resume)
                 i = LayoutTree.resumeChild(resume)
                 end = node == index ? childEnd : tree.layoutChildCount(node)
@@ -484,15 +500,16 @@ struct InlinePass {
             }
 
             if splitsText && isTextLeaf(child) {
-                scratch.appendItem(InlineItem(child, .Open, inside))
+                let turned = isRightToLeft(style, inside, direction)
+                scratch.appendItem(InlineItem(child, .Open, inside, rightToLeft: turned))
                 let leaf = scratch.itemTop - 1
                 scratch.appendItem(InlineItem(child, .Text, leaf))
-                scratch.appendItem(InlineItem(child, .Close, leaf))
+                scratch.appendItem(InlineItem(child, .Close, leaf, rightToLeft: turned))
                 continue
             }
 
             if isNonAtomicInline(child) {
-                scratch.appendItem(InlineItem(child, .Open, inside))
+                scratch.appendItem(InlineItem(child, .Open, inside, rightToLeft: isRightToLeft(style, inside, direction)))
                 inside = scratch.itemTop - 1
                 tree.walkStack.append(LayoutTree.resume(node, i))
                 node = child
@@ -507,16 +524,71 @@ struct InlinePass {
         }
     }
 
-    // Whether the box the atomic item at `at` is in — its parent, the
-    // container or an inline box — does not wrap
-    // (`LayoutTree.setTextWrapMode`): no line breaks on either side of the
-    // item but where the text beside it says so. Asked only where a line
-    // may break, and only in a tree where some box does not wrap, so that
-    // no item carries it.
-    @inline(never)
-    private fn atomicNoWrap(_ at: Int) -> Bool {
-        return tree.holdsNoWrap(tree.links[scratch.items[at].node].parent)
+    // Whether an inline box in the box at `inside` (-1: the container, of
+    // `direction`) is right to left.
+    @inline(always)
+    private fn isRightToLeft(_ style: LayoutStyle, _ inside: Int, _ direction: WritingDirection) -> Bool {
+        let around = inside < 0 ? direction : scratch.items[inside].direction
+        let own = style.writingDirection.resolved(against: around)
+        if own != direction {
+            scratch.holdsTurned = true
+        }
+
+        return own == .Rtl
     }
+
+    // Whether the innermost box that holds two items of content, one of them
+    // atomic — the container or an inline box — does not wrap
+    // (`LayoutTree.setTextWrapMode`): no line breaks between them then but
+    // where a text among them says so (CSS Text 3 § 5.1). Asked only where a
+    // line may break, and only in a tree where some box does not wrap, so
+    // that no item carries it.
+    @inline(never)
+    private fn noWrapBetween(_ before: Int, _ at: Int) -> Bool {
+        // The outermost box, or the item itself, on either side of the box
+        // that holds both: one opened before `before` that is still open at
+        // `at`, or the container.
+        var inner = at
+        var box = scratch.items[at].box as Int
+        while box > before {
+            inner = box
+            box = scratch.items[box].box as Int
+        }
+
+        var other = before
+        while (scratch.items[other].box as Int) != box {
+            other = scratch.items[other].box as Int
+        }
+
+        // A box with `display: contents` is in no stream, and holds both
+        // where it is the parent of both.
+        let node = scratch.items[inner].node
+        let parent = tree.links[node].parent
+        if tree.links[scratch.items[other].node].parent == parent {
+            return tree.holdsNoWrap(parent)
+        }
+
+        return tree.holdsNoWrap(box >= 0 ? scratch.items[box].node : tree.layoutParent(node))
+    }
+
+    // Whether a line may break between two items of content with nothing
+    // but edges between them: at an atomic box where the innermost box that
+    // holds both wraps (CSS Text 3 § 5.1), and at a text where that says
+    // so.
+    private fn mayBreak(_ before: Int, _ at: Int) -> Bool {
+        let previousIsText = scratch.items[before].kind == .Text
+        let nextIsText = scratch.items[at].kind == .Text
+        if (previousIsText && scratch.pieces[before].breaksAfter) || (nextIsText && scratch.pieces[at].breaksBefore) {
+            return true
+        }
+
+        return !(previousIsText && nextIsText) && !(tree.hasNoWrap && noWrapBetween(before, at))
+    }
+
+    // Whether a line may end after an item of content whatever the item at
+    // `at` is: by what the text says, or beside an atomic box.
+    private fn mayEnd(after last: Int, before at: Int) -> Bool =>
+        scratch.items[last].kind == .Text ? scratch.pieces[last].breaksAfter : !(tree.hasNoWrap && noWrapBetween(last, at))
 
     // ── The walk ────────────────────────────────────────────────────────
 
@@ -567,13 +639,22 @@ struct InlinePass {
         collapsesThrough: Bool
     ) {
         let streamBase = scratch.itemTop
-        // What a relative offset's percentage is of (`placeLine`), or NaN.
-        let containerHeight = innerHeightForPercentages
         let fragmentBase = scratch.fragmentTop
         let openBase = scratch.openTop
         let strut = tree.strutAt(index)
-        _ = buildItems(index, childStart, childEnd)
+        _ = buildItems(index, childStart, childEnd, direction)
         let streamEnd = scratch.itemTop
+        let holdsTurned = scratch.holdsTurned
+        var frame = LineFrame(
+            direction: direction,
+            outerWidth: outerWidth,
+            innerWidth: innerWidth,
+            insetLeft: insetLeft,
+            insetRight: insetRight,
+            strut: strut,
+            openBase: openBase,
+            containerHeight: innerHeightForPercentages
+        )
 
         // ── Sizing ──────────────────────────────────────────────────────
         hideAndPositionOutOfFlow(
@@ -604,7 +685,7 @@ struct InlinePass {
                 }
 
                 resolveSpanAlignment(at - 1, item, strut)
-                resolveInlineBoxMetrics(item.node, direction, innerWidth)
+                resolveInlineBoxMetrics(item.node, item.direction, innerWidth)
                 hideAndPositionOutOfFlow(
                     item.node,
                     0,
@@ -640,10 +721,13 @@ struct InlinePass {
         // an exclusion that never goes away.
         var floatsPlacedThrough = streamBase
         // Whether a line may be shown in another order than its own: in a
-        // tree with no text callback and no `unicode-bidi`, never. A
-        // paragraph an earlier walk from the same place left is not this
-        // one's.
-        let mayReorder = performLayout && (tree.textFunctionCount > 0 || tree.hasUnicodeBidi)
+        // tree with no text callback, no `unicode-bidi` and no inline box of
+        // another direction than the container's, never. Decided at the
+        // first line, for all of them (`needsBidi`). A paragraph an earlier
+        // walk from the same place left is not this one's.
+        let mayReorder = performLayout && (tree.textFunctionCount > 0 || tree.hasUnicodeBidi || holdsTurned)
+        var isDecided = false
+        var reorders = false
         if mayReorder && scratch.bidiBase == streamBase {
             scratch.bidiBase = -1
         }
@@ -670,10 +754,13 @@ struct InlinePass {
         // whose margins went out through the top edge and through it.
         var collapsesThrough = true
         // `text-indent` (CSS Text 3 § 6.1): the container's first line box
-        // starts that far in, and is that much narrower; no later one is.
+        // starts that far in, and is that much narrower, or those its
+        // keywords say.
         let lineBox = tree.lineBoxStyleAt(index)
-        let indent = startsContainer ? lineBox.indent : 0
-        var firstLine = true
+        var firstLine = startsContainer
+        // Whether a forced break ended the line before, asked only where an
+        // indent is of such lines too.
+        var afterBreak = false
         // `text-wrap-style` (#370): the first paragraph's lines broken
         // again as Chrome's score breaker would, each against the width it
         // is to end at (`scoreLines`), and aligned in its line box as any
@@ -682,8 +769,8 @@ struct InlinePass {
         // greedy lines stand.
         let breakBase = scratch.breakTop
         var scored = 0
-        if lineBox.wrapStyle != .Auto && !floatsActive && !clones {
-            scored = scoreLines(index, streamBase, streamEnd, direction, innerWidth, lineBox, indent, breakBase)
+        if lineBox.wrapStyle != .Auto && !floatsActive && !(clones && holdsClones(streamBase, streamEnd)) {
+            scored = scoreLines(index, streamBase, streamEnd, innerWidth, lineBox, startsContainer, breakBase)
         }
 
         // Every line the walk breaks: `line-clamp` does not count § 9.4.2's
@@ -749,15 +836,16 @@ struct InlinePass {
                 cursor += 1
                 offset = 0
                 firstLine = false
+                afterBreak = false
                 continue
             }
 
             let lineStart = cursor
             var lineTop = y
-            // The first line's indent, inline-relative as the pen is: it
+            // The line's indent, inline-relative as the pen is: it
             // moves the line's start edge, which is where its tab stops
             // are still measured from the container's.
-            let lineIndent = firstLine ? indent : 0
+            let lineIndent = lineBox.indent.of(isFirst: firstLine, afterBreak: afterBreak)
             var lineStartInset = lineIndent
             // How wide this line box is: the inner width until a float
             // takes some of it, and `text-align` distributes the slack the
@@ -777,7 +865,7 @@ struct InlinePass {
                     breakWidth = scratch.breakWidths[breakBase + lineNumber]
                 }
 
-                let broken = breakLine(lineStart, offset, streamEnd, direction, innerWidth, breakWidth, lineStartInset, cloneBase)
+                let broken = breakLine(lineStart, offset, streamEnd, innerWidth, breakWidth, lineStartInset, cloneBase)
                 lineEnd = broken.end
                 resume = broken.resume
                 placed = broken.placed
@@ -785,7 +873,7 @@ struct InlinePass {
                     break
                 }
 
-                zeroHeight = placed == 0 && !hasNonZeroInlineBoxEdge(lineStart, lineEnd, direction, innerWidth)
+                zeroHeight = placed == 0 && !hasNonZeroInlineBoxEdge(lineStart, lineEnd, innerWidth)
                 if !zeroHeight {
                     metrics = measureLine(lineStart, lineEnd, direction, innerWidth, strut)
                 } else if performLayout {
@@ -802,18 +890,52 @@ struct InlinePass {
                 // the slice's top, so a taller probe would step over it.
                 // A box that does not wrap keeps its line beside the
                 // float, whatever hangs out of it, as Chrome does.
-                let needed = lineBox.nowrap ? 0 : firstChunkWidth(lineStart, offset, streamEnd, direction, innerWidth, cloneBase) + lineIndent
+                // Of the floats, what this line has placed is taken back
+                // where the text before one goes to the next line.
+                let marked = tree.floatWorkspace().mark
+                let placedBefore = floatsPlacedThrough
+                var needed = lineBox.nowrap ? 0 : firstChunkWidth(lineStart, offset, streamEnd, innerWidth, cloneBase) + lineIndent
                 var probeHeight: F32 = 0
                 for _ in 0..<5 {
                     lineTop = shiftLinePastFloats(lineTop, probeHeight, needed, innerWidth, insetLeft)
                     let band = bandForLine(lineTop, probeHeight, innerWidth, insetLeft, direction)
                     lineStartInset = band.startInset + lineIndent
                     lineAvailable = band.available - lineIndent
-                    let broken = breakLine(lineStart, offset, streamEnd, direction, innerWidth, lineAvailable, lineStartInset, cloneBase)
+                    let broken = breakLine(lineStart, offset, streamEnd, innerWidth, lineAvailable, lineStartInset, cloneBase)
                     lineEnd = broken.end
                     resume = broken.resume
                     placed = broken.placed
                     if placed == 0 {
+                        break
+                    }
+
+                    if floatsPlacedThrough > placedBefore && isWrittenAfterLine(lineEnd, resume, floatsPlacedThrough) {
+                        // The band a float left has no room for the word it
+                        // is written in: the line ends before that word, and
+                        // the float goes with it (§ 9.5.1's rule 6).
+                        let back = takeFloatsBack(
+                            &floatsPlacedThrough,
+                            to: placedBefore,
+                            marked,
+                            &frame,
+                            lineStart,
+                            offset,
+                            lineEnd,
+                            streamEnd,
+                            lineTop,
+                            lineIndent,
+                            lineAvailable,
+                            innerHeightForPercentages,
+                            cloneBase,
+                            performLayout,
+                            currentDepth
+                        )
+                        lineStartInset = frame.startInset
+                        lineAvailable = frame.available
+                        lineEnd = back.end
+                        resume = back.resume
+                        placed = back.placed
+                        metrics = frame.metrics
                         break
                     }
 
@@ -839,6 +961,13 @@ struct InlinePass {
                         currentDepth
                     )
                     if movedBand {
+                        if !lineBox.nowrap && holdsFloatAfterContent(lineStart, placedBefore, floatsPlacedThrough) {
+                            // It is no higher than the line, so the line stays
+                            // where it is, whatever of the word goes on after
+                            // the float hangs out (§ 9.5.1's rule 6).
+                            needed = firstChunkWidth(lineStart, offset, streamEnd, innerWidth, cloneBase, wholeWord: false) + lineIndent
+                        }
+
                         probeHeight = 0
                         continue
                     }
@@ -897,7 +1026,7 @@ struct InlinePass {
                         lineAvailable = band.available - lineIndent
                     }
 
-                    zeroHeight = !hasNonZeroInlineBoxEdge(lineStart, lineEnd, direction, innerWidth)
+                    zeroHeight = !hasNonZeroInlineBoxEdge(lineStart, lineEnd, innerWidth)
                     if zeroHeight {
                         metrics = (ascent: F32(0), height: F32(0))
                         if performLayout {
@@ -945,7 +1074,7 @@ struct InlinePass {
                         && tree.lineClamp.lines == tree.lineClamp.limit - 1
                         && holdsMore(index, cursor, offset, streamEnd, childEnd)
                     if isLastShown || lineBox.elides {
-                        ellipsisAt = elideLine(lineStart, lineEnd, lineAvailable, ellipsis, isLastShown, direction, innerWidth, cloneBase, performLayout)
+                        ellipsisAt = elideLine(lineStart, lineEnd, lineAvailable, ellipsis, isLastShown, innerWidth, cloneBase, performLayout)
                     }
                 }
             }
@@ -958,7 +1087,7 @@ struct InlinePass {
             }
 
             if performLayout && !ellipsisAt.isNaN {
-                let taken = clones ? clonedEdges(lineStart, lineEnd, openBase, direction, innerWidth) : 0
+                let taken = clones ? clonedEdges(lineStart, lineEnd, openBase, innerWidth) : 0
                 placeLineEllipsis(
                     index,
                     ellipsisAt,
@@ -975,45 +1104,26 @@ struct InlinePass {
             }
 
             scratch.lineIsAbsent = zeroHeight
-            let reordered = mayReorder
-                && placeReordered(
-                    index,
-                    lineStart,
-                    lineEnd,
-                    direction,
-                    outerWidth,
-                    innerWidth,
-                    insetLeft,
-                    insetRight,
-                    lineStartInset,
-                    lineAvailable,
-                    lineTop,
-                    metrics,
-                    strut,
-                    openBase,
-                    streamBase,
-                    streamEnd,
-                    align,
-                    containerHeight
-                )
-            if performLayout && !reordered {
-                placeLine(
-                    lineStart,
-                    lineEnd,
-                    direction,
-                    outerWidth,
-                    innerWidth,
-                    insetLeft,
-                    insetRight,
-                    lineStartInset,
-                    lineAvailable,
-                    lineTop,
-                    metrics,
-                    strut,
-                    openBase,
-                    align,
-                    containerHeight
-                )
+            if performLayout {
+                frame.start = lineStart
+                frame.end = lineEnd
+                frame.startInset = lineStartInset
+                frame.available = lineAvailable
+                frame.indent = lineIndent
+                frame.top = lineTop
+                frame.metrics = metrics
+                frame.align = align
+                if mayReorder && !isDecided {
+                    isDecided = true
+                    reorders = needsBidi(index, streamBase, streamEnd, lineEnd, direction)
+                }
+
+                // One with an ellipsis is cut in its own order, and shown in
+                // another only where what is on it asks for that.
+                let isCut = reorders && (clamps || lineBox.elides) && (!ellipsisAt.isNaN || holdsEllipsis(lineStart, lineEnd))
+                if !reorders || (isCut && !lineNeedsBidi(index, frame)) || !placeReordered(index, frame, streamBase, streamEnd) {
+                    placeLine(frame)
+                }
             }
 
             scratch.lineIsCutAway = false
@@ -1030,10 +1140,11 @@ struct InlinePass {
 
             y = lineTop + metrics.height
             if clones {
-                carryClones(lineStart, lineEnd, cloneBase, direction, innerWidth)
+                carryClones(lineStart, lineEnd, cloneBase, innerWidth)
             }
 
             firstLine = false
+            afterBreak = lineBox.indent.isEachLine && endsAtForcedBreak(lineStart, lineEnd)
             lineNumber += 1
             if isLastShown {
                 // The container ends below it, and its baseline is the last.
@@ -1076,6 +1187,102 @@ struct InlinePass {
         )
     }
 
+    // Whether a float the walk has placed for the line that now ends at
+    // `lineEnd`, `resume` into its last text, is written after content that
+    // is not on it: `through` is past the last float placed.
+    @inline(never)
+    private fn isWrittenAfterLine(_ lineEnd: Int, _ resume: Int, _ through: Int) -> Bool {
+        var follows = resume > 0
+        var i = lineEnd
+        while i < through {
+            if scratch.items[i].kind == .Float && follows {
+                return true
+            }
+
+            follows = follows || holdsContent(i)
+            i += 1
+        }
+
+        return false
+    }
+
+    // Whether a float placed for a line, one from `from` up to `through`, is
+    // written after content that is on it.
+    @inline(never)
+    private fn holdsFloatAfterContent(_ lineStart: Int, _ from: Int, _ through: Int) -> Bool {
+        var follows = false
+        var i = lineStart
+        while i < through {
+            if scratch.items[i].kind == .Float && i >= from && follows {
+                return true
+            }
+
+            follows = follows || holdsContent(i)
+            i += 1
+        }
+
+        return false
+    }
+
+    // Ends a line before the word whose float left it no room, at `lineEnd`:
+    // takes every float placed for the line back, places those written
+    // before its end again, and breaks it once more at the width it was
+    // broken at, from where its band is now. The frame has the band and the
+    // line's metrics after it.
+    @inline(never)
+    private fn takeFloatsBack(
+        _ floatsPlacedThrough: inout Int,
+        to placedBefore: Int,
+        _ mark: Int,
+        _ frame: inout LineFrame,
+        _ lineStart: Int,
+        _ offset: Int,
+        _ lineEnd: Int,
+        _ streamEnd: Int,
+        _ lineTop: F32,
+        _ lineIndent: F32,
+        _ width: F32,
+        _ innerHeightForPercentages: F32,
+        _ cloneBase: Int,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) -> (end: Int, resume: Int, placed: Int) {
+        tree.floatWorkspace().rollBack(to: mark)
+        floatsPlacedThrough = placedBefore
+        _ = placeFloatsOnLine(
+            &floatsPlacedThrough,
+            lineEnd,
+            lineEnd,
+            frame.direction,
+            frame.innerWidth,
+            innerHeightForPercentages,
+            lineTop,
+            0,
+            0,
+            frame.insetLeft,
+            performLayout,
+            currentDepth
+        )
+        var band = bandForLine(lineTop, 0, frame.innerWidth, frame.insetLeft, frame.direction)
+        let broken = breakLine(lineStart, offset, streamEnd, frame.innerWidth, width, band.startInset + lineIndent, cloneBase)
+        frame.metrics = measureLine(lineStart, broken.end, frame.direction, frame.innerWidth, frame.strut)
+        band = bandForLine(lineTop, frame.metrics.height, frame.innerWidth, frame.insetLeft, frame.direction)
+        frame.startInset = band.startInset + lineIndent
+        frame.available = band.available - lineIndent
+        return broken
+    }
+
+    // Whether any inline box in the stream clones its edges.
+    private fn holdsClones(_ start: Int, _ end: Int) -> Bool {
+        for i in start..<end {
+            if scratch.items[i].kind == .Open && tree.clonesDecorations(scratch.items[i].node) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     // ── text-wrap-style across the lines (#370) ─────────────────────────
 
     // How wide a line broken again may be beyond what it holds: enough for
@@ -1100,18 +1307,19 @@ struct InlinePass {
         _ index: Int,
         _ streamBase: Int,
         _ streamEnd: Int,
-        _ direction: WritingDirection,
         _ innerWidth: F32,
         _ lineBox: LineBoxStyle,
-        _ indent: F32,
+        _ startsContainer: Bool,
         _ breakBase: Int
     ) -> Int {
         if !(innerWidth > 0) || !innerWidth.isFinite {
             return 0
         }
 
-        let n = collectCandidates(streamBase, streamEnd, direction, innerWidth)
-        let all = InlineCandidates(scratch, 0, n, innerWidth, indent)
+        let n = collectCandidates(streamBase, streamEnd, innerWidth)
+        let indent = lineBox.indent.of(isFirst: startsContainer, afterBreak: false)
+        let laterIndent = lineBox.indent.of(isFirst: false, afterBreak: false)
+        let all = InlineCandidates(scratch, 0, n, innerWidth, indent, laterIndent)
         var count = 0
         var at = 0
         while at < n - 1 {
@@ -1162,7 +1370,7 @@ struct InlinePass {
         }
 
         let first = scratch.greedyStarts[from]
-        let window = InlineCandidates(scratch, first, n - first, innerWidth, indent)
+        let window = InlineCandidates(scratch, first, n - first, innerWidth, indent, laterIndent)
         let breaker = ScoreLineBreaker(width: innerWidth, size: lineBox.wrapSize, balanced: balanced, justified: tree.styles[index].textAlign == .Justify)
         if !breaker.breaks(window, firstLine: from, lines: count - from, &scratch.scores) {
             return 0
@@ -1201,23 +1409,26 @@ struct InlinePass {
     // `breakLine` finds one: beside an atomic box, and between two texts
     // where either says so. A tab's stop is measured as if the paragraph
     // were one line.
-    private fn collectCandidates(_ streamBase: Int, _ streamEnd: Int, _ direction: WritingDirection, _ innerWidth: F32) -> Int {
+    private fn collectCandidates(_ streamBase: Int, _ streamEnd: Int, _ innerWidth: F32) -> Int {
         scratch.candidateCount = 0
         scratch.appendCandidate(0, 0, false)
         var pen: F32 = 0
-        // The pen past the last item that is not a start edge, the white
-        // space the last piece of text ended with, whether anything is
-        // on the paragraph yet, and whether a line may end after it.
+        // The pen before the boxes a line that starts here would take down
+        // with their content (`endBefore`), and the white space the last
+        // piece of text ended with.
         var boundary: F32 = 0
         var hang: F32 = 0
-        var held = false
-        var breaksAfter = true
+        // The last item of content, or -1, and how many boxes have opened
+        // since that are open: `boundary` stays before the first of them.
+        var last = -1
+        var opened = 0
         var i = streamBase
         while i < streamEnd {
             let item = scratch.items[i]
             i += 1
             if item.kind == .Open {
-                pen += startEdge(item.node, direction, innerWidth)
+                pen += startEdge(of: item, innerWidth)
+                opened += 1
                 continue
             }
 
@@ -1226,17 +1437,27 @@ struct InlinePass {
             }
 
             if item.kind == .Close {
-                pen += endEdge(item.node, direction, innerWidth)
+                pen += endEdge(of: item, innerWidth)
+                // A box with nothing in it goes with the box it is in, and
+                // stays where it is in none that opened after the content.
+                if opened > 0 {
+                    opened -= 1
+                }
+
+                if opened > 0 {
+                    continue
+                }
+            } else if item.kind == .Float || item.kind == .OutOfFlow {
+                continue
             } else if item.kind == .Atomic {
-                let glued = tree.hasNoWrap && atomicNoWrap(i - 1)
-                if held && (breaksAfter || !glued) {
+                if last >= 0 && mayBreak(last, i - 1) {
                     scratch.appendCandidate(boundary, boundary - hang, false)
                 }
 
                 pen += outerWidth(item.node, innerWidth)
                 hang = 0
-                held = true
-                breaksAfter = !glued
+                last = i - 1
+                opened = 0
             } else if item.kind == .Text {
                 var start = 0
                 while true {
@@ -1245,11 +1466,20 @@ struct InlinePass {
                         break
                     }
 
-                    if start == 0 && held && (breaksAfter || piece.breaksBefore) {
-                        scratch.appendCandidate(boundary, boundary - hang, hang < 0)
+                    if start == 0 {
+                        // Only what says where it breaks is read back.
+                        keepPiece(i - 1, 0, piece, pen)
+                        if last >= 0 && mayBreak(last, i - 1) {
+                            // A line does not start with a space that
+                            // collapses.
+                            let space = piece.leading > 0 ? leadingSpace(item.node, piece) : 0
+                            scratch.appendCandidate(boundary + space, boundary - hang, hang < 0)
+                        }
+
+                        last = i - 1
+                        opened = 0
                     }
 
-                    held = true
                     if piece.isMandatory {
                         // The paragraph ends here, and so does its last
                         // line, with the boxes the text closes where this is
@@ -1257,7 +1487,7 @@ struct InlinePass {
                         // it.
                         pen += piece.content
                         while piece.endsText && i < streamEnd && scratch.items[i].kind == .Close {
-                            pen += endEdge(scratch.items[i].node, direction, innerWidth)
+                            pen += endEdge(of: scratch.items[i], innerWidth)
                             i += 1
                         }
 
@@ -1270,7 +1500,6 @@ struct InlinePass {
                         // A line that ends here has its hyphen, where it draws
                         // one, for white space that hangs.
                         hang = piece.hyphenAfter > 0 ? -piece.hyphenAfter : piece.hanging
-                        breaksAfter = piece.breaksAfter
                         break
                     }
 
@@ -1344,7 +1573,8 @@ struct InlinePass {
             }
 
             // Above the walk's own stream, and given back.
-            let base = buildItems(index, i, i + 1)
+            // Which way its boxes go is nothing to what they hold.
+            let base = buildItems(index, i, i + 1, .Ltr)
             let found = holdsContent(from: base, to: scratch.itemTop)
             scratch.itemTop = base
             if found {
@@ -1413,7 +1643,6 @@ struct InlinePass {
         _ available: F32,
         _ ellipsis: F32,
         _ always: Bool,
-        _ direction: WritingDirection,
         _ innerWidth: F32,
         _ cloneBase: Int,
         _ performLayout: Bool
@@ -1422,9 +1651,9 @@ struct InlinePass {
         let clonedStart = clones ? scratch.clonedStart(cloneBase) : 0
         let tolerance = InlinePass.lineFitTolerance
         if !always {
-            var extent = lineExtent(lineStart, lineEnd, direction, innerWidth) + clonedStart
+            var extent = lineExtent(lineStart, lineEnd, innerWidth) + clonedStart
             if clones {
-                extent += clonedEnds(lineStart, lineEnd, cloneBase, direction, innerWidth)
+                extent += clonedEnds(lineStart, lineEnd, cloneBase, innerWidth)
             }
 
             if extent <= available + tolerance {
@@ -1452,6 +1681,11 @@ struct InlinePass {
 
                 if cut {
                     scratch.pieces[at].elidedFrom = piece.start
+                    continue
+                }
+
+                if hangsAtEnd(at, lineEnd) && (last >= 0 || !after.isNaN) {
+                    // It has no fragment here to draw an ellipsis with.
                     continue
                 }
 
@@ -1509,9 +1743,9 @@ struct InlinePass {
                 last = -1
                 after = pen
             } else if item.kind == .Open {
-                pen += startEdge(item.node, direction, innerWidth)
+                pen += startEdge(of: item, innerWidth)
             } else if item.kind == .Close {
-                pen += endEdge(item.node, direction, innerWidth)
+                pen += endEdge(of: item, innerWidth)
             }
         }
 
@@ -1560,7 +1794,7 @@ struct InlinePass {
     ) {
         var pen = at + lineStartInset + textAlignOffset(align, direction, lineStart, lineEnd, innerWidth, available)
         if align == .Justify {
-            let spacing = justifiedSpacing(lineStart, lineEnd, direction, innerWidth, available)
+            let spacing = justifiedSpacing(lineStart, lineEnd, innerWidth, available)
             for i in lineStart..<lineEnd {
                 if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText {
                     pen += spacing * F32(InlinePass.expansions(scratch.pieces[i]))
@@ -1579,12 +1813,12 @@ struct InlinePass {
     // opens, less those of the ones that close on it, whose own `Close` is
     // charged for them.
     @inline(never)
-    private fn clonedEnds(_ lineStart: Int, _ lineEnd: Int, _ cloneBase: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+    private fn clonedEnds(_ lineStart: Int, _ lineEnd: Int, _ cloneBase: Int, _ innerWidth: F32) -> F32 {
         var ends = scratch.clonedEnd(cloneBase)
         for i in lineStart..<lineEnd {
             let item = scratch.items[i]
             if (item.kind == .Open || item.kind == .Close) && tree.clonesDecorations(item.node) {
-                let edge = endEdge(item.node, direction, innerWidth)
+                let edge = endEdge(of: item, innerWidth)
                 ends += item.kind == .Open ? edge : -edge
             }
         }
@@ -1851,11 +2085,13 @@ struct InlinePass {
         // `BlockPass` places them: the second laid out once to learn its
         // margins and height; put below the floats it clears, and the
         // second beside or below the ones it meets, narrowed to the room
-        // beside them where its width is `auto`. Such a box's margins are
-        // spent here, never let out through the container's edge.
+        // beside them where its width is `auto`. A top margin on its way
+        // out through the container's edge goes on there unless clearance
+        // comes between, or a float moved the box down (§ 8.3.1).
         let clear = tree.hasFloats ? style.clear.resolved(direction) : .None
         let avoids = tree.hasFloats && blockPass.avoidsFloats(child)
-        var placedApart = false
+        let placedApart = avoids || clear != .None
+        var escaped = escapes
         var clearanceApplied = false
         let clearPoint = context.clearancePoint(clear)
         if avoids {
@@ -1881,21 +2117,27 @@ struct InlinePass {
             context.originY = containerOriginY
         }
 
-        if avoids || clear != .None {
-            placedApart = true
-            advance = previous.with(tree.results[child].topCollapsibleMargin.with(marginTop)).collapsed
+        if placedApart {
+            // One that keeps clear is looked for from where its margin would
+            // put it, and where that goes out from the container's edge.
+            if avoids || !escapes {
+                advance = previous.with(tree.results[child].topCollapsibleMargin.with(marginTop)).collapsed
+            }
+
             // Clearance spends the margin that would have put the box
             // there, rather than being added to it.
             if !clearPoint.isNaN && committed + advance < clearPoint {
                 advance = clearPoint - committed
                 clearanceApplied = true
+                escaped = false
             }
 
             if avoids {
+                let from = escaped ? committed : committed + advance
                 let placed = blockPass.keepClear(
                     child,
                     item,
-                    committed + advance,
+                    from,
                     childWidth,
                     size.height,
                     tree.results[child].measuredDimensions[Dimension.Height.slot],
@@ -1906,6 +2148,7 @@ struct InlinePass {
                     textAlign,
                     currentDepth
                 )
+                escaped = escaped && placed.top == from
                 advance = placed.top - committed
                 if !placed.left.isNaN {
                     offsetFromLeft = placed.left
@@ -1915,7 +2158,6 @@ struct InlinePass {
             }
         }
 
-        let escaped = escapes && !placedApart
         let mark = context.mark
         if sharesFloats || placedApart {
             // A cache hit places no floats: see `BlockPass.forgetCachedAnswers`.
@@ -1948,8 +2190,9 @@ struct InlinePass {
             // Laid out at the origin its own top margin gave it; where a
             // margin from inside it joins that one, its floats were placed
             // too high, and it is laid out again where it is.
-            var laid = escaped ? 0 : previous.with(topSet).collapsed
+            var laid = escapes ? 0 : previous.with(topSet).collapsed
             clearanceApplied = !clearPoint.isNaN && committed + laid < clearPoint
+            escaped = escapes && !clearanceApplied
             if clearanceApplied {
                 laid = clearPoint - committed
             }
@@ -2040,7 +2283,7 @@ struct InlinePass {
     ) -> (preferred: F32, minimum: F32) {
         let preferred = itemContentWidth(child, direction, ownerHeight, currentDepth)
         if widthSizingMode == .MaxContent || availableInnerWidth.isNaN
-            || pass.hasDefiniteLength(child, .Width, .nan) {
+            || pass.hasWidthOfItsOwn(child) {
             return (preferred: preferred, minimum: preferred)
         }
 
@@ -2072,6 +2315,14 @@ struct InlinePass {
             + StyleResolution.inlineEndBorder(style, .Row, direction)
             + StyleResolution.inlineEndPadding(style, .Row, direction, innerWidth)
     }
+
+    // Both, of a stream's `Open` or `Close`: the box's own direction says
+    // which of its sides is the start (CSS 2.1 § 8.6).
+    @inline(always)
+    private fn startEdge(of item: InlineItem, _ innerWidth: F32) -> F32 => startEdge(item.node, item.direction, innerWidth)
+
+    @inline(always)
+    private fn endEdge(of item: InlineItem, _ innerWidth: F32) -> F32 => endEdge(item.node, item.direction, innerWidth)
 
     // Writes the resolved margins, borders and padding of a non-atomic
     // inline box, which nothing else will: a flattened box never reaches
@@ -2136,20 +2387,15 @@ struct InlinePass {
     // aligns (CSS Text 3 § 7.3): the stream's last line with content, one
     // a forced break ends, or one a block-level box comes after.
     private fn endsParagraph(_ lineStart: Int, _ lineEnd: Int, _ resume: Int, _ streamEnd: Int) -> Bool {
-        var i = lineStart
-        while i < lineEnd {
-            if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText && scratch.pieces[i].isMandatory {
-                return true
-            }
-
-            i += 1
+        if endsAtForcedBreak(lineStart, lineEnd) {
+            return true
         }
 
         if resume > 0 {
             return false
         }
 
-        i = lineEnd
+        var i = lineEnd
         while i < streamEnd {
             let kind = scratch.items[i].kind
             if kind == .Block {
@@ -2166,6 +2412,20 @@ struct InlinePass {
         return true
     }
 
+    // Whether a break the text forces ends the line.
+    private fn endsAtForcedBreak(_ lineStart: Int, _ lineEnd: Int) -> Bool {
+        var i = lineStart
+        while i < lineEnd {
+            if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText && scratch.pieces[i].isMandatory {
+                return true
+            }
+
+            i += 1
+        }
+
+        return false
+    }
+
     // Whether a line ends because a block-in-inline box comes next: a line
     // of nothing but floats and out-of-flow boxes before one is still a
     // line, or the walk would stop short of the block.
@@ -2178,14 +2438,14 @@ struct InlinePass {
     // Inline 3 § 2.3 counts the inline axis's alone, as Chrome does. Of a
     // box that is broken at the line's start or end, the edge that is on
     // the line.
-    private fn hasNonZeroInlineBoxEdge(_ lineStart: Int, _ lineEnd: Int, _ direction: WritingDirection, _ innerWidth: F32) -> Bool {
+    private fn hasNonZeroInlineBoxEdge(_ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32) -> Bool {
         for i in lineStart..<lineEnd {
             let item = scratch.items[i]
             if item.kind == .Close && (item.box as Int) < lineStart {
                 let style = tree.styles[item.node]
-                if StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth) != 0
-                    || StyleResolution.inlineEndBorder(style, .Row, direction) != 0
-                    || StyleResolution.inlineEndPadding(style, .Row, direction, innerWidth) != 0 {
+                if StyleResolution.inlineEndMargin(style, .Row, item.direction, innerWidth) != 0
+                    || StyleResolution.inlineEndBorder(style, .Row, item.direction) != 0
+                    || StyleResolution.inlineEndPadding(style, .Row, item.direction, innerWidth) != 0 {
                     return true
                 }
             }
@@ -2205,9 +2465,9 @@ struct InlinePass {
             if !closes {
                 // Its end edge is on a later line.
                 let style = tree.styles[item.node]
-                if StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth) != 0
-                    || StyleResolution.inlineStartBorder(style, .Row, direction) != 0
-                    || StyleResolution.inlineStartPadding(style, .Row, direction, innerWidth) != 0 {
+                if StyleResolution.inlineStartMargin(style, .Row, item.direction, innerWidth) != 0
+                    || StyleResolution.inlineStartBorder(style, .Row, item.direction) != 0
+                    || StyleResolution.inlineStartPadding(style, .Row, item.direction, innerWidth) != 0 {
                     return true
                 }
 
@@ -2255,7 +2515,6 @@ struct InlinePass {
         _ lineStart: Int,
         _ startOffset: Int,
         _ streamEnd: Int,
-        _ direction: WritingDirection,
         _ innerWidth: F32,
         _ availableWidth: F32,
         _ startInset: F32,
@@ -2287,7 +2546,7 @@ struct InlinePass {
             let item = scratch.items[cursor]
             if item.kind == .Atomic {
                 let advance = outerWidth(item.node, innerWidth)
-                let spent = lineWidth + advance + closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth) + cloneEnds
+                let spent = lineWidth + advance + closingEdgesAfter(cursor + 1, streamEnd, innerWidth) + cloneEnds
                 if placed > 0 && spent > availableWidth + InlinePass.lineFitTolerance {
                     // An atomic inline has an opportunity on either side
                     // (CSS Text 3 § 5.1)…
@@ -2296,7 +2555,7 @@ struct InlinePass {
                     }
 
                     // …where the box it is in wraps.
-                    let back = breakBeforeAtomic(cursor, lineStart, startOffset, breaksAfterLast, trailing, searched)
+                    let back = breakBeforeAtomic(cursor, lineStart, startOffset, trailing, searched)
                     if back.end >= 0 {
                         return finishLine(back.end, back.resume, placed, back.trailing)
                     }
@@ -2325,12 +2584,12 @@ struct InlinePass {
                 // wherever it falls. A float and an out-of-flow box cost
                 // the line nothing.
                 if item.kind == .Open {
-                    lineWidth += startEdge(item.node, direction, innerWidth)
+                    lineWidth += startEdge(of: item, innerWidth)
                     if clones && tree.clonesDecorations(item.node) {
-                        cloneEnds += endEdge(item.node, direction, innerWidth)
+                        cloneEnds += endEdge(of: item, innerWidth)
                     }
                 } else if item.kind == .Close {
-                    let edge = endEdge(item.node, direction, innerWidth)
+                    let edge = endEdge(of: item, innerWidth)
                     lineWidth += edge
                     if clones && tree.clonesDecorations(item.node) {
                         cloneEnds -= edge
@@ -2338,6 +2597,19 @@ struct InlinePass {
                 } else if item.kind == .Block {
                     // § 9.2.1.1: the line ends before a block-level box,
                     // whatever room it has left.
+                    // The boxes that open just before it go to a line of their
+                    // own above it where their edges do not fit, as they go
+                    // down with a word.
+                    let before = endBefore(cursor, lineStart)
+                    if before < cursor
+                        && placed > 0
+                        && lineWidth + cloneEnds > availableWidth + InlinePass.lineFitTolerance
+                        && breaksAfterLast
+                        && !(tree.hasNoWrap && followsNoWrapAtomic(cursor, lineStart))
+                        && hasNonZeroInlineBoxEdge(before, cursor, innerWidth) {
+                        return finishLine(before, 0, placed, trailing)
+                    }
+
                     keepEndSpaces(trailing, lineWidth + cloneEnds - availableWidth)
                     return finishLine(cursor, 0, placed, trailing)
                 }
@@ -2347,9 +2619,12 @@ struct InlinePass {
             }
 
             // A text leaf's text, from where the line starts in it.
-            let start = cursor == lineStart ? startOffset : 0
-            let closing = closingEdgesAfter(cursor + 1, streamEnd, direction, innerWidth)
-            let room = availableWidth + InlinePass.lineFitTolerance - lineWidth - cloneEnds
+            var start = cursor == lineStart ? startOffset : 0
+            let closing = closingEdgesAfter(cursor + 1, streamEnd, innerWidth)
+            // No less than none after something that overflows: white space
+            // that hangs takes none, and stays on the line it is written on.
+            let left = availableWidth + InlinePass.lineFitTolerance - lineWidth - cloneEnds
+            let room = placed > 0 && left < 0 ? 0 : left
             // Where its tab stops are measured from: the pen on the line
             // box, from the container's start content edge.
             let origin = startInset + lineWidth
@@ -2358,6 +2633,20 @@ struct InlinePass {
                 // Nothing to draw: an empty inline box, as an empty span is.
                 cursor += 1
                 continue
+            }
+
+            if piece.leading > start && placed == 0 {
+                // A line does not start with a space that collapses (CSS
+                // Text 3 § 4.1.2): one that does not wrap comes down to it
+                // with its text.
+                start = piece.leading
+                if start >= piece.length {
+                    scratch.pieces[cursor] = InlinePiece()
+                    cursor += 1
+                    continue
+                }
+
+                piece = takePiece(cursor, start, room, closing, true, origin)
             }
 
             if !piece.fits(from: start) {
@@ -2517,28 +2806,36 @@ struct InlinePass {
     // Where a line that does not take the atomic box at `cursor` ends, in
     // a tree where some box does not wrap: before it where a line may end
     // there, or at the last opportunity before it on the line (`backUp`);
-    // -1 where there is none. `breaksAfterLast` is what the item before
-    // it said, true after any atomic box.
+    // -1 where there is none.
     @inline(never)
-    private fn breakBeforeAtomic(_ cursor: Int, _ lineStart: Int, _ startOffset: Int, _ breaksAfterLast: Bool, _ trailing: Int, _ searched: Int)
+    private fn breakBeforeAtomic(_ cursor: Int, _ lineStart: Int, _ startOffset: Int, _ trailing: Int, _ searched: Int)
         -> (end: Int, resume: Int, trailing: Int) {
-        if !atomicNoWrap(cursor) || (breaksAfterLast && !followsNoWrapAtomic(cursor, lineStart)) {
+        let before = contentBefore(cursor, lineStart)
+        if before >= lineStart && mayBreak(before, cursor) {
             return (end: endBefore(cursor, lineStart), resume: 0, trailing: trailing)
         }
 
         return backUp(cursor, lineStart, startOffset, searched)
     }
 
-    // Whether the content item before `cursor` on the line is an atomic
-    // box whose box does not wrap, which has no opportunity after it.
-    @inline(never)
-    private fn followsNoWrapAtomic(_ cursor: Int, _ lineStart: Int) -> Bool {
-        var before = cursor - 1
+    // The item of content before `at` on the line, an atomic box or a piece
+    // of text that is not empty; before `lineStart` where there is none.
+    private fn contentBefore(_ at: Int, _ lineStart: Int) -> Int {
+        var before = at - 1
         while before >= lineStart && !holdsContent(before) {
             before -= 1
         }
 
-        return before >= lineStart && scratch.items[before].kind == .Atomic && atomicNoWrap(before)
+        return before
+    }
+
+    // Whether the content item before `cursor` on the line is an atomic
+    // box in a box that does not wrap and holds the one at `cursor` too:
+    // there is no opportunity between them.
+    @inline(never)
+    private fn followsNoWrapAtomic(_ cursor: Int, _ lineStart: Int) -> Bool {
+        let before = contentBefore(cursor, lineStart)
+        return before >= lineStart && scratch.items[before].kind == .Atomic && noWrapBetween(before, cursor)
     }
 
     // The last opportunity on the line before the text item at `cursor`,
@@ -2556,26 +2853,14 @@ struct InlinePass {
                 return (end: -1, resume: 0, trailing: -1)
             }
 
-            // The content item before `at` on this line: an atomic box, or
-            // a piece of text that is not empty. Everything on the line
-            // before `at` was taken whole.
-            var before = at - 1
-            while before >= lineStart && !holdsContent(before) {
-                before -= 1
-            }
-
+            // Everything on the line before `at` was taken whole.
+            let before = contentBefore(at, lineStart)
             if before < lineStart {
                 return (end: -1, resume: 0, trailing: -1)
             }
 
-            // An atomic box has an opportunity on either side where the
-            // box it is in wraps; a text says for itself.
             let previousIsText = scratch.items[before].kind == .Text
-            let nextIsText = scratch.items[at].kind == .Text
-            let noWrap = tree.hasNoWrap
-            let previousBreaks = previousIsText ? scratch.pieces[before].breaksAfter : !(noWrap && atomicNoWrap(before))
-            let nextBreaks = nextIsText ? scratch.pieces[at].breaksBefore : !(noWrap && atomicNoWrap(at))
-            if previousBreaks || nextBreaks {
+            if mayBreak(before, at) {
                 return (end: endBefore(at, lineStart), resume: 0, trailing: previousIsText ? before : -1)
             }
 
@@ -2624,56 +2909,94 @@ struct InlinePass {
     }
 
     // How much room a line box needs before it can hold anything: the
-    // edges that open before the first atomic item or piece of text, the
-    // item, and the edges that close straight after it. Chrome, in a
-    // 200-wide box with a 60-wide left float: a 130-wide item in a span
-    // padded 30 at its end drops below the float, and the same item in a
-    // span padded 5 stays beside it.
+    // edges that open before the first item of content, what is up to the
+    // first place after it where a line may break, and the edges that close
+    // straight after that. Chrome, in a 200-wide box with a 60-wide left
+    // float: a 130-wide item in a span padded 30 at its end drops below the
+    // float, and the same item in a span padded 5 stays beside it.
+    //
+    // Without `wholeWord`, up to the end of the first item of content, or of
+    // the first piece of its text.
     private fn firstChunkWidth(
         _ lineStart: Int,
         _ startOffset: Int,
         _ streamEnd: Int,
-        _ direction: WritingDirection,
         _ innerWidth: F32,
-        _ cloneBase: Int
+        _ cloneBase: Int,
+        wholeWord: Bool = true
     ) -> F32 {
         // The edges of the boxes that clone them, as `breakLine` takes
         // them (#272).
         let clones = tree.hasClonedDecorations
         var width = clones ? scratch.clonedStart(cloneBase) : 0
         var cloneEnds = clones ? scratch.clonedEnd(cloneBase) : 0
+        // The last item of content, or -1, and how wide the line is where it
+        // ends after that.
+        var last = -1
+        var settled: F32 = 0
         var i = lineStart
         while i < streamEnd {
             let item = scratch.items[i]
             i += 1
             if item.kind == .Open {
-                width += startEdge(item.node, direction, innerWidth)
+                width += startEdge(of: item, innerWidth)
                 if clones && tree.clonesDecorations(item.node) {
-                    cloneEnds += endEdge(item.node, direction, innerWidth)
+                    cloneEnds += endEdge(of: item, innerWidth)
                 }
             } else if item.kind == .Close {
-                let edge = endEdge(item.node, direction, innerWidth)
+                let edge = endEdge(of: item, innerWidth)
                 width += edge
                 if clones && tree.clonesDecorations(item.node) {
                     cloneEnds -= edge
                 }
-            } else if item.kind == .Atomic {
-                return width + outerWidth(item.node, innerWidth) + closingEdgesAfter(i, streamEnd, direction, innerWidth) + cloneEnds
             } else if item.kind == .Block {
-                return width
+                return last >= 0 ? settled : width
+            } else if item.kind == .Atomic {
+                if last >= 0 && mayBreak(last, i - 1) {
+                    return settled
+                }
+
+                width += outerWidth(item.node, innerWidth)
+                settled = width + closingEdgesAfter(i, streamEnd, innerWidth) + cloneEnds
+                if !tree.hasNoWrap || !wholeWord {
+                    // A line may break after it, whatever comes next.
+                    return settled
+                }
+
+                last = i - 1
             } else if item.kind == .Text {
-                let start = i - 1 == lineStart ? startOffset : 0
-                let piece = tree.textPiece(item.node, InlineTextRequest(start: start, room: 0, closing: 0, force: true, origin: width))
+                var start = i - 1 == lineStart ? startOffset : 0
+                var piece = tree.textPiece(item.node, InlineTextRequest(start: start, room: 0, closing: 0, force: true, origin: width))
+                if piece.leading > start && last < 0 {
+                    start = piece.leading
+                    piece = tree.textPiece(item.node, InlineTextRequest(start: start, room: 0, closing: 0, force: true, origin: width))
+                }
+
                 if start >= piece.length {
                     continue
                 }
 
-                let first = width + piece.content + (piece.endsText ? piece.hyphenAfter : 0) + cloneEnds
-                return piece.endsText ? first + closingEdgesAfter(i, streamEnd, direction, innerWidth) : first
+                keepPiece(i - 1, start, piece, width)
+                if last >= 0 && mayBreak(last, i - 1) {
+                    return settled
+                }
+
+                settled = width + piece.content + (piece.endsText ? piece.hyphenAfter : 0) + cloneEnds
+                if !piece.endsText {
+                    return settled
+                }
+
+                settled += closingEdgesAfter(i, streamEnd, innerWidth)
+                if piece.breaksAfter || piece.isMandatory || !wholeWord {
+                    return settled
+                }
+
+                width += piece.advance
+                last = i - 1
             }
         }
 
-        return width
+        return last >= 0 ? settled : width
     }
 
     // What the boxes that close immediately after an item will spend on
@@ -2687,7 +3010,6 @@ struct InlinePass {
     private fn closingEdgesAfter(
         _ after: Int,
         _ streamEnd: Int,
-        _ direction: WritingDirection,
         _ innerWidth: F32
     ) -> F32 {
         var edges: F32 = 0
@@ -2704,7 +3026,7 @@ struct InlinePass {
             // A box that clones its edges is charged its end edge on every
             // line it reaches, as it opens or as a line starts inside it.
             if !tree.clonesDecorations(item.node) {
-                edges += endEdge(item.node, direction, innerWidth)
+                edges += endEdge(of: item, innerWidth)
             }
         }
 
@@ -2715,11 +3037,11 @@ struct InlinePass {
     // with the line that ended at `lineEnd`: what it opened and did not
     // close is still open where the next starts.
     @inline(never)
-    private fn carryClones(_ lineStart: Int, _ lineEnd: Int, _ cloneBase: Int, _ direction: WritingDirection, _ innerWidth: F32) {
+    private fn carryClones(_ lineStart: Int, _ lineEnd: Int, _ cloneBase: Int, _ innerWidth: F32) {
         for i in lineStart..<lineEnd {
             let item = scratch.items[i]
             if item.kind == .Open && tree.clonesDecorations(item.node) {
-                scratch.pushClone(item.node, startEdge(item.node, direction, innerWidth), endEdge(item.node, direction, innerWidth), cloneBase)
+                scratch.pushClone(item.node, startEdge(of: item, innerWidth), endEdge(of: item, innerWidth), cloneBase)
             } else if item.kind == .Close && scratch.cloneTop > cloneBase && scratch.clones[scratch.cloneTop - 1] == item.node {
                 scratch.cloneTop -= 1
             }
@@ -2840,9 +3162,9 @@ struct InlinePass {
             i += 1
             if item.kind != .Float || at < floatsPlacedThrough {
                 if item.kind == .Open {
-                    pen += startEdge(item.node, direction, innerWidth)
+                    pen += startEdge(of: item, innerWidth)
                 } else if item.kind == .Close {
-                    pen += endEdge(item.node, direction, innerWidth)
+                    pen += endEdge(of: item, innerWidth)
                 } else if at >= lineStart && holdsContent(at) {
                     holds = true
                     pen += item.kind == .Atomic ? self.outerWidth(item.node, innerWidth) : scratch.pieces[at].advance
@@ -3090,7 +3412,7 @@ struct InlinePass {
 
             let margins = turned ? turnedMargins(child, direction, innerWidth) : verticalMargins(child, direction, innerWidth)
             let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-            let baseline = turned ? turnedBaseline(child, margins) : itemBaseline(child)
+            let baseline = turned ? turnedBaseline(child, margins) : itemBaseline(child, margins)
             let anchor = anchorOf(parentBox)
             // Every shift is this with a different offset: each moves the
             // box's own baseline away from its parent's, and none changes
@@ -3224,21 +3546,23 @@ struct InlinePass {
     // rule — unless its `overflow` is not `visible`, when it is the bottom
     // margin edge: a box that clips hangs nothing off a line that might
     // scroll away, and a card, a badge and a chip are exactly such boxes.
-    private fn itemBaseline(_ child: Int) -> F32 {
-        let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-        if clips(child) {
-            return height
+    // One with no line of its own takes the baseline of what is in it: the
+    // last one for an `inline-block`, the first for a flex or grid
+    // container. Where that has none either it is the bottom margin edge
+    // again, as an empty box's is.
+    private fn itemBaseline(_ child: Int, _ margins: (top: F32, bottom: F32)) -> F32 {
+        if !clips(child) {
+            var own = tree.lastLineBaseline(child)
+            if own.isNaN {
+                own = pass.baselineToGive(child, last: tree.styles[child].display.isFlow)
+            }
+
+            if !own.isNaN {
+                return own
+            }
         }
 
-        let last = tree.lastLineBaseline(child)
-        return last.isNaN ? innerBaseline(child) : last
-    }
-
-    // The baseline an item with no line of its own takes from what is in
-    // it: the last one for an `inline-block` (CSS 2.1 § 10.8.1), the first
-    // for a flex or grid container.
-    private fn innerBaseline(_ child: Int) -> F32 {
-        return tree.styles[child].display.isFlow ? pass.calculateLastBaseline(child) : pass.calculateBaseline(child)
+        return tree.results[child].measuredDimensions[Dimension.Height.slot] + margins.bottom
     }
 
     // The same on a vertical line: how far below the box's line-over edge,
@@ -3363,7 +3687,7 @@ struct InlinePass {
             return 0
         }
 
-        let slack = lineAvailable - lineExtent(lineStart, lineEnd, direction, innerWidth)
+        let slack = lineAvailable - lineExtent(lineStart, lineEnd, innerWidth)
         if slack <= 0 {
             return 0
         }
@@ -3375,7 +3699,7 @@ struct InlinePass {
     // what the line does not fill over how many there are on it, or zero
     // where it has none or is full.
     @inline(never)
-    private fn justifiedSpacing(_ lineStart: Int, _ lineEnd: Int, _ direction: WritingDirection, _ innerWidth: F32, _ lineAvailable: F32) -> F32 {
+    private fn justifiedSpacing(_ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32, _ lineAvailable: F32) -> F32 {
         var count = 0
         // From the line's end: what comes before its last tab stretches no
         // more, whichever text the tab is in.
@@ -3403,7 +3727,7 @@ struct InlinePass {
             return 0
         }
 
-        let slack = lineAvailable - lineExtent(lineStart, lineEnd, direction, innerWidth)
+        let slack = lineAvailable - lineExtent(lineStart, lineEnd, innerWidth)
         return slack > 0 ? slack / F32(count) : 0
     }
 
@@ -3416,15 +3740,15 @@ struct InlinePass {
     // How much of the inline axis one line's content takes, edges and
     // margins included: the same sum `placeLine`'s pen accumulates, or a
     // line would be pushed off its own end by the difference.
-    private fn lineExtent(_ lineStart: Int, _ lineEnd: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+    private fn lineExtent(_ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32) -> F32 {
         var width: F32 = 0
         var i = lineStart
         while i < lineEnd {
             let item = scratch.items[i]
             i += 1
             width += match item.kind {
-                case .Open   => startEdge(item.node, direction, innerWidth)
-                case .Close  => endEdge(item.node, direction, innerWidth)
+                case .Open   => startEdge(of: item, innerWidth)
+                case .Close  => endEdge(of: item, innerWidth)
                 case .Atomic => outerWidth(item.node, innerWidth)
                 case .Text   => scratch.pieces[i - 1].advance
                 default      => F32(0)
@@ -3436,78 +3760,45 @@ struct InlinePass {
 
     // Positions everything on one line box and records the fragments the
     // line ends.
-    //
-    // `lineStartInset` is how far this line box's start edge sits inside
-    // the container's content start edge, which a float may push; it is
-    // inline-relative, like the pen it seeds.
-    //
-    // `containerHeight` is what a percentage `top` or `bottom` on the line
-    // is of: the container's height, and NaN where that is its content's
-    // (CSS Position 3 § 3.1), never the line's.
-    private fn placeLine(
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ direction: WritingDirection,
-        _ outerWidth: F32,
-        _ innerWidth: F32,
-        _ insetLeft: F32,
-        _ insetRight: F32,
-        _ lineStartInset: F32,
-        _ lineAvailable: F32,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ strut: StrutMetrics,
-        _ openBase: Int,
-        _ align: LineAlign,
-        _ containerHeight: F32
-    ) {
+    private fn placeLine(_ frame: LineFrame) {
+        let direction = frame.direction
+        let innerWidth = frame.innerWidth
         // What the boxes that clone their edges add to the line beyond its
         // items is room the line does not have to align or justify into.
         let clones = tree.hasClonedDecorations
         let available = clones
-            ? lineAvailable - clonedEdges(lineStart, lineEnd, openBase, direction, innerWidth)
-            : lineAvailable
-        var x = lineStartInset + textAlignOffset(align, direction, lineStart, lineEnd, innerWidth, available)
+            ? frame.available - clonedEdges(frame.start, frame.end, frame.openBase, innerWidth)
+            : frame.available
+        var x = frame.startInset + textAlignOffset(frame.align, direction, frame.start, frame.end, innerWidth, available)
         // A justified line's slack, shared among its word separators.
-        let spacing = align == .Justify ? justifiedSpacing(lineStart, lineEnd, direction, innerWidth, available) : 0
+        let spacing = frame.align == .Justify ? justifiedSpacing(frame.start, frame.end, innerWidth, available) : 0
         // Every box still open when the last line ended reopens at THIS
         // line's start, all at the same x however deeply they nest: a
         // continuation carries no start edge — unless the box clones its
         // edges, which reopens past its start edge, the boxes inside it
         // past that (#272).
-        for b in openBase..<scratch.openTop {
+        for b in frame.openBase..<scratch.openTop {
             scratch.openBoxes[b].start = x
             if clones {
-                let node = scratch.openBoxes[b].node
-                if tree.clonesDecorations(node) {
-                    x += startEdge(node, direction, innerWidth)
+                let box = scratch.openBoxes[b]
+                if tree.clonesDecorations(box.node) {
+                    x += startEdge(of: scratch.items[box.item], innerWidth)
                 }
             }
         }
 
-        var i = lineStart
-        while i < lineEnd {
+        var content = -1
+        var i = frame.start
+        while i < frame.end {
             let item = scratch.items[i]
             i += 1
             if item.kind == .Atomic {
                 // The commonest item first, so that it pays for no other.
-                let child = item.node
-                let style = tree.styles[child]
-                let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
-                let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
-                let width = tree.results[child].measuredDimensions[Dimension.Width.slot]
-                let top = atomicTop(child, item.box as Int, lineTop, metrics, direction, innerWidth, strut)
                 // Physical, and mirrored rather than negated: in RTL the first
-                // item on a line is the rightmost. § 9.4.3's relative offsets
-                // are physical even where the flow is not.
-                let relative = pass.relativePosition(child, .Row, direction, innerWidth)
-                let relativeX = direction == .Ltr ? relative : -relative
-                let relativeY = pass.relativePosition(child, .Column, direction, containerHeight)
-                tree.results[child].position[Edge.Left.slot] = direction == .Ltr
-                    ? insetLeft + x + marginStart + relativeX
-                    : outerWidth - insetRight - x - marginStart - width + relativeX
-                tree.results[child].position[Edge.Top.slot] = top + relativeY
-                x += width + marginStart + marginEnd
+                // item on a line is the rightmost.
+                let width = self.outerWidth(item.node, innerWidth)
+                placeAtomic(item, left: direction == .Ltr ? frame.insetLeft + x : frame.contentStart - x - width, frame)
+                x += width
                 continue
             }
 
@@ -3517,18 +3808,13 @@ struct InlinePass {
             }
 
             if item.kind == .OutOfFlow {
-                // § 10.6.4: where the walk had got to when it passed the
-                // box, which only the walk knows.
-                tree.results[item.node].blockStaticLeft = direction == .Ltr
-                    ? insetLeft + x
-                    : outerWidth - insetRight - x
-                tree.results[item.node].blockStaticTop = lineTop
+                placeOutOfFlow(i - 1, left: direction == .Ltr ? frame.insetLeft + x : frame.contentStart - x, &content, frame)
                 continue
             }
 
             if item.kind == .Open {
                 scratch.pushOpen(OpenInlineBox(item.node, i - 1, x))
-                x += startEdge(item.node, direction, innerWidth)
+                x += startEdge(of: item, innerWidth)
                 continue
             }
 
@@ -3549,7 +3835,7 @@ struct InlinePass {
                     scratch.pendingElided = piece.elidedFrom
                     scratch.pendingEllipsis = piece.ellipsis
                     scratch.pendingHyphenated = piece.isHyphenated
-                    scratch.pendingBaseline = lineTop + anchorBaseline(leaf.root, metrics) + leaf.drop
+                    scratch.pendingBaseline = frame.top + anchorBaseline(leaf.root, frame.metrics) + leaf.drop
                     x += width
                 }
 
@@ -3557,14 +3843,14 @@ struct InlinePass {
             }
 
             if item.kind == .Close {
-                x += endEdge(item.node, direction, innerWidth)
+                x += endEdge(of: item, innerWidth)
                 // The stream nests, so a `Close` names the top of the
                 // stack. The chain is read before the box is popped.
                 scratch.openTop -= 1
                 let closing = scratch.openTop
-                let extent = fragmentExtent(item.box as Int, lineTop, metrics)
-                emitFragment(closing, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, true)
-                commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth, containerHeight)
+                let extent = fragmentExtent(item.box as Int, frame.top, frame.metrics)
+                emitFragment(closing, frame, extent.top, extent.height, x, true)
+                commitFragments(item, scratch.openBoxes[closing].first, frame)
                 continue
             }
         }
@@ -3573,8 +3859,8 @@ struct InlinePass {
         // it gets a fragment carrying neither real end unless this was its
         // first, and every open box ends at the same x.
         var level = scratch.openTop - 1
-        while level >= openBase {
-            if onlyHangsAtEnd(level, lineEnd) {
+        while level >= frame.openBase {
+            if onlyHangsAtEnd(level, frame.end) {
                 scratch.pendingSlot = -1
                 level -= 1
                 continue
@@ -3583,14 +3869,14 @@ struct InlinePass {
             // One that clones its edges ends past its end edge, the boxes
             // around it past that.
             if clones {
-                let node = scratch.openBoxes[level].node
-                if tree.clonesDecorations(node) {
-                    x += endEdge(node, direction, innerWidth)
+                let box = scratch.openBoxes[level]
+                if tree.clonesDecorations(box.node) {
+                    x += endEdge(of: scratch.items[box.item], innerWidth)
                 }
             }
 
-            let extent = fragmentExtent(scratch.openBoxes[level].item, lineTop, metrics)
-            emitFragment(level, direction, outerWidth, insetLeft, insetRight, extent.top, extent.height, x, false)
+            let extent = fragmentExtent(scratch.openBoxes[level].item, frame.top, frame.metrics)
+            emitFragment(level, frame, extent.top, extent.height, x, false)
             scratch.openBoxes[level].isFirstFragment = false
             level -= 1
         }
@@ -3603,39 +3889,39 @@ struct InlinePass {
     // (#270). Chrome gives ` ghi`, broken after its space, one rectangle.
     private fn onlyHangsAtEnd(_ slot: Int, _ lineEnd: Int) -> Bool {
         let box = scratch.openBoxes[slot]
-        let text = box.item + 1
-        if !box.isFirstFragment || text != lineEnd - 1 {
+        return box.isFirstFragment && hangsAtEnd(box.item + 1, lineEnd) && scratch.items[box.item + 1].node == box.node
+    }
+
+    // Whether the item at `at`, the last of the line that ends at `lineEnd`,
+    // is the start of a text that holds nothing there but such white space.
+    private fn hangsAtEnd(_ at: Int, _ lineEnd: Int) -> Bool {
+        if at != lineEnd - 1 || scratch.items[at].kind != .Text {
             return false
         }
 
-        let item = scratch.items[text]
-        if item.kind != .Text || item.node != box.node {
-            return false
-        }
-
-        let piece = scratch.pieces[text]
-        return piece.holdsText && piece.trimmed && piece.advance == 0
+        let piece = scratch.pieces[at]
+        return piece.holdsText && piece.start == 0 && piece.trimmed && piece.advance == 0
     }
 
     // What the boxes that clone their edges (#272) add to a line beyond
     // what its items take: the start edges of those open where it starts,
     // and the end edges of those open where it ends.
     @inline(never)
-    private fn clonedEdges(_ lineStart: Int, _ lineEnd: Int, _ openBase: Int, _ direction: WritingDirection, _ innerWidth: F32) -> F32 {
+    private fn clonedEdges(_ lineStart: Int, _ lineEnd: Int, _ openBase: Int, _ innerWidth: F32) -> F32 {
         var starts: F32 = 0
         var ends: F32 = 0
         for b in openBase..<scratch.openTop {
-            let node = scratch.openBoxes[b].node
-            if tree.clonesDecorations(node) {
-                starts += startEdge(node, direction, innerWidth)
-                ends += endEdge(node, direction, innerWidth)
+            let box = scratch.openBoxes[b]
+            if tree.clonesDecorations(box.node) {
+                starts += startEdge(of: scratch.items[box.item], innerWidth)
+                ends += endEdge(of: scratch.items[box.item], innerWidth)
             }
         }
 
         for i in lineStart..<lineEnd {
             let item = scratch.items[i]
             if (item.kind == .Open || item.kind == .Close) && tree.clonesDecorations(item.node) {
-                let edge = endEdge(item.node, direction, innerWidth)
+                let edge = endEdge(of: item, innerWidth)
                 ends += item.kind == .Open ? edge : -edge
             }
         }
@@ -3643,75 +3929,95 @@ struct InlinePass {
         return starts + ends
     }
 
-    // Where an atomic item's top edge goes on a placed line, from the
-    // container's top, before its relative offset.
+    // Places an atomic item on its line, on a plain and on a reordered one:
+    // `left` is where its margin box starts, from the container's left.
+    // § 9.4.3's relative offsets are physical even where the flow is not.
     // Always inlined: `placeLine` is the walk's hot path, and with a
     // second caller (`placeBidiLine`) it would otherwise be a call there.
     @inline(always)
-    private fn atomicTop(
-        _ child: Int,
-        _ box: Int,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ strut: StrutMetrics
-    ) -> F32 {
-        if tree.frame.isVertical {
-            return turnedTop(child, box, lineTop, metrics, direction, innerWidth, strut)
+    private fn placeAtomic(_ item: InlineItem, left: F32, _ frame: LineFrame) {
+        let child = item.node
+        let style = tree.styles[child]
+        let direction = frame.direction
+        let margin = direction == .Ltr
+            ? StyleResolution.inlineStartMargin(style, .Row, direction, frame.innerWidth)
+            : StyleResolution.inlineEndMargin(style, .Row, direction, frame.innerWidth)
+        let relative = pass.relativePosition(child, .Row, direction, frame.innerWidth)
+        let relativeY = pass.relativePosition(child, .Column, direction, frame.containerHeight)
+        tree.results[child].position[Edge.Left.slot] = left + margin + (direction == .Ltr ? relative : -relative)
+        tree.results[child].position[Edge.Top.slot] = atomicTop(child, item.box as Int, frame) + relativeY
+    }
+
+    // Gives the out-of-flow box at `at` its static position, on a plain and
+    // on a reordered line (CSS 2.1 § 10.3.7, § 10.6.4): where the box would
+    // have been in the flow, by its own `display`. An inline-level one is on
+    // the line at `left`, where the walk had got to when it passed it. A
+    // block-level one is at the container's start edge, below the line where
+    // something is on that before it and at its top where nothing is.
+    // `content` is the line's first item that takes room, found the first
+    // time it is asked for (-1: not yet).
+    private fn placeOutOfFlow(_ at: Int, left: F32, _ content: inout Int, _ frame: LineFrame) {
+        let node = scratch.items[at].node
+        if tree.styles[node].display.isInlineLevel {
+            tree.results[node].blockStaticLeft = left
+            tree.results[node].blockStaticTop = frame.top
+            return
         }
 
-        return itemTop(child, box, lineTop, metrics, verticalMargins(child, direction, innerWidth), strut, false)
+        if content < 0 {
+            content = frame.start
+            while content < frame.end && !holdsContent(content) && !hasNonZeroInlineBoxEdge(content, content + 1, frame.innerWidth) {
+                content += 1
+            }
+        }
+
+        tree.results[node].blockStaticLeft = frame.contentStart
+        tree.results[node].blockStaticTop = content < at ? frame.top + frame.metrics.height : frame.top
+    }
+
+    // Where an atomic item's top edge goes on a placed line, from the
+    // container's top, before its relative offset.
+    @inline(always)
+    private fn atomicTop(_ child: Int, _ box: Int, _ frame: LineFrame) -> F32 {
+        if tree.frame.isVertical {
+            return turnedTop(child, box, frame)
+        }
+
+        return itemTop(child, box, frame, verticalMargins(child, frame.direction, frame.innerWidth), false)
     }
 
     // The same on a vertical line: its block-start edge, mirrored in the
     // line box where the flow is `vertical-lr`.
     @inline(never)
-    private fn turnedTop(
-        _ child: Int,
-        _ box: Int,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ strut: StrutMetrics
-    ) -> F32 {
-        let top = itemTop(child, box, lineTop, metrics, turnedMargins(child, direction, innerWidth), strut, true)
+    private fn turnedTop(_ child: Int, _ box: Int, _ frame: LineFrame) -> F32 {
+        let top = itemTop(child, box, frame, turnedMargins(child, frame.direction, frame.innerWidth), true)
         let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-        return tree.frame == .VerticalLr ? lineTop + lineTop + metrics.height - top - height : top
+        return tree.frame == .VerticalLr ? frame.top + frame.top + frame.metrics.height - top - height : top
     }
 
     @inline(always)
-    private fn itemTop(
-        _ child: Int,
-        _ box: Int,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ margins: (top: F32, bottom: F32),
-        _ strut: StrutMetrics,
-        _ turned: Bool
-    ) -> F32 {
+    private fn itemTop(_ child: Int, _ box: Int, _ frame: LineFrame, _ margins: (top: F32, bottom: F32), _ turned: Bool) -> F32 {
         let height = tree.results[child].measuredDimensions[Dimension.Height.slot]
-        let alignment = atomicAlign(child, box, strut)
+        let alignment = atomicAlign(child, box, frame.strut)
         if alignment == .Top {
-            return lineTop + margins.top
+            return frame.top + margins.top
         }
 
         if alignment == .Bottom {
-            return lineTop + metrics.height - margins.bottom - height
+            return frame.top + frame.metrics.height - margins.bottom - height
         }
 
         // From its PARENT inline box's baseline — the root of the aligned
         // subtree it is in, moved by every span shift on the way down — with
         // the shift `measureLine` fed the same two sums, so the box lands
         // inside the line measured for it.
-        let baseline = turned ? turnedBaseline(child, margins) : itemBaseline(child)
+        let baseline = turned ? turnedBaseline(child, margins) : itemBaseline(child, margins)
         let anchor = anchorOf(box)
-        return lineTop
-            + anchorBaseline(anchor.root, metrics)
+        return frame.top
+            + anchorBaseline(anchor.root, frame.metrics)
             + anchor.drop
             - baseline
-            + InlinePass.baselineShift(alignment, boxStrut(box, strut), margins.top + baseline, height - baseline + margins.bottom)
+            + InlinePass.baselineShift(alignment, boxStrut(box, frame.strut), margins.top + baseline, height - baseline + margins.bottom)
     }
 
     // Records one fragment of an open box, in the container's coordinates,
@@ -3720,10 +4026,7 @@ struct InlinePass {
     // RTL is the right one.
     private fn emitFragment(
         _ slot: Int,
-        _ direction: WritingDirection,
-        _ outerWidth: F32,
-        _ insetLeft: F32,
-        _ insetRight: F32,
+        _ frame: LineFrame,
         _ top: F32,
         _ height: F32,
         _ endX: F32,
@@ -3736,16 +4039,17 @@ struct InlinePass {
         // margins inside it leave it is no less than nothing.
         var start = box.start
         var end = endX
+        let turned = scratch.items[box.item].rightToLeft
         if box.isFirstFragment || cloned {
-            start += tree.results[box.node].margin[direction == .Ltr ? Edge.Left.slot : Edge.Right.slot]
+            start += tree.results[box.node].margin[turned ? Edge.Right.slot : Edge.Left.slot]
         }
 
         if isClosing || cloned {
-            end -= tree.results[box.node].margin[direction == .Ltr ? Edge.Right.slot : Edge.Left.slot]
+            end -= tree.results[box.node].margin[turned ? Edge.Left.slot : Edge.Right.slot]
         }
 
         end = LayoutMath.larger(start, end)
-        let left = direction == .Ltr ? insetLeft + start : outerWidth - insetRight - end
+        let left = frame.direction == .Ltr ? frame.insetLeft + start : frame.contentStart - end
         let at = scratch.appendFragment(LayoutFragment(
             left: left,
             top: onLine(top, height),
@@ -3763,9 +4067,9 @@ struct InlinePass {
                 piece = LayoutTextPiece(
                     start: scratch.pendingStart,
                     end: scratch.pendingEnd,
-                    x: (direction == .Ltr
-                        ? insetLeft + scratch.pendingAt
-                        : outerWidth - insetRight - scratch.pendingAt - scratch.pendingWidth) - left,
+                    x: (frame.direction == .Ltr
+                        ? frame.insetLeft + scratch.pendingAt
+                        : frame.contentStart - scratch.pendingAt - scratch.pendingWidth) - left,
                     baseline: scratch.pendingBaseline - top,
                     spacing: scratch.pendingSpacing,
                     origin: scratch.pendingOrigin,
@@ -3812,13 +4116,9 @@ struct InlinePass {
     // the children are already relative to this origin. A percentage of it
     // is of the container, whose width and height (zero where it is its
     // content's) these are, and not of the box's own fragments.
-    private fn commitFragments(
-        _ index: Int,
-        _ first: Int,
-        _ direction: WritingDirection,
-        _ innerWidth: F32,
-        _ containerHeight: F32
-    ) {
+    private fn commitFragments(_ item: InlineItem, _ first: Int, _ frame: LineFrame) {
+        let index = item.node
+        let direction = frame.direction
         var count = 0
         var at = first
         while at >= 0 {
@@ -3880,15 +4180,16 @@ struct InlinePass {
             tree.results[child].position[Edge.Top.slot] -= top
         }
 
-        let relative = pass.relativePosition(index, .Row, direction, innerWidth)
+        let relative = pass.relativePosition(index, .Row, direction, frame.innerWidth)
         let relativeX = direction == .Ltr ? relative : -relative
         tree.results[index].position[Edge.Left.slot] = left + relativeX
-        tree.results[index].position[Edge.Top.slot] = top + pass.relativePosition(index, .Column, direction, containerHeight)
+        tree.results[index].position[Edge.Top.slot] = top + pass.relativePosition(index, .Column, direction, frame.containerHeight)
         tree.results[index].dimensions[Dimension.Width.slot] = right - left
         tree.results[index].dimensions[Dimension.Height.slot] = bottom - top
         pass.writeMeasuredDimension(index, .Width, right - left, right - left)
         pass.writeMeasuredDimension(index, .Height, bottom - top, bottom - top)
-        tree.results[index].direction = direction
+        // Its own, which says which side each edge a fragment carries is on.
+        tree.results[index].direction = item.direction
         // Claimed on the box's behalf because it is true and the rounding
         // walk acts on it: an algorithm DID run for this subtree this pass
         // — the container's — and its children's raw positions were just
@@ -3921,100 +4222,103 @@ struct InlinePass {
 
     // ── The bidirectional order ─────────────────────────────────────────
 
-    // Places a line in the order it shows its items, where it needs one
-    // (`lineNeedsBidi`), making the walk's paragraph the first time; false
-    // where `placeLine` is to place it instead. Everything about the order
-    // is behind this one call, out of line, so that a walk none of whose
-    // lines needs it pays for one test a line.
+    // Places a line in the order it shows its items, making the walk's
+    // paragraph the first time; false where `placeLine` is to place it
+    // instead. Everything about the order is behind this one call, out of
+    // line, so that a walk that needs none pays for one test a line.
     @inline(never)
-    private fn placeReordered(
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ direction: WritingDirection,
-        _ outerWidth: F32,
-        _ innerWidth: F32,
-        _ insetLeft: F32,
-        _ insetRight: F32,
-        _ lineStartInset: F32,
-        _ lineAvailable: F32,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ strut: StrutMetrics,
-        _ openBase: Int,
-        _ streamBase: Int,
-        _ streamEnd: Int,
-        _ align: LineAlign,
-        _ containerHeight: F32
-    ) -> Bool {
-        if !lineNeedsBidi(container, lineStart, lineEnd, direction, openBase) {
-            return false
-        }
-
+    private fn placeReordered(_ container: Int, _ frame: LineFrame, _ streamBase: Int, _ streamEnd: Int) -> Bool {
         if scratch.bidiBase != streamBase || scratch.bidi == none {
-            scratch.bidi = makeBidi(container, streamBase, streamEnd, direction)
+            scratch.bidi = makeBidi(container, streamBase, streamEnd, frame.direction)
             scratch.bidiBase = streamBase
         }
 
-        return placeBidiLine(
-            container,
-            lineStart,
-            lineEnd,
-            direction,
-            outerWidth,
-            innerWidth,
-            insetLeft,
-            insetRight,
-            lineStartInset,
-            lineAvailable,
-            lineTop,
-            metrics,
-            strut,
-            openBase,
-            scratch.bidi!,
-            streamBase,
-            align,
-            containerHeight
-        )
+        return placeBidiLine(container, frame, scratch.bidi!, streamBase)
     }
 
-    // Whether a line's items are shown in another order than the one they
-    // are in (UAX #9, CSS Writing Modes 3 § 2.4): where the container is
-    // right to left and the line holds text — whose left-to-right runs
-    // keep their order there, where an atomic box, a neutral, does not —
-    // where a piece of text on it holds something right to left, or where
-    // a box on it, or still open from the line before, asks for an
-    // embedding, an isolate or an override, as the container may for all
-    // of its lines.
+    // Whether the walk's lines are shown in another order than the one their
+    // items are in (UAX #9, CSS Writing Modes 3 § 2.4): where the container
+    // is right to left and there is text — whose left-to-right runs keep
+    // their order there, where an atomic box, a neutral, does not — where
+    // a text holds something right to left, where an inline box is of
+    // another direction than the container, whose edges change sides, or
+    // where one asks for an embedding, an isolate or an override, as the
+    // container may for all of its lines.
+    //
+    // Asked once, for all of the lines: levels are resolved before a
+    // paragraph is broken (UAX #9 § 3.4), so a line of nothing but boxes
+    // takes its order from the text on the lines around it. The texts up to
+    // `known`, the first line's end, have said what they are; one after it
+    // is asked, up to the first that settles it.
     @inline(never)
-    private fn lineNeedsBidi(
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ direction: WritingDirection,
-        _ openBase: Int
-    ) -> Bool {
+    private fn needsBidi(_ container: Int, _ streamBase: Int, _ streamEnd: Int, _ known: Int, _ direction: WritingDirection) -> Bool {
         let own = tree.unicodeBidiAt(container)
         if own == .Plaintext || own.overrides {
             return true
         }
 
-        for b in openBase..<scratch.openTop {
+        for i in streamBase..<streamEnd {
+            let item = scratch.items[i]
+            if item.kind == .Open && (item.direction != direction || tree.unicodeBidiAt(item.node) != .Normal) {
+                return true
+            }
+
+            if item.kind != .Text {
+                continue
+            }
+
+            if i < known {
+                if scratch.pieces[i].holdsText && (direction == .Rtl || !scratch.pieces[i].isLeftToRight) {
+                    return true
+                }
+
+                continue
+            }
+
+            let piece = tree.textPiece(item.node, InlineTextRequest(start: 0, room: 0, closing: 0, force: true, end: 0))
+            if piece.length > 0 && (direction == .Rtl || !piece.isLeftToRight) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The same of what is on one line alone, or still open from the line
+    // before.
+    @inline(never)
+    private fn lineNeedsBidi(_ container: Int, _ frame: LineFrame) -> Bool {
+        let own = tree.unicodeBidiAt(container)
+        if own == .Plaintext || own.overrides {
+            return true
+        }
+
+        for b in frame.openBase..<scratch.openTop {
             if tree.unicodeBidiAt(scratch.openBoxes[b].node) != .Normal {
                 return true
             }
         }
 
-        for i in lineStart..<lineEnd {
+        for i in frame.start..<frame.end {
             let item = scratch.items[i]
             if item.kind == .Open && tree.unicodeBidiAt(item.node) != .Normal {
                 return true
             }
 
-            if item.kind == .Text && scratch.pieces[i].holdsText {
-                if direction == .Rtl || !scratch.pieces[i].isLeftToRight {
-                    return true
-                }
+            if item.kind == .Text && scratch.pieces[i].holdsText && (frame.direction == .Rtl || !scratch.pieces[i].isLeftToRight) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Whether a text on the line draws an ellipsis.
+    @inline(never)
+    private fn holdsEllipsis(_ lineStart: Int, _ lineEnd: Int) -> Bool {
+        for i in lineStart..<lineEnd {
+            if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText && scratch.pieces[i].ellipsis {
+                return true
             }
         }
 
@@ -4052,10 +4356,9 @@ struct InlinePass {
             let at = i - streamBase
             starts[at] = text.utf8Count
             if item.kind == .Open {
-                let boxDirection = tree.styles[item.node].writingDirection.resolved(against: directions[directions.count - 1])
-                directions.append(boxDirection)
+                directions.append(item.direction)
                 opened.append(item.node)
-                text += tree.unicodeBidiAt(item.node).opens(boxDirection)
+                text += tree.unicodeBidiAt(item.node).opens(item.direction)
             } else if item.kind == .Close {
                 if directions.count > 1 {
                     directions.removeLast()
@@ -4313,26 +4616,12 @@ struct InlinePass {
     // An out-of-flow box's static position is where the line shows the
     // place it was written at (`staticLeft`).
     @inline(never)
-    private fn placeBidiLine(
-        _ container: Int,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ direction: WritingDirection,
-        _ outerWidth: F32,
-        _ innerWidth: F32,
-        _ insetLeft: F32,
-        _ insetRight: F32,
-        _ lineStartInset: F32,
-        _ lineAvailable: F32,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
-        _ strut: StrutMetrics,
-        _ openBase: Int,
-        _ bidi: InlineBidi,
-        _ streamBase: Int,
-        _ align: LineAlign,
-        _ containerHeight: F32
-    ) -> Bool {
+    private fn placeBidiLine(_ container: Int, _ frame: LineFrame, _ bidi: InlineBidi, _ streamBase: Int) -> Bool {
+        let lineStart = frame.start
+        let lineEnd = frame.end
+        let direction = frame.direction
+        let innerWidth = frame.innerWidth
+        let openBase = frame.openBase
         let segmentBase = scratch.segmentTop
         // The paragraph's range the line holds.
         var from = bidi.starts[lineStart - streamBase]
@@ -4357,15 +4646,16 @@ struct InlinePass {
         // Under `plaintext` a line is aligned by the direction its own
         // paragraph resolved to, not the container's (CSS Writing Modes 3
         // § 2.4.2): `start` is its text's start, and a float's room is
-        // taken from the side that is its start.
+        // taken from the side that is its start, as `text-indent` is (CSS
+        // Text 3 § 6.1).
         var lineDirection = direction
-        var startInset = lineStartInset
+        var startInset = frame.startInset
         if tree.unicodeBidiAt(container) == .Plaintext {
             let resolved: WritingDirection = bidi.direction(at: from) == .RightToLeft ? .Rtl : .Ltr
             if resolved != direction {
                 lineDirection = resolved
-                let other = innerWidth - lineStartInset - lineAvailable
-                startInset = other > 0 ? other : 0
+                let other = innerWidth - frame.startInset - frame.available
+                startInset = (other > 0 ? other : 0) + frame.indent
             }
         }
 
@@ -4410,7 +4700,7 @@ struct InlinePass {
                 } else if item.kind == .Atomic {
                     let anchor = bidi.starts[at]
                     if anchor >= low && anchor < high {
-                        scratch.appendSegment(InlineSegment(i, 0, 0, self.outerWidth(item.node, innerWidth)))
+                        scratch.appendSegment(InlineSegment(i, 0, 0, self.outerWidth(item.node, innerWidth), level: run.level))
                     }
                 }
             }
@@ -4430,7 +4720,7 @@ struct InlinePass {
 
         scratch.bidiVisits += bidi.visits
         bidi.visits = 0
-        placeBoxEdges(lineStart, lineEnd, direction, innerWidth, openBase, segmentBase)
+        placeBoxEdges(lineStart, lineEnd, lineDirection, innerWidth, openBase, segmentBase)
 
         // ── 2. Across, from the line's left ─────────────────────────────
         var extent: F32 = 0
@@ -4443,8 +4733,8 @@ struct InlinePass {
         // A justified line's slack, shared among the word separators of
         // every part of its text, each part as much wider as it has.
         scratch.pendingSpacing = 0
-        if align == .Justify {
-            let spacing = bidiSpacing(segmentBase, lineAvailable - extent)
+        if frame.align == .Justify {
+            let spacing = bidiSpacing(segmentBase, frame.available - extent)
             if spacing > 0 {
                 k = segmentBase
                 while k < scratch.segmentTop {
@@ -4466,31 +4756,19 @@ struct InlinePass {
         // The edges the boxes that clone theirs add are no room to align
         // into: `placeLine`'s.
         let available = tree.hasClonedDecorations
-            ? lineAvailable - clonedEdges(lineStart, lineEnd, openBase, direction, innerWidth)
-            : lineAvailable
-        let offset = textAlignOffset(align, lineDirection, lineStart, lineEnd, innerWidth, available)
+            ? frame.available - clonedEdges(lineStart, lineEnd, openBase, innerWidth)
+            : frame.available
+        let offset = textAlignOffset(frame.align, lineDirection, lineStart, lineEnd, innerWidth, available)
         var x = lineDirection == .Ltr
-            ? insetLeft + startInset + offset
-            : outerWidth - insetRight - startInset - offset - extent
+            ? frame.insetLeft + startInset + offset
+            : frame.outerWidth - frame.insetRight - startInset - offset - extent
         k = segmentBase
         while k < scratch.segmentTop {
             scratch.segments[k].left = x
             x += scratch.segments[k].width
             let at = scratch.segments[k].item
             if at >= 0 && scratch.items[at].kind == .Atomic {
-                let item = scratch.items[at]
-                let child = item.node
-                let style = tree.styles[child]
-                let marginStart = StyleResolution.inlineStartMargin(style, .Row, direction, innerWidth)
-                let marginEnd = StyleResolution.inlineEndMargin(style, .Row, direction, innerWidth)
-                let top = atomicTop(child, item.box as Int, lineTop, metrics, direction, innerWidth, strut)
-                let relative = pass.relativePosition(child, .Row, direction, innerWidth)
-                let relativeX = direction == .Ltr ? relative : -relative
-                let relativeY = pass.relativePosition(child, .Column, direction, containerHeight)
-                tree.results[child].position[Edge.Left.slot] = scratch.segments[k].left
-                    + (direction == .Ltr ? marginStart : marginEnd)
-                    + relativeX
-                tree.results[child].position[Edge.Top.slot] = top + relativeY
+                placeAtomic(scratch.items[at], left: scratch.segments[k].left, frame)
             }
 
             k += 1
@@ -4508,12 +4786,26 @@ struct InlinePass {
             b += 1
         }
 
-        let lineEdge = lineDirection == .Ltr ? insetLeft + startInset : outerWidth - insetRight - startInset
+        let lineEdge = lineDirection == .Ltr ? frame.insetLeft + startInset : frame.outerWidth - frame.insetRight - startInset
+        var content = -1
+        // The last piece of what the walk has passed, in the order it is
+        // read, and the first item from the one it is at that has one.
+        var prior = -1
+        var next = lineStart
         for i in lineStart..<lineEnd {
             let item = scratch.items[i]
+            if scratch.itemLastRead[i - lineStart] >= 0 {
+                prior = scratch.itemLastRead[i - lineStart]
+            }
+
             if item.kind == .OutOfFlow {
-                tree.results[item.node].blockStaticLeft = staticLeft(bidi.starts[i - streamBase], bidi, segmentBase, streamBase, lineEdge)
-                tree.results[item.node].blockStaticTop = lineTop
+                while next < lineEnd && (next < i || scratch.itemFirstRead[next - lineStart] < 0) {
+                    next += 1
+                    scratch.bidiVisits += 1
+                }
+
+                let after = next < lineEnd ? scratch.itemFirstRead[next - lineStart] : -1
+                placeOutOfFlow(i, left: staticLeft(prior, after, segmentBase, lineEdge), &content, frame)
             } else if item.kind == .Open {
                 scratch.pushOpen(OpenInlineBox(item.node, i, 0))
                 let slot = scratch.openTop - 1
@@ -4523,15 +4815,15 @@ struct InlinePass {
             } else if item.kind == .Close {
                 scratch.openTop -= 1
                 let closing = scratch.openTop
-                emitPlacedFragments(closing, i, lineStart, lineTop, metrics, segmentBase, lineEdge, innerWidth)
-                commitFragments(item.node, scratch.openBoxes[closing].first, direction, innerWidth, containerHeight)
+                emitPlacedFragments(closing, i, frame, segmentBase, lineEdge)
+                commitFragments(item, scratch.openBoxes[closing].first, frame)
             }
         }
 
         var level = scratch.openTop - 1
         while level >= openBase {
             if !onlyHangsAtEnd(level, lineEnd) {
-                emitPlacedFragments(level, lineEnd, lineStart, lineTop, metrics, segmentBase, lineEdge, innerWidth)
+                emitPlacedFragments(level, lineEnd, frame, segmentBase, lineEdge)
                 scratch.openBoxes[level].isFirstFragment = false
             }
 
@@ -4547,7 +4839,8 @@ struct InlinePass {
     // right of a right-to-left one — outside the outermost piece of what
     // it holds there, and its end edge on the other, an outer box's edges
     // outside an inner one's. A box that holds nothing on the line has its
-    // edges after what comes before it in the stream, in the line's order.
+    // edges beside the piece read last before it, on the side the text goes
+    // on to: its left in a right-to-left run, its right in another.
     // A box that began on an earlier line has no start edge here, and one
     // that goes on to the next no end edge.
     //
@@ -4560,7 +4853,7 @@ struct InlinePass {
     private fn placeBoxEdges(
         _ lineStart: Int,
         _ lineEnd: Int,
-        _ direction: WritingDirection,
+        _ lineDirection: WritingDirection,
         _ innerWidth: F32,
         _ openBase: Int,
         _ segmentBase: Int
@@ -4569,12 +4862,14 @@ struct InlinePass {
         let pieces = scratch.segmentTop - segmentBase
         scratch.reserveReorderedLine(count, pieces)
 
-        // Where each item's pieces are in the line's order, and the last
-        // piece of anything before each item.
+        // Where each item's pieces are in the line's order, and the place
+        // right after what is read before each item, where a box that holds
+        // nothing goes.
         var j = 0
         while j < count {
             scratch.itemFirstSegment[j] = -1
             scratch.itemLastSegment[j] = -1
+            scratch.itemLastRead[j] = -1
             j += 1
         }
 
@@ -4586,26 +4881,34 @@ struct InlinePass {
             }
 
             scratch.itemLastSegment[at] = k
+            let read = scratch.itemLastRead[at]
+            if read < 0 || scratch.segments[segmentBase + k].from > scratch.segments[segmentBase + read].from {
+                scratch.itemLastRead[at] = k
+            }
+
             k += 1
         }
 
-        scratch.priorSegment[0] = -1
+        scratch.placeAfter[0] = lineDirection == .Ltr ? 0 : InlinePass.placeLeft(of: pieces)
         j = 0
         while j < count {
-            let last = scratch.itemLastSegment[j]
-            scratch.priorSegment[j + 1] = last > scratch.priorSegment[j] ? last : scratch.priorSegment[j]
+            scratch.placeAfter[j + 1] = scratch.placeAfter[j]
+            if scratch.itemFirstSegment[j] >= 0 {
+                let read = scratch.itemLastRead[j]
+                let isTurned = scratch.segments[segmentBase + read].level % 2 == 1
+                scratch.placeAfter[j + 1] = isTurned ? InlinePass.placeLeft(of: read) : InlinePass.placeRight(of: read)
+            }
+
             j += 1
         }
 
         // The boxes, by the order their starts are met, and what each
-        // holds: a piece `v` is at `4v + 2` in the line's order.
+        // holds, by the places of `placeLeft`.
         scratch.reorderedTop = 0
         var top = -1
-        var outer = direction
         for b in openBase..<scratch.openTop {
-            let node = scratch.openBoxes[b].node
-            outer = tree.styles[node].writingDirection.resolved(against: outer)
-            top = scratch.appendReorderedBox(ReorderedBox(first: lineStart - 1, last: lineEnd, node: node, parent: top, rightToLeft: outer == .Rtl))
+            let box = scratch.openBoxes[b]
+            top = scratch.appendReorderedBox(ReorderedBox(first: lineStart - 1, last: lineEnd, node: box.node, parent: top, rightToLeft: scratch.items[box.item].rightToLeft))
         }
 
         var i = lineStart
@@ -4613,9 +4916,7 @@ struct InlinePass {
             let item = scratch.items[i]
             let at = i - lineStart
             if item.kind == .Open {
-                let around = top < 0 ? direction : (scratch.reordered[top].rightToLeft ? .Rtl : .Ltr)
-                let own = tree.styles[item.node].writingDirection.resolved(against: around)
-                top = scratch.appendReorderedBox(ReorderedBox(first: i, last: lineEnd, node: item.node, parent: top, rightToLeft: own == .Rtl))
+                top = scratch.appendReorderedBox(ReorderedBox(first: i, last: lineEnd, node: item.node, parent: top, rightToLeft: item.rightToLeft))
                 scratch.itemBox[at] = top
             } else if item.kind == .Close && top >= 0 {
                 scratch.itemBox[at] = top
@@ -4626,8 +4927,8 @@ struct InlinePass {
                 scratch.itemBox[at] = top
                 let first = scratch.itemFirstSegment[at]
                 if first >= 0 && top >= 0 {
-                    let lo = 4 * first + 2
-                    let hi = 4 * scratch.itemLastSegment[at] + 2
+                    let lo = InlinePass.placeLeft(of: first) + 2
+                    let hi = InlinePass.placeLeft(of: scratch.itemLastSegment[at]) + 2
                     if lo < scratch.reordered[top].lo {
                         scratch.reordered[top].lo = lo
                     }
@@ -4648,8 +4949,9 @@ struct InlinePass {
 
         // Each box's edges, listed where they go in the order their boxes
         // open and close, which is the order of edges at one place: an
-        // outer box's start before an inner one's, its end after.
-        let buckets = 4 * pieces + 1
+        // outer box's start before an inner one's, its end after. At a place
+        // the text goes left from, all of it the other way round.
+        let buckets = InlinePass.placeLeft(of: pieces) + 1
         var q = 0
         while q < buckets {
             scratch.bucketHead[q] = -1
@@ -4659,7 +4961,7 @@ struct InlinePass {
         var edgeCount = 0
         var ordinal = 0
         while ordinal < scratch.openTop - openBase {
-            edgeCount = listLeftEdge(ordinal, edgeCount, lineStart, lineEnd, innerWidth)
+            edgeCount = listEdges(ordinal, edgeCount, opening: true, lineStart, lineEnd, innerWidth)
             ordinal += 1
         }
 
@@ -4668,11 +4970,11 @@ struct InlinePass {
         while i < lineEnd {
             let item = scratch.items[i]
             if item.kind == .Open {
-                edgeCount = listLeftEdge(ordinal, edgeCount, lineStart, lineEnd, innerWidth)
+                edgeCount = listEdges(ordinal, edgeCount, opening: true, lineStart, lineEnd, innerWidth)
                 top = ordinal
                 ordinal += 1
             } else if item.kind == .Close && top >= 0 {
-                edgeCount = listRightEdge(top, edgeCount, lineStart, lineEnd, innerWidth)
+                edgeCount = listEdges(top, edgeCount, opening: false, lineStart, lineEnd, innerWidth)
                 top = scratch.reordered[top].parent
             }
 
@@ -4680,7 +4982,7 @@ struct InlinePass {
         }
 
         while top >= 0 {
-            edgeCount = listRightEdge(top, edgeCount, lineStart, lineEnd, innerWidth)
+            edgeCount = listEdges(top, edgeCount, opening: false, lineStart, lineEnd, innerWidth)
             top = scratch.reordered[top].parent
         }
 
@@ -4692,8 +4994,8 @@ struct InlinePass {
         var w = 0
         q = 0
         while q < buckets {
-            if q % 4 == 2 {
-                scratch.setOrdered(w, scratch.segments[segmentBase + q / 4])
+            if q % 5 == 3 {
+                scratch.setOrdered(w, scratch.segments[segmentBase + q / 5])
                 w += 1
             } else {
                 var e = scratch.bucketHead[q]
@@ -4717,8 +5019,7 @@ struct InlinePass {
 
     // Settles where a reordered line's box's edges go once it has closed
     // or the line has ended, and widens the box it is inside by it. One
-    // that holds nothing here is in the gap after the last piece of
-    // anything before it in the stream.
+    // that holds nothing here is after what is read before it.
     private fn settleReorderedBox(_ ordinal: Int, _ lineStart: Int, _ lineEnd: Int) {
         scratch.spanVisits += 1
         let box = scratch.reordered[ordinal]
@@ -4730,8 +5031,7 @@ struct InlinePass {
                 return
             }
 
-            let prior = hasOpen ? scratch.priorSegment[box.first - lineStart] : -1
-            lo = 4 * (prior + 1)
+            lo = scratch.placeAfter[hasOpen ? box.first - lineStart : 0]
             hi = lo
             scratch.reordered[ordinal].lo = lo
             scratch.reordered[ordinal].hi = hi
@@ -4750,43 +5050,52 @@ struct InlinePass {
         }
     }
 
-    // Lists the edge a reordered line's box shows on its left, where it
-    // shows one, before the first place it holds; answers how many edges
-    // are listed.
-    private fn listLeftEdge(_ ordinal: Int, _ edgeCount: Int, _ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32) -> Int {
+    // The places of a reordered line that `k` pieces are to the left of, in
+    // the line's order: 0 is the line's left, and then for each piece where
+    // what is read after it goes if that is to its left, the left edges of
+    // the boxes that start at it, the piece itself, their right edges, and
+    // where what is read after it goes if that is to its right. The first of
+    // these is the line's right edge where every piece is to the left.
+    @inline(always)
+    private static fn placeLeft(of k: Int) -> Int => 5 * k + 1
+
+    @inline(always)
+    private static fn placeRight(of k: Int) -> Int => 5 * k + 5
+
+    // Lists the edges a reordered line's box shows, where it shows them, as
+    // the box opens or as it closes: its left one before the first place it
+    // holds and its right one after the last. Answers how many are listed.
+    // At a place the text goes left from, each goes before what is there,
+    // so there the right one is listed as the box opens and the left one as
+    // it closes.
+    private fn listEdges(_ ordinal: Int, _ edgeCount: Int, opening: Bool, _ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32) -> Int {
         let box = scratch.reordered[ordinal]
         if box.lo > box.hi {
             return edgeCount
         }
 
-        // Of a box that holds nothing, its start edge then its end edge,
-        // whatever its direction.
-        let isEnd = box.rightToLeft && !box.holdsNothing
-        if !shownEdge(box, isEnd, lineStart, lineEnd) {
-            return edgeCount
+        var listed = edgeCount
+        let left = box.lo % 5 == 3 ? box.lo - 1 : box.lo
+        let right = box.hi % 5 == 3 ? box.hi + 1 : box.hi
+        if opening == (left % 5 != 1) {
+            // Of a box that holds nothing, its start edge then its end edge,
+            // whatever its direction.
+            let isEnd = box.rightToLeft && !box.holdsNothing
+            if shownEdge(box, isEnd, lineStart, lineEnd) {
+                scratch.appendEdge(left, reorderedEdge(ordinal, isEnd, lineStart, lineEnd, innerWidth), listed, first: left % 5 == 1)
+                listed += 1
+            }
         }
 
-        let bucket = box.lo % 4 == 2 ? box.lo - 1 : box.lo
-        scratch.appendEdge(bucket, reorderedEdge(ordinal, isEnd, lineStart, lineEnd, innerWidth), edgeCount)
-        return edgeCount + 1
-    }
-
-    // Lists the edge a reordered line's box shows on its right, where it
-    // shows one, after the last place it holds.
-    private fn listRightEdge(_ ordinal: Int, _ edgeCount: Int, _ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32) -> Int {
-        let box = scratch.reordered[ordinal]
-        if box.lo > box.hi {
-            return edgeCount
+        if opening == (right % 5 == 1) {
+            let isEnd = !box.rightToLeft || box.holdsNothing
+            if shownEdge(box, isEnd, lineStart, lineEnd) {
+                scratch.appendEdge(right, reorderedEdge(ordinal, isEnd, lineStart, lineEnd, innerWidth), listed, first: right % 5 == 1)
+                listed += 1
+            }
         }
 
-        let isEnd = !box.rightToLeft || box.holdsNothing
-        if !shownEdge(box, isEnd, lineStart, lineEnd) {
-            return edgeCount
-        }
-
-        let bucket = box.hi % 4 == 2 ? box.hi + 1 : box.hi
-        scratch.appendEdge(bucket, reorderedEdge(ordinal, isEnd, lineStart, lineEnd, innerWidth), edgeCount)
-        return edgeCount + 1
+        return listed
     }
 
     // Whether a reordered line shows a box's start or end edge: where the
@@ -4833,15 +5142,14 @@ struct InlinePass {
     private fn emitPlacedFragments(
         _ slot: Int,
         _ last: Int,
-        _ lineStart: Int,
-        _ lineTop: F32,
-        _ metrics: (ascent: F32, height: F32),
+        _ frame: LineFrame,
         _ segmentBase: Int,
-        _ lineEdge: F32,
-        _ innerWidth: F32
+        _ lineEdge: F32
     ) {
+        let lineStart = frame.start
+        let innerWidth = frame.innerWidth
         let box = scratch.openBoxes[slot]
-        let extent = fragmentExtent(box.item, lineTop, metrics)
+        let extent = fragmentExtent(box.item, frame.top, frame.metrics)
         // The parts of its text, where it is a text leaf: its one text
         // item follows its `Open`.
         var head = -1
@@ -4884,7 +5192,7 @@ struct InlinePass {
         }
 
         let leaf = scratch.spans[box.item]
-        let baseline = lineTop + anchorBaseline(leaf.root, metrics) + leaf.drop
+        let baseline = frame.top + anchorBaseline(leaf.root, frame.metrics) + leaf.drop
         var k = head
         while k >= 0 {
             let at = segmentBase + k
@@ -4948,6 +5256,8 @@ struct InlinePass {
 
         for j in 0..<count {
             scratch.itemPartHead[j] = -1
+            scratch.itemFirstRead[j] = -1
+            scratch.itemLastRead[j] = -1
         }
 
         var wide = 0
@@ -4979,6 +5289,21 @@ struct InlinePass {
                     scratch.reordered[inner].carriesEnd = true
                 } else {
                     scratch.reordered[inner].carriesStart = true
+                }
+            }
+
+            if segment.edgeOf < 0 {
+                // The first and the last of an item's pieces in the order its
+                // text is read, for the static positions beside it.
+                let at = item - lineStart
+                let first = scratch.itemFirstRead[at]
+                if first < 0 || segment.from < scratch.segments[segmentBase + first].from {
+                    scratch.itemFirstRead[at] = t
+                }
+
+                let last = scratch.itemLastRead[at]
+                if last < 0 || segment.from > scratch.segments[segmentBase + last].from {
+                    scratch.itemLastRead[at] = t
                 }
             }
 
@@ -5075,55 +5400,23 @@ struct InlinePass {
     }
 
     // Where a reordered line shows the place an out-of-flow box was
-    // written at, `anchor` in the paragraph (§ 10.6.4's static position):
-    // the start side of what follows it in the text, where the line shows
-    // that, or else the end side of what comes before it; the line's
-    // start edge where the line holds neither. Each side is its run's: a
-    // right-to-left run's start is its right.
-    private fn staticLeft(_ anchor: Int, _ bidi: InlineBidi, _ segmentBase: Int, _ streamBase: Int, _ lineEdge: F32) -> F32 {
-        var after = Int.max
-        var afterX = lineEdge
-        var before = -1
-        var beforeX = lineEdge
-        for k in segmentBase..<scratch.segmentTop {
-            let segment = scratch.segments[k]
-            if segment.item < 0 {
-                continue
-            }
-
-            let item = scratch.items[segment.item]
-            var lo = 0
-            var hi = 0
-            if item.kind == .Text {
-                let base = bidi.base(segment.item - streamBase, segment.from)
-                lo = base + segment.from
-                hi = base + segment.to
-            } else if item.kind == .Atomic {
-                lo = bidi.starts[segment.item - streamBase]
-                hi = bidi.ends[segment.item - streamBase]
-            }
-
-            if hi <= lo {
-                continue
-            }
-
-            let rightToLeft = bidi.level(at: lo) % 2 == 1
-            if lo >= anchor && lo < after {
-                after = lo
-                afterX = rightToLeft ? segment.left + segment.width : segment.left
-            }
-
-            if hi <= anchor && hi > before {
-                before = hi
-                beforeX = rightToLeft ? segment.left : segment.left + segment.width
-            }
+    // written at (§ 10.6.4's static position), between the piece read last
+    // before it, `prior`, and the one read first after it, `next`, -1 for
+    // none: the start side of the one after, or else the end side of the one
+    // before; the line's start edge where the line holds neither. Each side
+    // is its run's: a right-to-left run's start is its right.
+    private fn staticLeft(_ prior: Int, _ next: Int, _ segmentBase: Int, _ lineEdge: F32) -> F32 {
+        if next >= 0 {
+            let segment = scratch.segments[segmentBase + next]
+            return segment.level % 2 == 1 ? segment.left + segment.width : segment.left
         }
 
-        if after != .max {
-            return afterX
+        if prior < 0 {
+            return lineEdge
         }
 
-        return before >= 0 ? beforeX : lineEdge
+        let segment = scratch.segments[segmentBase + prior]
+        return segment.level % 2 == 1 ? segment.left : segment.left + segment.width
     }
 
     // Appends one fragment of an open box at a place already worked out,
@@ -5160,12 +5453,13 @@ struct InlinePass {
     // for a container whose own width is being asked for: § 10.3.9's
     // `min(max(preferred minimum, available), preferred)`. The PREFERRED
     // width is the widest line with no break but the ones the text forces;
-    // the preferred MINIMUM is the widest piece that cannot be broken — an
-    // atomic box, or a run of text between two opportunities, which may
-    // cross from one leaf into the next where no opportunity is between
-    // them. An inline box's edges are content width but not a minimum,
-    // since they cannot be alone on a line. A float in a run adds to both
-    // as an atomic item does: it sits BESIDE the lines it crosses. An
+    // the preferred MINIMUM is the widest piece that cannot be broken
+    // (`NarrowLine`) — an atomic box, or a run of text between two
+    // opportunities, which may cross from one leaf into the next where no
+    // opportunity is between them — with the edges of the boxes that open
+    // and close at it. A float adds to the line it is written on, which it
+    // sits BESIDE: the floats of each side are in a row until one clears
+    // that side. It is no opportunity, and is as narrow as it is alone. An
     // out-of-flow box contributes nothing (§ 10.3.5).
     fn contentWidth(
         _ index: Int,
@@ -5179,17 +5473,21 @@ struct InlinePass {
         startsContainer: Bool = true
     ) -> F32 {
         var preferred: F32 = 0
-        // The first line starts `text-indent` in (CSS Text 3 § 6.1), and
-        // its first unbreakable piece is that much wider. A run that is not
-        // the first thing in its container has no such line.
-        let indent = startsContainer ? tree.lineBoxStyleAt(index).indent : 0
-        var line = indent
-        var minimum: F32 = 0
-        // The width of the unbreakable run the last item ended, which the
-        // next carries on where no opportunity is between them.
-        var glued = indent
-        var breaksAfterLast = indent == 0
-        var lead = indent
+        // The first line starts `text-indent` in (CSS Text 3 § 6.1), or
+        // those its keywords say, and the unbreakable piece a line starts
+        // with is that much wider. A run that is not the first thing in its
+        // container has no such line.
+        let indents = tree.lineBoxStyleAt(index).indent
+        let brokenIndent = indents.of(isFirst: false, afterBreak: true)
+        let laterIndent = indents.of(isFirst: false, afterBreak: false)
+        var line = indents.of(isFirst: startsContainer, afterBreak: false)
+        var narrow = NarrowLine(line, after: brokenIndent, later: laterIndent)
+        // The row of floats beside the line, a side each, and the widest.
+        var leftFloats: F32 = 0
+        var rightFloats: F32 = 0
+        var floats: F32 = 0
+        // The last item of content on the line, or -1.
+        var last = -1
         // A percentage of an item's is of the width being worked out, and of
         // nothing until that is known (CSS Sizing 3 § 5.2.1), as it is in
         // `BlockPass.contentWidth`.
@@ -5202,31 +5500,39 @@ struct InlinePass {
         let clones = tree.hasClonedDecorations
         var clonedStarts: F32 = 0
         var clonedEnds: F32 = 0
-        let streamBase = buildItems(index, childStart, childEnd)
+        let streamBase = buildItems(index, childStart, childEnd, direction)
         let streamEnd = scratch.itemTop
-        let noWrap = tree.hasNoWrap
         let leastOnly = widthSizingMode != .MaxContent && availableInnerWidth == 0
+        var hasAtomic = false
         var at = streamBase
         while at < streamEnd {
             let item = scratch.items[at]
             at += 1
             if item.kind == .Open {
-                let start = startEdge(item.node, direction, reference)
+                let start = startEdge(of: item, reference)
                 line += start
                 if clones && tree.clonesDecorations(item.node) {
+                    let end = endEdge(of: item, reference)
                     clonedStarts += start
-                    clonedEnds += endEdge(item.node, direction, reference)
+                    clonedEnds += end
+                    narrow.open(start + end, cloned: start + end)
+                } else {
+                    narrow.open(start, cloned: 0)
                 }
 
                 continue
             }
 
             if item.kind == .Close {
-                let end = endEdge(item.node, direction, reference)
+                let end = endEdge(of: item, reference)
                 line += end
                 if clones && tree.clonesDecorations(item.node) {
-                    clonedStarts -= startEdge(item.node, direction, reference)
+                    let start = startEdge(of: item, reference)
+                    clonedStarts -= start
                     clonedEnds -= end
+                    narrow.close(0, cloned: start + end)
+                } else {
+                    narrow.close(end, cloned: 0)
                 }
 
                 continue
@@ -5247,32 +5553,36 @@ struct InlinePass {
                     ownerHeight,
                     currentDepth
                 )
-                preferred = LayoutMath.larger(preferred, LayoutMath.larger(line + clonedEnds, width.preferred))
-                minimum = LayoutMath.larger(minimum, width.minimum)
-                line = clonedStarts
-                lead = 0
-                glued = 0
-                breaksAfterLast = true
+                preferred = LayoutMath.larger(preferred, LayoutMath.larger(line + clonedEnds + floats, width.preferred))
+                narrow.endAtBlock(breaks: last >= 0 && mayEnd(after: last, before: at - 1))
+                narrow.minimum = LayoutMath.larger(narrow.minimum, width.minimum)
+                line = laterIndent + clonedStarts
+                leftFloats = 0
+                rightFloats = 0
+                floats = 0
+                last = -1
                 continue
             }
 
             if item.kind == .Text {
-                let text = textContentWidth(item.node, breaksAfterLast, glued, line)
+                let text = textContentWidth(item.node, line, brokenIndent + clonedStarts)
                 if text.length == 0 {
                     continue
                 }
 
                 if text.forced >= 0 {
-                    preferred = LayoutMath.larger(preferred, line + text.forced + clonedEnds)
-                    line = clonedStarts + text.tail
+                    preferred = LayoutMath.larger(preferred, line + text.forced + clonedEnds + floats)
+                    preferred = LayoutMath.larger(preferred, brokenIndent + clonedStarts + text.between + clonedEnds)
+                    line = brokenIndent + clonedStarts + text.tail
+                    leftFloats = 0
+                    rightFloats = 0
+                    floats = 0
                 } else {
                     line += text.tail
                 }
 
-                minimum = LayoutMath.larger(minimum, text.widest + clonedStarts + clonedEnds)
-                lead = 0
-                glued = text.glued
-                breaksAfterLast = text.breaksAfter
+                narrowText(at - 1, last, text.length, &narrow)
+                last = at - 1
                 continue
             }
 
@@ -5281,48 +5591,74 @@ struct InlinePass {
             let width = leastOnly
                 ? itemMinContentWidth(item.node, direction, ownerHeight, currentDepth)
                 : itemContentWidth(item.node, direction, ownerHeight, currentDepth)
-            line += width
-            if noWrap && atomicNoWrap(at - 1) {
-                // No opportunity on either side but where the text before
-                // it gives one: it is glued to the run before it, and the
-                // run after it to it.
-                glued = (breaksAfterLast ? lead : glued) + width
-                minimum = LayoutMath.larger(minimum, glued + clonedStarts + clonedEnds)
-                lead = 0
-                breaksAfterLast = false
+            hasAtomic = true
+            if item.kind == .Float {
+                let style = tree.styles[item.node]
+                let clear = style.clear.resolved(direction)
+                if clear == .Left || clear == .Both {
+                    leftFloats = 0
+                }
+
+                if clear == .Right || clear == .Both {
+                    rightFloats = 0
+                }
+
+                if style.float.resolved(direction) == .Left {
+                    leftFloats += width
+                } else {
+                    rightFloats += width
+                }
+
+                floats = LayoutMath.larger(floats, leftFloats + rightFloats)
+                narrow.minimum = LayoutMath.larger(narrow.minimum, width)
                 continue
             }
 
-            minimum = LayoutMath.larger(minimum, width + lead + clonedStarts + clonedEnds)
-            lead = 0
-            glued = 0
-            breaksAfterLast = true
+            line += width
+            narrow.place(width, breaks: last >= 0 && mayBreak(last, at - 1))
+            last = at - 1
         }
 
-        preferred = LayoutMath.larger(preferred, line)
+        preferred = LayoutMath.larger(preferred, line + floats)
+        narrow.end()
         scratch.itemTop = streamBase
         if widthSizingMode == .MaxContent || availableInnerWidth.isNaN {
             return preferred
         }
 
-        return LayoutMath.larger(minimum, LayoutMath.smaller(preferred, availableInnerWidth))
+        // An atomic box is counted as wide as it would like to be, and is
+        // narrower than that where it has to be: asked only where the room
+        // is too little for one.
+        if hasAtomic && !leastOnly && narrow.minimum > availableInnerWidth {
+            narrow.minimum = contentWidth(
+                index,
+                childStart,
+                childEnd,
+                direction,
+                .FitContent,
+                0,
+                ownerHeight,
+                currentDepth,
+                startsContainer: startsContainer
+            )
+        }
+
+        return LayoutMath.larger(narrow.minimum, LayoutMath.smaller(preferred, availableInnerWidth))
     }
 
-    // A text leaf's part in `contentWidth`: its widest line before the
-    // first forced break (or -1 where none is), what it adds to the line
-    // after its last, its widest unbreakable piece — the first glued to
-    // the run before it where no opportunity is between them — the width
-    // of the run its last piece leaves for the next item to carry on, and
-    // whether a line may break after it.
-    private fn textContentWidth(_ leaf: Int, _ breaksBefore: Bool, _ glued: F32, _ origin: F32)
-        -> (length: Int, forced: F32, tail: F32, widest: F32, glued: F32, breaksAfter: Bool) {
+    // A text leaf's part in `contentWidth`'s preferred width: its line
+    // before the first forced break (or -1 where none is), the widest of
+    // those between two, and what it adds to the line after the last.
+    private fn textContentWidth(_ leaf: Int, _ origin: F32, _ laterOrigin: F32) -> (length: Int, forced: F32, between: F32, tail: F32) {
         var forced: F32 = -1
+        var between: F32 = 0
         var tail: F32 = 0
         var start = 0
         var length = 0
         while true {
-            // On the line `origin` into it, until the text forces a break.
-            let pen = (forced < 0 ? origin : 0) + tail
+            // On the line `origin` into it, until the text forces a break,
+            // and then `laterOrigin` into those after.
+            let pen = (forced < 0 ? origin : laterOrigin) + tail
             let piece = tree.textPiece(leaf, InlineTextRequest(start: start, room: .infinity, closing: 0, force: true, origin: pen))
             length = piece.length
             if start >= length || !piece.fits(from: start) {
@@ -5332,6 +5668,8 @@ struct InlinePass {
             if piece.isMandatory {
                 if forced < 0 {
                     forced = tail + piece.advance
+                } else {
+                    between = LayoutMath.larger(between, tail + piece.advance)
                 }
 
                 tail = 0
@@ -5345,27 +5683,52 @@ struct InlinePass {
             }
         }
 
-        var widest: F32 = 0
-        var run: F32 = 0
-        var breaksAfter = true
-        start = 0
-        var first = true
+        return (length: length, forced: forced, between: between, tail: tail)
+    }
+
+    // Its part in the minimum: each unbreakable piece of it, the first glued
+    // to the content item at `last` (-1: none) where no opportunity is
+    // between them. The first is kept, for the item after to be asked about.
+    private fn narrowText(_ at: Int, _ last: Int, _ length: Int, _ narrow: inout NarrowLine) {
+        let leaf = scratch.items[at].node
+        var start = 0
         while start < length {
             let piece = tree.textPiece(leaf, InlineTextRequest(start: start, room: 0, closing: 0, force: true))
             if !piece.fits(from: start) {
                 break
             }
 
-            run = first && !breaksBefore && !piece.breaksBefore ? glued + piece.content : piece.content
-            // At a soft hyphen that ends the text a line may end, and draws
-            // the hyphen.
-            widest = LayoutMath.larger(widest, piece.endsText ? run + piece.hyphenAfter : run)
-            first = false
-            breaksAfter = piece.breaksAfter
+            if start == 0 {
+                keepPiece(at, 0, piece, 0)
+                let breaks = last >= 0 && mayBreak(last, at)
+                // A line does not start with a space that collapses.
+                let space = piece.leading > 0 && (breaks || last < 0) ? leadingSpace(leaf, piece) : 0
+                narrow.place(LayoutMath.larger(piece.content - space, 0), breaks: breaks)
+            } else {
+                narrow.place(piece.content, breaks: true)
+            }
+
+            if piece.endsText {
+                // At a soft hyphen that ends the text a line may end, and
+                // draws the hyphen.
+                narrow.hang = piece.hanging
+                narrow.hyphen = piece.hyphenAfter
+                if piece.isMandatory {
+                    scratch.pieces[at].breaksAfter = true
+                }
+            }
+
+            narrow.isForced = piece.isMandatory
+
             start = piece.end
         }
+    }
 
-        return (length: length, forced: forced, tail: tail, widest: widest, glued: breaksAfter ? 0 : run, breaksAfter: breaksAfter)
+    // How wide the space a text starts with is, which goes where a line
+    // starts there (`InlineTextPiece.leading`).
+    @inline(never)
+    private fn leadingSpace(_ leaf: Int, _ piece: InlineTextPiece) -> F32 {
+        return tree.textPiece(leaf, InlineTextRequest(start: 0, room: 0, closing: 0, force: true, end: piece.leading)).advance
     }
 
     // How narrow one item can be, margins included: its min-content
@@ -5417,5 +5780,128 @@ struct InlinePass {
             currentDepth
         )
         return tree.results[child].measuredDimensions[Dimension.Width.slot] + margin
+    }
+}
+
+// The narrowest lines a run of inline content has (`InlinePass.contentWidth`):
+// one unbreakable piece at a time, as `breakLine` would break them at no
+// room, with the edges of the inline boxes at it. A start edge is on the
+// line of the content after it, and an end edge on that of the content
+// before it.
+private struct NarrowLine: Sendable {
+    // The widest line so far.
+    var minimum: F32 = 0
+
+    // The line being put together: up to the last content on it and with the
+    // edges glued into it; the edges after that content that stay with it;
+    // and those of the boxes opened after it, which go with what comes next.
+    private var run: F32
+    private var tail: F32 = 0
+    private var lead: F32 = 0
+
+    // How many boxes `lead` is of, and whether there is content yet.
+    private var opened = 0
+    private var holds = false
+
+    // Of a text the last content is: the white space it ends with, which
+    // takes room only where the line goes on, and the hyphen it draws, only
+    // where it does not.
+    var hang: F32 = 0
+    var hyphen: F32 = 0
+
+    // Both edges of the boxes that clone them and are open: every line
+    // starts with that much. `pending` is what of it is in `lead`.
+    private var cloned: F32 = 0
+    private var pending: F32 = 0
+
+    // The indents of a line a forced break comes before, and of any other
+    // but the first; and whether a forced break ended the last content.
+    private let brokenIndent: F32
+    private let laterIndent: F32
+    var isForced = false
+
+    init(_ indent: F32, after brokenIndent: F32, later laterIndent: F32) {
+        run = indent
+        self.brokenIndent = brokenIndent
+        self.laterIndent = laterIndent
+    }
+
+    // A box opens, with `edge` at its start.
+    mutating fn open(_ edge: F32, cloned: F32) {
+        lead += edge
+        opened += 1
+        self.cloned += cloned
+        pending += cloned
+    }
+
+    // A box closes, with `edge` at its end. One that opened after the last
+    // content holds none, and stays with it where it is in no other such.
+    mutating fn close(_ edge: F32, cloned: F32) {
+        self.cloned -= cloned
+        if opened == 0 {
+            tail += edge
+            return
+        }
+
+        lead += edge
+        pending -= cloned
+        opened -= 1
+        if opened == 0 {
+            tail += lead
+            lead = 0
+        }
+    }
+
+    // Content `width` wide, on a line of its own where a line may break
+    // before it.
+    mutating fn place(_ width: F32, breaks: Bool) {
+        if breaks {
+            finish()
+            run = (isForced ? brokenIndent : laterIndent) + cloned - pending
+        } else {
+            run += tail + (holds ? hang : 0)
+        }
+
+        run += lead + width
+        tail = 0
+        lead = 0
+        opened = 0
+        pending = 0
+        hang = 0
+        hyphen = 0
+        holds = true
+    }
+
+    // The line ends before a block-level box, after which a new one starts;
+    // the boxes that open just before the box have a line of their own where
+    // it may break before them.
+    mutating fn endAtBlock(breaks: Bool) {
+        if breaks && lead != 0 {
+            finish()
+            minimum = LayoutMath.larger(minimum, (isForced ? brokenIndent : laterIndent) + cloned - pending + lead)
+        } else if holds || tail + lead != 0 {
+            minimum = LayoutMath.larger(minimum, run + tail + lead)
+        }
+
+        run = laterIndent + cloned
+        isForced = false
+        tail = 0
+        lead = 0
+        opened = 0
+        pending = 0
+        hang = 0
+        hyphen = 0
+        holds = false
+    }
+
+    // The content ends.
+    mutating fn end() {
+        if holds || tail + lead != 0 {
+            minimum = LayoutMath.larger(minimum, run + tail + lead)
+        }
+    }
+
+    private mutating fn finish() {
+        minimum = LayoutMath.larger(minimum, run + tail + hyphen)
     }
 }

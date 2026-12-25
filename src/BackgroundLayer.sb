@@ -6,11 +6,11 @@ import Anbu.Styling
 import Sable.Drawing
 import Sable.Math.Geometry
 
-// One layer of an element's `background-image` (CSS Backgrounds 3 § 3),
+// One layer of an element's `background-image` (CSS Backgrounds 3 § 2.3),
 // with the `background-position`, `background-size`, `background-repeat`,
 // `background-attachment`, `background-origin` and `background-clip` of
 // its place in their lists (each list repeated as often as the images
-// need, § 2.2): what `Document.paintOf` reads once when the element's
+// need, § 2.1): what `Document.paintOf` reads once when the element's
 // style is applied, and the draw pass paints (`paint`). The image is a
 // gradient (`BackgroundGradient`), or named, as a `Picture`'s source is,
 // in the document's images (`Document.images`): pixels are drawn as tiles
@@ -19,6 +19,10 @@ import Sable.Math.Geometry
 struct BackgroundLayer {
     var name: String
     var gradient: BackgroundGradient?
+
+    // The gradient's tile in pixels, once it was repeated from them.
+    var cell: GradientCell? = none
+
     var position: StylePosition
 
     // `cover` or `contain`, or neither, when `width` and `height` are the
@@ -73,7 +77,15 @@ struct BackgroundLayer {
     static let borderArea = 5
     static let borderAreaAndText = 6
 
-    // The most tiles one layer draws one by one: past it (a tiny image
+    // The most tiles a gradient draws one by one where they are small: past
+    // it, or where the box is turned so that no edges of theirs are on the
+    // surface's pixels, one is drawn into pixels and those repeated.
+    static let fewTiles = 64
+
+    // How small: the most device pixels a side of one is.
+    static let smallCell: F32 = 512
+
+    // The most tiles any layer draws one by one: past it (a tiny image
     // repeated over a huge box), one tile and the space round it are drawn
     // into pixels, and the painting area filled with those repeated.
     static let mostTiles = 16384
@@ -109,6 +121,7 @@ struct BackgroundLayer {
             } else if let gradient = BackgroundGradient.read(component, parser, context, colour) {
                 var painted = BackgroundLayer(name: "")
                 painted.gradient = gradient
+                painted.cell = GradientCell()
                 layer = painted
             } else {
                 return none
@@ -395,15 +408,17 @@ struct BackgroundLayer {
 
     // ---- Painting -----------------------------------------------------------
 
-    // Paints the layer: its image sized (§ 3.9), placed (§ 3.6) in its
+    // Paints the layer: its image sized (§ 2.9), placed (§ 2.6) in its
     // positioning area (the viewport where it is `fixed`, and where it is
     // `local` that area moved and grown by `scrolled`, what the box
     // scrolls, as `Element.scrollExtent` says) and repeated
-    // (§ 3.4) over its painting area, cut to that area, rounded by `radii`
+    // (§ 2.4) over its painting area, cut to that area, rounded by `radii`
     // where it is the border box and by the radii inside those where it is
-    // the padding or the content box (§ 5.3). Only the tiles in `visible`
+    // the padding or the content box (§ 4.3). Only the tiles in `visible`
     // are drawn. An image the table does not hold draws nothing.
-    fn paint(_ recorder: inout DrawRecorder, _ table: ImageTable, border: RectF, padding: RectF, content: RectF, radii: CornerRadii, viewport: RectF, scrolled: RectF?, visible: RectF, options: SvgRenderOptions) {
+    // `resolution` is how many device pixels one of the recorder's is: tiles
+    // that touch do so on the edge of one.
+    fn paint(_ recorder: inout DrawRecorder, _ table: ImageTable, border: RectF, padding: RectF, content: RectF, radii: CornerRadii, viewport: RectF, resolution: F32, scrolled: RectF?, visible: RectF, options: SvgRenderOptions) {
         var natural = NaturalSize()
         var handle: ImageHandle? = none
         var svg: SvgDocument? = none
@@ -450,7 +465,7 @@ struct BackgroundLayer {
 
         // `round` makes a whole number of tiles fit, and where only one
         // axis rounds and the other's size is `auto`, that one keeps the
-        // ratio (§ 3.9).
+        // ratio (§ 2.9).
         let freeHeight = !cover && !contain && height == none
         let freeWidth = !cover && !contain && width == none
         if repeatX == BackgroundLayer.roundWord {
@@ -484,14 +499,27 @@ struct BackgroundLayer {
         }
 
         BackgroundLayer.clipTo(&recorder, clip, painted, border, radii)
-        if countX * countY > BackgroundLayer.mostTiles {
+        let grid = DeviceGrid.under(recorder.currentTransform, resolution: resolution)
+        let (scaleX, scaleY) = BackgroundLayer.scale(recorder.currentTransform, resolution)
+        let tiles = countX * countY
+        let isSmall = stepX * scaleX <= BackgroundLayer.smallCell && stepY * scaleY <= BackgroundLayer.smallCell
+        let isPattern = tiles > BackgroundLayer.mostTiles
+            || (gradient != none && isSmall && (tiles > BackgroundLayer.fewTiles || (tiles > 1 && grid == none)))
+        if isPattern {
             let cut = RectF(
                 x: countX == 1 ? startX : shown.x,
                 y: countY == 1 ? startY : shown.y,
                 width: countX == 1 ? tile.width : shown.width,
                 height: countY == 1 ? tile.height : shown.height
             )
-            if let cell = cellPaint(table, handle, svg, tile, startX, startY, stepX, stepY, options) {
+            var fromX = startX
+            var fromY = startY
+            if let device = grid {
+                fromX = countX == 1 ? startX : BackgroundLayer.onPixel(startX, stepX, device.scaleX, device.moveX)
+                fromY = countY == 1 ? startY : BackgroundLayer.onPixel(startY, stepY, device.scaleY, device.moveY)
+            }
+
+            if let cell = cellPaint(table, handle, svg, tile, fromX, fromY, stepX, stepY, scaleX, scaleY, options) {
                 recorder.fill(rect: cut, with: cell)
             }
 
@@ -499,13 +527,50 @@ struct BackgroundLayer {
             return
         }
 
+        // Tiles that touch share an edge, which is put on a pixel's, where
+        // they are no smaller than one.
+        var across: F32[]? = none
+        var down: F32[]? = none
+        if let device = grid {
+            if countX > 1 && stepX == tile.width && stepX * scaleX >= 1 {
+                across = DeviceGrid.edges(startX, stepX, countX, shown.minX, shown.maxX, scale: device.scaleX, moved: device.moveX)
+            }
+
+            if countY > 1 && stepY == tile.height && stepY * scaleY >= 1 {
+                down = DeviceGrid.edges(startY, stepY, countY, shown.minY, shown.maxY, scale: device.scaleY, moved: device.moveY)
+            }
+        }
+
         for row in 0..<countY {
             for column in 0..<countX {
-                let rect = RectF(x: startX + F32(column) * stepX, y: startY + F32(row) * stepY, width: tile.width, height: tile.height)
+                let own = RectF(x: startX + F32(column) * stepX, y: startY + F32(row) * stepY, width: tile.width, height: tile.height)
+                var rect = own
+                if let edges = across {
+                    rect.x = edges[column]
+                    rect.width = edges[column + 1] - edges[column]
+                }
+
+                if let edges = down {
+                    rect.y = edges[row]
+                    rect.height = edges[row + 1] - edges[row]
+                }
+
+                if !(rect.width > 0) || !(rect.height > 0) {
+                    continue
+                }
+
                 if let drawn = gradient {
-                    recorder.fill(rect: rect, with: drawn.paint(in: rect))
+                    recorder.fill(rect: rect, with: drawn.paint(in: own))
                 } else if let document = svg {
-                    document.render(into: &recorder, viewport: rect, options: options)
+                    if rect == own {
+                        document.render(into: &recorder, viewport: rect, options: options)
+                    } else {
+                        // Stretched to it, not fitted into it with room to
+                        // spare on one axis.
+                        recorder.pushTransform(Matrix3x2(rect.width / own.width, 0, 0, rect.height / own.height, rect.x, rect.y))
+                        document.render(into: &recorder, viewport: RectF(x: 0, y: 0, width: own.width, height: own.height), options: options)
+                        recorder.popTransform()
+                    }
                 } else if let pixels = handle {
                     recorder.drawImage(pixels, in: rect, filter: .Bilinear)
                 }
@@ -513,6 +578,22 @@ struct BackgroundLayer {
         }
 
         recorder.popClip()
+    }
+
+    // How many device pixels one of a layer's is, across and down.
+    static fn scale(_ transform: Matrix3x2, _ resolution: F32) -> (F32, F32) {
+        let across = (transform.m11 * transform.m11 + transform.m12 * transform.m12).squareRoot() * resolution
+        let down = (transform.m21 * transform.m21 + transform.m22 * transform.m22).squareRoot() * resolution
+        return (across > 0 && across.isFinite ? across : 1, down > 0 && down.isFinite ? down : 1)
+    }
+
+    // Whether a tile's step is so many whole device pixels.
+    static fn isWhole(_ pixels: F32) -> Bool => pixels >= 0.99 && (pixels - pixels.rounded()).abs() < 0.01
+
+    // Where a pattern's first tile starts: on a pixel's edge where its step is
+    // of whole ones, so that each of its pixels is one of the surface's.
+    static fn onPixel(_ start: F32, _ step: F32, _ scale: F32, _ moved: F32) -> F32 {
+        return BackgroundLayer.isWhole(step * scale) ? ((start * scale + moved).rounded() - moved) / scale : start
     }
 
     // Cuts what follows to the painting area: rounded by the radii where it
@@ -549,14 +630,19 @@ struct BackgroundLayer {
     // One tile and the room after it to the next, drawn into pixels, as a
     // paint that repeats them from the first tile's corner: what too many
     // tiles to draw one by one are filled with. Drawn as many pixels a side
-    // as the tile is big, at most `mostCell`; none where there is nothing
-    // to draw.
-    fn cellPaint(_ table: ImageTable, _ handle: ImageHandle?, _ svg: SvgDocument?, _ tile: SizeF, _ startX: F32, _ startY: F32, _ stepX: F32, _ stepY: F32, _ options: SvgRenderOptions) -> Paint? {
-        let most = F32(BackgroundLayer.mostCell)
-        let across = Int(stepX.ceiling().clamped(to: F32(1)...most))
-        let down = Int(stepY.ceiling().clamped(to: F32(1)...most))
+    // as the tile is big on the surface, at most `mostCell`; none where there
+    // is nothing to draw.
+    fn cellPaint(_ table: ImageTable, _ handle: ImageHandle?, _ svg: SvgDocument?, _ tile: SizeF, _ startX: F32, _ startY: F32, _ stepX: F32, _ stepY: F32, _ deviceX: F32, _ deviceY: F32, _ options: SvgRenderOptions) -> Paint? {
+        let across = BackgroundLayer.cellSide(stepX * deviceX)
+        let down = BackgroundLayer.cellSide(stepY * deviceY)
         let scaleX = F32(across) / stepX
         let scaleY = F32(down) / stepY
+        let step = SizeF(width: stepX, height: stepY)
+        let place = Matrix3x2(scale: Vector2(1 / scaleX, 1 / scaleY)) * Matrix3x2(translation: Vector2(startX, startY))
+        if let kept = cell?.image(tile, step, across, down) {
+            return .Pattern(ImagePattern(kept, filter: .Bilinear, spreadX: .Repeat, spreadY: .Repeat, transform: place))
+        }
+
         var canvas = Canvas(width: across, height: down)
         canvas.pushTransform(Matrix3x2(scale: Vector2(scaleX, scaleY)))
         let rect = RectF(x: 0, y: 0, width: tile.width, height: tile.height)
@@ -573,8 +659,13 @@ struct BackgroundLayer {
         }
 
         canvas.popTransform()
-        let place = Matrix3x2(scale: Vector2(1 / scaleX, 1 / scaleY)) * Matrix3x2(translation: Vector2(startX, startY))
+        cell?.keep(canvas.image, tile, step)
         return .Pattern(ImagePattern(canvas.image, filter: .Bilinear, spreadX: .Repeat, spreadY: .Repeat, transform: place))
+    }
+
+    static fn cellSide(_ pixels: F32) -> Int {
+        let side = BackgroundLayer.isWhole(pixels) ? pixels.rounded() : pixels.ceiling()
+        return Int(side.clamped(to: F32(1)...F32(BackgroundLayer.mostCell)))
     }
 
     // Where two rectangles overlap; empty where they do not.
@@ -634,7 +725,7 @@ struct BackgroundLayer {
         var step = side
         if repeating == BackgroundLayer.spaceWord {
             // A hair less than a whole tile more is one, as below.
-            let fits = (length / side + 0.001).floor()
+            let fits = (length / side + BackgroundLayer.hair(side)).floor()
             if fits >= 2 {
                 step = side + (length - fits * side) / (fits - 1)
                 anchor = origin
@@ -647,15 +738,20 @@ struct BackgroundLayer {
 
         // A hair less than a whole tile is none: what float division leaves
         // over where the tiles fit exactly.
-        let before = ((anchor - from) / step - 0.001).ceiling()
+        let hair = BackgroundLayer.hair(step)
+        let before = ((anchor - from) / step - hair).ceiling()
         let start = anchor - before * step
-        let count = ((to - start) / step - 0.001).ceiling()
+        let count = ((to - start) / step - hair).ceiling()
         if !(count > 0) || count > F32(BackgroundLayer.mostTiles) {
             return (start, step, count > 0 ? BackgroundLayer.mostTiles + 1 : 0)
         }
 
         return (start, step, Int(count))
     }
+
+    // The part of a tile that is a hair: a thousandth, and of a large one no
+    // more than a hundredth of a pixel.
+    static fn hair(_ side: F32) -> F32 => (0.001 as F32).minimum(0.01 / side)
 
     static fn covers(_ start: F32, _ side: F32, _ from: F32, _ to: F32) -> Bool => start < to && start + side > from
 }
