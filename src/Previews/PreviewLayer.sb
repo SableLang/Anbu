@@ -30,44 +30,59 @@ public struct PreviewLayer: Sendable {
     /// What its element's box is drawn through (`InspectedElement.transform`).
     public var transform: Matrix3x2
 
+    // What is pushed in the list where it starts, outermost first, from the
+    // layer it is in on: that one's marker and what is pushed inside it, or
+    // all there is where it is in none. Each is one command, or a mask with
+    // what draws it.
+    var around: Range<Int>[]
+
+    // How many pushes are open where it starts.
+    var depth: Int
+
     // The layers a list marks (`Document.marksLayers`), in the order they
     // are drawn, with the transform the program says of each.
     // A marker that is no element's number, as a program may send, is passed
     // over: what is inside it is of the layer it is in.
     static fn read(_ list: DrawList, _ transforms: [Int: Matrix3x2]) -> PreviewLayer[] {
         var found: PreviewLayer[] = []
-        // The layer inside each marker that is open, none outside them all.
-        var open: Int?[] = []
-        // Whether each of those markers is a layer's.
-        var begun: Bool[] = []
+        var open: OpenPush[] = []
         for at in 0..<list.count {
-            match list.command(at: at) {
-                case .PushMarker(let id) => {
-                    let around = open.last ?? none
-                    guard let element = PreviewLayer.element(ofMarker: id) else {
-                        open.append(around)
-                        begun.append(false)
-                        continue
-                    }
+            let command = list.command(at: at)
+            let inside = open.last?.layer
+            if let id = PreviewLayer.marker(command) {
+                guard let element = PreviewLayer.element(ofMarker: id) else {
+                    open.append(OpenPush(commands: at..<at + 1, layer: inside, begins: false))
+                    continue
+                }
 
-                    found.append(PreviewLayer(element: element, parent: around, commands: at..<at, bounds: .zero, transform: transforms[element] ?? .identity))
-                    open.append(found.count - 1)
-                    begun.append(true)
+                var around: Range<Int>[] = []
+                for each in (inside == none ? 0 : found[inside!].depth)..<open.count {
+                    around.append(open[each].commands)
                 }
-                case .PopMarker => {
-                    let layer = open.popLast() ?? none
-                    if begun.popLast() ?? false {
-                        found[layer!].commands = found[layer!].commands.lowerBound..<at + 1
+
+                found.append(PreviewLayer(element: element, parent: inside, commands: at..<at, bounds: .zero, transform: transforms[element] ?? .identity, around: around, depth: open.count))
+                open.append(OpenPush(commands: at..<at + 1, layer: found.count - 1, begins: true))
+                continue
+            }
+
+            let kind = command.kind
+            if kind.isPush {
+                open.append(OpenPush(commands: at..<at + 1, layer: inside, begins: false))
+            } else if kind == .BeginMaskedContent {
+                if !open.isEmpty {
+                    open[open.count - 1].commands = open[open.count - 1].commands.lowerBound..<at + 1
+                }
+            } else if kind.isPop {
+                if let last = open.popLast() {
+                    if last.begins {
+                        found[last.layer!].commands = found[last.layer!].commands.lowerBound..<at + 1
                     }
                 }
-                case _ => {
-                    let drawn = list.bounds(at: at)
-                    if let layer = open.last ?? none {
-                        if !drawn.isEmpty {
-                            let held = found[layer].bounds
-                            found[layer].bounds = held.isEmpty ? drawn : held.union(drawn)
-                        }
-                    }
+            } else if let layer = inside {
+                let drawn = list.bounds(at: at)
+                if !drawn.isEmpty {
+                    let held = found[layer].bounds
+                    found[layer].bounds = held.isEmpty ? drawn : held.union(drawn)
                 }
             }
         }
@@ -75,36 +90,88 @@ public struct PreviewLayer: Sendable {
         return found
     }
 
+    // The id a marker's push names, or none for any other command.
+    static fn marker(_ command: DrawCommand) -> Int? {
+        match command {
+            case .PushMarker(let id) => return id
+            case _                   => return none
+        }
+    }
+
     // The number an editor knows the element of a marker by: its number in
     // the style store and one (`Inspection`), or none for a marker that is no
     // such number.
     static fn element(ofMarker number: Int) -> Int? => number >= 0 && number < Int.max ? number + 1 : none
 
-    // What one of the layers draws, and nothing of those inside it.
+    // What one of the layers draws, and nothing of those inside it: its own
+    // commands, inside the pushes it is inside of. No other command of the
+    // list is looked at, so that a view for each layer costs no more than the
+    // whole picture does.
     static fn part(_ list: DrawList, _ layers: PreviewLayer[], _ index: Int) -> DrawList {
-        let inside = layers[index].commands
-        var others: Range<Int>[] = []
-        for layer in layers {
-            if layer.parent == index {
-                others.append(layer.commands)
+        // Innermost first.
+        var pushes: Range<Int>[] = []
+        var reach: Int? = index
+        while let at = reach {
+            for push in layers[at].around.reversed() {
+                pushes.append(push)
             }
+
+            reach = layers[at].parent
         }
 
         var recorder = DrawRecorder()
-        recorder.append(list, where: { at in
-            if !inside.contains(at) {
-                return false
+        for push in pushes.reversed() {
+            recorder.append(list, commands: push)
+        }
+
+        // The layers are in the order they are drawn, those inside this one
+        // after it.
+        let inside = layers[index].commands
+        var from = inside.lowerBound
+        var next = index + 1
+        while next < layers.count && layers[next].commands.lowerBound < inside.upperBound {
+            if layers[next].parent == index {
+                recorder.append(list, commands: from..<layers[next].commands.lowerBound)
+                from = layers[next].commands.upperBound
             }
 
-            for other in others {
-                if other.contains(at) {
-                    return false
-                }
-            }
+            next += 1
+        }
 
-            return true
-        })
+        recorder.append(list, commands: from..<inside.upperBound)
+        for push in pushes {
+            PreviewLayer.pop(list.command(at: push.lowerBound).kind, &recorder, isMasking: push.count > 1)
+        }
 
         return recorder.list
     }
+
+    // Takes off what a push of a kind put on. `isMasking` says a mask is
+    // drawn and shows what is inside it; else this is a part of its drawing.
+    static fn pop(_ push: DrawCommandKind, _ recorder: inout DrawRecorder, isMasking: Bool) {
+        match push {
+            case .PushClip      => recorder.popClip()
+            case .PushLayer     => recorder.popLayer()
+            case .PushTransform => recorder.popTransform()
+            case .PushMarker    => recorder.popMarker()
+            case .PushFilter    => recorder.popFilter()
+            case .PushMask => {
+                if !isMasking {
+                    recorder.beginMaskedContent()
+                }
+
+                recorder.popMask()
+            }
+            case _ => { }
+        }
+    }
+}
+
+// A push that is open while a list is read: its command, or a mask's with what
+// draws it, the layer that what is inside it is of, and whether it is that
+// layer's marker.
+struct OpenPush {
+    var commands: Range<Int>
+    var layer: Int?
+    var begins: Bool
 }
