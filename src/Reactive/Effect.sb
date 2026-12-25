@@ -19,6 +19,17 @@ module Anbu.Reactive
 /// against, so the failure is kept on the effect and reported to the
 /// scheduler's `suspended` hook instead.
 ///
+/// **What a run makes is the run's.** An effect made while the action runs,
+/// and under no `Owner` of its own, is disposed before the next run and with
+/// the effect, as is what `ReactiveGraph.onCleanup` was given meanwhile: a
+/// timer is stopped or a listener taken off there. An effect that asks for
+/// neither pays nothing for it.
+///
+/// **The outer effect runs first.** One flush runs an effect before those
+/// inside it — those of an owner made under its own, or in its action — so
+/// that one that takes a branch out does so before the branch reads what the
+/// condition ruled out.
+///
 /// ```sable
 /// let graph = ReactiveGraph()
 /// let scheduler = EffectScheduler(in: graph)
@@ -33,17 +44,37 @@ module Anbu.Reactive
 /// watch.dispose()
 /// ```
 public class Effect: ReactiveNode {
-    let action: () throws -> Void
+    // None once it is disposed, so that what it captured goes.
+    var action: (() throws -> Void)?
     let scheduler: EffectScheduler
+    package let file: String
+    package let line: Int
 
     /// Where this effect was declared: the file and line of the call that
     /// made it, which is what a report of a suspended one names.
-    public let origin: String
+    public var origin: String => "\(file):\(line)"
 
     var lastFlushId = 0
     var runsInFlush = 0
-    var isQueued = false
     var hasRun = false
+
+    // Whether it waits in the scheduler's queue, and its place there.
+    var isQueued = false
+    var queuePlace = 0
+
+    // How many owners and effects it is inside: which line of the queue it
+    // waits in.
+    var depth = 0
+
+    // What owns what the last run made, or none where it made nothing. Made
+    // by the run, so never an owner that holds the effect.
+    @sideways
+    var made: Owner? = none
+
+    /// Whether what its action makes is another's to end: a markup binding's,
+    /// whose elements last longer than the run that built them. Set before
+    /// its first run.
+    package var ownsNothing = false
 
     // The owner it is disposed with, and its place among that one's effects.
     weak var holder: Owner? = none
@@ -75,7 +106,8 @@ public class Effect: ReactiveNode {
     /// flush. Whatever `action` reads becomes its dependency set.
     ///
     /// An effect made while an `Owner` is running belongs to that owner and
-    /// is disposed with it.
+    /// is disposed with it; one made in another effect's action, under no
+    /// owner, belongs to that run of it.
     public init(
         on scheduler: EffectScheduler = EffectScheduler.shared,
         file: String = #file,
@@ -84,11 +116,18 @@ public class Effect: ReactiveNode {
     ) {
         self.action = action
         self.scheduler = scheduler
-        origin = "\(file):\(line)"
+        self.file = file
+        self.line = line
         super.init(in: scheduler.graph)
 
         if let owner = scheduler.graph.activeOwner {
             owner.adopt(self)
+        } else if let running = scheduler.graph.activeEffect {
+            if running.ownsNothing {
+                depth = running.depth + 1
+            } else {
+                running.ownerOfRun().adopt(self)
+            }
         }
 
         schedule()
@@ -128,11 +167,9 @@ public class Effect: ReactiveNode {
             return
         }
 
-        let queued = isQueued
-        _ = runFromScheduler(scheduler, flushId: scheduler.flushId)
         // It keeps the place in the queue it was made with, where the flush
         // finds whether anything changed since.
-        isQueued = queued
+        _ = runFromScheduler(scheduler, flushId: scheduler.flushId)
     }
 
     /// Unhooks the effect from everything it reads. It will not run again.
@@ -159,11 +196,20 @@ public class Effect: ReactiveNode {
         }
 
         isDisposed = true
+        action = none
         detachFromGraph()
+        if isQueued {
+            isQueued = false
+            scheduler.queue.remove(self)
+        }
+
         if let owner = holder {
             holder = none
             owner.release(self)
         }
+
+        // Kept, disposed, for what the rest of a run in progress makes.
+        made?.dispose()
 
         if endsMore {
             disposing()
@@ -236,6 +282,52 @@ public class Effect: ReactiveNode {
         invalidate()
     }
 
+    /// Why it is suspended, in a sentence that names where it was declared:
+    /// what it threw, or that it kept waking itself. None where it is not.
+    ///
+    /// ```sable
+    /// let graph = ReactiveGraph()
+    /// let scheduler = EffectScheduler(in: graph)
+    /// scheduler.suspended = { _ in }
+    /// let count = Signal(0, in: graph)
+    /// let watch = Effect(on: scheduler) { count.value = count.value + 1 }
+    /// assert(watch.suspension == none)
+    /// scheduler.flush()
+    /// assert(watch.suspension!.contains("kept waking itself"))
+    /// assert(watch.suspension!.contains(watch.origin))
+    /// watch.dispose()
+    /// ```
+    public var suspension: String? {
+        get {
+            if !isSuspended {
+                return none
+            }
+
+            if let error = failure {
+                return "the effect made at \(origin) is suspended: it threw \(error)"
+            }
+
+            return "the effect made at \(origin) is suspended: it kept waking itself, as one does "
+                + "that writes what it reads, and had run \(runsInFlush) times in one flush"
+        }
+    }
+
+    // What owns what the run in progress makes. One disposed meanwhile
+    // disposes it at once.
+    fn ownerOfRun() -> Owner {
+        if let held = made {
+            return held
+        }
+
+        let owner = Owner(in: graph, depth: depth)
+        if isDisposed {
+            owner.dispose()
+        }
+
+        made = owner
+        return owner
+    }
+
     override fn onDependencyMayHaveChanged() {
         schedule()
     }
@@ -243,8 +335,6 @@ public class Effect: ReactiveNode {
     /// Runs the effect if it still should be; gives back whether the action
     /// actually ran. Called only by the scheduler.
     fn runFromScheduler(_ owner: EffectScheduler, flushId: Int) -> Bool {
-        isQueued = false
-
         if isDisposed || isSuspended {
             return false
         }
@@ -278,19 +368,35 @@ public class Effect: ReactiveNode {
             return false
         }
 
+        if let last = made {
+            made = none
+            last.dispose()
+        }
+
+        guard let work = action else {
+            // Disposed by a clean-up of its own.
+            return false
+        }
+
         runsInFlush += 1
         hasRun = true
 
         var threw = false
         let consumer = beforeComputation()
+        let around = graph.activeOwner
+        let outer = graph.activeEffect
+        graph.activeOwner = none
+        graph.activeEffect = self
         do {
-            try action()
+            try work()
         } catch {
             isSuspended = true
             failure = error
             threw = true
         }
 
+        graph.activeEffect = outer
+        graph.activeOwner = around
         afterComputation(consumer)
         if isDisposed {
             // While it ran: what it read after that recorded an edge again.
@@ -302,6 +408,23 @@ public class Effect: ReactiveNode {
         }
 
         return true
+    }
+
+    // Puts it inside an owner that is `depth` deep less one, in the queue
+    // too.
+    fn move(toDepth next: Int) {
+        if next == depth {
+            return
+        }
+
+        if isQueued {
+            scheduler.queue.remove(self)
+        }
+
+        depth = next
+        if isQueued {
+            scheduler.queue.append(self)
+        }
     }
 
     fn schedule() {
