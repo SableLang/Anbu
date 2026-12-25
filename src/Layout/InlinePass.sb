@@ -1064,6 +1064,7 @@ struct InlinePass {
             var ellipsisAt = F32.nan
             // Whether it is the last line the clamp shows, with more after.
             var isLastShown = false
+            scratch.shownWidth = .nan
             if mayReorder && !isDecided {
                 isDecided = true
                 reorders = needsBidi(index, streamBase, streamEnd, lineEnd, direction)
@@ -1086,6 +1087,7 @@ struct InlinePass {
                         // Cut in the order it is shown (`cutReordered`).
                         if isLastShown || overflowsLine(lineStart, lineEnd, lineAvailable, innerWidth, cloneBase) {
                             frame.ellipsis = ellipsis
+                            frame.isClamped = isLastShown
                         }
                     } else if isLastShown || lineBox.elides {
                         ellipsisAt = elideLine(lineStart, lineEnd, lineAvailable, ellipsis, isLastShown, innerWidth, cloneBase, performLayout)
@@ -1111,6 +1113,7 @@ struct InlinePass {
                     innerWidth,
                     lineStartInset,
                     lineAvailable - taken,
+                    align == .Justify ? .unexpandable(tree.lineBoxStyleAt(index).alignLast) : align,
                     flipped ? metrics.height - metrics.ascent + lineTop : lineTop + metrics.ascent,
                     ellipsis,
                     align
@@ -1127,6 +1130,11 @@ struct InlinePass {
                 frame.top = lineTop
                 frame.metrics = metrics
                 frame.align = align
+                frame.shown = scratch.shownWidth
+                if align == .Justify {
+                    frame.unexpandable = .unexpandable(tree.lineBoxStyleAt(index).alignLast)
+                }
+
                 // One cut in its own order, as nothing on it asks for
                 // another, is shown in it.
                 let isCut = reorders && (clamps || lineBox.elides) && (!ellipsisAt.isNaN || holdsEllipsis(lineStart, lineEnd))
@@ -1645,6 +1653,11 @@ struct InlinePass {
     // which is NaN of every other line. An atomic box past the cut is not drawn
     // either, and one that is the line's first content is never cut (CSS
     // Overflow 3 § 4.2): the ellipsis is after it.
+    //
+    // A line a clamp ends with is aligned with its ellipsis on it (CSS
+    // Overflow 4 § 4.2), and justified by the spaces drawn alone: how wide
+    // the two are is `InlineScratch.shownWidth`, in what the line's items
+    // take, and what is not drawn of a text has no space to stretch.
     @inline(never)
     private fn elideLine(
         _ lineStart: Int,
@@ -1669,6 +1682,8 @@ struct InlinePass {
         var after = F32.nan
         var cut = false
         var pen = clonedStart
+        // Where what is drawn ends.
+        var drawn = clonedStart
         var i = lineStart
         while i < lineEnd {
             let item = scratch.items[i]
@@ -1682,6 +1697,11 @@ struct InlinePass {
 
                 if cut {
                     scratch.pieces[at].elidedFrom = piece.start
+                    if always {
+                        scratch.pieces[at].expansions = 0
+                        scratch.pieces[at].trailingExpansions = 0
+                    }
+
                     continue
                 }
 
@@ -1692,6 +1712,7 @@ struct InlinePass {
 
                 if pen + piece.advance <= room + tolerance {
                     pen += piece.advance
+                    drawn = pen
                     last = at
                     after = .nan
                     continue
@@ -1704,6 +1725,19 @@ struct InlinePass {
                 )
                 let end = shorter.end < piece.start ? piece.start : (shorter.end > piece.end ? piece.end : shorter.end)
                 scratch.pieces[at].elidedFrom = end
+                if end > piece.start {
+                    drawn = pen + LayoutMath.smaller(shorter.advance, piece.advance)
+                }
+
+                if always {
+                    let counted = end > piece.start ? shorter.expansions + shorter.trailingExpansions : 0
+                    scratch.pieces[at].expansions = counted < piece.expansions ? counted : piece.expansions
+                    scratch.pieces[at].trailingExpansions = 0
+                    if last >= 0 && end <= piece.start {
+                        scratch.pieces[last].trailingExpansions = 0
+                    }
+                }
+
                 if end > piece.start || last < 0 {
                     scratch.pieces[at].ellipsis = true
                 } else {
@@ -1741,6 +1775,7 @@ struct InlinePass {
                 }
 
                 pen += width
+                drawn = pen
                 last = -1
                 after = pen
             } else if item.kind == .Open {
@@ -1748,6 +1783,11 @@ struct InlinePass {
             } else if item.kind == .Close {
                 pen += endEdge(of: item, innerWidth)
             }
+        }
+
+        if always {
+            drawn += ellipsis
+            scratch.shownWidth = (cut ? drawn : LayoutMath.larger(drawn, pen)) - clonedStart
         }
 
         if cut {
@@ -1913,13 +1953,15 @@ struct InlinePass {
         _ innerWidth: F32,
         _ lineStartInset: F32,
         _ available: F32,
+        _ unexpandable: LineAlign,
         _ baseline: F32,
         _ ellipsis: F32,
         _ align: LineAlign
     ) {
-        var pen = at + lineStartInset + textAlignOffset(align, direction, lineStart, lineEnd, innerWidth, available)
-        if align == .Justify {
-            let spacing = justifiedSpacing(lineStart, lineEnd, innerWidth, available)
+        let extent = scratch.shownWidth.isNaN ? lineExtent(lineStart, lineEnd, innerWidth) : scratch.shownWidth
+        let spacing = align == .Justify ? justifiedSpacing(lineStart, lineEnd, available - extent) : 0
+        var pen = at + lineStartInset + textAlignOffset(spacing > 0 ? align : unexpandable, direction, available - extent)
+        if spacing > 0 {
             for i in lineStart..<lineEnd {
                 if scratch.items[i].kind == .Text && scratch.pieces[i].holdsText {
                     pen += spacing * F32(InlinePass.expansions(scratch.pieces[i]))
@@ -2925,6 +2967,7 @@ struct InlinePass {
         kept.isTabbed = piece.isTabbed
         kept.endsTabbed = piece.endsTabbed
         kept.hyphenAfter = piece.endsText ? piece.hyphenAfter : 0
+        kept.isBroken = piece.isBroken
         scratch.setPiece(cursor, kept)
     }
 
@@ -3800,16 +3843,11 @@ struct InlinePass {
     // so a positive offset is towards the inline END in either direction.
     // Content wider than its line is not pulled backwards: it overflows
     // past the end edge whatever the alignment, because centring it would
-    // hide its beginning. `shown` is how wide the content is where that is
-    // not the extent of its items, or NaN.
+    // hide its beginning. `slack` is what of the line it leaves.
     private fn textAlignOffset(
         _ textAlign: LineAlign,
         _ direction: WritingDirection,
-        _ lineStart: Int,
-        _ lineEnd: Int,
-        _ innerWidth: F32,
-        _ lineAvailable: F32,
-        _ shown: F32 = .nan
+        _ slack: F32
     ) -> F32 {
         let resolved = textAlign.resolved(direction)
         let startSide = direction == .Rtl ? .Right : LineAlign.Left
@@ -3817,8 +3855,7 @@ struct InlinePass {
             return 0
         }
 
-        let slack = lineAvailable - (shown.isNaN ? lineExtent(lineStart, lineEnd, innerWidth) : shown)
-        if slack <= 0 {
+        if !(slack > 0) {
             return 0
         }
 
@@ -3826,10 +3863,10 @@ struct InlinePass {
     }
 
     // How much wider each word separator on a justified line is drawn:
-    // what the line does not fill over how many there are on it, or zero
-    // where it has none or is full.
+    // what the line does not fill, `slack`, over how many there are on it,
+    // or zero where it has none or is full.
     @inline(never)
-    private fn justifiedSpacing(_ lineStart: Int, _ lineEnd: Int, _ innerWidth: F32, _ lineAvailable: F32) -> F32 {
+    private fn justifiedSpacing(_ lineStart: Int, _ lineEnd: Int, _ slack: F32) -> F32 {
         var count = 0
         // From the line's end: what comes before its last tab stretches no
         // more, whichever text the tab is in.
@@ -3853,12 +3890,7 @@ struct InlinePass {
             }
         }
 
-        if count == 0 {
-            return 0
-        }
-
-        let slack = lineAvailable - lineExtent(lineStart, lineEnd, innerWidth)
-        return slack > 0 ? slack / F32(count) : 0
+        return count > 0 && slack > 0 ? slack / F32(count) : 0
     }
 
     // How many of a piece's characters a justified line stretches: the
@@ -3899,9 +3931,20 @@ struct InlinePass {
         let available = clones
             ? frame.available - clonedEdges(frame.start, frame.end, frame.openBase, innerWidth)
             : frame.available
-        var x = frame.startInset + textAlignOffset(frame.align, direction, frame.start, frame.end, innerWidth, available)
+        var x = frame.startInset
         // A justified line's slack, shared among its word separators.
-        let spacing = frame.align == .Justify ? justifiedSpacing(frame.start, frame.end, innerWidth, available) : 0
+        var spacing: F32 = 0
+        if frame.align != .Start {
+            let slack = available - (frame.shown.isNaN ? lineExtent(frame.start, frame.end, innerWidth) : frame.shown)
+            var align = frame.align
+            if align == .Justify {
+                spacing = justifiedSpacing(frame.start, frame.end, slack)
+                align = spacing > 0 ? align : frame.unexpandable
+            }
+
+            x += textAlignOffset(align, direction, slack)
+        }
+
         // Every box still open when the last line ended reopens at THIS
         // line's start, all at the same x however deeply they nest: a
         // continuation carries no start edge — unless the box clones its
@@ -3965,6 +4008,7 @@ struct InlinePass {
                     scratch.pendingElided = piece.elidedFrom
                     scratch.pendingEllipsis = piece.ellipsis
                     scratch.pendingHyphenated = piece.isHyphenated
+                    scratch.pendingBroken = piece.isBroken
                     scratch.pendingBaseline = frame.top + anchorBaseline(leaf.root, frame.metrics) + leaf.drop
                     x += width
                 }
@@ -4205,7 +4249,8 @@ struct InlinePass {
                     origin: scratch.pendingOrigin,
                     elidedFrom: scratch.pendingElided,
                     ellipsis: scratch.pendingEllipsis,
-                    isHyphenated: scratch.pendingHyphenated
+                    isHyphenated: scratch.pendingHyphenated,
+                    isBroken: scratch.pendingBroken
                 )
                 scratch.pendingSlot = -1
             }
@@ -4692,6 +4737,25 @@ struct InlinePass {
         return piece.origin + before.advance
     }
 
+    // How many of a part's characters that a justified line stretches are
+    // drawn: all but those after where a cut line leaves off.
+    private fn shownExpansions(_ segment: InlineSegment) -> Int {
+        let all = segment.expansions + segment.trailing
+        if all == 0 || segment.elidedFrom < 0 {
+            return all
+        }
+
+        if segment.elidedFrom <= segment.from {
+            return 0
+        }
+
+        let measured = tree.textPiece(
+            scratch.items[segment.item].node,
+            InlineTextRequest(start: segment.from, room: 0, closing: 0, force: true, end: segment.elidedFrom, origin: segment.origin)
+        )
+        return all.min(other: measured.expansions + measured.trailingExpansions)
+    }
+
     // How much wider each word separator of a reordered justified line
     // is drawn: `slack` over how many its parts of text have, each part
     // given its count (`InlineSegment.expansions`) on the way. A part
@@ -4716,10 +4780,13 @@ struct InlinePass {
                 var trailing = piece.trailingExpansions
                 var isTabbed = piece.isTabbed
                 var endsTabbed = piece.endsTabbed
-                if segment.from != piece.start || segment.to != piece.end {
+                let isShortened = segment.drawnFrom >= 0
+                let from = isShortened ? segment.drawnFrom : segment.from
+                if from != piece.start || segment.to != piece.end {
+                    let origin = isShortened ? partOrigin(segment.item, from) : segment.origin
                     let measured = tree.textPiece(
                         item.node,
-                        InlineTextRequest(start: segment.from, room: 0, closing: 0, force: true, end: segment.to, origin: segment.origin)
+                        InlineTextRequest(start: from, room: 0, closing: 0, force: true, end: segment.to, origin: origin)
                     )
                     expansions = measured.expansions
                     trailing = measured.trailingExpansions
@@ -4750,7 +4817,7 @@ struct InlinePass {
                 scratch.segments[k].expansions = 0
                 scratch.segments[k].trailing = 0
             } else {
-                count += segment.expansions + segment.trailing
+                count += shownExpansions(scratch.segments[k])
             }
         }
 
@@ -4884,12 +4951,25 @@ struct InlinePass {
             k += 1
         }
 
+        // The edges the boxes that clone theirs add are no room to align
+        // into: `placeLine`'s.
+        let available = tree.hasClonedDecorations
+            ? frame.available - clonedEdges(lineStart, lineEnd, openBase, innerWidth)
+            : frame.available
+        // Of a cut line, how wide what is shown of it is with the ellipsis.
+        // One a clamp ends with is aligned so (CSS Overflow 4 § 4.2); any
+        // other overflows, and starts at its start edge.
+        var shown = frame.ellipsis.isNaN
+            ? frame.ellipsis
+            : cutReordered(frame.ellipsis, segmentBase, available, lineDirection)
         // A justified line's slack, shared among the word separators of
         // every part of its text, each part as much wider as it has.
         scratch.pendingSpacing = 0
-        // Not of one that is cut, which its words do not fill.
-        if frame.align == .Justify && frame.ellipsis.isNaN {
-            let spacing = bidiSpacing(segmentBase, frame.available - extent)
+        var align = shown.isNaN || frame.isClamped ? frame.align : .Start
+        if align == .Justify {
+            align = frame.unexpandable
+            let slack = shown.isNaN ? frame.available - extent : available - shown
+            let spacing = bidiSpacing(segmentBase, slack)
             if spacing > 0 {
                 k = segmentBase
                 while k < scratch.segmentTop {
@@ -4905,19 +4985,16 @@ struct InlinePass {
                 }
 
                 scratch.pendingSpacing = spacing
+                align = .Start
+                shown += shown.isNaN ? 0 : slack
             }
         }
 
-        // The edges the boxes that clone theirs add are no room to align
-        // into: `placeLine`'s.
-        let available = tree.hasClonedDecorations
-            ? frame.available - clonedEdges(lineStart, lineEnd, openBase, innerWidth)
-            : frame.available
-        // What is shown of a cut one is aligned with its ellipsis on it.
-        let shown = frame.ellipsis.isNaN
-            ? frame.ellipsis
-            : cutReordered(frame.ellipsis, segmentBase, available, lineDirection)
-        let offset = textAlignOffset(frame.align, lineDirection, lineStart, lineEnd, innerWidth, available, shown)
+        var offset: F32 = 0
+        if align != .Start {
+            offset = textAlignOffset(align, lineDirection, available - (shown.isNaN ? lineExtent(lineStart, lineEnd, innerWidth) : shown))
+        }
+
         var x = lineDirection == .Ltr
             ? frame.insetLeft + startInset + offset
             : frame.outerWidth - frame.insetRight - startInset - offset - extent
@@ -5385,7 +5462,8 @@ struct InlinePass {
                 level: segment.level,
                 origin: isShortened ? partOrigin(segment.item, segment.drawnFrom) : segment.origin,
                 elidedFrom: segment.elidedFrom,
-                isHyphenated: scratch.pieces[segment.item].isHyphenated && segment.to == scratch.pieces[segment.item].end
+                isHyphenated: scratch.pieces[segment.item].isHyphenated && segment.to == scratch.pieces[segment.item].end,
+                isBroken: scratch.pieces[segment.item].isBroken && segment.to == scratch.pieces[segment.item].end
             )
             appendPlacedFragment(slot, left, right, extent.top, extent.height, startIsLeft ? before : after, startIsLeft ? after : before, piece)
         }
