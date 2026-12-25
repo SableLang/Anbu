@@ -5,7 +5,7 @@ import Sable.Syntax
 /// The cascade: what one element's properties are, given the rules, what it
 /// inherits, and what it carries of its own.
 ///
-/// Four nested tie-breaks, in `CascadePrecedence`, and everything else here is
+/// Five nested tie-breaks, in `CascadePrecedence`, and everything else here is
 /// about not doing work: the index hands over the candidates that could match,
 /// the conditional groups are an integer compare each, and the answer is
 /// interned so that a thousand cells that resolve alike share one
@@ -15,8 +15,9 @@ import Sable.Syntax
 ///
 /// 1. the declarations the rules offer, each with its precedence, and the
 ///    element's own inline block above all of them at the same importance;
-/// 2. the CSS-wide keywords — `inherit`, `initial`, `unset` — which are about
-///    *where a value comes from* rather than what it is;
+/// 2. the CSS-wide keywords — `inherit`, `initial`, `unset`, `revert`,
+///    `revert-layer` — which are about *where a value comes from* rather than
+///    what it is;
 /// 3. inheritance, for the properties the cascade did not settle;
 /// 4. `var()` substitution, which is at computed-value time and therefore
 ///    after inheritance — so a child's `var(--accent)` sees the `--accent` it
@@ -57,13 +58,13 @@ public final class StyleResolver {
 
     /// How many cascades have been run, which is what a test counts to say
     /// that invalidation restyled what it must and nothing else.
-    public var cascades: Int = 0
+    public private(set) var cascades: Int = 0
 
     /// How many of those cascades took the style of an element before it
     /// instead of building one: an element with no block of its own, no
     /// `@scope` rule among those that match it, and the same rules matching
     /// it under the same parent style as one before it (#152).
-    public var shares: Int = 0
+    public private(set) var shares: Int = 0
 
     /// How many styles it keeps to share; forgotten, all of them, once there
     /// are `sharingLimit`, and when a rule or a registration is added.
@@ -87,7 +88,6 @@ public final class StyleResolver {
     var winners: [Int: Winner] = [:]
     var candidates: Int[] = []
     var wideKeywords: [Int: Int] = [:]
-    var typeChecks: [Int: Bool] = [:]
 
     // For each property by its id, whether it is a custom one: 0 not asked
     // yet, 1 no, 2 yes. An array rather than a dictionary, as the cascade
@@ -101,6 +101,39 @@ public final class StyleResolver {
     var resolutions: VarSubstitution?[] = []
     var matched: Int[] = []
     var scratchPairs: Declaration[] = []
+    var scratchCustom: Declaration[] = []
+
+    // The cascade each property was last given a value in, by its id, and the
+    // number of the cascade: what `initialValues` asks which have none by.
+    var givenIn: Int[] = []
+    var givenNow: Int = 0
+
+    // What holds the registered custom properties to their types.
+    let types: RegisteredTypes
+
+    // What a 'revert' or a 'revert-layer' goes back to, for the cascade that
+    // is running: the rules of an '@scope' that apply and how far their roots
+    // are, the element's own block, the properties that won with one of the
+    // two, and what each was rolled back over (`rolledBack`).
+    var scopedMatched: Int[] = []
+    var scopedProximities: Int[] = []
+    var ownBlock: InlineStyleId? = none
+    var reverting: Int[] = []
+    var rollbacks: [Int: Rollback] = [:]
+
+    // The group the 'var()'s are being substituted against, or -1.
+    var substituting: Int = -1
+
+    // For the cascade that is running, the nearest root of an '@scope' at or
+    // above an element, -1 for none, by the group and the element; and
+    // whether an element is in the scope of a root.
+    var scopeRoots: [Int: Int] = [:]
+    var scopePlaces: [ScopePlace: Bool] = [:]
+
+    /// How many selectors of an `@scope`'s start or end have been matched,
+    /// which is what a test counts to say that each is asked once of an
+    /// element and a root.
+    public private(set) var scopeTests: Int = 0
 
     // Made by the first build, so a resolver that never cascades makes none.
     var probe: ComputedStyle? = none
@@ -134,7 +167,6 @@ public final class StyleResolver {
     var stampRegistrations: Int = -1
     var stampLayers: Int = -1
     let registry: PropertyRegistry
-    var valueParser: StyleValueParser? = none
     let colour: Int
 
     /// A resolver over one rule set.
@@ -145,6 +177,7 @@ public final class StyleResolver {
         matcher = SelectorMatcher(table: rules.selectors)
         registry = rules.registry
         inherited = InheritedProperties(properties: rules.properties, registry: registry)
+        types = RegisteredTypes(rules: rules, inherited: inherited)
         colour = rules.properties.intern("color")
     }
 
@@ -268,6 +301,12 @@ public final class StyleResolver {
 
         winners.removeAll(keepingCapacity: true)
         matched.removeAll(keepingCapacity: true)
+        ownBlock = inline
+        forgetScopes()
+        if !rollbacks.isEmpty {
+            rollbacks.removeAll(keepingCapacity: true)
+        }
+
         // An element with no block of its own and no '@scope' rule among those
         // that match it gets the style of any element before it that matched
         // the same rules under the same parent style: what it is cascaded
@@ -323,6 +362,8 @@ public final class StyleResolver {
                     if rule.selector.pseudoElement == pseudo {
                         if let proximity = nearestRoot(nodes, element, rule) {
                             offerScoped(rule, proximity)
+                            scopedMatched.append(order)
+                            scopedProximities.append(proximity)
                             shareable = false
                             offeredScoped = true
                         }
@@ -430,7 +471,7 @@ public final class StyleResolver {
         sharingParents.removeAll(keepingCapacity: true)
         sharingRules.removeAll(keepingCapacity: true)
         sharingStyles.removeAll(keepingCapacity: true)
-        typeChecks.removeAll(keepingCapacity: true)
+        types.forget()
         forgetGroups()
         stampRules = rules.count
         stampRegistrations = registry.generation
@@ -521,20 +562,71 @@ public final class StyleResolver {
             return none
         }
 
-        var root = element
+        var root = scopeRoot(nodes, element, group)
+        var at = element
         var distance = 0
         while root.isValid {
-            if isRoot(nodes, root, group) && inScope(nodes, element, root, group) {
-                if matcher.matches(nodes, element, rule.selector, scope: root) {
-                    return distance
-                }
+            while at != root {
+                at = nodes.parent(of: at)
+                distance += 1
             }
 
-            root = nodes.parent(of: root)
-            distance += 1
+            if inScope(nodes, element, root, group) && matcher.matches(nodes, element, rule.selector, scope: root) {
+                return distance
+            }
+
+            root = scopeRoot(nodes, nodes.parent(of: root), group)
         }
 
         return none
+    }
+
+    // Forgets what is known of the '@scope's' roots, which is of one element
+    // and those above it as they are.
+    fn forgetScopes() {
+        if !scopedMatched.isEmpty {
+            scopedMatched.removeAll(keepingCapacity: true)
+            scopedProximities.removeAll(keepingCapacity: true)
+        }
+
+        if !scopeRoots.isEmpty {
+            scopeRoots.removeAll(keepingCapacity: true)
+            scopePlaces.removeAll(keepingCapacity: true)
+        }
+    }
+
+    // The nearest root of a scope at or above an element, or none. Kept for
+    // each element on the way, as a scope inside this one asks it of all of
+    // them, and would ask the whole climb again for each.
+    fn scopeRoot<Nodes: StyleNodes>(_ nodes: Nodes, _ element: StyleNodeId, _ group: Int) -> StyleNodeId {
+        var found = StyleNodeId.invalid
+        var at = element
+        while at.isValid {
+            if let held = scopeRoots[group << 32 | at.index] {
+                found = held < 0 ? .invalid : StyleNodeId(held)
+                break
+            }
+
+            if isRoot(nodes, at, group) {
+                found = at
+                break
+            }
+
+            at = nodes.parent(of: at)
+        }
+
+        let last = at
+        at = element
+        while at.isValid {
+            scopeRoots[group << 32 | at.index] = found.isValid ? found.index : -1
+            if at == last {
+                break
+            }
+
+            at = nodes.parent(of: at)
+        }
+
+        return found
     }
 
     // Whether an element is a root of a scope: its start matches it — with
@@ -547,30 +639,31 @@ public final class StyleResolver {
                 return !nodes.parent(of: candidate).isValid
             }
 
-            return isRoot(nodes, candidate, enclosing)
+            return scopeRoot(nodes, candidate, enclosing) == candidate
         }
 
         guard let enclosing = outer else {
-            for selector in start {
-                if matcher.matches(nodes, candidate, selector) {
-                    return true
-                }
-            }
-
-            return false
+            return isAny(of: start, nodes, candidate, scope: .invalid)
         }
 
-        var above = candidate
+        var above = scopeRoot(nodes, candidate, enclosing)
         while above.isValid {
-            if isRoot(nodes, above, enclosing) && inScope(nodes, candidate, above, enclosing) {
-                for selector in start {
-                    if matcher.matches(nodes, candidate, selector, scope: above) {
-                        return true
-                    }
-                }
+            if inScope(nodes, candidate, above, enclosing) && isAny(of: start, nodes, candidate, scope: above) {
+                return true
             }
 
-            above = nodes.parent(of: above)
+            above = scopeRoot(nodes, nodes.parent(of: above), enclosing)
+        }
+
+        return false
+    }
+
+    fn isAny<Nodes: StyleNodes>(of selectors: CompiledSelector[:], _ nodes: Nodes, _ element: StyleNodeId, scope: StyleNodeId) -> Bool {
+        for selector in selectors {
+            scopeTests += 1
+            if matcher.matches(nodes, element, selector, scope: scope) {
+                return true
+            }
         }
 
         return false
@@ -584,22 +677,39 @@ public final class StyleResolver {
             return true
         }
 
+        var isInside = true
         var at = element
         while at.isValid {
-            for selector in end {
-                if matcher.matches(nodes, at, selector, scope: root) {
-                    return false
-                }
+            if let held = scopePlaces[ScopePlace(element: at.index, root: root.index, group: group)] {
+                isInside = held
+                break
+            }
+
+            if isAny(of: end, nodes, at, scope: root) {
+                isInside = false
+                break
             }
 
             if at == root {
-                return true
+                break
             }
 
             at = nodes.parent(of: at)
         }
 
-        return true
+        // What is so of the last of them is so of all below it.
+        let last = at
+        at = element
+        while at.isValid {
+            scopePlaces[ScopePlace(element: at.index, root: root.index, group: group)] = isInside
+            if at == last {
+                break
+            }
+
+            at = nodes.parent(of: at)
+        }
+
+        return isInside
     }
 
     fn offerScoped(_ rule: StyleRule, _ proximity: Int) {
@@ -701,55 +811,43 @@ public final class StyleResolver {
 
             // The CSS-wide keywords are about where a value comes from
             // rather than what it is, so they are settled here, before
-            // inheritance fills what nothing settled. This is 'place'
-            // written out, because the call cost the whole-cascade benchmark
-            // about 0.2 % of its instructions and this loop runs per
-            // property per element.
+            // inheritance fills what nothing settled. The start of 'place'
+            // is written out, because the call cost the whole-cascade
+            // benchmark about 0.2 % of its instructions and this loop runs
+            // per property per element.
             let wide = wideKeyword(winner.value)
-            if wide == 0 || (wide >= 5 && property != colour) {
+            if wide == 0 || (wide >= 6 && property != colour) {
                 pairs.append(Declaration(property: property, value: winner.value))
                 continue
             }
 
-            if wide == 6 {
-                pairs.append(Declaration(property: property, value: mixed(winner.value, parent)))
+            // 'revert' (4) and 'revert-layer' (5) want what the property has
+            // without the origin or the layer that won, once this walk is
+            // over.
+            if wide == 4 || wide == 5 {
+                reverting.append(property)
                 continue
             }
 
-            // 'revert' and 'revert-layer' (4) would need the value this
-            // property had in the previous origin or layer, which means
-            // cascading each apart; both are treated as 'unset' (3), as
-            // 'CssWideKeyword' says. 'initial' (2) — and 'unset' on a
-            // property that does not inherit — leaves the property out: an
-            // absent property *is* its initial value, so writing one in
-            // would be a second way to say the same thing that every reader
-            // would have to know about. One that the element tree inherits
-            // is the other way round ('placeComputed'). 'currentcolor' (5) as
-            // the value of 'color', which inherits, is 'inherit' (CSS Color 4
-            // § 7.2).
-            if placeComputed(property, wide, &pairs) {
-                continue
-            }
-
-            let takesParents = wide == 1 || (wide >= 3 && inherited.inherits(property))
-            if takesParents {
-                if let owner = parent {
-                    if let value = owner.anyValue(of: property) {
-                        pairs.append(Declaration(property: property, value: value))
-                    }
-                }
-            }
+            placeKeyword(property, winner.value, wide, parent, &pairs)
         }
 
+        if !reverting.isEmpty {
+            rollBack(&pairs, parent)
+        }
+
+        // What follows is inherited, and is of its type already.
+        let declared = pairs.count
+
         if apart {
-            return buildApart(parent, &pairs, ownCustom: ownCustom || inherited.anyRegistered)
+            return buildApart(parent, &pairs, declared, ownCustom: ownCustom || inherited.anyRegistered)
         }
 
         if let owner = parent {
             inherit(owner, &pairs)
         }
 
-        substitute(&pairs, parent)
+        substitute(&pairs, parent, declared)
         // One declaration per property — a winner each, then what inherits
         // where nothing won, then substitution one for one — so an unstable
         // sort leaves nothing to choose between, and the stable one would
@@ -792,7 +890,7 @@ public final class StyleResolver {
     // parent's with them, and they are taken out of its pairs into a style
     // of their own.
     @inline(never)
-    fn buildApart(_ parent: ComputedStyle?, _ pairs: inout Declaration[], ownCustom: Bool) -> ComputedStyle {
+    fn buildApart(_ parent: ComputedStyle?, _ pairs: inout Declaration[], _ declared: Int, ownCustom: Bool) -> ComputedStyle {
         var custom: ComputedStyle? = none
         if let owner = parent {
             inherit(owner, &pairs)
@@ -806,7 +904,7 @@ public final class StyleResolver {
         }
 
         if ownCustom {
-            substitute(&pairs, parent)
+            substitute(&pairs, parent, declared)
         } else {
             substituteVariables(&pairs, parent, inherited: custom)
         }
@@ -886,80 +984,62 @@ public final class StyleResolver {
         return made
     }
 
+    // The initial value of each registered property that nothing gave one, in
+    // one walk over the pairs and one over the registrations.
+    @inline(never)
     fn initialValues(_ pairs: inout Declaration[]) {
-        for registration in rules.registry.all {
-            guard let initial = registration.initialValue else {
-                continue
-            }
-
-            var present = false
-            for pair in pairs {
-                if pair.property == registration.property {
-                    present = true
-                    break
-                }
-            }
-
-            if !present {
-                pairs.append(Declaration(property: registration.property, value: initial))
-            }
+        let initials = registry.initials
+        if initials.isEmpty {
+            return
         }
-    }
 
-    fn typeCheck(_ pairs: inout Declaration[], _ parent: ComputedStyle?) {
-        var checked: Declaration[] = []
+        givenNow += 1
+        if givenIn.count < rules.properties.count {
+            givenIn.append(repeating: 0, count: rules.properties.count - givenIn.count)
+        }
+
         for pair in pairs {
-            guard let registration = rules.registry.registration(of: pair.property) else {
-                checked.append(pair)
-                continue
-            }
-
-            if accepts(registration, pair.value) {
-                checked.append(pair)
-                continue
-            }
-
-            // As though nothing had set it: the parent's value for one that
-            // inherits, otherwise the initial value — and with neither, the
-            // property is not there at all.
-            var fallback = registration.initialValue
-            if registration.inherits {
-                if let owner = parent {
-                    if let value = owner.anyValue(of: pair.property) {
-                        fallback = value
-                    }
-                }
-            }
-
-            if let value = fallback {
-                checked.append(Declaration(property: pair.property, value: value))
-            }
+            givenIn[pair.property] = givenNow
         }
 
-        pairs = checked
+        for initial in initials {
+            if givenIn[initial.property] != givenNow {
+                pairs.append(initial)
+            }
+        }
     }
 
-    // Whether a registered property takes a value, kept per value.
-    fn accepts(_ registration: PropertyRegistration, _ value: Int) -> Bool {
-        if registration.syntax.isUniversal {
-            return true
-        }
+    // The registered properties an element declares, the first 'declared' of
+    // the pairs, each held to its type (`RegisteredTypes.settled`). One with a
+    // 'var()' is when that is substituted (`VarSubstitution`).
+    @inline(never)
+    fn holdToTypes(_ pairs: inout Declaration[], _ parent: ComputedStyle?, _ declared: Int) {
+        var left = declared
+        var at = 0
+        while at < left {
+            let pair = pairs[at]
+            at += 1
+            if !isCustom(pair.property) || mentionsVar(pair.value) {
+                continue
+            }
 
-        let key = registration.property << 32 | value
-        if let held = typeChecks[key] {
-            return held
-        }
+            guard let registration = types.typed(pair.property) else {
+                continue
+            }
 
-        var parser = StyleValueParser(values: rules.values, keywords: rules.properties)
-        if let held = valueParser {
-            parser = held
-        } else {
-            valueParser = parser
-        }
+            if types.accepts(registration, pair.value) {
+                continue
+            }
 
-        let answer = registration.syntax.matches(rules.values.components(of: value), parser: parser)
-        typeChecks[key] = answer
-        return answer
+            let value = types.settled(pair.property, pair.value, parent: parent?.anyValue(of: pair.property) ?? -1)
+            if value >= 0 {
+                pairs[at - 1] = Declaration(property: pair.property, value: value)
+            } else {
+                at -= 1
+                left -= 1
+                pairs.remove(at: at)
+            }
+        }
     }
 
     // A settled value into the pairs, with a CSS-wide keyword given its
@@ -968,21 +1048,41 @@ public final class StyleResolver {
     // substituted shorthand.
     fn place(_ property: Int, _ value: Int, _ parent: ComputedStyle?, _ pairs: inout Declaration[]) {
         let wide = wideKeyword(value)
-        if wide == 0 || (wide >= 5 && property != colour) {
+        if wide == 0 || (wide >= 6 && property != colour) {
             pairs.append(Declaration(property: property, value: value))
             return
         }
 
-        if wide == 6 {
+        if wide == 4 || wide == 5 {
+            placeRolledBack(property, isOrigin: wide == 4, parent, &pairs)
+            return
+        }
+
+        placeKeyword(property, value, wide, parent, &pairs)
+    }
+
+    // What a CSS-wide keyword other than the two reverts stands for, into
+    // the pairs. 'inherit' (1) takes the parent's value, and 'unset' (3) where
+    // the property inherits. 'initial' (2) — and 'unset' on a property that
+    // does not inherit — leaves the property out: an absent property *is* its
+    // initial value, so writing one in would be a second way to say the same
+    // thing that every reader would have to know about. One that the element
+    // tree inherits is the other way round ('placeComputed'). 'currentcolor'
+    // (6) as the value of 'color', which inherits, is 'inherit' (CSS Color 4
+    // § 7.2).
+    @inline(never)
+    fn placeKeyword(_ property: Int, _ value: Int, _ wide: Int, _ parent: ComputedStyle?, _ pairs: inout Declaration[]) {
+        if wide == 7 {
             pairs.append(Declaration(property: property, value: mixed(value, parent)))
             return
         }
 
-        // 'inherit' takes the parent's value; 'unset' and both reverts (see
-        // 'build') take it where the property inherits; 'initial' leaves the
-        // property out.
         if placeComputed(property, wide, &pairs) {
             return
+        }
+
+        if wide == 1 {
+            inherited.takes(property)
         }
 
         let takesParents = wide == 1 || (wide >= 3 && inherited.inherits(property))
@@ -993,6 +1093,108 @@ public final class StyleResolver {
                 }
             }
         }
+    }
+
+    // The properties that won with 'revert' or 'revert-layer', into the pairs.
+    @inline(never)
+    fn rollBack(_ pairs: inout Declaration[], _ parent: ComputedStyle?) {
+        for property in reverting {
+            place(property, winners[property]!.value, parent, &pairs)
+        }
+
+        reverting.removeAll(keepingCapacity: true)
+    }
+
+    // A property rolled back over what won, into the pairs: 'unset' where
+    // nothing is left (CSS Cascading 5 § 7.3.4 and § 7.3.5).
+    @inline(never)
+    fn placeRolledBack(_ property: Int, isOrigin: Bool, _ parent: ComputedStyle?, _ pairs: inout Declaration[]) {
+        guard let value = rolledBack(property, isOrigin: isOrigin) else {
+            placeKeyword(property, ValueTable.missing, 3, parent, &pairs)
+            return
+        }
+
+        if substituting >= 0 && mentionsVar(value) {
+            placeSubstituted(property, value, in: substituting, parent, &pairs)
+            return
+        }
+
+        place(property, value, parent, &pairs)
+    }
+
+    // The value a property has without the origin ('revert') or the layer
+    // ('revert-layer') of the declaration that won, or none: what won is
+    // offered again without it, and again without that one's where it says
+    // the same. The element's own block is above every layer, and the rules in
+    // no layer are one of their own.
+    fn rolledBack(_ property: Int, isOrigin: Bool) -> Int? {
+        var without = rollbacks[property] ?? Rollback()
+        var wholeOrigin = isOrigin
+        while let won = strongest(property, without) {
+            without.leaveOut(won, wholeOrigin: wholeOrigin)
+            guard let next = strongest(property, without) else {
+                break
+            }
+
+            let wide = wideKeyword(next.value)
+            if wide != 4 && wide != 5 {
+                rollbacks[property] = without
+                return next.value
+            }
+
+            wholeOrigin = wide == 4
+        }
+
+        rollbacks[property] = without
+        return none
+    }
+
+    // The declaration of a property that wins among the rules that apply and
+    // the element's own block, but for what is left out.
+    fn strongest(_ property: Int, _ without: Rollback) -> Standing? {
+        var best: Standing? = none
+        for at in 0..<matched.count + scopedMatched.count {
+            let isScoped = at >= matched.count
+            let rule = rules.rule(at: isScoped ? scopedMatched[at - matched.count] : matched[at])
+            if without.leavesOut(rule.origin, layer: rule.layer) {
+                continue
+            }
+
+            for each in 0..<rule.declarationCount {
+                let declaration = rules.declaration(of: rule, at: each)
+                if declaration.property != property {
+                    continue
+                }
+
+                let precedence = CascadePrecedence(
+                    origin: CascadeRank.of(rule.origin, important: declaration.isImportant),
+                    layer: declaration.isImportant ? rules.layers.importantRank(rule.layer) : rules.layers.normalRank(rule.layer),
+                    specificity: rule.selector.specificity,
+                    proximity: isScoped ? scopedProximities[at - matched.count] : none,
+                    order: rule.order
+                )
+                if best == none || !best!.precedence.beats(precedence) {
+                    best = Standing(value: declaration.value, precedence: precedence, origin: rule.origin, layer: rule.layer, isInline: false)
+                }
+            }
+        }
+
+        if let written = ownBlock {
+            if !without.leavesOutBlock {
+                for declaration in longhands(of: written) {
+                    if declaration.property != property {
+                        continue
+                    }
+
+                    let precedence = CascadePrecedence(origin: CascadeRank.ofInline(important: declaration.isImportant), layer: .max, specificity: .zero, order: .max)
+                    if best == none || !best!.precedence.beats(precedence) {
+                        best = Standing(value: declaration.value, precedence: precedence, origin: .Author, layer: CascadeLayers.unlayered, isInline: true)
+                    }
+                }
+            }
+        }
+
+        return best
     }
 
     // A value of 'color' with 'currentcolor' in a 'color-mix()' or a
@@ -1098,16 +1300,14 @@ public final class StyleResolver {
     // it cost the whole-cascade benchmark a call a build it did not pay
     // before 'buildApart' (#223).
     @inline(always)
-    fn substitute(_ pairs: inout Declaration[], _ parent: ComputedStyle?) {
+    fn substitute(_ pairs: inout Declaration[], _ parent: ComputedStyle?, _ declared: Int) {
         if inherited.anyRegistered {
-            // Registered custom properties (#51): every one has its initial
-            // value where nothing gave it another, before 'var()' is
-            // substituted so a reference sees it; and a value not of its type
-            // is invalid at computed-value time once substitution is done.
+            // Registered custom properties (#51), before any 'var()' is
+            // substituted, so that a reference sees what they come to (CSS
+            // Properties and Values API 1 § 2.7): each held to its type, and
+            // every one with its initial value where nothing gave it another.
+            holdToTypes(&pairs, parent, declared)
             initialValues(&pairs)
-            substituteVariables(&pairs, parent, inherited: none)
-            typeCheck(&pairs, parent)
-            return
         }
 
         substituteVariables(&pairs, parent, inherited: none)
@@ -1138,9 +1338,10 @@ public final class StyleResolver {
         if let held = shared {
             group = customGroup(of: held)
         } else {
-            group = customGroup(pairs)
+            group = customGroup(pairs, parent)
         }
 
+        substituting = group
         var substituted: Declaration[] = []
         for pair in pairs {
             if !mentionsVar(pair.value) {
@@ -1174,59 +1375,49 @@ public final class StyleResolver {
                     continue
                 }
 
-                if let registration = rules.registry.registration(of: pair.property) {
-                    if !registration.syntax.isUniversal {
-                        var fallback = registration.initialValue
-                        if registration.inherits {
-                            if let owner = parent {
-                                if let value = owner.anyValue(of: pair.property) {
-                                    fallback = value
-                                }
-                            }
-                        }
-
-                        if let value = fallback {
-                            substituted.append(Declaration(property: pair.property, value: value))
-                        }
-                    }
-                }
-
                 continue
             }
 
-            let shorthand = rules.values.pendingShorthand(of: pair.value)
-            if let value = substitution(of: pair.value, in: group, for: shorthand == NameTable.missing ? pair.property : shorthand) {
-                if shorthand == NameTable.missing {
-                    // A CSS-wide keyword that is the whole of it is that
-                    // keyword (CSS Variables 1 § 3).
-                    place(pair.property, value, parent, &substituted)
-                    continue
-                }
+            placeSubstituted(pair.property, pair.value, in: group, parent, &substituted)
+        }
 
-                // A longhand of a shorthand that held a 'var()': the
-                // shorthand's value is substituted, then expanded, and this
-                // longhand takes its part — which may be 'initial', for a part
-                // the substituted value leaves out (CSS Variables 1 § 3).
-                if let part = rules.shorthands.value(of: pair.property, in: shorthand, value) {
-                    place(pair.property, part, parent, &substituted)
-                    continue
-                }
+        substituting = -1
+        pairs = substituted
+    }
+
+    // A value with a 'var()' in it into the pairs, substituted against a group
+    // of custom properties.
+    fn placeSubstituted(_ property: Int, _ written: Int, in group: Int, _ parent: ComputedStyle?, _ pairs: inout Declaration[]) {
+        let shorthand = rules.values.pendingShorthand(of: written)
+        if let value = substitution(of: written, in: group, for: shorthand == NameTable.missing ? property : shorthand) {
+            if shorthand == NameTable.missing {
+                // A CSS-wide keyword that is the whole of it is that
+                // keyword (CSS Variables 1 § 3).
+                place(property, value, parent, &pairs)
+                return
             }
 
-            // Invalid at computed-value time: the property behaves as though
-            // nothing had set it, which for an inherited one means the
-            // parent's value and not the next declaration down. Leaving it out
-            // and re-inheriting is exactly that.
-            if inherited.inherits(pair.property) {
-                if let owner = parent {
-                    if let value = owner.anyValue(of: pair.property) {
-                        substituted.append(Declaration(property: pair.property, value: value))
-                    }
-                }
+            // A longhand of a shorthand that held a 'var()': the
+            // shorthand's value is substituted, then expanded, and this
+            // longhand takes its part — which may be 'initial', for a part
+            // the substituted value leaves out (CSS Variables 1 § 3).
+            if let part = rules.shorthands.value(of: property, in: shorthand, value) {
+                place(property, part, parent, &pairs)
+                return
             }
         }
 
-        pairs = substituted
+        // Invalid at computed-value time: the property behaves as though
+        // nothing had set it, which for an inherited one means the parent's
+        // value and not the next declaration down. Leaving it out and
+        // re-inheriting is exactly that.
+        if inherited.inherits(property) {
+            if let owner = parent {
+                if let value = owner.anyValue(of: property) {
+                    pairs.append(Declaration(property: property, value: value))
+                }
+            }
+        }
     }
 
     // Whether a property is a custom one, kept per property rather than
@@ -1285,26 +1476,45 @@ public final class StyleResolver {
     // for every element that ended up with the same ones: under a theme that
     // is nearly every element, as the tokens are inherited from the root.
     // Each group is kept as its names and values, sorted by name, flat.
-    fn customGroup(_ pairs: Declaration[]) -> Int {
-        groupScratch.removeAll(keepingCapacity: true)
+    //
+    // After them, set off by a -1, come the registered ones whose value has a
+    // 'var()', each with what the parent has: what it is where the value turns
+    // out not to be of its type.
+    fn customGroup(_ pairs: Declaration[:], _ parent: ComputedStyle?) -> Int {
+        var custom = scratchCustom
+        scratchCustom = []
+        custom.removeAll(keepingCapacity: true)
         for pair in pairs {
-            if !isCustom(pair.property) {
-                continue
+            if isCustom(pair.property) {
+                custom.append(pair)
             }
-
-            groupScratch.append(pair.property)
-            groupScratch.append(pair.value)
-            var at = groupScratch.count - 2
-            while at >= 2 && groupScratch[at - 2] > pair.property {
-                groupScratch[at] = groupScratch[at - 2]
-                groupScratch[at + 1] = groupScratch[at - 1]
-                at -= 2
-            }
-
-            groupScratch[at] = pair.property
-            groupScratch[at + 1] = pair.value
         }
 
+        custom.sortUnstable(by: (left, right) => left.property < right.property)
+        groupScratch.removeAll(keepingCapacity: true)
+        for pair in custom {
+            groupScratch.append(pair.property)
+            groupScratch.append(pair.value)
+        }
+
+        if inherited.anyRegistered {
+            var isApart = false
+            for pair in custom {
+                if !mentionsVar(pair.value) || types.typed(pair.property) == none {
+                    continue
+                }
+
+                if !isApart {
+                    isApart = true
+                    groupScratch.append(-1)
+                }
+
+                groupScratch.append(pair.property)
+                groupScratch.append(parent?.anyValue(of: pair.property) ?? -1)
+            }
+        }
+
+        scratchCustom = custom
         return scratchGroup()
     }
 
@@ -1415,19 +1625,28 @@ public final class StyleResolver {
         // allocations.
         var custom = [Int: Int](minimumCapacity: flat.count / 2)
         var at = 0
-        while at < flat.count {
+        while at < flat.count && flat[at] >= 0 {
             custom[flat[at]] = flat[at + 1]
             at += 2
         }
 
-        let made = VarSubstitution(values: rules.values, custom: custom, properties: rules.properties)
+        var parents: [Int: Int] = [:]
+        at += 1
+        while at < flat.count {
+            parents[flat[at]] = flat[at + 1]
+            at += 2
+        }
+
+        let made = parents.isEmpty
+            ? VarSubstitution(values: rules.values, custom: custom, properties: rules.properties)
+            : VarSubstitution(values: rules.values, custom: custom, properties: rules.properties, types: types, parents: parents)
         resolutions[group] = made
         return made
     }
 
     /// Which CSS-wide keyword a value is, if any: 0 for none, 1 `inherit`,
-    /// 2 `initial`, 3 `unset`, 4 `revert` or `revert-layer`; or 5 for
-    /// `currentcolor`, which is one as the value of `color` alone, and 6 for
+    /// 2 `initial`, 3 `unset`, 4 `revert`, 5 `revert-layer`; or 6 for
+    /// `currentcolor`, which is one as the value of `color` alone, and 7 for
     /// a `color-mix()` with it, which is over the parent's there.
     ///
     /// Kept against the value's id, so the comparison happens once per
@@ -1441,15 +1660,16 @@ public final class StyleResolver {
         if rules.values.count(of: value) == 1 {
             if let keyword = CssWideKeyword.of(rules.values.text(of: value)) {
                 answer = match keyword {
-                    case .Inherit              => 1
-                    case .Initial              => 2
-                    case .Unset                => 3
-                    case .Revert, .RevertLayer => 4
+                    case .Inherit     => 1
+                    case .Initial     => 2
+                    case .Unset       => 3
+                    case .Revert      => 4
+                    case .RevertLayer => 5
                 }
             } else if AcssTokenizer.asciiEquals(rules.values.text(of: value).trimmed(), "currentcolor") {
-                answer = 5
-            } else if StyleResolver.mixesCurrent(rules.values.green(of: value, at: 0)) {
                 answer = 6
+            } else if StyleResolver.mixesCurrent(rules.values.green(of: value, at: 0)) {
+                answer = 7
             }
         }
 
@@ -1461,5 +1681,60 @@ public final class StyleResolver {
     struct Winner {
         var value: Int
         var precedence: CascadePrecedence
+    }
+
+    // An element, a root of an '@scope' and the scope's group.
+    @derive(Equatable, Hashable)
+    struct ScopePlace {
+        let element: Int
+        let root: Int
+        let group: Int
+    }
+
+    // A declaration and where it is from.
+    struct Standing {
+        var value: Int
+        var precedence: CascadePrecedence
+        var origin: StyleOrigin
+        var layer: Int
+        var isInline: Bool
+    }
+
+    // The origins and layers a property was rolled back over.
+    struct Rollback {
+        // The first origin left out, with every one above it.
+        var from: StyleOrigin? = none
+        var layers: (origin: StyleOrigin, layer: Int)[] = []
+        var leavesOutBlock: Bool = false
+
+        init() { }
+
+        fn leavesOut(_ origin: StyleOrigin, layer: Int) -> Bool {
+            if let first = from {
+                // From the toolkit's, the lowest, up to the author's.
+                if origin == first || first == .UserAgent || (first == .User && origin == .Author) {
+                    return true
+                }
+            }
+
+            for each in layers {
+                if each.origin == origin && each.layer == layer {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        mutating fn leaveOut(_ won: Standing, wholeOrigin: Bool) {
+            if wholeOrigin {
+                from = won.origin
+                leavesOutBlock = true
+            } else if won.isInline {
+                leavesOutBlock = true
+            } else {
+                layers.append((origin: won.origin, layer: won.layer))
+            }
+        }
     }
 }
