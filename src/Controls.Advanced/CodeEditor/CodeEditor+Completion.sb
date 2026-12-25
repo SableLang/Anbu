@@ -503,6 +503,10 @@ extension CodeEditor {
     // The services filled an item in: it takes the place of the one asked
     // about, if that is still in the list.
     fn completionResolved(_ answer: CodeAnswer<CompletionItem>) {
+        if filling && filledLate(answer) {
+            return
+        }
+
         guard let state = suggest else {
             return
         }
@@ -673,6 +677,12 @@ extension CodeEditor {
     /// moved between with Tab (`insertSnippet(_:)`). Raises a
     /// `CompletionAcceptedEvent`.
     ///
+    /// Accepted while its services are still filling it in
+    /// (`CodeLanguageServices.resolveCompletion`), the additional edits they
+    /// add are made as they come, where the text has them still: in the same
+    /// step of undo, or, where something was edited since, in one of their
+    /// own.
+    ///
     /// ```sable
     /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
     /// let services = CodeLanguageServices("toy", on: scheduler)
@@ -699,7 +709,9 @@ extension CodeEditor {
             return false
         }
 
-        let item = currentItem(state, state.shown[state.chosen])
+        let index = state.shown[state.chosen]
+        let item = currentItem(state, index)
+        let awaited = !state.choosing && state.resolving == index && !state.resolved[index] && state.resolvingVersion == store.version
         let wide = replacing ?? completionReplaces
         let span = selection
         var range = TextRange(start: state.start, end: span.end)
@@ -719,6 +731,11 @@ extension CodeEditor {
         let before = range.start.line == span.start.line && range.start.column < span.start.column ? span.start.column - range.start.column : 0
         let after = range.end.line == span.end.line && range.end.column > span.end.column ? range.end.column - span.end.column : 0
         hideCompletion()
+        var pendingItem: CodeCompletionFilling? = none
+        if awaited {
+            pendingItem = awaitFilling(state, item, range.start)
+        }
+
         let edit = begin()
         if !item.additionalEdits.isEmpty {
             applyEdits(item.additionalEdits)
@@ -726,9 +743,111 @@ extension CodeEditor {
 
         putAtCarets(item.text, snippet: item.isSnippet, before: before, after: after)
         commit(edit, typing: false)
+        if let held = pendingItem {
+            held.edit = edit
+            held.manager = runOn
+            held.recorded = runVersion
+        }
+
         refresh()
         moved()
         EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
+        return true
+    }
+
+    // An item is accepted while the services fill it in: their answer is still
+    // awaited, on a channel no other item is asked about on meanwhile.
+    fn awaitFilling(_ state: CodeCompletionState, _ item: CompletionItem, _ start: TextPosition) -> CodeCompletionFilling {
+        if let held = serving {
+            let asked = held.resolving
+            held.resolving = held.resolvingNext
+            held.resolvingNext = asked
+        }
+
+        let made = CodeCompletionFilling(item, store.version, start)
+        if state.fillings.count > 1 {
+            state.fillings.remove(at: 0)
+        }
+
+        state.fillings.append(made)
+        filling = true
+        return made
+    }
+
+    @inline(never)
+    fn fillingEdited(_ change: CodeChange) {
+        guard let state = suggest else {
+            return
+        }
+
+        for each in state.fillings {
+            each.changes.append(change)
+        }
+
+        if !state.fillings.isEmpty && state.fillings[0].changes.count > CodeCompletionFilling.most {
+            state.fillings.remove(at: 0)
+            filling = !state.fillings.isEmpty
+        }
+    }
+
+    fn forgetFillings() {
+        if filling {
+            filling = false
+            suggest?.fillings = []
+        }
+    }
+
+    // The services filled in an item accepted before: the additional edits it
+    // was put in without are made. Whether the answer was of such a one.
+    @discardable
+    fn filledLate(_ answer: CodeAnswer<CompletionItem>) -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        var at = 0
+        while at < state.fillings.count && (state.fillings[at].version != answer.query.version || answer.query.item == none || answer.query.item! != state.fillings[at].item) {
+            at += 1
+        }
+
+        if at == state.fillings.count {
+            return false
+        }
+
+        let held = state.fillings.remove(at: at)
+        filling = !state.fillings.isEmpty
+        var missing: CodeTextEdit[] = []
+        for each in answer.value.additionalEdits {
+            if !held.item.additionalEdits.contains(each) {
+                missing.append(each)
+            }
+        }
+
+        guard let edits = held.moved(missing) else {
+            return true
+        }
+
+        if edits.isEmpty || isReadOnly {
+            return true
+        }
+
+        let edit = begin()
+        let manager = store.recordingInto
+        applyEdits(edits)
+        if let whole = held.edit {
+            if edit != none && groupDepth == 0 && manager != none && manager === held.manager && manager!.version == held.recorded && !isStale(whole) {
+                pending = none
+                store.recordingInto = none
+                whole.steps.append(contentsOf: edit!.steps)
+                whole.placeAfter = place
+                whole.otherAfter = other
+                whole.othersAfter = others.isEmpty ? [] : otherSelections
+                whole.placeholdersAfter = placeholding ? placeholders : []
+                return true
+            }
+        }
+
+        commit(edit, typing: false)
         return true
     }
 
@@ -1451,7 +1570,7 @@ extension CodeEditor {
 
         let made = channel(held, { services, query in services.resolveCompletion }, { answers in
             CodeEditor.first(answers) { item in true }
-        }, { editor, answer in editor.completionResolved(answer) })
+        }, { editor, answer in editor.completionResolved(answer) }, late: { editor, answer in editor.filledLate(answer) })
 
         held.resolving = made
         return made
