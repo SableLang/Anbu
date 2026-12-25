@@ -70,7 +70,7 @@ says when one no longer fails, so that it can be taken off.
 | `grid-track-sizing` | one grid pass over 833 boxes, three grids deep, whose tracks mix every class § 12 branches on |
 | `grid-line-names` | one grid pass over twelve items placed by a line's name among 1,000 named lines, and among 4,000, which is to cost four times as much |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
-| `draw-text` | a screenful of text, 48 runs of 180 glyphs, played back in software from outlines read once, beside the same glyphs drawn with `Canvas.drawGlyphs`; and one of emoji, from pictures made once |
+| `draw-text` | a screenful of text, 48 runs of 180 glyphs, played back in software from outlines read once, beside the same glyphs drawn with `Canvas.drawGlyphs`; one of emoji, from pictures made once; and a line that changes font at each letter, recorded with its text |
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
 | `text-shape` | a paragraph of Latin, Cyrillic, Greek and Japanese shaped in a chain of two fonts: bidi, font fallback by grapheme cluster, and OpenType shaping |
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |
