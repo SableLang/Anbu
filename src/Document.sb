@@ -86,12 +86,12 @@ public final class Document: ContainerBoxes {
 
     var surfaceWidth: F32
     var surfaceHeight: F32
+
+    // Device pixels to a pixel of the primary surface, the zoom counted.
+    var surfaceScale: F32 = 1
     var bySlot: Element?[] = []
     var changes: StyleChange[] = []
 
-    // The one name a class change is replayed with, kept rather than an
-    // array made per change (#108).
-    var changedClass: String[] = []
     var cold: Bool = true
 
     // Whether a walk over the slots that tells elements things is under way
@@ -186,6 +186,19 @@ public final class Document: ContainerBoxes {
     // The surface the draw pass is recording, as a rectangle: what a
     // `fixed` background is placed in.
     var drawnSurface: RectF = .zero
+
+    // What of the document's space shows where the draw pass is, whether it
+    // passes over what does not, how far each element draws, by its layout
+    // node's index, and whether that is to be found again
+    // (`Document+Culling.sb`).
+    var shown: DrawReach = .everywhere
+    var culling: Bool = false
+    var reaches: DrawReach[] = []
+    var reachStale: Bool = true
+
+    // Whether a box went past the surface or what clips it at the last
+    // arrange pass (`isBeyond`): nothing is passed over until one does.
+    var overflows: Bool = false
 
     // How many device pixels one of its window's is.
     var drawnResolution: F32 = 1
@@ -291,6 +304,10 @@ public final class Document: ContainerBoxes {
 
     // The surface the last was dispatched on; none for the primary.
     weak var pointedOn: Surface? = none
+
+    // Whether an arrange pass moved something since the hover last followed
+    // what is under the pointer (`followPointer`).
+    var hoverStale: Bool = false
 
     // What is being dragged within it (`Document+Dragging.sb`), and what a
     // drag, within it or from outside, was last over.
@@ -408,6 +425,7 @@ public final class Document: ContainerBoxes {
 
     deinit {
         styles.dropSupport()
+        letGo()
     }
 
     /// A document on a surface of a size, in device-independent pixels, with
@@ -555,6 +573,12 @@ public final class Document: ContainerBoxes {
                 unzoomedGrid = layout.pointScaleFactor
             }
 
+            if let last = pointing {
+                // It is where it was in the window.
+                pointing!.x = last.x * zoomed / newValue
+                pointing!.y = last.y * zoomed / newValue
+            }
+
             zoomed = newValue
             fit(first, first.hostSize, first.hostResolution)
             for surface in others {
@@ -622,20 +646,38 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // The grid layout, the fonts' metrics and the borders' widths are on in
-    // a document that is zoomed: the device's pixels, which are no whole
-    // part of its own; what the layout's was where it is not.
+    // The device pixels to a pixel on an element's surface, which borders and
+    // outlines are whole ones wide on, by the surface's scale and the zoom: 0,
+    // for none, where layout rounds nothing either.
+    fn borderGrid(of element: Element) -> F32 {
+        let grid = layout.pointScaleFactor
+        if grid <= 0 {
+            return 0
+        }
+
+        var scale = surfaceScale
+        if !others.isEmpty {
+            let slot = styles.tree.surface(of: element.node)
+            if slot != ConditionGroups.document {
+                scale = styles.media(on: slot).resolution
+            }
+        }
+
+        return scale > grid ? scale : grid
+    }
+
+    // The grid layout and the fonts' metrics are on in a document that is
+    // zoomed: the device's pixels, which are no whole part of its own; what
+    // the layout's was where it is not.
     fn followZoom() {
         if zoomed == 1 {
             layout.pointScaleFactor = unzoomedGrid
-            builder.borderGrid = 0
             return
         }
 
         if unzoomedGrid > 0 {
             let scale = primary.hostResolution > unzoomedGrid ? primary.hostResolution : unzoomedGrid
             layout.pointScaleFactor = zoomed * scale
-            builder.borderGrid = zoomed * scale
         }
     }
 
@@ -689,9 +731,11 @@ public final class Document: ContainerBoxes {
         // be the one before.
         next.lineHeight = usedLineHeight(.Normal, next.fontSize, fontChain, grid: layout.pointScaleFactor > 0 ? layout.pointScaleFactor : 0)
         let sized = next.width != before.width || next.height != before.height
+        let rescaled = next.resolution != before.resolution
         if surface.isPrimary {
             surfaceWidth = next.width
             surfaceHeight = next.height
+            surfaceScale = next.resolution
         }
 
         if styles.setMedia(next, on: surface.slot, resolving: false) {
@@ -705,8 +749,9 @@ public final class Document: ContainerBoxes {
             repaint()
         }
 
-        if sized {
-            // A viewport unit anywhere may have moved.
+        if sized || rescaled {
+            // A viewport unit anywhere may have moved, or a border's width,
+            // which is whole device pixels.
             reapplyAll = true
             surface.root.invalidate(.Measure)
         }
@@ -1730,6 +1775,11 @@ public final class Document: ContainerBoxes {
             others.removeLast()
         }
 
+        if Document.same(pointedOn, surface) {
+            // The pointer is over nothing of this document any more.
+            pointing?.phase = .Leave
+        }
+
         bySurfaceSlot[surface.slot] = none
         freeSlots.append(surface.slot)
         surface.root.surfaceLink = none
@@ -2418,8 +2468,9 @@ public final class Document: ContainerBoxes {
     ///
     /// Cold — every element, parents first — the first time, and after a
     /// change to the tree's shape or to the sheets; otherwise each class,
-    /// attribute and state change since the last pass is replayed, one at a
-    /// time, each reaching what the invalidator says it can. Run again with
+    /// attribute and state change since the last pass reaches what the
+    /// invalidator says it can, and what they reach together is resolved
+    /// once. Run again with
     /// nothing changed, it resolves nothing and changes nothing.
     @discardable
     public fn style() -> Int {
@@ -2455,17 +2506,18 @@ public final class Document: ContainerBoxes {
             lastWasCold = true
         } else {
             lastWasCold = false
-            var at = 0
-            while at < changes.count {
-                let node = changes[at].node
-                resolved += match changes[at].kind {
-                    case .Class     => replayClass(node, changes[at].name)
-                    case .Attribute => styles.updater.attributeChanged(node, changes[at].name)
-                    case .State     => styles.updater.stateChanged(node, moved: changes[at].moved)
-                    case .Element   => styles.updater.inlineChanged(node)
+            if !changes.isEmpty {
+                let updater = styles.updater
+                updater.startChanges()
+                for change in changes {
+                    match change.kind {
+                        case .Class, .Attribute => updater.nameChanged(change.node, change.name)
+                        case .State             => updater.stateMoved(change.node, moved: change.moved)
+                        case .Element           => updater.inlineMoved(change.node)
+                    }
                 }
 
-                at += 1
+                resolved = updater.resolveChanged()
             }
         }
 
@@ -2585,15 +2637,18 @@ public final class Document: ContainerBoxes {
 
         settleApplied()
         var ran = layOut()
+        var unsettled = false
         if hasContainers {
             // A container sized by the one it is in is settled by the pass
             // after that one's.
             var pass = 0
+            unsettled = true
             while pass < 3 || pass <= styles.containers.depth {
                 pass += 1
                 styles.updater.tracksResolved = true
                 if styles.contain(self) == 0 {
                     styles.updater.forgetResolved()
+                    unsettled = false
                     break
                 }
 
@@ -2611,6 +2666,11 @@ public final class Document: ContainerBoxes {
 
         laidOutLast = ran
         settle(.Measure)
+        if unsettled {
+            // What is left is the next pass's, which starts from here.
+            owedPasses = owedPasses | .Measure
+        }
+
         return ran
     }
 
@@ -2868,6 +2928,7 @@ public final class Document: ContainerBoxes {
         // Once it did, floats are asked until none ends at a clamp.
         let ends = layout.clampsFloats || endsFloats
         endsFloats = false
+        var beyond = false
         var stack = [root]
         while !stack.isEmpty {
             let element = stack.removeLast()
@@ -2879,11 +2940,19 @@ public final class Document: ContainerBoxes {
 
             var originX: F32 = 0
             var originY: F32 = 0
+            // The box it is clipped to by the one it is in, for `isBeyond`.
+            var clip = RectF(x: 0, y: 0, width: 0, height: 0)
+            var clipped = false
             if let owner = element.parentLink {
                 // A surface's root is at the corner of its own.
                 if element.surfaceLink == none {
                     originX = owner.box.x
                     originY = owner.box.y
+                }
+
+                if !beyond && owner.paint.clips {
+                    clip = owner.box
+                    clipped = true
                 }
             }
 
@@ -2912,6 +2981,7 @@ public final class Document: ContainerBoxes {
                 placed += 1
             }
 
+            beyond = beyond || isBeyond(rect, clipped, clip)
             if element.measuring {
                 fit(element)
             }
@@ -2940,6 +3010,9 @@ public final class Document: ContainerBoxes {
         }
 
         placedLast = placed
+        reachStale = true
+        overflows = beyond
+        hoverStale = hoverStale || placed > 0
         if let state = stacking {
             state.isStale = true
         }
@@ -3608,6 +3681,10 @@ public final class Document: ContainerBoxes {
     /// after it or in it, it is drawn over that block's background and
     /// border and under its text (CSS 2.1 Appendix E).
     ///
+    /// What cannot show is passed over: an element of which nothing, nor of
+    /// anything in it, reaches into the surface and the clips it is in, and
+    /// the lines of a text that are out of them.
+    ///
     /// Run again with nothing changed, it records the same list.
     ///
     /// ```sable
@@ -3624,7 +3701,7 @@ public final class Document: ContainerBoxes {
         }
 
         drawsRun += 1
-        drawnSurface = RectF(x: 0, y: 0, width: width, height: height)
+        beginSurface(RectF(x: 0, y: 0, width: width, height: height))
         drawnResolution = primary.hostResolution
         let ordered = ordersPaint
         if deepest >= Document.walkDepth && !ordered {
@@ -3731,7 +3808,7 @@ public final class Document: ContainerBoxes {
             recorder.images = kept.images
             surface.recorder = none
             recorder.restart()
-            drawnSurface = RectF(x: 0, y: 0, width: surface.width, height: surface.height)
+            beginSurface(RectF(x: 0, y: 0, width: surface.width, height: surface.height))
             drawnResolution = surface.hostResolution
             if zoomed != 1 {
                 recorder.pushTransform(zoomTransform)
@@ -3782,10 +3859,13 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        if element.paint.opacity <= 0 {
+        if element.paint.opacity <= 0 || isOutOfView(element) {
             return
         }
 
+        // Kept where it clips.
+        var seen = DrawReach.nowhere
+        let culled = culling
         let composited = element.paint.composited
         if composited {
             openComposite(element, visibility == .Visible && !element.paint.hidesOwn)
@@ -3812,6 +3892,8 @@ public final class Document: ContainerBoxes {
         let clips = element.paint.clips
         if clips {
             pushOverflowClip(element, id, box)
+            seen = shown
+            shown = seen.cut(to: DrawReach(paddingBox(of: element)))
         }
 
         var pair: GeneratedPair? = none
@@ -3846,9 +3928,11 @@ public final class Document: ContainerBoxes {
 
         if clips {
             recorder.popClip()
+            shown = seen
         }
 
         if composited {
+            culling = culled
             closeComposite(element, visibility == .Visible && !element.paint.hidesOwn)
         }
     }
@@ -3878,6 +3962,7 @@ public final class Document: ContainerBoxes {
                     if placed.moves {
                         // Around all of it, the backdrop's shape among it.
                         recorder.pushTransform(placed.transform!.matrix(in: element.box))
+                        culling = false
                     }
                 }
             }
@@ -3914,6 +3999,7 @@ public final class Document: ContainerBoxes {
 
             if let filter = extras.filter {
                 recorder.pushFilter(filter)
+                culling = false
                 return true
             }
 
@@ -3974,6 +4060,12 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        if depth > 0 && !layersMarked && isOutOfView(element) {
+            return
+        }
+
+        let seen = shown
+        let culled = culling
         let marks = layersMarked && (context || formsContext(element))
         if marks {
             recorder.pushMarker(styles.tree.number(of: element.node))
@@ -3987,6 +4079,10 @@ public final class Document: ContainerBoxes {
             return
         }
 
+        if level.clips {
+            shown = shown.cut(to: DrawReach(paddingBox(of: element)))
+        }
+
         if zIndexedCount > 0 && (context || formsContext(element)) {
             let stacked = gather(element, level.visibility, depth)
             recordStacked(stacked, below: true)
@@ -3996,6 +4092,8 @@ public final class Document: ContainerBoxes {
             recordContent(element, level.visibility, depth)
         }
 
+        shown = seen
+        culling = culled
         leave(level, element)
         if marks {
             recorder.popMarker()
@@ -4080,6 +4178,7 @@ public final class Document: ContainerBoxes {
                 continue
             }
 
+            let seen = shown
             for clip in each.clips {
                 if clip.paint.endsAtClamp {
                     recorder.pushClip(rect: clampEnd(of: clip) ?? drawnSurface)
@@ -4087,10 +4186,12 @@ public final class Document: ContainerBoxes {
 
                 if clip.paint.clips {
                     pushOverflowClip(clip, clip.layoutId, clip.box)
+                    shown = shown.cut(to: DrawReach(paddingBox(of: clip)))
                 }
             }
 
             recordOrdered(each.element, each.visibility, each.depth, context: true)
+            shown = seen
             for clip in each.clips {
                 if clip.paint.endsAtClamp {
                     recorder.popClip()
@@ -4523,7 +4624,9 @@ public final class Document: ContainerBoxes {
         }
 
         let recorded = textRecorded
+        let culled = culling
         textRecorded = false
+        culling = false
         var at = extras.textShadows.count
         while at > 0 {
             at -= 1
@@ -4547,6 +4650,7 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        culling = culled
         textRecorded = recorded
     }
 
@@ -4604,13 +4708,14 @@ public final class Document: ContainerBoxes {
                 }
 
                 let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
+                let extent = FontExtent(of: laid.shaped.fonts[font])
                 if withText {
                     runText(glyphs, runStart, at, line.range.upperBound.utf8Offset, laid.shaped.text)
-                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer)
+                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer, extent: extent)
                 } else if shadowInk != none && laid.shaped.fonts[font].hasColorGlyphs {
-                    silhouette(handle, size, ink)
+                    silhouette(handle, size, ink, extent)
                 } else {
-                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink))
+                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), extent: extent)
                 }
             }
 
@@ -5120,24 +5225,11 @@ public final class Document: ContainerBoxes {
         _ bottom: F32
     ) {
         let paint = element.paint
-        let radius = paint.radius
-        let roundsLeft = sides.left
-        let roundsRight = sides.right
-        // Corners each of its own, or cut across a line that runs down:
-        // those between the sides it has.
-        var own: CornerRadii? = none
-        if paint.cornerRadii != none || !(sides.top && sides.bottom) {
-            own = sides.rounded(radii).fitted(to: rect)
-        }
-
+        // Its corners are those between the sides it has: where its line, or
+        // its column, was cut there is none.
+        let corners = sides.rounded(radii).fitted(to: rect)
         if paint.inlineBackground {
-            if let corners = own {
-                recorder.fill(roundedRect: rect, radii: corners, with: .Solid(paint.background))
-            } else {
-                recorder.beginShape()
-                roundedOutline(rect, radius, radius, roundsLeft, roundsRight)
-                recorder.fill(recorder.endShape(), with: .Solid(paint.background))
-            }
+            recorder.fill(roundedRect: rect, radii: corners, with: .Solid(paint.background))
         }
 
         if paint.hasBackgroundImage {
@@ -5161,62 +5253,7 @@ public final class Document: ContainerBoxes {
         }
 
         let inner = RectF(x: rect.x + left, y: rect.y + top, width: rect.width - left - right, height: rect.height - top - bottom)
-        if let corners = own {
-            recorder.fill(ring: rect, radii: corners, inner: inner, innerRadii: corners.inset(left: left, top: top, right: right, bottom: bottom), with: .Solid(colour))
-            return
-        }
-
-        recorder.beginShape()
-        roundedOutline(rect, radius, radius, roundsLeft, roundsRight)
-        if inner.width > 0 && inner.height > 0 {
-            // The left and right borders take from a corner's width, the
-            // top and bottom ones from its height.
-            let sideX = roundsLeft ? left : right
-            roundedOutline(inner, radius > sideX ? radius - sideX : 0, radius > top ? radius - top : 0, roundsLeft, roundsRight)
-        }
-
-        recorder.fill(recorder.endShape(), with: .Solid(colour), rule: .EvenOdd)
-    }
-
-    // A rectangle's outline into the shape being built, clockwise from its
-    // top left, its two left corners rounded to quarter ellipses of the
-    // radii where `roundsLeft` and its two right ones where `roundsRight`,
-    // each radius no more than the room the side leaves it.
-    fn roundedOutline(_ rect: RectF, _ radiusX: F32, _ radiusY: F32, _ roundsLeft: Bool, _ roundsRight: Bool) {
-        let sides: F32 = roundsLeft && roundsRight ? 2 : 1
-        let rx = radiusX.clamped(to: F32(0)...(rect.width / sides))
-        let ry = radiusY.clamped(to: F32(0)...(rect.height / 2))
-        let lx = roundsLeft ? rx : 0
-        let ly = roundsLeft ? ry : 0
-        let rrx = roundsRight ? rx : 0
-        let rry = roundsRight ? ry : 0
-        let kappa: F32 = 0.5522847498
-        let l = rect.minX
-        let t = rect.minY
-        let r = rect.maxX
-        let b = rect.maxY
-        recorder.moveTo(PointF(x: l + lx, y: t))
-        recorder.lineTo(PointF(x: r - rrx, y: t))
-        if rrx > 0 && rry > 0 {
-            recorder.cubicTo(PointF(x: r - rrx + rrx * kappa, y: t), PointF(x: r, y: t + rry - rry * kappa), PointF(x: r, y: t + rry))
-        }
-
-        recorder.lineTo(PointF(x: r, y: b - rry))
-        if rrx > 0 && rry > 0 {
-            recorder.cubicTo(PointF(x: r, y: b - rry + rry * kappa), PointF(x: r - rrx + rrx * kappa, y: b), PointF(x: r - rrx, y: b))
-        }
-
-        recorder.lineTo(PointF(x: l + lx, y: b))
-        if lx > 0 && ly > 0 {
-            recorder.cubicTo(PointF(x: l + lx - lx * kappa, y: b), PointF(x: l, y: b - ly + ly * kappa), PointF(x: l, y: b - ly))
-        }
-
-        recorder.lineTo(PointF(x: l, y: t + ly))
-        if lx > 0 && ly > 0 {
-            recorder.cubicTo(PointF(x: l, y: t + ly - ly * kappa), PointF(x: l + lx - lx * kappa, y: t), PointF(x: l + lx, y: t))
-        }
-
-        recorder.closeShape()
+        recorder.fill(ring: rect, radii: corners, inner: inner, innerRadii: corners.inset(left: left, top: top, right: right, bottom: bottom), with: .Solid(colour))
     }
 
     // Each side as the band it covers, in its own colour. An `inline` box
@@ -6132,6 +6169,7 @@ public final class Document: ContainerBoxes {
 
         return value.colour(
             styles.properties,
+            scheme: palette.colorScheme,
             { word in
                 if word == self.paintIds.currentColor {
                     return ink
@@ -6146,10 +6184,9 @@ public final class Document: ContainerBoxes {
         )
     }
 
-    // A background property's layers, or none where it is not set.
     // A background list's layers as their component values, for those read
     // a word at a time (`background-position` and `-size`, whose words may
-    // be a `calc()` of a percentage and a length); none where nothing set
+    // be a `calc()` of a percentage and a length); empty where nothing set
     // it.
     fn backgroundComponents(_ style: ComputedStyle, _ property: Int) -> ComponentValueSyntax[][] {
         guard let id = style.value(of: property) else {
@@ -6159,6 +6196,8 @@ public final class Document: ContainerBoxes {
         return StyleValueParser.splitOnCommas(styles.values.components(of: id))
     }
 
+    // A background property's layers, empty where nothing set it or it
+    // cannot be read.
     fn backgroundList(_ style: ComputedStyle, _ property: Int) -> StyleValue[] {
         guard let value = paintValue(style, property) else {
             return []
@@ -6466,7 +6505,7 @@ public final class Document: ContainerBoxes {
         let base = element.family < 0 ? 0 : fontBase(element.family)
         let decorated = decorationFloor < decorating.count
         let withText = textRecorded
-        for line in 0..<laid.lines.count {
+        for line in linesInView(element, laid, y) {
             if decorated {
                 decorate(element, laid, line, x, y, [.Underline, .Overline], ink)
             }
@@ -6486,13 +6525,14 @@ public final class Document: ContainerBoxes {
                 }
 
                 let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
+                let extent = FontExtent(of: laid.shaped.fonts[font])
                 if withText {
                     runText(glyphs, runStart, at, laid.lines[line].range.upperBound.utf8Offset, laid.shaped.text)
-                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer)
+                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer, extent: extent)
                 } else if shadowInk != none && laid.shaped.fonts[font].hasColorGlyphs {
-                    silhouette(handle, size, ink)
+                    silhouette(handle, size, ink, extent)
                 } else {
-                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink))
+                    recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), extent: extent)
                 }
             }
 
@@ -6505,7 +6545,7 @@ public final class Document: ContainerBoxes {
     // The glyphs of `glyphBuffer` as shapes of one colour: a shadow's, where
     // some may be of colours of their own, as browsers cast an emoji's.
     @inline(never)
-    fn silhouette(_ font: FontHandle, _ size: F32, _ ink: Color) {
+    fn silhouette(_ font: FontHandle, _ size: F32, _ ink: Color, _ extent: FontExtent) {
         var left = F32.infinity
         var top = F32.infinity
         var right = -F32.infinity
@@ -6518,9 +6558,11 @@ public final class Document: ContainerBoxes {
         }
 
         recorder.pushMask(.Alpha)
-        recorder.drawGlyphs(glyphBuffer, font: font, size: size, with: .Solid(.black))
+        recorder.drawGlyphs(glyphBuffer, font: font, size: size, with: .Solid(.black), extent: extent)
         recorder.beginMaskedContent()
-        recorder.fill(rect: RectF(x: left - size, y: top - size * 1.5, width: right - left + size * 2.5, height: bottom - top + size * 2.5), with: .Solid(ink))
+        // More than its pictures take, and all that its outlines do.
+        let far = extent.drawn(with: font.synthesis).union(FontExtent(left: 1, top: 1.5, right: 1.5, bottom: 1))
+        recorder.fill(rect: RectF(x: left - size * far.left, y: top - size * far.top, width: right - left + size * (far.left + far.right), height: bottom - top + size * (far.top + far.bottom)), with: .Solid(ink))
         recorder.popMask()
     }
 
@@ -6656,7 +6698,7 @@ public final class Document: ContainerBoxes {
     }
 
     // A colour as written, or the element's `color` for `currentcolor`;
-    // none for anything this cannot read, a system colour among them.
+    // a system colour is the palette's. None for anything this cannot read.
     fn colour(_ style: ComputedStyle, _ property: Int) -> Color? {
         guard let value = paintValue(style, property) else {
             return none
@@ -7486,7 +7528,8 @@ public final class Document: ContainerBoxes {
 
     // ---- The pointer and the keyboard ------------------------------------------
 
-    /// The element the pointer is over, as the last pointer event found it.
+    /// The element the pointer is over: as the last pointer event found it,
+    /// or as `update` did since, where a pass moved something below it.
     public var hovered: Element? => hoveredElement
 
     /// The surface the last pointer event was dispatched on, whose space its
@@ -7733,8 +7776,10 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        let under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y, on: surface ?? primary)
+        var under = event.phase == .Leave ? none : hitTest(x: event.x, y: event.y, on: surface ?? primary)
         hover(under, event)
+        // What hears the crossing may take out what is under the pointer.
+        under = stillHere(under)
         var target = under
         if let holder = captured(by: event.pointer) {
             target = holder
@@ -7742,7 +7787,10 @@ public final class Document: ContainerBoxes {
 
         if event.phase == .Down {
             keyboardMode = false
-            press(target)
+            if (event.button ?? .Primary) == .Primary {
+                press(target)
+            }
+
             // The nearest that takes the focus, outside anything disabled.
             var reach = target
             var nearest: Element? = none
@@ -7769,9 +7817,13 @@ public final class Document: ContainerBoxes {
                     }
                 }
             }
+
+            // So may what hears the focus move.
+            under = stillHere(under)
+            target = stillHere(target)
         }
 
-        if event.phase == .Up || event.phase == .Cancel {
+        if event.endsPress() {
             press(none)
         }
 
@@ -7793,6 +7845,33 @@ public final class Document: ContainerBoxes {
         }
 
         return target
+    }
+
+    // An element, where it is still in this document.
+    fn stillHere(_ element: Element?) -> Element? {
+        if let one = element, holds(one) {
+            return one
+        }
+
+        return none
+    }
+
+    // Hovers what is under the pointer now that things have moved below it,
+    // telling those it left and entered as a move of it would. Not while it
+    // is captured, dragging something or gone, and not for a finger, which
+    // points at nothing between its touches.
+    fn followPointer() {
+        guard var event = pointing else {
+            return
+        }
+
+        if event.phase == .Leave || event.device == .Touch || capturedElement != none || dragging != none {
+            return
+        }
+
+        event.phase = .Move
+        event.button = none
+        hover(hitTest(x: event.x, y: event.y, on: pointedOn ?? primary), event)
     }
 
     /// Routes a key event to the focused element, or to the root where
@@ -8527,7 +8606,9 @@ public final class Document: ContainerBoxes {
     /// What an element told of its new size changes (`Element.onResized`)
     /// is run before the draw: the passes are run again until nothing
     /// before the draw is owed, at most `settleLimit` times, so that a frame
-    /// is never drawn a pass stale.
+    /// is never drawn a pass stale. Where they moved anything, what is under
+    /// the pointer then is hovered (`hovered`), once, and what that owes is
+    /// run the same way.
     ///
     /// `last` stops it after a pass short of the draw, settled the same way:
     /// what a test that asks for a pass rather than a frame runs
@@ -8567,36 +8648,49 @@ public final class Document: ContainerBoxes {
         owedPasses = owedPasses | engineOwes
         let settling = wanted & (Invalidation.Style | .Measure | .Arrange)
         var ran = Invalidation.None
-        var round = 0
+        var followed = false
         var told = false
-        while round < Document.settleLimit {
-            if (owedPasses & settling).isEmpty {
-                // Once a frame, where it is drawn: what hears that the
-                // selection changed may show something beside it.
-                if told || last != .Draw || selecting == none || !selecting!.tell() {
-                    break
+        while true {
+            var round = 0
+            while round < Document.settleLimit {
+                if (owedPasses & settling).isEmpty {
+                    // Once a frame, where it is drawn: what hears that the
+                    // selection changed may show something beside it.
+                    if told || last != .Draw || selecting == none || !selecting!.tell() {
+                        break
+                    }
+
+                    told = true
+                    continue
                 }
 
-                told = true
-                continue
+                if owedPasses.contains(.Style) {
+                    style()
+                    ran = ran | .Style
+                }
+
+                if wanted.contains(.Measure) && owedPasses.contains(.Measure) {
+                    _ = measure()
+                    ran = ran | .Measure
+                }
+
+                if wanted.contains(.Arrange) && owedPasses.contains(.Arrange) {
+                    _ = arrange()
+                    ran = ran | .Arrange
+                }
+
+                round += 1
             }
 
-            if owedPasses.contains(.Style) {
-                style()
-                ran = ran | .Style
+            // Once, whatever that moves in its turn, and not where the passes
+            // did not settle: the next update asks again.
+            if followed || !hoverStale || !(owedPasses & settling).isEmpty || !wanted.contains(.Arrange) {
+                break
             }
 
-            if wanted.contains(.Measure) && owedPasses.contains(.Measure) {
-                _ = measure()
-                ran = ran | .Measure
-            }
-
-            if wanted.contains(.Arrange) && owedPasses.contains(.Arrange) {
-                _ = arrange()
-                ran = ran | .Arrange
-            }
-
-            round += 1
+            followed = true
+            hoverStale = false
+            followPointer()
         }
 
         if last == .Draw && owedPasses.contains(.Draw) {
@@ -8968,6 +9062,7 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        builder.borderGrid = borderGrid(of: element)
         var built = builder.build(style, context)
         if builder.builtAutoRatio {
             if let ratio = element.naturalSize?.ratio {
@@ -9050,7 +9145,12 @@ public final class Document: ContainerBoxes {
         let isUndrawn = element.paint.undrawn
         let endsAtClamp = element.paint.endsAtClamp
         element.handed = handing(element, style, context, paragraph)
+        let painted = element.paint
         element.paint = paintOf(style, built, context, element.handed)
+        if !reachStale && !Document.reachAlike(painted, element.paint) {
+            reachStale = true
+        }
+
         if element.paint.cornered {
             roundToBox(element)
         }
@@ -9085,6 +9185,7 @@ public final class Document: ContainerBoxes {
 
         let id = element.layoutId
         var layoutMoved = false
+        let wasClean = !layout.isDirty(id)
         let wasWritten = element.written
         element.written = built.writingDirection == .Rtl ? .RightToLeft : .LeftToRight
         // `writing-mode` sits beside the style, read only where the style
@@ -9217,6 +9318,12 @@ public final class Document: ContainerBoxes {
         if built.display == .Inline {
             // Only an inline box that a line break cuts reads it.
             layout.setBoxDecorationBreak(id, builder.boxDecorationBreak(style))
+        }
+
+        if wasClean && !fontMoved && !paragraphMoved && layout.isDirty(id) {
+            // What the tree keeps beside the style moved: `vertical-align`,
+            // `unicode-bidi` and the others set above.
+            layoutMoved = true
         }
 
         let textMoved = measureText(element, built.display != .None)
@@ -9443,6 +9550,8 @@ public final class Document: ContainerBoxes {
             }
 
             if wants {
+                // One of a document that is gone is not laid out here yet.
+                element.paragraph = none
                 layout.setMeasureFunction(id, readsHeight: false, [weak element] (request) => {
                     guard let element else {
                         return .zero
@@ -10137,7 +10246,7 @@ public final class Document: ContainerBoxes {
 
     // A property of an inline style as this document's declarations.
     fn readInline(_ held: InlineStyle, _ at: Int) -> Declaration[] {
-        return styles.inlineDeclarations("\(held.properties[at]): \(held.values[at])")
+        return styles.inlineDeclarations(held.properties[at], held.values[at])
     }
 
     // An element's block in this document's style store, added empty the
@@ -10545,6 +10654,38 @@ public final class Document: ContainerBoxes {
         restructured()
     }
 
+    // Takes from every element what it holds of this document, as it goes:
+    // one a program keeps can be put in another. None is told, as there is
+    // no document left for `onDetached` to be called in.
+    fn letGo() {
+        let transient = ElementState.Hover | .Active | .Focus | .FocusWithin | .FocusVisible | .Leaving | .Moving
+        for each in descendants(of: root) {
+            let inline = each.slot(of: Element.inlineSlot)
+            if inline >= 0 {
+                let held = each.storedValue(at: inline) as! InlineStyle
+                held.handle = none
+            }
+
+            each.node = .invalid
+            each.layoutId = .invalid
+            each.listed = false
+            each.owedPasses = .None
+            each.unannounced = false
+            each.probedAt = 0
+            each.measuring = false
+            each.sizing = false
+            each.gridded = false
+            each.applied = none
+            // Its text layout stays to be read, as its box does, and is made
+            // anew where the text is next shaped.
+            each.shapedFor = ""
+            each.currentState = each.currentState & ~transient
+            each.edges = InlineEdges()
+            each.paint.extras?.stacked = false
+            each.paint.mayReach = false
+        }
+    }
+
     // Takes what the elements' paint counted off the document's counts.
     @inline(never)
     fn uncountAll(_ elements: Element[:]) {
@@ -10628,12 +10769,6 @@ public final class Document: ContainerBoxes {
         }
 
         owedPasses = owedPasses | .Style
-    }
-
-    fn replayClass(_ node: StyleNodeId, _ name: String) -> Int {
-        changedClass.removeAll(keepingCapacity: true)
-        changedClass.append(name)
-        return styles.updater.classChanged(node, changedClass)
     }
 
     // Makes the layout nodes of the elements attached since the last time:
