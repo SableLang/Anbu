@@ -343,8 +343,11 @@ import `Anbu.Charts.Geo`.
   AsyncLoad<String[]>)` is asked for the member its first parameter is
   named after (`self.query`; a `var`, a `@param` or an `@inject`), and runs
   again when that changes — read after each refresh and as the signals it
-  reads change, and compared by `BoxedValue.same`, so a refresh that left
-  it as it was starts nothing. It hands its work off (a `Task`) and
+  reads change, and compared with the last, so a refresh that left it as
+  it was starts nothing: by `BoxedValue.same`, and a struct that is
+  neither `Equatable` nor `Debug` field by field; one that holds a closure,
+  or a union that is not `Equatable`, is never the same, and wants a `==`.
+  It hands its work off (a `Task`) and
   answers through the load, from any thread; one that throws fails the
   run. Underneath it is `AsyncComputed`, Anbu.Reactive's asynchronous
   derivation, on the build's scheduler (`MarkupCodeLink.resource`): a new
