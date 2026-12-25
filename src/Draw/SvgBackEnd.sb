@@ -22,10 +22,13 @@ import Sable.Text
 /// - A **clip** is a `<clipPath>` and a `<g clip-path>` around what follows
 ///   up to its pop; a **mask** a `<mask>` of what is drawn up to
 ///   `BeginMaskedContent` (`mask-type="alpha"` for an alpha one; in user
-///   space, its region two million units a side, so that it cuts nothing)
+///   space, its region two million units a side, or all that can be seen
+///   where that is more, so that it cuts nothing)
 ///   and a `<g mask>` around what follows up to its pop; a **layer** a
 ///   `<g>` with its opacity and its blend mode as `mix-blend-mode` (the
-///   Porter–Duff modes SVG has no word for are drawn as source-over); a
+///   Porter–Duff modes SVG has no word for are drawn as source-over), around
+///   the clips it is in where it blends, since a `<g clip-path>` keeps what
+///   is blended inside it to itself; a
 ///   **transform** a `<g transform="matrix(…)">`; a
 ///   **marker** a `<g data-marker="id">` (an attribute of its own rather
 ///   than `id`, since a marker's id may be pushed more than once and an
@@ -46,7 +49,10 @@ import Sable.Text
 ///   would draw too much again is left out (`skippedBackdrops`).
 /// - An **image** is an `<image>` of its source rectangle, as a PNG in a
 ///   `data:` URL, from the pixels `images` resolves its handle to; one it
-///   cannot resolve is counted in `skippedImages` and left out.
+///   cannot resolve is counted in `skippedImages` and left out. A PNG or
+///   JPEG drawn whole is written as the bytes it was added as, where `images`
+///   has them (`ImageResolver.encoded(for:)`). What the list draws more than
+///   once is written once, in `<defs>`, and each draw is a `<use>` of it.
 /// - A **shadow** (`BoxShadow`) is its shape as a `<path>` in its colour,
 ///   blurred by an `feGaussianBlur` of its sigma (`BoxShadow.sigma(forBlur:)`)
 ///   in a `<filter>` whose region is what the shadow can reach, inside a
@@ -61,9 +67,9 @@ import Sable.Text
 ///   can select and search: each cluster a `<tspan>` at the position of its
 ///   first glyph, so that the words sit where the outlines would.
 ///
-/// Numbers are written to `precision` decimal places, the ids it makes
-/// start with `idPrefix`, so that two documents put in one page do not
-/// share them.
+/// Coordinates are written to `precision` decimal places of the document,
+/// whatever transform they are under. The ids it makes start with
+/// `idPrefix`, so that two documents put in one page do not share them.
 ///
 /// ```sable
 /// var recorder = DrawRecorder()
@@ -74,15 +80,47 @@ import Sable.Text
 /// assert(svg.contains("<path d=\"M1 1L3 1L3 3L1 3Z\" fill=\"#ff0000\"/>") && svg.hasSuffix("</svg>"))
 /// ```
 public struct SvgBackEnd {
-    /// How many decimal places a coordinate is written to. A transform's
-    /// factors are written in all their digits.
+    /// How many decimal places a coordinate is written to, counted in the
+    /// document's units: under a transform that scales by a hundred it has
+    /// two more. A transform's factors are written in all their digits. An
+    /// opacity, a gradient's stop, a colour matrix and a length that is no
+    /// place, as a stroke's width, have at least three places whatever this
+    /// is, as rounding them changes what is drawn and not where.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.pushTransform(Matrix3x2(scale: Vector2(100, 100)))
+    /// recorder.fill(rect: RectF(x: 0.0625, y: 0, width: 1, height: 1), with: .Solid(Color.red.withAlpha(0.25)))
+    /// recorder.popTransform()
+    /// var back = SvgBackEnd()
+    /// back.precision = 0
+    /// var sink = ""
+    /// back.write(recorder.list, into: &sink)
+    /// assert(sink.contains("<path d=\"M0.06 0L1.06 0L1.06 1L0.06 1Z\" fill=\"#ff0000\" fill-opacity=\"0.25\"/>"))
+    /// ```
     public var precision: Int = 3
 
-    /// What the ids of its gradients and clips start with.
-    public var idPrefix: String = "d"
+    /// What the ids of its gradients and clips start with. A character that
+    /// is no letter of ASCII, digit, `-` or `_` is made a `_`, as an id with
+    /// one could not be named by a `url(#…)`, or would end the attribute it is in.
+    ///
+    /// ```sable
+    /// var back = SvgBackEnd()
+    /// back.idPrefix = "page 2\"-"
+    /// assert(back.idPrefix == "page_2_-")
+    /// ```
+    public var idPrefix: String {
+        get => prefix
+        set {
+            prefix = SvgBackEnd.identifier(newValue)
+        }
+    }
 
-    /// How many pixels to a unit a paint SVG cannot say — a conic gradient,
-    /// an image pattern — is rasterised at.
+    private var prefix: String = "d"
+
+    /// How many pixels to a unit of the document a paint SVG cannot say — a
+    /// conic gradient, an image pattern — is rasterised at: to a unit of the
+    /// space the list was recorded in, whatever transform the paint is under.
     public var paintResolution: F32 = 2
 
     /// The most pixels such a paint is rasterised with. One that covers more
@@ -149,6 +187,26 @@ public struct SvgBackEnd {
     /// The ids of the masks being drawn, innermost last.
     var masks: String[] = []
 
+    // How many groups each layer open was put around, the innermost last.
+    var wrapped: Int[] = []
+
+    // How many places a coordinate has past `precision` under the transform
+    // in force.
+    var finer: Int = 0
+
+    // What has been written of a list with backdrops, up to the stretch being
+    // written: each stretch starts a part, with an empty one before it, which
+    // becomes the start of its group where a backdrop reads it. So nothing
+    // that is written is moved again.
+    var parts: String[] = []
+
+    // Whether the list being written has a backdrop.
+    var hasBackdrops: Bool = false
+
+    // What the list being written draws more than once, and the ids of those
+    // written.
+    var repeated: SvgRepeats = SvgRepeats()
+
     /// How many backdrops (`DrawBackdrop`) it has left out. What is behind
     /// a backdrop is drawn again for it, and with it the backdrops in that,
     /// so each of a pile of them doubles the work of the reader: one for
@@ -200,18 +258,15 @@ public struct SvgBackEnd {
     /// The list as an SVG document of a size, in the coordinates it was
     /// recorded in, over a background where one is given.
     public mutating fn render(_ list: DrawList, width: F32, height: F32, background: Color? = none) -> String {
-        let start = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(number(width))\" height=\"\(number(height))\" viewBox=\"0 0 \(number(width)) \(number(height))\">"
-        var sink = start
+        var sink = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(number(width))\" height=\"\(number(height))\" viewBox=\"0 0 \(number(width)) \(number(height))\">"
         let page = PixelBounds.placed(RectF(x: 0, y: 0, width: width > 0 ? width : 0, height: height > 0 ? height : 0), by: .identity)
-        var surface = SvgSurface(start: start.utf8Count, placing: placing)
+        var backdrop = ""
         if let colour = background {
-            let painted = solid(colour, "fill")
-            sink += "<rect width=\"\(number(width))\" height=\"\(number(height))\"\(painted)/>"
-            surface.cover(page)
+            backdrop = "<rect width=\"\(number(width))\" height=\"\(number(height))\"\(solid(colour, "fill"))/>"
         }
 
         seen = page
-        play(list, surface, &sink)
+        play(list, over: backdrop, covering: page, &sink)
         seen = none
         sink += "</svg>"
         return sink
@@ -232,13 +287,36 @@ public struct SvgBackEnd {
     /// assert(sink == "<g transform=\"matrix(1 0 0 1 5 0)\"><path d=\"M0 0L4 0\" fill=\"none\" stroke=\"#0000ff\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-dasharray=\"1 2\"/></g>")
     /// ```
     public mutating fn write(_ list: DrawList, into sink: inout String) {
-        play(list, SvgSurface(start: sink.utf8Count, placing: placing), &sink)
+        play(list, over: "", covering: .zero, &sink)
     }
 
-    // The list's commands, drawn into the surface.
-    mutating fn play(_ list: DrawList, _ surface: SvgSurface, _ sink: inout String) {
+    // The list's commands, over what is there already, which covers so much.
+    mutating fn play(_ list: DrawList, over ground: String, covering page: RectF, _ written: inout String) {
         precondition(list.isBalanced, "a list whose pushes and pops do not pair up cannot be played back")
-        surfaces.append(surface)
+        repeated = SvgRepeats(list, outlines)
+        hasBackdrops = SvgBackEnd.hasBackdrop(list)
+        if !hasBackdrops {
+            written += ground
+            surfaces.append(SvgSurface(part: 0, placing: placing))
+            play(list, &written)
+            return
+        }
+
+        var sink = ""
+        openSurface(&sink)
+        if !ground.isEmpty {
+            sink += ground
+            surfaces[surfaces.count - 1].cover(page)
+        }
+
+        play(list, &sink)
+        parts.append(sink)
+        written += parts.joined()
+        parts.removeAll()
+    }
+
+    // The same into the surface last opened, which it ends.
+    private mutating fn play(_ list: DrawList, _ sink: inout String) {
         for index in 0..<list.count {
             let command = list.command(at: index)
             one(command, list, &sink)
@@ -249,6 +327,35 @@ public struct SvgBackEnd {
 
         surfaces.removeLast()
         taken = none
+    }
+
+    static fn hasBackdrop(_ list: DrawList) -> Bool {
+        if list.filterCount == 0 {
+            return false
+        }
+
+        for index in 0..<list.count {
+            match list.command(at: index).kind {
+                case .DrawBackdrop, .TakeBackdrop => return true
+                case _                            => { }
+            }
+        }
+
+        return false
+    }
+
+    // Starts a stretch: what is written up to here is a part of its own, and
+    // there is an empty one for the start of the stretch's group. The part's
+    // index, where there are any.
+    private mutating fn startStretch(_ sink: inout String) -> Int {
+        if !hasBackdrops {
+            return 0
+        }
+
+        parts.append(sink)
+        parts.append("")
+        sink = ""
+        return parts.count - 1
     }
 
     // Opens a group that what is drawn in it is not kept apart by.
@@ -263,8 +370,8 @@ public struct SvgBackEnd {
     }
 
     // What is written from here on is drawn onto a surface of its own.
-    mutating fn openSurface(_ sink: String) {
-        surfaces.append(SvgSurface(start: sink.utf8Count, placing: placing))
+    mutating fn openSurface(_ sink: inout String) {
+        surfaces.append(SvgSurface(part: startStretch(&sink), placing: placing))
     }
 
     // Ends that surface, which is drawn onto the one under it.
@@ -292,8 +399,10 @@ public struct SvgBackEnd {
                 glyphs(run, font, size, list.paint(at: paint), list, &sink)
             }
             case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
-                if let pixels = images?.image(for: list.image(at: image)) {
-                    drawImage(pixels, source, destination, opacity, filter, &sink)
+                let handle = list.image(at: image)
+                if let pixels = images?.image(for: handle) {
+                    let key = SvgPicture(image: image, source: source)
+                    drawImage(pixels, source, destination, opacity, filter, &sink, handle: handle, key: repeated.isRepeated(key) ? key : none)
                 } else {
                     skippedImages += 1
                 }
@@ -306,9 +415,19 @@ public struct SvgBackEnd {
                 seen = narrow(seen, to: outset(PixelBounds.placed(list.geometry.bounds(path), by: placing), by: 1))
             }
             case .PushLayer(let opacity, let blend) => {
+                // A clip's group would keep what is blended inside it to
+                // itself (Masking 1 § 5.1), so the layer's goes round it: the
+                // groups from the outermost clip in are closed, and opened
+                // again inside it.
+                let around = SvgBackEnd.blendName(blend) == none ? 0 : surfaces[surfaces.count - 1].groupsFromClip
+                wrapped.append(around)
+                for _ in 0..<around {
+                    sink += "</g>"
+                }
+
                 sink += "<g"
                 if opacity < 1 {
-                    sink += " opacity=\"\(number(opacity))\""
+                    sink += " opacity=\"\(ratio(opacity))\""
                 }
 
                 // A layer keeps what is blended inside it to itself: so does
@@ -321,16 +440,23 @@ public struct SvgBackEnd {
                 }
 
                 sink += ">"
-                openSurface(sink)
+                reopen(innermost: around, &sink)
+                openSurface(&sink)
             }
             case .PushTransform(let m) => {
-                placings.append(placing)
-                placing = m * placing
+                // Its move is in the space it is pushed in.
                 open("<g transform=\"\(matrix(m))\">", &sink)
+                placings.append(placing)
+                place(under: m * placing)
             }
             case .PopLayer => {
                 closeSurface()
-                sink += "</g>"
+                let around = wrapped.removeLast()
+                for _ in 0...around {
+                    sink += "</g>"
+                }
+
+                reopen(innermost: around, &sink)
             }
             case .PopClip => {
                 seen = seens.removeLast()
@@ -342,7 +468,7 @@ public struct SvgBackEnd {
                 sink += "</g>"
             }
             case .PopTransform => {
-                placing = placings.removeLast()
+                place(under: placings.removeLast())
                 close(&sink)
             }
             case .PushFilter(let filter) => {
@@ -361,7 +487,7 @@ public struct SvgBackEnd {
                 // Effects 1 § 9.2), and not what is in it.
                 if functions.isIdentity {
                     sink += "<g style=\"isolation:isolate\">"
-                    openSurface(sink)
+                    openSurface(&sink)
                     return
                 }
 
@@ -372,7 +498,7 @@ public struct SvgBackEnd {
                 let whole = drawn.isEmpty ? list.filterRegion(at: filter) : list.filterRegion(at: filter).union(outset(drawn, by: reach))
                 let id = filterElement(functions, whole, &sink)
                 sink += "<g filter=\"url(#\(id))\">"
-                openSurface(sink)
+                openSurface(&sink)
             }
             case .DrawBackdrop(let path, let filter) => {
                 var behind = taken
@@ -389,24 +515,59 @@ public struct SvgBackEnd {
             case .PushMask(let kind) => {
                 let id = fresh()
                 masks.append(id)
-                sink += "<mask id=\"\(id)\" maskUnits=\"userSpaceOnUse\" x=\"-1e6\" y=\"-1e6\" width=\"2e6\" height=\"2e6\""
+                sink += "<mask id=\"\(id)\" maskUnits=\"userSpaceOnUse\"\(maskArea())"
                 if kind == .Alpha {
                     sink += " mask-type=\"alpha\""
                 }
 
                 sink += ">"
-                openSurface(sink)
+                openSurface(&sink)
             }
             case .BeginMaskedContent => {
                 closeSurface()
                 sink += "</mask><g mask=\"url(#\(masks.removeLast()))\">"
-                openSurface(sink)
+                openSurface(&sink)
             }
             case .PopMask => {
                 closeSurface()
                 sink += "</g>"
             }
         }
+    }
+
+    // What follows is written under the transform.
+    private mutating fn place(under matrix: Matrix3x2) {
+        placing = matrix
+        finer = SvgBackEnd.places(under: matrix)
+    }
+
+    // Opens again so many of the groups open on the surface drawn into, the
+    // innermost of them.
+    private fn reopen(innermost count: Int, _ sink: inout String) {
+        let groups = surfaces[surfaces.count - 1].groups
+        for at in (groups.count - count)..<groups.count {
+            sink += groups[at]
+        }
+    }
+
+    // The region of a mask: a million units each way, or what can be seen
+    // where more than that can, under a small scale.
+    private fn maskArea() -> String {
+        let far = RectF(x: -1e6, y: -1e6, width: 2e6, height: 2e6)
+        if let back = placing.inverted() {
+            var shown = far
+            if let page = seen {
+                shown = outset(page, by: 1)
+            }
+
+            let area = PixelBounds.placed(shown, by: back)
+            if area.minX < far.minX || area.minY < far.minY || area.maxX > far.maxX || area.maxY > far.maxY {
+                let whole = area.union(far)
+                return " x=\"\(number(whole.x))\" y=\"\(number(whole.y))\" width=\"\(number(whole.width))\" height=\"\(number(whole.height))\""
+            }
+        }
+
+        return " x=\"-1e6\" y=\"-1e6\" width=\"2e6\" height=\"2e6\""
     }
 
     // ---- Backdrops ----------------------------------------------------------------
@@ -444,11 +605,10 @@ public struct SvgBackEnd {
         let read = outset(PixelBounds.placed(shape, by: placing), by: (reach < 1e30 ? reach : 1e30) + 1)
         endStretch(&sink)
         var uses = ""
-        for stretch in surfaces[top].stretches {
-            if stretch.bounds.intersection(read) != none {
-                uses += "<use href=\"#\(stretch.id)\"/>"
-                made.cost += stretch.cost
-            }
+        for at in surfaces[top].stretches(reaching: read) {
+            let stretch = surfaces[top].stretches[at]
+            uses += "<use href=\"#\(stretch.id)\"/>"
+            made.cost += stretch.cost
         }
 
         if made.cost > SvgBackEnd.mostDrawnAgain {
@@ -476,7 +636,7 @@ public struct SvgBackEnd {
             made.id = id
         }
 
-        surfaces[top].start = sink.utf8Count
+        surfaces[top].part = startStretch(&sink)
         for tag in surfaces[top].groups {
             sink += tag
         }
@@ -493,17 +653,14 @@ public struct SvgBackEnd {
             sink += "</g>"
         }
 
-        let start = surfaces[top].start
         guard let bounds = surfaces[top].covered else {
             return
         }
 
         let id = fresh()
-        let written = sink.asSubstring
-        let before = String(written.piece(String.Index(utf8Offset: 0)..<String.Index(utf8Offset: start)))
-        let stretch = written.piece(String.Index(utf8Offset: start)..<String.Index(utf8Offset: sink.utf8Count))
-        sink = "\(before)<g id=\"\(id)\">\(stretch)</g>"
-        surfaces[top].stretches.append(SvgStretch(id: id, bounds: bounds, cost: surfaces[top].cost + 1))
+        parts[surfaces[top].part] = "<g id=\"\(id)\">"
+        sink += "</g>"
+        surfaces[top].append(SvgStretch(id: id, bounds: bounds, cost: surfaces[top].cost + 1))
         surfaces[top].covered = none
         surfaces[top].cost = 0
     }
@@ -552,11 +709,11 @@ public struct SvgBackEnd {
         sink += " color-interpolation-filters=\"sRGB\">"
         for function in filter.functions {
             match function {
-                case .Blur(let sigma) => { sink += "<feGaussianBlur stdDeviation=\"\(number(sigma > 0 ? sigma : 0))\"/>" }
+                case .Blur(let sigma) => { sink += "<feGaussianBlur stdDeviation=\"\(length(sigma > 0 ? sigma : 0))\"/>" }
                 case .DropShadow(let x, let y, let sigma, let colour) => {
-                    sink += "<feDropShadow dx=\"\(number(x))\" dy=\"\(number(y))\" stdDeviation=\"\(number(sigma > 0 ? sigma : 0))\" flood-color=\"\(SvgBackEnd.hex(colour))\""
+                    sink += "<feDropShadow dx=\"\(number(x))\" dy=\"\(number(y))\" stdDeviation=\"\(length(sigma > 0 ? sigma : 0))\" flood-color=\"\(SvgBackEnd.hex(colour))\""
                     if colour.a < 1 {
-                        sink += " flood-opacity=\"\(number(colour.a))\""
+                        sink += " flood-opacity=\"\(ratio(colour.a))\""
                     }
 
                     sink += "/>"
@@ -569,7 +726,7 @@ public struct SvgBackEnd {
                                 sink += " "
                             }
 
-                            sink += number(matrix[at])
+                            sink += ratio(matrix[at])
                         }
 
                         sink += "\"/>"
@@ -619,7 +776,7 @@ public struct SvgBackEnd {
     fn strokeAttributes(_ stroke: Stroke) -> String {
         var text = ""
         if stroke.width != 1 {
-            text += " stroke-width=\"\(number(stroke.width))\""
+            text += " stroke-width=\"\(length(stroke.width))\""
         }
 
         match stroke.cap {
@@ -635,19 +792,19 @@ public struct SvgBackEnd {
         }
 
         if stroke.miterLimit != 4 {
-            text += " stroke-miterlimit=\"\(number(stroke.miterLimit))\""
+            text += " stroke-miterlimit=\"\(ratio(stroke.miterLimit))\""
         }
 
         if !stroke.dash.isEmpty {
-            var parts: String[] = []
-            for length in stroke.dash {
-                parts.append(number(length))
+            var lengths: String[] = []
+            for one in stroke.dash {
+                lengths.append(self.length(one))
             }
 
-            let lengths = parts.joined(separator: " ")
-            text += " stroke-dasharray=\"\(lengths)\""
+            let pattern = lengths.joined(separator: " ")
+            text += " stroke-dasharray=\"\(pattern)\""
             if stroke.dashOffset != 0 {
-                text += " stroke-dashoffset=\"\(number(stroke.dashOffset))\""
+                text += " stroke-dashoffset=\"\(length(stroke.dashOffset))\""
             }
         }
 
@@ -662,20 +819,22 @@ public struct SvgBackEnd {
             case .Solid(let colour) => return solid(colour, property)
             case .Linear(let gradient) => {
                 let id = fresh()
-                sink += "<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(number(gradient.start.x))\" y1=\"\(number(gradient.start.y))\" x2=\"\(number(gradient.end.x))\" y2=\"\(number(gradient.end.y))\"\(spread(gradient.spread))\(gradientTransform(gradient.transform))>"
+                let places = precision + SvgBackEnd.places(under: gradient.transform * placing)
+                sink += "<linearGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" x1=\"\(number(gradient.start.x, places: places))\" y1=\"\(number(gradient.start.y, places: places))\" x2=\"\(number(gradient.end.x, places: places))\" y2=\"\(number(gradient.end.y, places: places))\"\(spread(gradient.spread))\(gradientTransform(gradient.transform))>"
                 stops(gradient.stops, gradient.interpolation, &sink)
                 sink += "</linearGradient>"
                 return " \(property)=\"url(#\(id))\""
             }
             case .Radial(let gradient) => {
                 let id = fresh()
-                sink += "<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(number(gradient.center.x))\" cy=\"\(number(gradient.center.y))\" r=\"\(number(gradient.radius))\""
+                let places = precision + SvgBackEnd.places(under: gradient.transform * placing)
+                sink += "<radialGradient id=\"\(id)\" gradientUnits=\"userSpaceOnUse\" cx=\"\(number(gradient.center.x, places: places))\" cy=\"\(number(gradient.center.y, places: places))\" r=\"\(number(gradient.radius, places: places))\""
                 if gradient.focus != gradient.center {
-                    sink += " fx=\"\(number(gradient.focus.x))\" fy=\"\(number(gradient.focus.y))\""
+                    sink += " fx=\"\(number(gradient.focus.x, places: places))\" fy=\"\(number(gradient.focus.y, places: places))\""
                 }
 
                 if gradient.focalRadius != 0 {
-                    sink += " fr=\"\(number(gradient.focalRadius))\""
+                    sink += " fr=\"\(number(gradient.focalRadius, places: places))\""
                 }
 
                 sink += "\(spread(gradient.spread))\(gradientTransform(gradient.transform))>"
@@ -693,14 +852,14 @@ public struct SvgBackEnd {
             return text
         }
 
-        return text + " \(property)-opacity=\"\(number(colour.a < 0 ? 0 : colour.a))\""
+        return text + " \(property)-opacity=\"\(ratio(colour.a < 0 ? 0 : colour.a))\""
     }
 
     fn stops(_ stops: GradientStop[], _ interpolation: GradientInterpolation, _ sink: inout String) {
         for stop in interpolation == .Straight ? stops : SvgBackEnd.straightened(stops) {
-            sink += "<stop offset=\"\(number(stop.offset, places: precision + 3))\" stop-color=\"\(SvgBackEnd.hex(stop.color))\""
+            sink += "<stop offset=\"\(number(stop.offset, places: precision > 0 ? precision + 3 : 3))\" stop-color=\"\(SvgBackEnd.hex(stop.color))\""
             if stop.color.a < 1 {
-                sink += " stop-opacity=\"\(number(stop.color.a))\""
+                sink += " stop-opacity=\"\(ratio(stop.color.a))\""
             }
 
             sink += "/>"
@@ -802,15 +961,23 @@ public struct SvgBackEnd {
             box = PixelBounds.bounded(box)
         }
 
-        if box.isEmpty || !(paintResolution > 0) || mostPaintPixels <= 0 {
+        // How many units of the document one of the paint's is. Nothing shows
+        // of what is under no scale, or one no number says.
+        let scale = F64(FilterFunction.stretch(placing))
+        if box.isEmpty || !(paintResolution > 0) || mostPaintPixels <= 0 || !(scale > 0) || !scale.isFinite {
             return
         }
 
-        let left = box.x.floor()
-        let top = box.y.floor()
-        let width = (box.x + box.width).ceiling() - left
-        let height = (box.y + box.height).ceiling() - top
-        var fine = F64(paintResolution)
+        // Its edges on whole units of the document, about.
+        let left = F32((F64(box.x) * scale).floor() / scale)
+        let top = F32((F64(box.y) * scale).floor() / scale)
+        let width = F32((F64(box.maxX) * scale).ceiling() / scale) - left
+        let height = F32((F64(box.maxY) * scale).ceiling() / scale) - top
+        if !(width > 0) || !(height > 0) {
+            return
+        }
+
+        var fine = F64(paintResolution) * scale
         let pixels = F64(width) * F64(height) * fine * fine
         let most = F64(mostPaintPixels)
         if pixels > most {
@@ -878,8 +1045,9 @@ public struct SvgBackEnd {
 
     fn point(_ p: PointF) -> String => "\(number(p.x)) \(number(p.y))"
 
-    /// A number as it is written: to `precision` places, with no zeros at
-    /// the end of its fraction, no point with nothing after it, and no
+    /// A coordinate as it is written: to `precision` places, and one more
+    /// for each power of ten the transform in force scales by, with no zeros
+    /// at the end of its fraction, no point with nothing after it, and no
     /// minus on a zero.
     ///
     /// ```sable
@@ -887,7 +1055,31 @@ public struct SvgBackEnd {
     /// assert(back.number(2) == "2" && back.number(-0.5) == "-0.5" && back.number(-0.0001) == "0")
     /// assert(back.number(1.0 / 3.0) == "0.333")
     /// ```
-    public fn number(_ value: F32) -> String => number(value, places: precision)
+    public fn number(_ value: F32) -> String => number(value, places: precision + finer)
+
+    // A length that is no place, as a stroke's width: one rounded to nothing
+    // would not be drawn.
+    fn length(_ value: F32) -> String => number(value, places: (precision > 3 ? precision : 3) + finer)
+
+    // A number that is no length: an opacity, a factor.
+    fn ratio(_ value: F32) -> String => number(value, places: (precision > 3 ? precision : 3))
+
+    // How many more places a coordinate has under the transform for the
+    // document's to be as exact: one for each power of ten it scales by.
+    static fn places(under matrix: Matrix3x2) -> Int {
+        var scale = FilterFunction.stretch(matrix)
+        if !scale.isFinite {
+            return 0
+        }
+
+        var more = 0
+        while scale > 1 {
+            scale /= 10
+            more += 1
+        }
+
+        return more
+    }
 
     // The same to so many places. A stop's offset is a part of a line that may
     // be thousands of units long, and has more than a coordinate.
@@ -897,7 +1089,7 @@ public struct SvgBackEnd {
         }
 
         var spec = FormatSpec()
-        spec.precision = places
+        spec.precision = places > 0 ? places : 0
         var text = value.format(spec)
         if text.contains(".") {
             text = text.trimmedEnd(where: { c in c == '0' })
@@ -908,7 +1100,26 @@ public struct SvgBackEnd {
             return "0"
         }
 
+        // Past the digits it has, a fraction has only those of its binary
+        // form.
+        if places > 6 {
+            let whole = SvgBackEnd.factor(value)
+            return whole.utf8Count < text.utf8Count ? whole : text
+        }
+
         return text
+    }
+
+    // The text with each character that is no letter of ASCII, digit, `-` or
+    // `_` made a `_`.
+    static fn identifier(_ text: String) -> String {
+        var made = ""
+        for c in text {
+            let isKept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+            made += isKept ? "\(c)" : "_"
+        }
+
+        return made
     }
 
     // A transform as SVG writes it. Its factors are multiplied by every
@@ -934,7 +1145,7 @@ public struct SvgBackEnd {
 
     mutating fn fresh() -> String {
         nextId += 1
-        return "\(idPrefix)\(nextId)"
+        return "\(prefix)\(nextId)"
     }
 
     // ---- Glyphs and images ------------------------------------------------------
@@ -968,7 +1179,8 @@ public struct SvgBackEnd {
         for index in run.first..<run.end {
             let glyph = list.glyph(at: index)
             if let picture = pictures.picture(of: glyph.id, in: font, at: place, ppem: ppem, ink: ink) {
-                drawImage(picture.image, picture.image.bounds, picture.placed(at: glyph.position, by: size / F32(picture.ppem)), ink.a, .Bilinear, &sink)
+                let key = repeated.isRepeated(glyph.id, of: handle) ? SvgPicture(glyph: glyph.id, of: handle, ppem: ppem, ink: picture.usesInk ? ink : .black) : none
+                drawImage(picture.image, picture.image.bounds, picture.placed(at: glyph.position, by: size / F32(picture.ppem)), ink.a, .Bilinear, &sink, key: key)
             } else {
                 _ = outlines.append(glyph, place, scale, to: &path)
             }
@@ -1026,7 +1238,7 @@ public struct SvgBackEnd {
         }
 
         let painted = paintAttributes(paint, "fill", &sink) ?? ""
-        sink += "<text class=\"\(idPrefix)-f\(handle.id)\" font-size=\"\(number(size))\"\(painted) xml:space=\"preserve\">"
+        sink += "<text class=\"\(prefix)-f\(handle.id)\" font-size=\"\(length(size))\"\(painted) xml:space=\"preserve\">"
         let end = text.utf8Count
         for k in 0..<starts.count {
             // The first cluster takes whatever comes before it too.
@@ -1118,7 +1330,7 @@ public struct SvgBackEnd {
             // off. It cuts what the blur reads too, so an inset shadow's
             // goes past the box as far, to where the shadow it reads is.
             let area = shadow.inset ? BoxShadow.outset(shadow.box, shadow.reach) : shadow.bounds
-            sink += "<filter id=\"\(id)\" filterUnits=\"userSpaceOnUse\" x=\"\(number(area.x))\" y=\"\(number(area.y))\" width=\"\(number(area.width))\" height=\"\(number(area.height))\"><feGaussianBlur stdDeviation=\"\(number(shadow.sigma))\"/></filter>"
+            sink += "<filter id=\"\(id)\" filterUnits=\"userSpaceOnUse\" x=\"\(number(area.x))\" y=\"\(number(area.y))\" width=\"\(number(area.width))\" height=\"\(number(area.height))\"><feGaussianBlur stdDeviation=\"\(length(shadow.sigma))\"/></filter>"
             filtered = " filter=\"url(#\(id))\""
         }
 
@@ -1137,7 +1349,19 @@ public struct SvgBackEnd {
         }
     }
 
-    fn drawImage(_ image: Image<Rgba8>, _ source: Rect, _ destination: RectF, _ opacity: F32, _ filter: SamplingFilter, _ sink: inout String) {
+    // The image's source drawn there: whole, as the bytes the handle was added
+    // as where they are known. One with a key is written once, a unit wide and
+    // high, and drawn by its id.
+    mutating fn drawImage(
+        _ image: Image<Rgba8>,
+        _ source: Rect,
+        _ destination: RectF,
+        _ opacity: F32,
+        _ filter: SamplingFilter,
+        _ sink: inout String,
+        handle: ImageHandle? = none,
+        key: SvgPicture? = none
+    ) {
         if source.isEmpty || destination.isEmpty || !(opacity > 0) {
             return
         }
@@ -1147,17 +1371,65 @@ public struct SvgBackEnd {
         }
 
         let into = part.destination
-        let pixels = part.source == image.bounds ? image : image.cropped(part.source)
-        sink += "<image x=\"\(number(into.x))\" y=\"\(number(into.y))\" width=\"\(number(into.width))\" height=\"\(number(into.height))\" preserveAspectRatio=\"none\""
-        if opacity < 1 {
-            sink += " opacity=\"\(number(opacity))\""
-        }
-
+        var look = opacity < 1 ? " opacity=\"\(ratio(opacity))\"" : ""
         if filter == .Nearest {
-            sink += " style=\"image-rendering:pixelated\""
+            look += " style=\"image-rendering:pixelated\""
         }
 
-        sink += " href=\"\(SvgBackEnd.dataUrl(pixels))\"/>"
+        guard let shared = key else {
+            let url = dataUrl(image, part.source, handle)
+            sink += "<image x=\"\(number(into.x))\" y=\"\(number(into.y))\" width=\"\(number(into.width))\" height=\"\(number(into.height))\" preserveAspectRatio=\"none\"\(look) href=\"\(url)\"/>"
+            return
+        }
+
+        var id = ""
+        if let written = repeated.ids[shared] {
+            id = written
+        } else {
+            id = fresh()
+            repeated.ids[shared] = id
+            let url = dataUrl(image, part.source, handle)
+            sink += "<defs><image id=\"\(id)\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" href=\"\(url)\"/></defs>"
+        }
+
+        let place = matrix(Matrix3x2(into.width, 0, 0, into.height, into.x, into.y))
+        sink += "<use href=\"#\(id)\" transform=\"\(place)\"\(look)/>"
+    }
+
+    // The part of the image as a `data:` URL.
+    private fn dataUrl(_ image: Image<Rgba8>, _ part: Rect, _ handle: ImageHandle?) -> String {
+        if part != image.bounds {
+            return SvgBackEnd.dataUrl(image.cropped(part))
+        }
+
+        if let named = handle {
+            if let bytes = images?.encoded(for: named) {
+                if let type = SvgBackEnd.mediaType(bytes) {
+                    return SvgBackEnd.dataUrl(type, bytes)
+                }
+            }
+        }
+
+        return SvgBackEnd.dataUrl(image)
+    }
+
+    // What a reader takes the bytes for that shows them as they were decoded:
+    // a JPEG or a PNG of one picture that is not to be turned. Readers do not
+    // agree on whether an image in an SVG is turned as its EXIF says.
+    static fn mediaType(_ bytes: U8[]) -> String? {
+        guard let info = try? ImageInfo.read(bytes) else {
+            return none
+        }
+
+        if info.orientation != .Normal || info.frameCount != 1 {
+            return none
+        }
+
+        return match info.format {
+            case .Jpeg => "image/jpeg"
+            case .Png  => "image/png"
+            case _     => none
+        }
     }
 
     /// The image as a PNG in a `data:` URL.
@@ -1166,11 +1438,12 @@ public struct SvgBackEnd {
     /// let dot = Image<Rgba8>(width: 1, height: 1, fill: Rgba8(r: 255, g: 0, b: 0))
     /// assert(SvgBackEnd.dataUrl(dot).hasPrefix("data:image/png;base64,iVBORw0KGgo"))
     /// ```
-    public static fn dataUrl(_ image: Image<Rgba8>) -> String {
+    public static fn dataUrl(_ image: Image<Rgba8>) -> String => dataUrl("image/png", Png.encode(image))
+
+    static fn dataUrl(_ type: String, _ bytes: U8[]) -> String {
         var encoder = Base64Encoder()
-        let bytes = Png.encode(image)
         let text = encoder.encode(bytes)
-        return "data:image/png;base64,\(text)\(encoder.finish())"
+        return "data:\(type);base64,\(text)\(encoder.finish())"
     }
 
     /// A colour as `#rrggbb`, its alpha left to an opacity.
@@ -1221,8 +1494,9 @@ public struct SvgBackEnd {
 // What a backdrop reads: the page, a layer, a filter's content, a mask or
 // what is drawn through one, while it is written.
 struct SvgSurface {
-    // Where the stretch being written starts in the text.
-    var start: Int
+    // Which part of the text is the start of the stretch being written
+    // (`SvgBackEnd.parts`).
+    var part: Int
 
     // The transform its elements are written under.
     let placing: Matrix3x2
@@ -1240,9 +1514,58 @@ struct SvgSurface {
     // Those before it.
     var stretches: SvgStretch[] = []
 
-    init(start: Int, placing: Matrix3x2) {
-        self.start = start
+    // What each `block` of them cover together, so that the few of many that
+    // reach a place are found without looking at each.
+    private var blocks: RectF[] = []
+    private static let block: Int = 32
+
+    init(part: Int, placing: Matrix3x2) {
+        self.part = part
         self.placing = placing
+    }
+
+    // How many of its groups there are from its outermost clip in.
+    var groupsFromClip: Int {
+        get {
+            for at in 0..<groups.count {
+                if groups[at].hasPrefix("<g clip-path") {
+                    return groups.count - at
+                }
+            }
+
+            return 0
+        }
+    }
+
+    mutating fn append(_ stretch: SvgStretch) {
+        if stretches.count % SvgSurface.block == 0 {
+            blocks.append(stretch.bounds)
+        } else {
+            blocks[blocks.count - 1] = blocks[blocks.count - 1].union(stretch.bounds)
+        }
+
+        stretches.append(stretch)
+    }
+
+    // The indices of the stretches that share anything with the rectangle, in
+    // order.
+    fn stretches(reaching area: RectF) -> Int[] {
+        var found: Int[] = []
+        for at in 0..<blocks.count {
+            if blocks[at].intersection(area) == none {
+                continue
+            }
+
+            let past = (at + 1) * SvgSurface.block
+            let end = past < stretches.count ? past : stretches.count
+            for index in (at * SvgSurface.block)..<end {
+                if stretches[index].bounds.intersection(area) != none {
+                    found.append(index)
+                }
+            }
+        }
+
+        return found
     }
 
     mutating fn cover(_ bounds: RectF) {
@@ -1282,4 +1605,89 @@ struct SvgBackdrop {
     var id: String?
     let placing: Matrix3x2
     var cost: Int
+}
+
+// A picture written once for all that draw it: a source of one of the list's
+// images, or a colour glyph of a font at a size and in an ink.
+@derive(Equatable, Hashable)
+struct SvgPicture {
+    let image: Int
+    let source: Rect
+    let font: U64
+    let ink: Rgba8
+
+    init(image: Int, source: Rect) {
+        self.image = image
+        self.source = source
+        font = 0
+        ink = Rgba8(r: 0, g: 0, b: 0, a: 0)
+    }
+
+    init(glyph: U32, of handle: FontHandle, ppem: Int, ink: Color) {
+        image = Int(glyph)
+        source = Rect(x: 0, y: 0, width: ppem, height: ppem)
+        font = handle.id
+        self.ink = ink.withAlpha(1).rgba8
+    }
+}
+
+// A glyph of a font.
+@derive(Equatable, Hashable)
+struct SvgGlyph {
+    let font: U64
+    let glyph: U32
+}
+
+// Which pictures a list draws more than once, and the ids of those that have
+// been written for it. A glyph is counted whatever its size and ink.
+struct SvgRepeats {
+    var ids: [SvgPicture: String] = [:]
+    private var images: [SvgPicture: Bool] = [:]
+    private var glyphs: [SvgGlyph: Bool] = [:]
+
+    init() { }
+
+    init(_ list: DrawList, _ outlines: GlyphOutlines) {
+        let hasColours = outlines.fonts.contains(where: { $0.hasColorGlyphs })
+        if list.imageCount == 0 && !hasColours {
+            return
+        }
+
+        for index in 0..<list.count {
+            match list.command(at: index) {
+                case .DrawImage(let image, let source, let destination, let opacity, _) => {
+                    // As `drawImage` leaves them out.
+                    if !source.isEmpty && !destination.isEmpty && opacity > 0 {
+                        let key = SvgPicture(image: image, source: source)
+                        images[key] = images[key] != none
+                    }
+                }
+                case .DrawGlyphs(let run, let font, _, _, _) => {
+                    if hasColours {
+                        count(run, font, list, outlines)
+                    }
+                }
+                case _ => { }
+            }
+        }
+    }
+
+    private mutating fn count(_ run: DrawSlice, _ font: FontHandle, _ list: DrawList, _ outlines: GlyphOutlines) {
+        guard let place = outlines.place(of: font) else {
+            return
+        }
+
+        if !outlines.fonts[place].hasColorGlyphs {
+            return
+        }
+
+        for index in run.first..<run.end {
+            let key = SvgGlyph(font: font.id, glyph: list.glyph(at: index).id)
+            glyphs[key] = glyphs[key] != none
+        }
+    }
+
+    fn isRepeated(_ key: SvgPicture) -> Bool => images[key] ?? false
+
+    fn isRepeated(_ glyph: U32, of font: FontHandle) -> Bool => glyphs[SvgGlyph(font: font.id, glyph: glyph)] ?? false
 }
