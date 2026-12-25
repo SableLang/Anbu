@@ -36,6 +36,9 @@ import subprocess
 import sys
 import urllib.request
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import download  # noqa: E402 (tools/conformance/download.py)
+
 VERSION = "0.31.2"
 URL = "https://spec.commonmark.org/0.31.2/spec.json"
 SHA256 = "d431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20"
@@ -49,8 +52,7 @@ def escaped(text):
 
 def fetch(out):
     request = urllib.request.Request(URL, headers={"User-Agent": "anbu-conformance"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        data = response.read()
+    data = download.read(request)
     digest = hashlib.sha256(data).hexdigest()
     if digest != SHA256:
         sys.exit(f"{URL}: SHA-256 {digest}, not the pinned {SHA256}")
