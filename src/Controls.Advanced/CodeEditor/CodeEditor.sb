@@ -28,7 +28,11 @@ import Sable.Time
 /// `tabSize`, counted from the line's start, and is drawn as that many
 /// spaces, so what is drawn and what is counted agree; a wide or fullwidth
 /// character (UAX #11) takes two, which a monospace font with such glyphs
-/// draws it in. In a proportional font the caret is in the wrong place. A
+/// draws it in. Text written from right to left, as Hebrew and Arabic are,
+/// is drawn in the order it is in the text, from left to right: every
+/// character is then in the cell the caret, a click and a selection have it
+/// in, and a word of it reads backwards.
+/// In a proportional font the caret is in the wrong place. A
 /// row is `--row-height` tall, as every virtualised list's rows are; the
 /// theme sets it beside the font size. The gutter is as wide as the last
 /// line's number needs, and never narrower than the theme makes it: the
@@ -410,6 +414,9 @@ public final class CodeEditor: Control, TextInputTarget {
     @sideways
     let currentLinePart: Element
 
+    // How wide a character was when the rows were last made (`remeasured`).
+    var sizedCell: F32 = 0
+
     // How many `0`s the probe holds: the digits of the last line's number.
     var gutterDigits: Int = 5
     var gutterLeast: Int = 5
@@ -446,10 +453,9 @@ public final class CodeEditor: Control, TextInputTarget {
     var boxLine: Int = 0
     var boxCell: Int = 0
 
-    // The word Ctrl-D selected at a caret with nothing selected: while it
-    // is the selection, the next occurrences are whole words only, as
-    // Monaco has it.
-    var wordSelected: TextRange? = none
+    // Whether the selections are the word Control-D selected at a caret and
+    // those it added: the next occurrences are whole words only then, as
+    // Monaco has it. Any other move of the carets ends it (`moved`).
     var wholeOccurrences: Bool = false
 
     // The find widget (`CodeEditor+Find.sb`), made the first time it is
@@ -487,6 +493,15 @@ public final class CodeEditor: Control, TextInputTarget {
     // Where what is dragged over it from elsewhere would go, while it is over
     // it.
     var incoming: TextPosition? = none
+
+    // A drag held past the edge of the lines' view (`pull`): whether it
+    // scrolls on, where the pointer is, when it last did, and whether what is
+    // dragged is following it now, which reveals nothing.
+    var pulling: Bool = false
+    var pullX: F32 = 0
+    var pullY: F32 = 0
+    var pulledAt: Duration? = none
+    var following: Bool = false
 
     // The language's punctuation (`language`; none for plain), and what of
     // it a keystroke does, as two flags: an editor of plain text reads a
@@ -660,8 +675,10 @@ public final class CodeEditor: Control, TextInputTarget {
         let over = CodeOverlay("code-caret", caret: true)
         caretLayer = over
         currentLinePart = Element("code-current-line")
-        probe = Element("code-metrics")
+        let measure = CodeProbe()
+        probe = measure
         super.init("code-editor", id: id, classes: classes)
+        measure.editor = self
         under.editor = self
         over.editor = self
         append(gutter)
@@ -1089,8 +1106,11 @@ public final class CodeEditor: Control, TextInputTarget {
     public var characterWidth: F32 {
         get {
             if let laid = probe.textLayout {
-                if !laid.lines.isEmpty {
-                    let advance = laid.lines[0].advance / F32(gutterDigits)
+                // Of as many digits as were laid out: the probe may have
+                // been given another number of them since (`sizeGutter`).
+                let digits = laid.shaped.text.count
+                if !laid.lines.isEmpty && digits > 0 {
+                    let advance = laid.lines[0].advance / F32(digits)
                     if advance > 0 {
                         return advance
                     }
@@ -1158,6 +1178,7 @@ public final class CodeEditor: Control, TextInputTarget {
     // no text of its line's (`widestShown`), and two more. The view's own
     // width, 0, where lines are broken at its edge and no row passes it.
     fn sizeContent() {
+        sizedCell = characterWidth
         let columns = rowMap.columns
         let widest = widestShown()
         if columns > 0 && wordWrap != .Column && widest <= columns {
@@ -1614,6 +1635,16 @@ public final class CodeEditor: Control, TextInputTarget {
         }
     }
 
+    // The lines' view or the digits its characters are measured by have
+    // another size: a wider gutter, a minimap, a padding or another font does
+    // it with the editor's own size as it was. The rows are made again where
+    // that changes how many characters fit, or how wide one is.
+    fn remeasured() {
+        if characterWidth != sizedCell || wrapColumns != rowMap.columns {
+            refresh()
+        }
+    }
+
     fn watch() {
         watching = store.observe([weak self] (change) => {
             if let owner = self {
@@ -1826,10 +1857,14 @@ public final class CodeEditor: Control, TextInputTarget {
         var last = -1
         for mark in collapsedMarks {
             let start = mark.range.start.line
-            var keep = start != last
+            // One whose text was all taken out went with it.
+            var keep = start != last && !mark.range.isEmpty
             if keep && (!auto || reaches(mark, low, high)) {
+                let was = mark.range.end.line
                 if let fold = auto ? refold(mark, change) : foldAt(start) {
                     mark.range = rangeOf(fold)
+                    // It would hide the line just written after it.
+                    keep = !(editing && was < low && fold.end >= low)
                 } else {
                     keep = false
                 }
@@ -2493,11 +2528,13 @@ public final class CodeEditor: Control, TextInputTarget {
     /// assert(!editor.caretLit)
     /// ```
     public override fn onFrame(_ now: Duration) -> Bool {
-        // The hover waits on the same frames, focused or not.
-        let hovering = decor != none && hoverFrame(now)
+        // The hover waits on the same frames, focused or not, and a drag held
+        // past the view's edge goes on.
+        let pulls = pulling && pullFrame(now)
+        let waits = (decor != none && hoverFrame(now)) || pulls
         if !state.contains(.Focus) {
             restartBlink()
-            return hovering
+            return waits
         }
 
         guard let from = blinkFrom else {
@@ -2644,14 +2681,20 @@ public final class CodeEditor: Control, TextInputTarget {
 
     /// Puts what is selected on the clipboard; whether there was anything.
     /// With several carets, what each selects is a line of it, in the order
-    /// of the text, which a paste at as many carets gives back one each.
+    /// of the text, which a paste at as many carets gives back one each, also
+    /// where it has lines of its own.
     @discardable
     public fn copy() -> Bool {
         if !canCopy {
             return false
         }
 
-        board!.write(others.isEmpty ? selectedText : joinedSelections())
+        if others.isEmpty {
+            board!.write(selectedText)
+        } else {
+            board!.write(joinedSelections())
+        }
+
         return true
     }
 
@@ -2673,10 +2716,24 @@ public final class CodeEditor: Control, TextInputTarget {
     }
 
     /// Puts the clipboard's text in place of the selection, its lines kept
-    /// and its `\r\n` and `\r` made `\n`; whether anything went in. With
-    /// several carets, a text of as many lines as there are carets is
-    /// spread over them, a line each in the order of the text; any other
-    /// goes in whole at each.
+    /// and its `\r\n` and `\r` made `\n`; whether anything went in.
+    ///
+    /// With several carets, what as many carets copied goes back one each,
+    /// in the order of the text, and a text from elsewhere of as many lines as
+    /// there are carets is spread over them, a line each: a line break at its
+    /// end ends its last line and starts none. Any other text goes in whole
+    /// at each caret, as what another number of carets copied does.
+    ///
+    /// ```sable
+    /// let document = Document(width: 400, height: 200)
+    /// AdvancedTheme.install(in: document)
+    /// let editor = CodeEditor()
+    /// document.root.append(editor)
+    /// editor.source = "one\ntwo"
+    /// editor.selections = [CodeSelection(at: .start), CodeSelection(at: TextPosition(line: 1, column: 0))]
+    /// document.clipboard!.write("a\nb\n")
+    /// assert(editor.paste() && editor.source == "aone\nbtwo")
+    /// ```
     @discardable
     public fn paste() -> Bool {
         if !canPaste {
@@ -3018,9 +3075,8 @@ public final class CodeEditor: Control, TextInputTarget {
 
         editing = true
         store.recordingInto = findUndoManager() ?? ownStack
-        // The lines measured once each when every step is done (#431).
-        rowMap.hold()
         let count = edit.steps.count
+        holdEdits(count > 1)
         var index = 0
         while index < count {
             let step = edit.steps[forward ? index : count - 1 - index]
@@ -3035,7 +3091,7 @@ public final class CodeEditor: Control, TextInputTarget {
             index += 1
         }
 
-        rowMap.release(store)
+        releaseEdits(count > 1)
         store.recordingInto = none
         editing = false
         place = store.clamp(forward ? edit.placeAfter : edit.placeBefore)
@@ -3048,6 +3104,23 @@ public final class CodeEditor: Control, TextInputTarget {
         refresh()
         expandFolds(around: selections.map({ each in each.caret }))
         moved()
+    }
+
+    // Many edits from here to `releaseEdits`, where there are many: the lines
+    // measured once each when every one is made (#431), and the ranges tracked
+    // moved once through all of them (`CodeBuffer.hold`).
+    fn holdEdits(_ many: Bool) {
+        if many {
+            rowMap.hold()
+            store.hold()
+        }
+    }
+
+    fn releaseEdits(_ many: Bool) {
+        if many {
+            store.release()
+            rowMap.release(store)
+        }
     }
 
     // Where text put in at a place ends, as the buffer counts columns.
@@ -3121,6 +3194,7 @@ public final class CodeEditor: Control, TextInputTarget {
     /// primary caret where it was and the others gone.
     public override fn onSelectionTaken() {
         super.onSelectionTaken()
+        wholeOccurrences = false
         if hasSelection || !others.isEmpty {
             if !others.isEmpty {
                 dropOthers()
@@ -3153,6 +3227,7 @@ public final class CodeEditor: Control, TextInputTarget {
             dropCells()
         }
 
+        wholeOccurrences = false
         if !closedPairs.isEmpty {
             leaveClosedPairs()
         }
@@ -3162,7 +3237,7 @@ public final class CodeEditor: Control, TextInputTarget {
             unfoldCarets()
         }
 
-        if revealing {
+        if revealing && !following {
             reveal()
         }
 
@@ -3249,7 +3324,8 @@ public final class CodeEditor: Control, TextInputTarget {
         }
     }
 
-    // Tab: the selected lines indented, or spaces put in to the next tab
+    // Tab: the selected lines indented, the empty ones among them aside, or
+    // spaces put in to the next tab
     // stop; Shift-Tab: an indent taken off each selected line. A selection
     // that ends at a line's start leaves that line alone, and the ends of
     // the selection move with the text they are in, as the buffer moves
@@ -3268,7 +3344,6 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
-        let size = tabWidth
         if !hasSelection && forward && !lines {
             insert(toNextStop(place))
             return
@@ -3277,24 +3352,39 @@ public final class CodeEditor: Control, TextInputTarget {
         let (first, last) = CodeBuffer.ordered(other, place)
         let from = first.line
         let to = last.line > from && last.column == 0 ? last.line - 1 : last.line
+        indent(lines: (from...to).toArray(), forward: forward)
+    }
+
+    // Lines indented a stop, or an indent taken off each, as one edit. An
+    // empty line among others stays empty, where only its end would be
+    // indented; where every one is empty, each is indented.
+    fn indent(lines: Int[], forward: Bool) {
+        let size = tabWidth
         let pad = indentUnit
+        var allEmpty = true
+        for line in lines {
+            allEmpty = allEmpty && store.length(of: line) == 0
+        }
+
         let edit = begin()
         editing = true
-        var line = from
-        while line <= to {
+        holdEdits(lines.count > 1)
+        for line in lines {
             if forward {
-                _ = put(pad, at: TextPosition(line: line, column: 0))
+                if allEmpty || store.length(of: line) > 0 {
+                    _ = put(pad, at: TextPosition(line: line, column: 0))
+                }
             } else {
                 let cut = outdent(of: line, size)
                 if cut > 0 {
                     _ = take(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: cut))
                 }
             }
-
-            line += 1
         }
 
+        releaseEdits(lines.count > 1)
         editing = false
+        mergeCarets()
         commit(edit, typing: false)
         refresh()
         moved()
@@ -3647,10 +3737,9 @@ public final class CodeEditor: Control, TextInputTarget {
             if args.modifiers.contains(.Alt) {
                 // Alt adds a caret, and with Shift drags a column box.
                 presses = 0
-                altPressed(x: args.x, y: args.y, box: extending)
-                dragging = true
-                if let document = self.document {
-                    document.capturePointer(self)
+                dragging = altPressed(x: args.x, y: args.y, box: extending)
+                if dragging {
+                    document?.capturePointer(self)
                 }
 
                 event.handled = true
@@ -3705,12 +3794,8 @@ public final class CodeEditor: Control, TextInputTarget {
             dragText(args)
             event.handled = true
         } else if args.phase == .Move && dragging {
-            if boxing || pressAdded {
-                altDragged(x: args.x, y: args.y)
-            } else {
-                self.move(to: toPosition(x: args.x, y: args.y), extending: true)
-            }
-
+            dragSelection(x: args.x, y: args.y)
+            pull(x: args.x, y: args.y)
             event.handled = true
         } else if args.endsPress() && dragging {
             dragging = false
@@ -3951,6 +4036,13 @@ final class CodeOverlay: Element {
         super.init(tag)
     }
 
+    // The one behind the lines is as wide as their view.
+    override var observesSize: Bool => !isCaret
+
+    override fn onResized() {
+        editor?.remeasured()
+    }
+
     override fn onDraw(_ recorder: inout DrawRecorder, _ bounds: RectF) {
         guard let owner = editor else {
             return
@@ -3961,5 +4053,21 @@ final class CodeOverlay: Element {
         } else {
             owner.drawSelection(&recorder)
         }
+    }
+}
+
+// The digits a character's width is measured by, in the gutter's flow: as
+// wide as they are in the font there is.
+final class CodeProbe: Element {
+    weak var editor: CodeEditor? = none
+
+    init() {
+        super.init("code-metrics")
+    }
+
+    override var observesSize: Bool => true
+
+    override fn onResized() {
+        editor?.remeasured()
     }
 }
