@@ -84,7 +84,9 @@ extension CodeEditor {
     /// filters the list as it goes, asking again only where the list said
     /// it is incomplete; an answer for a text since edited, or that comes
     /// once the caret has left the word, is dropped. Takes the completion
-    /// down where there are no services for it.
+    /// down where there are no services for it, and in a read-only or a
+    /// disabled editor. Neither the list nor the question outlives the focus,
+    /// or the word scrolled out of view: the caret is brought into it first.
     ///
     /// ```sable
     /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
@@ -103,11 +105,17 @@ extension CodeEditor {
     /// assert(editor.acceptCompletion() && editor.source == "name.length")
     /// ```
     public fn showCompletion() {
+        reveal()
         askCompletion("")
     }
 
     // Asks for a completion at the caret, for a character typed or none.
     fn askCompletion(_ trigger: String) {
+        if isReadOnly || isDisabled {
+            hideCompletion()
+            return
+        }
+
         guard let held = serving else {
             hideCompletion()
             return
@@ -148,7 +156,7 @@ extension CodeEditor {
         }
 
         state.waiting = false
-        if completionPrefix(state) == none {
+        if completionPrefix(state) == none || !completionInView(state) {
             hideCompletion()
             return
         }
@@ -503,6 +511,10 @@ extension CodeEditor {
     // The services filled an item in: it takes the place of the one asked
     // about, if that is still in the list.
     fn completionResolved(_ answer: CodeAnswer<CompletionItem>) {
+        if filling && filledLate(answer) {
+            return
+        }
+
         guard let state = suggest else {
             return
         }
@@ -625,6 +637,48 @@ extension CodeEditor {
         }
     }
 
+    // The focus went from the editor to something, or nothing: the list goes
+    // with it, and so does what is awaited, but where that is something in the
+    // list, or a press there, which leaves the focus nowhere until the list
+    // gives it back.
+    @inline(never)
+    fn completionUnfocused(_ next: Element?) {
+        if let widget = suggest?.widget {
+            if let taking = next {
+                if widget.contains(taking) {
+                    return
+                }
+            } else if widget.isOpen && widget.state.contains(.Active) {
+                return
+            }
+        }
+
+        hideCompletion()
+    }
+
+    // Whether any of the word being completed is in the lines' view; one not
+    // laid out hides nothing.
+    fn completionInView(_ state: CodeCompletionState) -> Bool {
+        let view = scroller.bounds
+        if view.height <= 0 || view.width <= 0 {
+            return true
+        }
+
+        let start = rowAt(state.start)
+        let end = rowAt(place)
+        if start < 0 || end < 0 {
+            return true
+        }
+
+        let top = scroller.scrollTop
+        if F32(end + 1) * rowHeight <= top || F32(start) * rowHeight >= top + view.height {
+            return false
+        }
+
+        let left = scroller.scrollLeft
+        return start != end || (F32(cellsAcross(end, place.line, place.column) + 1) * characterWidth > left && F32(cellsAcross(start, state.start.line, state.start.column)) * characterWidth < left + view.width)
+    }
+
     // Puts the list below the start of the word, or above it where it
     // fits there and not below: beside a cell of the lines at that place.
     fn placeCompletion(_ state: CodeCompletionState) {
@@ -650,13 +704,18 @@ extension CodeEditor {
         return true
     }
 
-    // The lines scrolled under the list: it goes with them.
+    // The lines scrolled under the list: it goes with them, and closes once
+    // its word is out of their view.
     @inline(never)
     fn completionScrolled() {
         if let state = suggest {
             if let widget = state.widget {
                 if state.isOpen {
-                    widget.repositionOnceArranged()
+                    if completionInView(state) {
+                        widget.repositionOnceArranged()
+                    } else {
+                        hideCompletion()
+                    }
                 }
             }
         }
@@ -672,6 +731,12 @@ extension CodeEditor {
     /// Shift-Enter and Shift-Tab the other way. A snippet's stops are then
     /// moved between with Tab (`insertSnippet(_:)`). Raises a
     /// `CompletionAcceptedEvent`.
+    ///
+    /// Accepted while its services are still filling it in
+    /// (`CodeLanguageServices.resolveCompletion`), the additional edits they
+    /// add are made as they come, where the text has them still: in the same
+    /// step of undo, or, where something was edited since, in one of their
+    /// own.
     ///
     /// ```sable
     /// let scheduler = Anbu.Reactive.EffectScheduler(in: Anbu.Reactive.ReactiveGraph())
@@ -699,7 +764,9 @@ extension CodeEditor {
             return false
         }
 
-        let item = currentItem(state, state.shown[state.chosen])
+        let index = state.shown[state.chosen]
+        let item = currentItem(state, index)
+        let awaited = !state.choosing && state.resolving == index && !state.resolved[index] && state.resolvingVersion == store.version
         let wide = replacing ?? completionReplaces
         let span = selection
         var range = TextRange(start: state.start, end: span.end)
@@ -719,6 +786,11 @@ extension CodeEditor {
         let before = range.start.line == span.start.line && range.start.column < span.start.column ? span.start.column - range.start.column : 0
         let after = range.end.line == span.end.line && range.end.column > span.end.column ? range.end.column - span.end.column : 0
         hideCompletion()
+        var pendingItem: CodeCompletionFilling? = none
+        if awaited {
+            pendingItem = awaitFilling(state, item, range.start)
+        }
+
         let edit = begin()
         if !item.additionalEdits.isEmpty {
             applyEdits(item.additionalEdits)
@@ -726,9 +798,111 @@ extension CodeEditor {
 
         putAtCarets(item.text, snippet: item.isSnippet, before: before, after: after)
         commit(edit, typing: false)
+        if let held = pendingItem {
+            held.edit = edit
+            held.manager = runOn
+            held.recorded = runVersion
+        }
+
         refresh()
         moved()
         EventRouter.raise(CompletionAcceptedEvent(item: item), at: self)
+        return true
+    }
+
+    // An item is accepted while the services fill it in: their answer is still
+    // awaited, on a channel no other item is asked about on meanwhile.
+    fn awaitFilling(_ state: CodeCompletionState, _ item: CompletionItem, _ start: TextPosition) -> CodeCompletionFilling {
+        if let held = serving {
+            let asked = held.resolving
+            held.resolving = held.resolvingNext
+            held.resolvingNext = asked
+        }
+
+        let made = CodeCompletionFilling(item, store.version, start)
+        if state.fillings.count > 1 {
+            state.fillings.remove(at: 0)
+        }
+
+        state.fillings.append(made)
+        filling = true
+        return made
+    }
+
+    @inline(never)
+    fn fillingEdited(_ change: CodeChange) {
+        guard let state = suggest else {
+            return
+        }
+
+        for each in state.fillings {
+            each.changes.append(change)
+        }
+
+        if !state.fillings.isEmpty && state.fillings[0].changes.count > CodeCompletionFilling.most {
+            state.fillings.remove(at: 0)
+            filling = !state.fillings.isEmpty
+        }
+    }
+
+    fn forgetFillings() {
+        if filling {
+            filling = false
+            suggest?.fillings = []
+        }
+    }
+
+    // The services filled in an item accepted before: the additional edits it
+    // was put in without are made. Whether the answer was of such a one.
+    @discardable
+    fn filledLate(_ answer: CodeAnswer<CompletionItem>) -> Bool {
+        guard let state = suggest else {
+            return false
+        }
+
+        var at = 0
+        while at < state.fillings.count && (state.fillings[at].version != answer.query.version || answer.query.item == none || answer.query.item! != state.fillings[at].item) {
+            at += 1
+        }
+
+        if at == state.fillings.count {
+            return false
+        }
+
+        let held = state.fillings.remove(at: at)
+        filling = !state.fillings.isEmpty
+        var missing: CodeTextEdit[] = []
+        for each in answer.value.additionalEdits {
+            if !held.item.additionalEdits.contains(each) {
+                missing.append(each)
+            }
+        }
+
+        guard let edits = held.moved(missing) else {
+            return true
+        }
+
+        if edits.isEmpty || isReadOnly {
+            return true
+        }
+
+        let edit = begin()
+        let manager = store.recordingInto
+        applyEdits(edits)
+        if let whole = held.edit {
+            if edit != none && groupDepth == 0 && manager != none && manager === held.manager && manager!.version == held.recorded && !isStale(whole) {
+                pending = none
+                store.recordingInto = none
+                whole.steps.append(contentsOf: edit!.steps)
+                whole.placeAfter = place
+                whole.otherAfter = other
+                whole.othersAfter = others.isEmpty ? [] : otherSelections
+                whole.placeholdersAfter = placeholding ? placeholders : []
+                return true
+            }
+        }
+
+        commit(edit, typing: false)
         return true
     }
 
@@ -753,7 +927,11 @@ extension CodeEditor {
     /// previous, a choice's options offered in the completion list, until
     /// Tab comes to its last stop (`$0`, or its end), Escape is pressed or
     /// the caret leaves the stop (`isInSnippet`). Its stops move with every
-    /// edit.
+    /// edit, and an undo that takes it out ends it.
+    ///
+    /// Put in at a stop of another, as a call completed while a loop is
+    /// filled in is, its stops come first, and Tab past the last of them goes
+    /// on to the other's next. Escape ends both.
     ///
     /// ```sable
     /// let editor = CodeEditor()
@@ -777,6 +955,23 @@ extension CodeEditor {
         commit(edit, typing: false)
         refresh()
         moved()
+    }
+
+    /// What a snippet's variables are that the editor does not know
+    /// (`CodeSnippet` lists those it does), by name and without the `$`: the
+    /// file's name, the date. None, or a name it has nothing for, leaves the
+    /// variable its default, or its name. For a snippet put in and a
+    /// completion's alike.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.snippetVariables = { name in name == "TM_FILENAME" ? "main.sb" : none }
+    /// editor.insertSnippet("// $TM_FILENAME")
+    /// assert(editor.source == "// main.sb")
+    /// ```
+    public var snippetVariables: ((String) -> String?)? {
+        get => suggest?.variables
+        set => suggestState.variables = newValue
     }
 
     /// Whether Tab moves between the stops of a snippet put in.
@@ -818,7 +1013,14 @@ extension CodeEditor {
         }
 
         if session.at <= 0 {
-            return false
+            // Before the first of one put in at a stop of another is the
+            // other's stop before that.
+            if state.sessions.count < 2 || state.sessions[state.sessions.count - 2].at <= 0 {
+                return false
+            }
+
+            leaveSession(state)
+            return previousPlaceholder()
         }
 
         visitStop(state, session, session.at - 1)
@@ -833,28 +1035,125 @@ extension CodeEditor {
             return
         }
 
-        if let session = state.session {
-            state.session = none
+        while !state.sessions.isEmpty {
+            leaveSession(state)
+        }
+    }
+
+    // The snippet put in last is over, and the one it was put into goes on.
+    fn leaveSession(_ state: CodeCompletionState) {
+        if let session = state.sessions.popLast() {
             session.end()
             if let shown = session.decorations {
                 forget(shown)
             }
         }
+
+        snippeting = !state.sessions.isEmpty
+    }
+
+    // The edit that put a snippet in is undone: it is over, and so are those
+    // put in inside it.
+    fn snippetUndone(_ edit: CodeEdit) {
+        guard let state = suggest else {
+            return
+        }
+
+        var first = 0
+        while first < state.sessions.count && state.sessions[first].putIn !== edit {
+            first += 1
+        }
+
+        while state.sessions.count > first {
+            leaveSession(state)
+        }
+    }
+
+    fn snippetReplayed() {
+        if let session = touchingMirrors {
+            session.shareOut()
+        }
+    }
+
+    // The snippet whose stop the carets are at, where two places of it touch.
+    var touchingMirrors: CodeSnippetSession? {
+        get {
+            guard let session = suggest?.session else {
+                return none
+            }
+
+            return session.touches ? session : none
+        }
+    }
+
+    // The places of a stop that are empty and touch have one caret between
+    // them: what is typed there is typed in each, so a caret is put at every
+    // one, and given the text of the one there was. The texts for them all.
+    fn parted(_ texts: String[], _ session: CodeSnippetSession) -> String[] {
+        if others.count + 1 >= session.mirrors.count {
+            return texts
+        }
+
+        var made: String[] = []
+        var added: TextPosition[] = []
+        var index = 0
+        for id in caretOrder() {
+            let text = texts[index]
+            index += 1
+            made.append(text)
+            let at = placeOf(id)
+            if at != otherOf(id) {
+                continue
+            }
+
+            var here = 0
+            for each in session.mirrors {
+                let span = session.range(each)
+                if span.isEmpty && span.start == at {
+                    here += 1
+                }
+            }
+
+            while here > 1 {
+                made.append(text)
+                added.append(at)
+                here -= 1
+            }
+        }
+
+        for at in added {
+            others.append(track(CodeSelection(at: at)))
+        }
+
+        others.sort(by: { a, b in a.mark.range.start < b.mark.range.start })
+        return made
     }
 
     // A text in place of every caret's selection and as much either side
-    // as given, each caret after it; a snippet's stops tracked, at every
-    // caret, and its first visited. Part of the edit begun by the caller.
+    // as given, where another caret has the same there as the primary one,
+    // each caret after it; a snippet's stops tracked, at every caret, and its
+    // first visited. Part of the edit begun by the caller.
     fn putAtCarets(_ text: String, snippet isSnippet: Bool, before: Int, after: Int) {
         let state = suggestState
         state.steering = true
+        let mirrored = snippeting ? touchingMirrors : none
+        if let session = mirrored {
+            _ = parted(each(text), session)
+        }
+
         // One for each caret, its variables those of that caret, read before
         // any of them goes in.
         var parsed: CodeSnippet[] = []
         var session: CodeSnippetSession? = none
         let order = caretOrder()
+        let around = textAround(-1, before, after)
+        var reaches: (Int, Int)[] = []
+        for id in order {
+            let here = textAround(id, before, after)
+            reaches.append((here.0 == around.0 ? before : 0, here.1 == around.1 ? after : 0))
+        }
+
         if isSnippet {
-            endSnippet()
             for id in order {
                 let at = parsed.count
                 let made = CodeSnippet(text, variables: { name in self.snippetVariable(name, id, at, order.count) })
@@ -875,10 +1174,9 @@ extension CodeEditor {
             let anchor = otherOf(id)
             let first = caret < anchor ? caret : anchor
             let last = caret < anchor ? anchor : caret
-            let from = first.at(column: first.column - before > 0 ? first.column - before : 0)
-            let reach = last.column + after
-            let length = store.length(of: last.line)
-            let to = last.at(column: reach < length ? reach : length)
+            let (lead, tail) = reaches[index + 1]
+            let from = first.at(column: first.column - lead)
+            let to = last.at(column: last.column + tail)
             let hole = from != to ? take(from: from, to: to) : from
             var end = hole
             if isSnippet {
@@ -904,6 +1202,12 @@ extension CodeEditor {
                 end = put(text, at: hole)
             }
 
+            if let outer = mirrored {
+                if outer.mirrors.count == order.count {
+                    outer.gave(index + 1, from: hole, to: end)
+                }
+            }
+
             setCaret(id, end, anchor: end)
         }
 
@@ -911,6 +1215,7 @@ extension CodeEditor {
         mergeCarets()
         if let held = session {
             held.ordered()
+            held.putIn = pending
             if let shownIn = document {
                 shownIn.use(CodeCompletionWidget.styles)
             }
@@ -918,7 +1223,7 @@ extension CodeEditor {
             if keepsPlaceholders {
                 keepPlaceholders(state, held)
             } else {
-                state.session = held
+                state.sessions.append(held)
                 snippeting = true
                 held.decorations = createDecorations()
                 visitStop(state, held, 0)
@@ -926,6 +1231,16 @@ extension CodeEditor {
         }
 
         state.steering = false
+    }
+
+    // The text so far before a caret's selection and after it, on its line;
+    // none where the line is not as long.
+    fn textAround(_ id: Int, _ before: Int, _ after: Int) -> (String?, String?) {
+        let span = spanOf(id)
+        let end = span.end.column + after
+        let lead = span.start.column < before ? none : store.slice(from: span.start.at(column: span.start.column - before), to: span.start)
+        let tail = end > store.length(of: span.end.line) ? none : store.slice(from: span.end, to: span.end.at(column: end))
+        return (lead, tail)
     }
 
     // Tab comes to a stop: every placeholder of it selected, a caret each,
@@ -954,7 +1269,10 @@ extension CodeEditor {
         }
 
         if last {
-            endSnippet()
+            leaveSession(state)
+            if let outer = state.session {
+                outer.decorations?.set(outer.marked())
+            }
         } else {
             if let shown = session.decorations {
                 shown.set(session.marked())
@@ -985,7 +1303,14 @@ extension CodeEditor {
                     if made != words {
                         let at = range.isEmpty ? range.start : take(from: range.start, to: range.end)
                         if !made.isEmpty {
-                            _ = put(made, at: at)
+                            let end = put(made, at: at)
+                            if session.touches {
+                                for nth in 0..<session.mirrors.count {
+                                    if session.mirrors[nth] == placeholder {
+                                        session.gave(nth, from: at, to: end)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1023,19 +1348,20 @@ extension CodeEditor {
     // left the stop ends the snippet; else its placeholders are shown
     // where they are now.
     fn snippetMoved(_ state: CodeCompletionState) {
-        guard let session = state.session else {
-            snippeting = false
-            return
+        while let session = state.session {
+            if session.placeholder(at: place) != none {
+                if let shown = session.decorations {
+                    shown.set(session.marked())
+                }
+
+                return
+            }
+
+            // Still in the stop of the one it was put into, perhaps.
+            leaveSession(state)
         }
 
-        if session.placeholder(at: place) == none {
-            endSnippet()
-            return
-        }
-
-        if let shown = session.decorations {
-            shown.set(session.marked())
-        }
+        snippeting = false
     }
 
     // A snippet's text as it goes in at a place: each line after its first
@@ -1095,7 +1421,7 @@ extension CodeEditor {
 
     // What a snippet's variable is at a caret, the one of so many: Monaco's
     // of the selection, the caret's line and word, the caret, the clipboard
-    // and the language's comments.
+    // and the language's comments; and the application's of any other.
     fn snippetVariable(_ name: String, _ id: Int, _ caret: Int, _ carets: Int) -> String? {
         let at = placeOf(id)
         return match name {
@@ -1110,7 +1436,7 @@ extension CodeEditor {
             case "LINE_COMMENT"                  => comments(at: at).line
             case "BLOCK_COMMENT_START"           => comments(at: at).blockStart
             case "BLOCK_COMMENT_END"             => comments(at: at).blockEnd
-            case _                               => none
+            case _                               => snippetVariables?(name)
         }
     }
 
@@ -1299,7 +1625,7 @@ extension CodeEditor {
 
         let made = channel(held, { services, query in services.resolveCompletion }, { answers in
             CodeEditor.first(answers) { item in true }
-        }, { editor, answer in editor.completionResolved(answer) })
+        }, { editor, answer in editor.completionResolved(answer) }, late: { editor, answer in editor.filledLate(answer) })
 
         held.resolving = made
         return made
