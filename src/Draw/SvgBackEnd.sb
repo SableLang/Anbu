@@ -129,17 +129,15 @@ public struct SvgBackEnd {
     /// assert(back.render(recorder.list, width: 16, height: 16).contains("<path d=\"M"))
     /// ```
     public var fonts: Font[] {
-        get => known
+        get => outlines.fonts
         set {
-            known = newValue
-            outlines.removeAll()
+            outlines.fonts = newValue
             pictures.removeAll()
         }
     }
 
-    var known: Font[] = []
+    var outlines = GlyphOutlines()
     var pictures = GlyphPictures()
-    var outlines: [U64: Path2D] = [:]
 
     /// How many images it has been given that `images` does not resolve.
     public var skippedImages: Int = 0
@@ -295,7 +293,7 @@ public struct SvgBackEnd {
                 glyphs(run, font, size, list.paint(at: paint), list, &sink)
             }
             case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
-                if let pixels = resolve(list.image(at: image)) {
+                if let pixels = images?.image(for: list.image(at: image)) {
                     drawImage(pixels, source, destination, opacity, filter, &sink)
                 } else {
                     skippedImages += 1
@@ -701,7 +699,7 @@ public struct SvgBackEnd {
 
     fn stops(_ stops: GradientStop[], _ interpolation: GradientInterpolation, _ sink: inout String) {
         for stop in interpolation == .Straight ? stops : SvgBackEnd.straightened(stops) {
-            sink += "<stop offset=\"\(number(stop.offset))\" stop-color=\"\(SvgBackEnd.hex(stop.color))\""
+            sink += "<stop offset=\"\(number(stop.offset, places: precision + 3))\" stop-color=\"\(SvgBackEnd.hex(stop.color))\""
             if stop.color.a < 1 {
                 sink += " stop-opacity=\"\(number(stop.color.a))\""
             }
@@ -890,13 +888,17 @@ public struct SvgBackEnd {
     /// assert(back.number(2) == "2" && back.number(-0.5) == "-0.5" && back.number(-0.0001) == "0")
     /// assert(back.number(1.0 / 3.0) == "0.333")
     /// ```
-    public fn number(_ value: F32) -> String {
+    public fn number(_ value: F32) -> String => number(value, places: precision)
+
+    // The same to so many places. A stop's offset is a part of a line that may
+    // be thousands of units long, and has more than a coordinate.
+    fn number(_ value: F32, places: Int) -> String {
         if !value.isFinite {
             return "0"
         }
 
         var spec = FormatSpec()
-        spec.precision = precision
+        spec.precision = places
         var text = value.format(spec)
         if text.contains(".") {
             text = text.trimmedEnd(where: { c in c == '0' })
@@ -941,44 +943,36 @@ public struct SvgBackEnd {
     /// The run's glyphs' outlines, each scaled to the size and put at its
     /// position, filled as one path.
     mutating fn glyphs(_ run: DrawSlice, _ handle: FontHandle, _ size: F32, _ paint: Paint, _ list: DrawList, _ sink: inout String) {
-        // Compared before it is made an index: a handle may be any number.
-        if handle.id == 0 || handle.id > U64(known.count) {
+        guard let place = outlines.place(of: handle) else {
             skippedGlyphRuns += 1
             return
         }
 
-        let place = Int(handle.id) - 1
         if run.isEmpty || !(size > 0) {
             return
         }
 
-        let scale = known[place].metrics.scale(forSize: size)
-        let coloured = known[place].hasColorGlyphs
+        let font = outlines.fonts[place]
+        var path = Path2D()
+        if !font.hasColorGlyphs {
+            _ = outlines.append(run, place, handle.synthesis, size, list, to: &path)
+            fill(path, paint, .NonZero, &sink)
+            return
+        }
+
+        let scale = font.metrics.scale(forSize: size)
         // Two pixels to one, for a reader that enlarges it.
         let wide = size * FilterFunction.stretch(placing) * 2
         let most = F32(GlyphPicture.largest)
         let ppem = wide >= 1 ? Int((wide < most ? wide : most).rounded()) : 1
         let ink = GlyphPicture.ink(of: paint)
-        var path = Path2D()
         for index in run.first..<run.end {
             let glyph = list.glyph(at: index)
-            if coloured {
-                if let picture = pictures.picture(of: glyph.id, in: known[place], at: place, ppem: ppem, ink: ink) {
-                    drawImage(picture.image, picture.image.bounds, picture.placed(at: glyph.position, by: size / F32(picture.ppem)), ink.a, .Bilinear, &sink)
-                    continue
-                }
+            if let picture = pictures.picture(of: glyph.id, in: font, at: place, ppem: ppem, ink: ink) {
+                drawImage(picture.image, picture.image.bounds, picture.placed(at: glyph.position, by: size / F32(picture.ppem)), ink.a, .Bilinear, &sink)
+            } else {
+                _ = outlines.append(glyph, place, handle.synthesis, scale, to: &path)
             }
-
-            let key = handle.key(place, glyph.id)
-            if outlines[key] == none {
-                outlines[key] = SvgBackEnd.outline(of: glyph.id, in: known[place], handle.synthesis)
-            }
-
-            SvgBackEnd.append(outlines[key]!, scale, glyph.position, &path)
-        }
-
-        if coloured && path.isEmpty {
-            return
         }
 
         fill(path, paint, .NonZero, &sink)
@@ -1098,42 +1092,6 @@ public struct SvgBackEnd {
     // Whether the byte may be of a character that is not written as it is:
     // U+FFFE and U+FFFF start with 0xEF.
     private static fn mayNeedEscape(_ byte: U8) -> Bool => byte < 0x20 || byte == 0x26 || byte == 0x3C || byte == 0x3E || byte == 0xEF
-
-    static fn outline(of id: U32, in font: Font, _ synthesis: FontSynthesis) -> Path2D {
-        if id >= U32(font.glyphCount) {
-            return Path2D()
-        }
-
-        do {
-            let read = try font.outline(of: GlyphID(U16(id)))
-            return synthesis == FontSynthesis.plain ? read : synthesis.applied(to: read, unitsPerEm: font.metrics.unitsPerEm)
-        } catch {
-            return Path2D()
-        }
-    }
-
-    // The outline, in font units with y up, appended in pixels with y down.
-    static fn append(_ outline: Path2D, _ scale: F32, _ origin: PointF, _ path: inout Path2D) {
-        for step in outline.steps {
-            match step {
-                case .MoveTo(let p)                  => path.moveTo(place(p, scale, origin))
-                case .LineTo(let p)                  => path.lineTo(place(p, scale, origin))
-                case .QuadTo(let c, let p)           => path.quadTo(place(c, scale, origin), place(p, scale, origin))
-                case .CubicTo(let c1, let c2, let p) => path.cubicTo(place(c1, scale, origin), place(c2, scale, origin), place(p, scale, origin))
-                case .Close                          => path.close()
-            }
-        }
-    }
-
-    static fn place(_ p: PointF, _ scale: F32, _ origin: PointF) -> PointF => PointF(x: origin.x + p.x * scale, y: origin.y - p.y * scale)
-
-    fn resolve(_ handle: ImageHandle) -> Image<Rgba8>? {
-        guard let resolver = images else {
-            return none
-        }
-
-        return resolver.image(for: handle)
-    }
 
     /// The shadow's shape in its colour, blurred by a filter of its sigma
     /// and cut to its clip.
