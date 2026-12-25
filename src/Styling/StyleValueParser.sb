@@ -33,6 +33,7 @@ import Sable.Text
 /// let parser = StyleValueParser(values: values, keywords: NameTable())
 /// assert(parser.parse(values.intern(text: "16px")) == StyleValue.Length(number: 16, unit: .Pixels))
 /// assert(parser.parse(values.intern(text: "calc(2px + 2px)")) == StyleValue.Length(number: 4, unit: .Pixels))
+/// assert(parser.parse(values.intern(text: "calc(100% - 4px)")) == StyleValue.Sum(percent: 100, pixels: -4))
 /// assert(parser.parse(values.intern(text: "rgb(255 0 0)")) == StyleValue.Colour(Color.red))
 /// assert(parser.parse(values.intern(text: "100% - 4px")).isUnknown)
 /// ```
@@ -57,9 +58,9 @@ public final class StyleValueParser {
     // otherwise: a declaration's value is never folded against a font.
     var measure: ((StyleUnit) -> F64?)? = none
 
-    // Whether 'resolve' also keeps a percentage and a length added up as the
-    // two of them ('StyleValue.Sum').
-    var mixes: Bool = false
+    // Whether a percentage and a length added up are kept as the two of them
+    // ('StyleValue.Sum'): everywhere but in a query.
+    var mixes: Bool = true
 
     /// A parser over one value table.
     public init(values: ValueTable, keywords: NameTable) {
@@ -227,19 +228,7 @@ public final class StyleValueParser {
     /// assert(parser.values.count == 0)
     /// ```
     public fn resolve(text: String, pixels: @escaping (StyleUnit) -> F64?) -> StyleValue {
-        let (greens, isBroken) = ValueTable.componentValues(text)
-        if isBroken {
-            return .Unknown
-        }
-
-        var components: ComponentValueSyntax[] = []
-        for green in greens {
-            if let component = ComponentValueSyntax.cast(SyntaxNode(green)) {
-                components.append(component)
-            }
-        }
-
-        return resolve(components, pixels: pixels)
+        return resolve(StyleValueParser.components(of: text), pixels: pixels)
     }
 
     /// An interned value as an `<integer>` (CSS Values 4 § 5.2): a number
@@ -265,6 +254,40 @@ public final class StyleValueParser {
         }
 
         return values.count(of: value) == 1 ? StyleValueParser.integer(values.component(of: value, at: 0), number, from: least) : none
+    }
+
+    /// The same of text no table has interned, as `resolve(text:pixels:)`
+    /// reads it: a math function that compares numbers is worked out too.
+    ///
+    /// ```sable
+    /// let parser = StyleValueParser(values: ValueTable(), keywords: NameTable())
+    /// assert(parser.integer(text: "calc(3 / 2)") == 2 && parser.integer(text: "max(1, 4)") == 4)
+    /// assert(parser.integer(text: "calc(1px + 1px)") == none && parser.integer(text: "1.5") == none)
+    /// ```
+    public fn integer(text: String, from least: Int? = none) -> Int? {
+        let components = StyleValueParser.components(of: text)
+        guard case .Number(let number) = resolve(components, pixels: { _ in none }), components.count == 1 else {
+            return none
+        }
+
+        return StyleValueParser.integer(components[0], number, from: least)
+    }
+
+    // What a text is made of: nothing where it is broken.
+    private static fn components(of text: String) -> ComponentValueSyntax[] {
+        let (greens, isBroken) = ValueTable.componentValues(text)
+        var components: ComponentValueSyntax[] = []
+        if isBroken {
+            return components
+        }
+
+        for green in greens {
+            if let component = ComponentValueSyntax.cast(SyntaxNode(green)) {
+                components.append(component)
+            }
+        }
+
+        return components
     }
 
     // The same of a component that reads as the number.
@@ -1021,9 +1044,11 @@ public final class StyleValueParser {
     /// `color-mix(in <space>, <colour> <percentage>?, <colour> <percentage>?)`.
     ///
     /// The interpolation space is read and only the ones this engine mixes in
-    /// are taken: `oklab` and `oklch`, which are the same mix here, `srgb`,
+    /// are taken: `oklab`; `oklch`, whose hue goes the shorter way round, or
+    /// as `longer hue`, `increasing hue`, `decreasing hue` or `shorter hue`
+    /// after it says (CSS Color 4 § 13.6); `srgb`,
     /// which mixes the components as they are written, gamma and all (CSS
-    /// Color 4 § 13.3), and `srgb-linear`, which is the light. An
+    /// Color 4 § 13.3); and `srgb-linear`, which is the light. An
     /// unrecognised space is refused rather than defaulted, because a mix in a
     /// space nobody implemented would come out as a colour nobody asked for.
     ///
@@ -1052,7 +1077,7 @@ public final class StyleValueParser {
             return .Unknown
         }
 
-        guard let space = StyleValueParser.interpolationSpace(groups[0]) else {
+        guard let (space, hue) = StyleValueParser.interpolationSpace(groups[0]) else {
             return .Unknown
         }
 
@@ -1084,14 +1109,20 @@ public final class StyleValueParser {
 
         if let start = one.colour {
             if let end = two.colour {
-                return .Colour(StyleValue.mix(start, share, end, otherShare, in: space))
+                return .Colour(StyleValue.mix(start, share, end, otherShare, in: space, hue: hue))
             }
+        }
+
+        var way: StyleValue[] = [.Keyword(keywords.intern("in")), .Keyword(keywords.intern(space))]
+        if hue != "shorter" {
+            way.append(.Keyword(keywords.intern(hue)))
+            way.append(.Keyword(keywords.intern("hue")))
         }
 
         return .Function(
             name: keywords.intern("color-mix"),
             arguments: [
-                .List(values: [.Keyword(keywords.intern("in")), .Keyword(keywords.intern(space))], commas: false),
+                .List(values: way, commas: false),
                 .List(values: [one, .Length(number: share, unit: .Percent)], commas: false),
                 .List(values: [two, .Length(number: otherShare, unit: .Percent)], commas: false),
             ],
@@ -1165,10 +1196,11 @@ public final class StyleValueParser {
         return (found, percentage)
     }
 
-    // 'in oklab', 'in srgb': the space, or none for one this engine does not
-    // mix in.
-    static fn interpolationSpace(_ components: ComponentValueSyntax[:]) -> String? {
-        if components.count != 2 {
+    // 'in oklab', 'in oklch longer hue': the space and the way round its hue
+    // goes, or none for a space this engine does not mix in, or a way round
+    // in one with no hue.
+    static fn interpolationSpace(_ components: ComponentValueSyntax[:]) -> (String, String)? {
+        if components.count != 2 && components.count != 4 {
             return none
         }
 
@@ -1185,9 +1217,25 @@ public final class StyleValueParser {
         }
 
         let folded = AcssText.fold(space)
-        return match folded {
-            case "oklab", "oklch", "srgb", "srgb-linear" => folded
-            default                                      => none
+        if components.count == 2 {
+            return match folded {
+                case "oklab", "oklch", "srgb", "srgb-linear" => (folded, "shorter")
+                default                                      => none
+            }
+        }
+
+        guard let method = StyleValueParser.identifier(components[2]), let word = StyleValueParser.identifier(components[3]) else {
+            return none
+        }
+
+        if folded != "oklch" || AcssText.fold(word) != "hue" {
+            return none
+        }
+
+        let way = AcssText.fold(method)
+        return match way {
+            case "shorter", "longer", "increasing", "decreasing" => (folded, way)
+            default                                              => none
         }
     }
 

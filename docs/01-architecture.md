@@ -475,7 +475,7 @@ import `Anbu.Charts.Geo`.
   | css-conditional | 4 | CR | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
   | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
-  | css-color | 4 | CRD | `oklch()`, `lab()`; Level 5 (WD) for `color-mix()` and relative colours |
+  | css-color | 4 | CRD | `oklch()`, `oklab()`; Level 5 (WD) for `color-mix()`; relative colours are not read yet |
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
 
