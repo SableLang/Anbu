@@ -27,12 +27,15 @@ import Sable.Syntax
 /// **A name this toolkit has no reading of matches nothing rather than
 /// refusing the rule.** The parser takes `:unknownpseudo` because a toolkit's
 /// pseudo-classes are its own; here it becomes `SimpleSelectorKind.Never`, so
-/// the rule stays and the selector matches no element. What *is* refused —
-/// `::first-line`, a namespace, the column combinator — is refused with a
-/// `StyleDiagnostic` naming it, and a refusal takes the whole rule with it,
-/// which is what Selectors 4 § 3.3 says an invalid selector in a list does.
-/// The arguments of `:is()` and `:where()` are a forgiving list (§ 4.2): one
-/// that is refused is dropped without a word, and the others stay.
+/// the rule stays and the selector matches no element, with a warning
+/// (`StyleDiagnostic.isError`) that names it. It matches none inside
+/// `:not()` either: what cannot be read is not the opposite of anything.
+/// What *is* refused — `::first-line`, a namespace, the column combinator —
+/// is refused with a `StyleDiagnostic` naming it, and a refusal takes the
+/// whole rule with it, which is what Selectors 4 § 3.3 says an invalid
+/// selector in a list does. The arguments of `:is()` and `:where()` are a
+/// forgiving list (§ 4.2): one that is refused is dropped without a word, one
+/// with an unknown name with its warning, and the others stay.
 ///
 /// **A component's rule is its own** (#447). Compiled for a component's
 /// scoped `<style>` (`componentScope`), a selector's subject is given a test
@@ -132,6 +135,17 @@ public final class SelectorCompiler {
     /// ```
     public static var anyMentionsMoving: Bool => movingSeen.load(ordering: .Relaxed)
 
+    // How many pseudo-classes nothing here knows the selector being compiled
+    // has named, less those a forgiving list dropped.
+    var unknowns: Int = 0
+
+    // The rule the selectors being compiled are nested in, and what '&' is
+    // in them once it was asked: every '&' of a rule is the same test, so
+    // the parent's list is written into the table once, not once an '&'.
+    var nestedIn: CompiledSelector[] = []
+    var nesting: SimpleSelector? = none
+    var nestingShare: Specificity = .zero
+
     // How many ':has()'s arguments deep it is: inside one there is no other.
     var hasDepth: Int = 0
 
@@ -217,6 +231,7 @@ public final class SelectorCompiler {
     /// ```
     public fn compile(_ list: SelectorListSyntax, parent: CompiledSelector[:] = []) -> CompiledSelector[] {
         var compiled: CompiledSelector[] = []
+        nest(in: parent)
         for selector in list.selectors {
             guard let one = complex(selector, parent: parent, relative: false) else {
                 return []
@@ -272,6 +287,7 @@ public final class SelectorCompiler {
         // Inside '@scope' with no enclosing rule, '&' is ':where(:scope)' —
         // in the arguments of ':is()' and ':has()' as well.
         insideScope = scoped || inScope
+        nest(in: parent)
         for selector in list.selectors {
             guard let one = complex(selector, parent: parent, relative: false, scoped: scoped) else {
                 insideScope = false
@@ -287,6 +303,20 @@ public final class SelectorCompiler {
 
     fn refuse(_ source: String, _ message: String) {
         diagnostics.append(StyleDiagnostic(message: "'\(source)' \(message)", source: source))
+    }
+
+    // Something kept that matches nothing: what it is, at its place.
+    fn warn(_ node: SyntaxNode, _ message: String) {
+        let source = node.text
+        diagnostics.append(StyleDiagnostic(message: "'\(source)' \(message)", source: source, offset: node.span.start, isError: false))
+    }
+
+    // A pseudo-class nothing here knows. The rule is kept, so that a sheet
+    // for a newer Anbu loads, and the selector matches nothing.
+    fn unknown(_ part: SimpleSelectorSyntax, _ message: String) -> SimpleSelector {
+        warn(part.node, message)
+        unknowns += 1
+        return SimpleSelector(kind: .Never)
     }
 
     // ---- A complex selector -----------------------------------------------
@@ -335,7 +365,7 @@ public final class SelectorCompiler {
         } else if leading != none && !parent.isEmpty && !argument {
             // css-nesting-1 § 2: a nested selector opening with a combinator
             // is relative to the parent, so '> .row' is '& > .row'.
-            pendings.append(PendingCompound(combinator: none, simples: nestingSimples(parent)))
+            pendings.append(PendingCompound(combinator: none, simples: [ampersand()]))
             firstCombinator = leading
             implicitSubject = true
         } else if leading != none {
@@ -344,7 +374,7 @@ public final class SelectorCompiler {
         } else if !parent.isEmpty && !argument && !mentionsNesting(selector) {
             // css-nesting-1 § 2: a nested selector naming no '&' is relative
             // to the parent, which is '& ' in front of it.
-            pendings.append(PendingCompound(combinator: none, simples: nestingSimples(parent)))
+            pendings.append(PendingCompound(combinator: none, simples: [ampersand()]))
             firstCombinator = .Descendant
             implicitSubject = true
         }
@@ -396,7 +426,7 @@ public final class SelectorCompiler {
 
         // Each '&' is charged the parent's specificity wherever it is
         // written, and an implicit one exactly as a written one is.
-        let share = parent.isEmpty ? .zero : highest(parent)
+        let share = parent.isEmpty ? .zero : nestingShare
         var specificity = Specificity.of(selector, nesting: share, dropping: dropped)
         if implicitSubject {
             specificity = specificity + share
@@ -447,6 +477,13 @@ public final class SelectorCompiler {
         var namesBox = false
         for part in selector.parts {
             if part.kind == .PseudoElementSelector {
+                if pseudo != .None {
+                    // Selectors 4 § 3.6: only a box a pseudo-element is
+                    // defined to have, and nothing here builds one.
+                    refuse(selector.node.text, "names a pseudo-element of a pseudo-element, and a generated box has none here")
+                    return none
+                }
+
                 guard let element = pseudoElement(part) else {
                     return none
                 }
@@ -655,8 +692,7 @@ public final class SelectorCompiler {
                 return SimpleSelector(kind: .Root)
             }
 
-            let simples = nestingSimples(parent)
-            return simples[0]
+            return ampersand()
         }
 
         if let identified = part.asIdSelector {
@@ -674,7 +710,7 @@ public final class SelectorCompiler {
         }
 
         if let pseudo = part.asPseudoClassSelector {
-            return pseudoClass(AcssText.fold(AcssText.unescape(pseudo.name.text)))
+            return pseudoClass(part, AcssText.fold(AcssText.unescape(pseudo.name.text)))
         }
 
         if let functional = part.asFunctionalPseudoSelector {
@@ -743,7 +779,7 @@ public final class SelectorCompiler {
             : AcssText.unescape(written.text)
         var insensitive = false
         if let modifier = attribute.modifier {
-            let flag = AcssText.fold(modifier.text)
+            let flag = AcssText.fold(AcssText.unescape(modifier.text))
             if flag == "i" {
                 insensitive = true
             } else if flag != "s" {
@@ -761,7 +797,7 @@ public final class SelectorCompiler {
         )
     }
 
-    fn pseudoClass(_ name: String) -> SimpleSelector {
+    fn pseudoClass(_ part: SimpleSelectorSyntax, _ name: String) -> SimpleSelector {
         if let state = SelectorCompiler.state(of: name) {
             if state == .Leaving {
                 mentionsLeaving = true
@@ -774,13 +810,17 @@ public final class SelectorCompiler {
         }
 
         if let absent = SelectorCompiler.negatedState(of: name) {
-            // ':enabled' is ':disabled''s absence, ':read-write' is
-            // ':read-only''s, ':optional' is ':required''s and ':in-range' is
-            // ':out-of-range''s. A bit of its own would be a second thing to
-            // keep in step with the first, and the two would disagree the
-            // first time a control wrote one and forgot the other.
+            // A control that is not ':disabled' is ':enabled', and so for
+            // ':read-write', ':optional' and ':in-range'. A bit of its own
+            // would be a second thing to keep in step with the first, and
+            // the two would disagree the first time a control wrote one and
+            // forgot the other.
             let inner = table.addNested(only(SimpleSelector(kind: .State, state: absent)))
-            return SimpleSelector(kind: .Not, nestedStart: inner, nestedCount: 1)
+            let control = table.addSimple(SimpleSelector(kind: .State, state: .Control))
+            _ = table.addSimple(SimpleSelector(kind: .Not, nestedStart: inner, nestedCount: 1))
+            let compound = table.addCompound(CompoundSelector(combinator: none, start: control, count: 2))
+            let both = table.addNested(CompiledSelector(start: compound, count: 1, specificity: .zero))
+            return SimpleSelector(kind: .Is, nestedStart: both, nestedCount: 1)
         }
 
         if let position = SelectorCompiler.position(of: name) {
@@ -805,13 +845,20 @@ public final class SelectorCompiler {
             return SimpleSelector(kind: .Scope)
         }
 
-        if name == "host" && componentScope != 0 && argumentDepth == 0 {
-            return SimpleSelector(kind: .Host, nameId: componentScope)
+        if name == "host" {
+            // Known, and nothing outside a component's sheet.
+            return componentScope != 0 && argumentDepth == 0
+                ? SimpleSelector(kind: .Host, nameId: componentScope)
+                : SimpleSelector(kind: .Never)
         }
 
         // A well-formed name with no reading here matches nothing. See the
         // type's own remarks: the parser's decision, carried through.
-        return SimpleSelector(kind: .Never)
+        if SelectorParser.takesSelectors(name) || SelectorCompiler.nthPosition(of: name) != none || name == "lang" || name == "dir" {
+            return unknown(part, "takes an argument, and without one it matches nothing")
+        }
+
+        return unknown(part, "is no pseudo-class Anbu knows, so it matches nothing")
     }
 
     fn functional(
@@ -830,6 +877,13 @@ public final class SelectorCompiler {
         }
 
         let name = AcssText.fold(SelectorParser.functionName(functional.name.text))
+        if functional.colons.count == 2 && name != "part" && name != "slotted" {
+            // Two colons begin a pseudo-element (Selectors 4 § 3.6), also
+            // where a pseudo-class has the name.
+            refuse(part.node.text, "generates a box of a kind nothing here builds")
+            return none
+        }
+
         if argumentDepth > 0 && functional.colons.count == 2 {
             refuse(part.node.text, "is a pseudo-element, and the argument of a pseudo-class tests an element")
             return none
@@ -849,7 +903,11 @@ public final class SelectorCompiler {
             // A component's own (#447), and nothing anywhere else: the host
             // or what its slots hold, and the argument, a compound.
             let slotted = name == "slotted"
-            if slotted != (functional.colons.count == 2) || componentScope == 0 || argumentDepth > 0 {
+            if slotted && functional.colons.count != 2 {
+                return unknown(part, "is no pseudo-class Anbu knows, so it matches nothing: '::slotted()' has two colons")
+            }
+
+            if componentScope == 0 || argumentDepth > 0 {
                 return SimpleSelector(kind: .Never)
             }
 
@@ -865,8 +923,13 @@ public final class SelectorCompiler {
                 }
             }
 
+            let known = unknowns
             guard let nested = arguments(selectors.selectors, parent: parent, relative: false) else {
                 return none
+            }
+
+            if unknowns > known {
+                return SimpleSelector(kind: .Never)
             }
 
             if nested.1 == 0 {
@@ -886,7 +949,10 @@ public final class SelectorCompiler {
             || name == "-moz-any"
         if takesSelectors || name == "not" || name == "has" {
             guard let argument = written else {
-                return SimpleSelector(kind: .Never)
+                // The parser has said it of the ones that take selectors.
+                return SelectorParser.takesSelectors(name)
+                    ? SimpleSelector(kind: .Never)
+                    : unknown(part, "takes an argument, and without one it matches nothing")
             }
 
             guard let selectors = argument.asSelectorArgument else {
@@ -905,6 +971,7 @@ public final class SelectorCompiler {
                 hasDepth += 1
             }
 
+            let known = unknowns
             let compiled = arguments(selectors.selectors, parent: parent, relative: relative, forgiving: takesSelectors)
             if relative {
                 hasDepth -= 1
@@ -912,6 +979,12 @@ public final class SelectorCompiler {
 
             guard let nested = compiled else {
                 return none
+            }
+
+            if unknowns > known {
+                // Not a list that forgives: one unknown name makes the whole
+                // of it unreadable, which ':not()' does not turn round.
+                return SimpleSelector(kind: .Never)
             }
 
             if nested.1 == 0 {
@@ -926,7 +999,7 @@ public final class SelectorCompiler {
 
         if let position = SelectorCompiler.nthPosition(of: name) {
             guard let argument = written else {
-                return SimpleSelector(kind: .Never)
+                return unknown(part, "takes an argument, and without one it matches nothing")
             }
 
             guard let nth = argument.asNthArgument else {
@@ -941,11 +1014,12 @@ public final class SelectorCompiler {
 
             var compiled = SimpleSelector(kind: .Position, position: position, step: pattern.0, offset: pattern.1)
             if let of = nth.selectors {
+                let known = unknowns
                 guard let nested = arguments(of, parent: parent, relative: false) else {
                     return none
                 }
 
-                if nested.1 == 0 {
+                if nested.1 == 0 || unknowns > known {
                     return SimpleSelector(kind: .Never)
                 }
 
@@ -958,7 +1032,7 @@ public final class SelectorCompiler {
 
         if name == "dir" {
             guard let argument = written else {
-                return SimpleSelector(kind: .Never)
+                return unknown(part, "takes an argument, and without one it matches nothing")
             }
 
             guard let values = argument.asValueArgument else {
@@ -971,7 +1045,7 @@ public final class SelectorCompiler {
 
         if name == "lang" {
             guard let argument = written else {
-                return SimpleSelector(kind: .Never)
+                return unknown(part, "takes an argument, and without one it matches nothing")
             }
 
             guard let values = argument.asValueArgument else {
@@ -982,7 +1056,7 @@ public final class SelectorCompiler {
             return language(part, values.values)
         }
 
-        return SimpleSelector(kind: .Never)
+        return unknown(part, "is no pseudo-class Anbu knows, so it matches nothing")
     }
 
     // ':dir()' (Selectors 4 § 7.1): one identifier. One that is neither
@@ -1083,7 +1157,16 @@ public final class SelectorCompiler {
         argumentDepth += 1
         for selector in list.selectors {
             let refusals = diagnostics.count
+            let known = unknowns
             if let one = complex(selector, parent: parent, relative: relative, argument: true) {
+                if forgiving && forgives && one.pseudoElement == .None && unknowns > known {
+                    // Dropped, but not without a word: it is what nobody
+                    // would look for in a list that forgives.
+                    unknowns = known
+                    dropped.append(selector.node.span.start)
+                    continue
+                }
+
                 if one.pseudoElement == .None {
                     compiled.append(one)
                     continue
@@ -1101,6 +1184,8 @@ public final class SelectorCompiler {
             while diagnostics.count > refusals {
                 diagnostics.removeLast()
             }
+
+            unknowns = known
 
             dropped.append(selector.node.span.start)
         }
@@ -1123,22 +1208,94 @@ public final class SelectorCompiler {
         return CompiledSelector(start: compound, count: 1, specificity: .zero)
     }
 
+    // Says which rule the selectors compiled next are nested in. The rules
+    // of one parent mostly follow each other, and then share what '&' is.
+    fn nest(in parent: CompiledSelector[:]) {
+        unknowns = 0
+        if parent.isEmpty || SelectorCompiler.same(parent, nestedIn) {
+            return
+        }
+
+        nestedIn = parent.toArray()
+        nesting = none
+        nestingShare = highest(parent)
+    }
+
+    static fn same(_ one: CompiledSelector[:], _ other: CompiledSelector[]) -> Bool {
+        if one.count != other.count {
+            return false
+        }
+
+        for at in 0..<one.count {
+            if one[at] != other[at] {
+                return false
+            }
+        }
+
+        return true
+    }
+
     // '&' as a simple selector: ':is()' of the parent's whole selector list,
     // which is what css-nesting-1 § 2 says it means — specificity and all.
     // It cannot stand for a pseudo-element (§ 4), so the parent's selectors
     // that name one are left out, and where all do it matches nothing.
-    fn nestingSimples(_ parent: CompiledSelector[:]) -> SimpleSelector[] {
+    fn ampersand() -> SimpleSelector {
+        if let made = nesting {
+            return made
+        }
+
         let start = table.nestedCount
-        for one in parent {
+        for one in nestedIn {
             if one.pseudoElement == .None {
                 _ = table.addNested(one)
             }
         }
 
         let count = table.nestedCount - start
-        var simples: SimpleSelector[] = []
-        simples.append(count == 0 ? SimpleSelector(kind: .Never) : SimpleSelector(kind: .Is, nestedStart: start, nestedCount: count))
-        return simples
+        var made = SimpleSelector(kind: .Never)
+        if count > 0 {
+            made = SimpleSelector(kind: .Is, nestedStart: start, nestedCount: count)
+            made.isRemembered = cost(of: made, from: 0) > SelectorCompiler.dear
+        }
+
+        nesting = made
+        return made
+    }
+
+    // How many tests an '&' may come to before its answer is worth
+    // remembering for each element. A rule nested in a rule asks its parent's
+    // parents again for each selector it has, which doubles with each level
+    // of 'a, b { &:hover, &:focus { … } }'; a remembered '&' counts as one
+    // test, so that no '&' ever comes to more than this and its own list.
+    static let dear: Int = 32
+
+    // The tests of what a simple selector holds, added to 'from', counted no
+    // further than past 'dear'.
+    fn cost(of simple: SimpleSelector, from: Int) -> Int {
+        var total = from + 1
+        if simple.isRemembered {
+            return total
+        }
+
+        var argument = 0
+        while argument < simple.nestedCount && total <= SelectorCompiler.dear {
+            let nested = table.nested(simple.nestedStart + argument)
+            var at = 0
+            while at < nested.count && total <= SelectorCompiler.dear {
+                let compound = table.compound(nested.start + at)
+                var part = 0
+                while part < compound.count && total <= SelectorCompiler.dear {
+                    total = cost(of: table.simple(compound.start + part), from: total)
+                    part += 1
+                }
+
+                at += 1
+            }
+
+            argument += 1
+        }
+
+        return total
     }
 
     fn highest(_ parent: CompiledSelector[:]) -> Specificity {
@@ -1155,13 +1312,23 @@ public final class SelectorCompiler {
     // Whether a selector names '&' anywhere, the arguments of its
     // pseudo-classes included: css-nesting-1 § 2 asks whether it "contains"
     // one, so ':not(&)' is not given another.
-    fn mentionsNesting(_ selector: ComplexSelectorSyntax) -> Bool {
-        if mentionsNesting(selector.first) {
+    fn mentionsNesting(_ selector: ComplexSelectorSyntax) -> Bool => mentions(selector, scope: false)
+
+    // Whether a selector names ':scope' or '&' anywhere, which is what keeps
+    // a scoped rule from being made relative. CSS Cascading 6 asks of both in
+    // one sentence whether the selector contains one, so ':is(:scope, .a)'
+    // has it as ':is(&, .a)' does.
+    fn mentionsScope(_ selector: ComplexSelectorSyntax) -> Bool => mentions(selector, scope: true)
+
+    // Whether a selector names '&' anywhere or, where 'scope' is asked for,
+    // ':scope'.
+    fn mentions(_ selector: ComplexSelectorSyntax, scope: Bool) -> Bool {
+        if mentions(selector.first, scope: scope) {
             return true
         }
 
         for step in selector.steps {
-            if mentionsNesting(step.selector) {
+            if mentions(step.selector, scope: scope) {
                 return true
             }
         }
@@ -1169,10 +1336,18 @@ public final class SelectorCompiler {
         return false
     }
 
-    fn mentionsNesting(_ selector: CompoundSelectorSyntax) -> Bool {
+    fn mentions(_ selector: CompoundSelectorSyntax, scope: Bool) -> Bool {
         for part in selector.parts {
             if part.asNestingSelector != none {
                 return true
+            }
+
+            if scope {
+                if let pseudo = part.asPseudoClassSelector {
+                    if AcssText.fold(AcssText.unescape(pseudo.name.text)) == "scope" {
+                        return true
+                    }
+                }
             }
 
             guard let functional = part.asFunctionalPseudoSelector else {
@@ -1184,12 +1359,12 @@ public final class SelectorCompiler {
             }
 
             if let selectors = argument.asSelectorArgument {
-                if mentionsNesting(selectors.selectors) {
+                if mentions(selectors.selectors, scope: scope) {
                     return true
                 }
             } else if let nth = argument.asNthArgument {
                 if let of = nth.selectors {
-                    if mentionsNesting(of) {
+                    if mentions(of, scope: scope) {
                         return true
                     }
                 }
@@ -1199,42 +1374,10 @@ public final class SelectorCompiler {
         return false
     }
 
-    fn mentionsNesting(_ list: SelectorListSyntax) -> Bool {
+    fn mentions(_ list: SelectorListSyntax, scope: Bool) -> Bool {
         for selector in list.selectors {
-            if mentionsNesting(selector) {
+            if mentions(selector, scope: scope) {
                 return true
-            }
-        }
-
-        return false
-    }
-
-    // Whether a selector names ':scope' or '&' anywhere in its own
-    // compounds, which is what keeps a scoped rule from being made relative.
-    fn mentionsScope(_ selector: ComplexSelectorSyntax) -> Bool {
-        if mentionsNesting(selector) {
-            return true
-        }
-
-        if mentionsScope(selector.first) {
-            return true
-        }
-
-        for step in selector.steps {
-            if mentionsScope(step.selector) {
-                return true
-            }
-        }
-
-        return false
-    }
-
-    fn mentionsScope(_ selector: CompoundSelectorSyntax) -> Bool {
-        for part in selector.parts {
-            if let pseudo = part.asPseudoClassSelector {
-                if AcssText.fold(AcssText.unescape(pseudo.name.text)) == "scope" {
-                    return true
-                }
             }
         }
 
@@ -1356,11 +1499,11 @@ public final class SelectorCompiler {
         }
 
         if kind == .IdentToken && !plus && count == 1 {
-            if AcssTokenizer.asciiEquals(head.text, "odd") {
+            if AcssTokenizer.asciiEquals(AcssText.unescape(head.text), "odd") {
                 return (2, 1)
             }
 
-            if AcssTokenizer.asciiEquals(head.text, "even") {
+            if AcssTokenizer.asciiEquals(AcssText.unescape(head.text), "even") {
                 return (2, 0)
             }
         }
