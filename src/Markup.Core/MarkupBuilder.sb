@@ -167,6 +167,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         let runner = currentOwner().run { Effect(on: scheduler) { action() } }
+        runner.ownsNothing = true
         keep(runner)
         return runner
     }
@@ -181,6 +182,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
 
         let reported = diagnostics.count
         let runner = currentOwner().run { Effect(on: scheduler) { action() } }
+        runner.ownsNothing = true
         keep(runner)
         runner.start()
         while diagnostics.count > reported {
@@ -192,7 +194,11 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     fn within(_ piece: Owner, _ body: () -> Void) {
         let previous = building
         building = piece
+        let graph = scheduler.graph
+        let around = graph.building
+        graph.building = piece.depth
         body()
+        graph.building = around
         building = previous
     }
 
@@ -207,7 +213,13 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         building = piece.owner
         rebinding?.piece = piece.owner
         enclosing = piece
+        // A component in it builds its own document on an owner of its own,
+        // whose effects are inside the piece all the same (`Owner.depth`).
+        let graph = scheduler.graph
+        let depth = graph.building
+        graph.building = piece.owner.depth
         body()
+        graph.building = depth
         enclosing = outer
         rebinding?.piece = around
         building = previous
@@ -446,9 +458,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         // scheduler suspended the effect and the piece stopped following
         // (#567).
         within(piece) {
-            scheduler.graph.untracked({
-                fill(&level)
-            })
+            let reader = scheduler.graph.stopReading()
+            fill(&level)
+            scheduler.graph.readOn(reader)
         }
 
         if recorded {
@@ -927,6 +939,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         deferring = false
         building = owner
         let runner = currentOwner().run { Effect(on: scheduler, [weak self] () => { self?.tellIds() }) }
+        runner.ownsNothing = true
         building = piece
         deferring = waits
         keep(runner)
@@ -2870,6 +2883,11 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             return
         }
 
+        if read?.isFollowed ?? false {
+            keyedLoop(node, none, read, piece, scope, &level)
+            return
+        }
+
         if let items = read {
             piece.rows = items
             var inner = level.nested(in: piece)
@@ -2919,8 +2937,10 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // row is built once for its key, and kept while the key stays — moved
     // where the key went, its item and index written to the signals it
     // reads them through — until its key goes. The rows at either end whose
-    // items stay in place are not touched at all (`MarkupSameRows`).
-    fn keyedLoop(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>, _ read: MarkupItems?, _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+    // items stay in place are not touched at all (`MarkupSameRows`). One over
+    // a collection needs no key: `keyed` is none, and an item's number is its
+    // key (`MarkupItems.number(at:)`).
+    fn keyedLoop(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ read: MarkupItems?, _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
         // Where each item's key is worked out, the item set in it as itself;
         // the rows, in order, each a piece of its own among the piece's
         // items, and their keys; and whether a key was said to repeat, which
@@ -2964,6 +2984,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
 
             var same = MarkupSameRows.nothing
             if let shown = piece.rows {
+                now.follow(shown)
                 let start = now.sameAtStart(as: shown)
                 // Where the keys read a signal, that may be what changed.
                 if !live && now.rowsAreSame(as: shown, sameAtStart: start) {
@@ -2985,42 +3006,47 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
             let before = graph.reads
             let fresh = self.freshRows(node, keyed, now, probe, same)
             live = graph.reads != before
-            graph.untracked({
-                self.reconcile(node, keyed, piece, &rows, &keys, now, fresh, same, scope, &repeats, &warned)
-            })
+            let reader = graph.stopReading()
+            self.reconcile(node, keyed, piece, &rows, &keys, now, fresh, same, scope, &repeats, &warned)
+            graph.readOn(reader)
         }
     }
 
     // The items of a list but those that rows show already, each boxed once
     // for its key and its row, and its key: what the keyed element's 'key'
     // says of it.
-    fn freshRows(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>, _ items: MarkupItems, _ probe: MarkupScope, _ same: MarkupSameRows) -> MarkupFreshRows {
+    fn freshRows(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ items: MarkupItems, _ probe: MarkupScope, _ same: MarkupSameRows) -> MarkupFreshRows {
         var fresh = MarkupFreshRows()
         let end = items.count - same.end
         fresh.items.reserveCapacity(end - same.start)
         fresh.keys.reserveCapacity(end - same.start)
         for at in same.start..<end {
             let item = items.item(at: at)
+            fresh.items.append(item)
+            guard let written = keyed else {
+                fresh.keys.append(.Whole(whole: items.number(at: at)))
+                continue
+            }
+
             probe.set(node.item, item)
             if !node.index.isEmpty {
                 probe.set(node.index, at)
             }
 
-            fresh.items.append(item)
-            fresh.keys.append(key(of: keyed, probe))
+            fresh.keys.append(key(of: written, probe))
         }
 
         return fresh
     }
 
     // Says once that a keyed '@for''s list gives two rows one key.
-    fn warnRepeated(_ keyed: MarkupNode<Target>, _ keys: MarkupOutcome?[:], _ repeated: Int, _ warned: inout Bool) {
+    fn warnRepeated(_ keyed: MarkupNode<Target>?, _ keys: MarkupOutcome?[:], _ repeated: Int, _ warned: inout Bool) {
         if repeated < 0 || warned {
             return
         }
 
         warned = true
-        guard let written = keyed.key else {
+        guard let written = keyed?.key else {
             return
         }
 
@@ -3098,7 +3124,7 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
     // and index, and a row is built for each new key (`fresh`), in its
     // place. The rows at either end that show their items already (`same`)
     // are left as they are.
-    fn reconcile(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>, _ piece: MarkupRegion<Target>, _ rows: inout MarkupKeyedRow<Target>[], _ keys: inout MarkupOutcome?[], _ now: MarkupItems, _ fresh: MarkupFreshRows, _ same: MarkupSameRows, _ scope: MarkupScope, _ repeats: inout Bool, _ warned: inout Bool) {
+    fn reconcile(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ piece: MarkupRegion<Target>, _ rows: inout MarkupKeyedRow<Target>[], _ keys: inout MarkupOutcome?[], _ now: MarkupItems, _ fresh: MarkupFreshRows, _ same: MarkupSameRows, _ scope: MarkupScope, _ repeats: inout Bool, _ warned: inout Bool) {
         if now.isEmpty || rows.isEmpty {
             // Every row goes, or there was none — the '@empty' was shown, or
             // nothing: built again whole.
@@ -3219,8 +3245,9 @@ final class MarkupBuilder<Target: MarkupTarget>: MarkupDocumentBuild<Target> {
         }
 
         // The rows kept, from the last back, so that what follows each is in
-        // place; and what each new one is built before.
-        var anchors = Target.Node?[](repeating: none, count: newEnd - start)
+        // place; and what each new one is built before, where there is one.
+        let isNew = sources.contains(-1)
+        var anchors = isNew ? Target.Node?[](repeating: none, count: newEnd - start) : []
         var at = newEnd - 1
         while at >= start {
             let source = sources[at - start]
