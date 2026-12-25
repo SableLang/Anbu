@@ -66,6 +66,9 @@ import re
 import sys
 import urllib.request
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parent.parent))
+import download  # noqa: E402 (tools/conformance/download.py)
+
 TAG = "v4.3.3"
 COMMIT = "c2b24dd15fed1c59dd521bd86082f520c9f5ad0d"
 FILES = [
@@ -88,8 +91,7 @@ def fetch(path, digest, cache):
     else:
         url = f"https://raw.githubusercontent.com/tailwindlabs/tailwindcss/{COMMIT}/{path}"
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310 (https only)
-            data = response.read()
+        data = download.read(request)
     actual = hashlib.sha256(data).hexdigest()
     if actual != digest:
         sys.exit(f"{path}: SHA-256 {actual}, expected {digest}")
