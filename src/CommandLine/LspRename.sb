@@ -1,0 +1,248 @@
+module Anbu.CommandLine
+
+import Anbu.Markup
+import Anbu.Markup.Core
+import Anbu.Styling
+import Sable.Syntax
+import Sable.Text
+
+// A component, a class or a '@param' given another name wherever the
+// workspace names it (`LspReferences`), or why that is not done. An edit that
+// would be wrong is worse than none, so it is refused where a place may mean
+// the name and is not known to: in Sable, whose scopes are the compiler's to
+// know, and in a file that does not parse. Then the files are checked as they
+// would be, and a mistake they do not have now refuses it too.
+enum LspRename {
+    static fn edits(_ offset: Int, path: String, to name: String, _ analysis: LspAnalysis) -> (edits: (path: String, spans: TextSpan[])[], refusal: String?) {
+        guard let target = LspReferences.target(offset, path: path, analysis), target.kind != .Id else {
+            return (edits: [], refusal: "only a component, a class and a '@param' are")
+        }
+
+        if name == target.name {
+            return (edits: [], refusal: none)
+        }
+
+        if let reason = LspRename.refusal(target, to: name, analysis) {
+            return (edits: [], refusal: reason)
+        }
+
+        var edits: (path: String, spans: TextSpan[])[] = []
+        for each in LspReferences.all(of: target, analysis) {
+            if edits.last?.path == each.path {
+                edits[edits.count - 1].spans.append(each.span)
+            } else {
+                edits.append((path: each.path, spans: [each.span]))
+            }
+        }
+
+        if let mistake = LspRename.mistake(edits, name, analysis) {
+            return (edits: [], refusal: "it would be a mistake: \(mistake)")
+        }
+
+        return (edits: edits, refusal: none)
+    }
+
+    static fn refusal(_ target: (kind: LspNameKind, name: String, document: String), to name: String, _ analysis: LspAnalysis) -> String? {
+        for file in analysis.files {
+            if file.hasErrors && !LspFile.places(of: target.name, in: file.text).isEmpty {
+                return "'\(file.path)' names '\(target.name)' and does not parse"
+            }
+        }
+
+        return match target.kind {
+            case .Component => LspRename.refusal(component: target.name, to: name, analysis)
+            case .Class     => LspRename.refusal(class: target.name, to: name, analysis)
+            default         => LspRename.refusal(parameter: target.name, of: analysis.file(target.document)!, to: name, analysis)
+        }
+    }
+
+    static fn refusal(component old: String, to name: String, _ analysis: LspAnalysis) -> String? {
+        if !ElementTypes.isTypeName(name) || !LspRename.isIdentifier(name) {
+            return "'\(name)' is not a component's name: one is a word that starts with a capital"
+        }
+
+        if analysis.types.type(named: name) != none {
+            return "there is a '\(name)' already"
+        }
+
+        if analysis.components.filter({ $0.component!.text == old }).count > 1 {
+            return "two documents are '\(old)'"
+        }
+
+        // One with a '@tag' is named by that in a sheet, which stays; what the
+        // new name's tag would be is another's where a sheet names it.
+        for file in analysis.files {
+            if file.names.contains(where: { $0.kind == .Tag && $0.name == name }) {
+                return "'\(file.path)' has a rule for '\(name)' already"
+            }
+
+            for (_, token) in file.sable() {
+                if let at = LspFile.places(of: old, in: token.text).first {
+                    return LspRename.inSable(old, file, token.span.start + at)
+                }
+            }
+
+            if let document = DocumentSyntax.cast(file.tree.root) {
+                for directive in document.directives {
+                    if directive.asComponentDirective == none, let at = LspFile.places(of: old, in: directive.node.text).first {
+                        return "'\(file.path)' names '\(old)' in a directive, on line \(file.lines.line(of: directive.node.span.start + at) + 1)"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn refusal(class old: String, to name: String, _ analysis: LspAnalysis) -> String? {
+        let bytes = name.utf8Bytes()
+        let starts = bytes.first.map({ LspSableToken.isWordByte($0) && !($0 >= 0x30 && $0 <= 0x39) }) ?? false
+        if !starts || !bytes.allSatisfy({ LspFile.isNameByte($0) }) {
+            return "'\(name)' is not a class's name as a sheet writes one"
+        }
+
+        for file in analysis.files {
+            for each in file.names {
+                if each.kind == .Class && each.name == name {
+                    return "'\(file.path)' has a class '\(name)' already"
+                }
+
+                if each.kind == .ClassPart && old.contains(each.name) {
+                    return "'\(file.path)' makes a class of '\(each.name)' and an expression, on line \(file.lines.line(of: each.span.start) + 1)"
+                }
+            }
+
+            // A string the program may set as a class.
+            for (_, token) in file.sable() {
+                let bytes = token.text.utf8Bytes()
+                for piece in LspSableToken.tokens(token.text) {
+                    if piece.kind == .Text, let at = LspFile.places(of: old, in: bytes[piece.start..<piece.end].toString()).first {
+                        return LspRename.inSable(old, file, token.span.start + piece.start + at)
+                    }
+                }
+            }
+
+            // '[class~="card"]' and '@apply card', which name it by text.
+            for (tree, base) in file.styles {
+                for node in tree.root.descendantNodes() {
+                    let isByText = AttributeSelectorSyntax.cast(node) != none || (UnknownAtRuleSyntax.cast(node).map({ AcssParser.atName($0.atKeyword.text) == "apply" }) ?? false)
+                    if isByText && !LspFile.places(of: old, in: node.text).isEmpty {
+                        return "'\(file.path)' names '\(old)' by its text, on line \(file.lines.line(of: base + node.span.start) + 1)"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn refusal(parameter old: String, of file: LspFile, to name: String, _ analysis: LspAnalysis) -> String? {
+        if !LspRename.isIdentifier(name) || LspRename.taken.contains(name) {
+            return "'\(name)' is no name for a '@param'"
+        }
+
+        if file.names.contains(where: { ($0.kind == .Local || $0.kind == .Parameter) && $0.name == name }) || LspCodeMember.members(of: file.tree).contains(where: { $0.name == name }) {
+            return "'\(file.path)' declares a '\(name)' already"
+        }
+
+        if file.names.contains(where: { $0.kind == .Local && $0.name == old }) || file.names.filter({ $0.kind == .Parameter && $0.name == old }).count > 1 {
+            return "'\(file.path)' declares '\(old)' again"
+        }
+
+        // An attribute that is no parameter's is kept as written, and would
+        // set the renamed one.
+        if let owner = file.component?.text {
+            for other in analysis.files {
+                if other.names.contains(where: { $0.kind == .Attribute && $0.owner == owner && $0.name == name }) {
+                    return "'\(other.path)' sets a '\(name)' of its '\(owner)' already"
+                }
+            }
+        }
+
+        for (kind, token) in file.sable() {
+            if kind == .TypeToken {
+                continue
+            }
+
+            if let at = LspFile.places(of: name, in: token.text).first {
+                return LspRename.inSable(name, file, token.span.start + at)
+            }
+
+            let bytes = token.text.utf8Bytes()
+            for at in LspFile.places(of: old, in: token.text) {
+                // A member of something else's: 'quest.title', and not
+                // 'self.title' or the end of a range.
+                let isMember = at > 1 && bytes[at - 1] == 0x2E && bytes[at - 2] != 0x2E
+                if isMember && !(at > 4 && bytes[at - 5..<at - 1].toString() == "self") {
+                    continue
+                }
+
+                // Code declares names of its own, as a closure and an 'if let'
+                // in an expression do.
+                let declares = bytes.contains(0x7B) || !LspFile.places(of: "let", in: token.text).isEmpty || !LspFile.places(of: "var", in: token.text).isEmpty
+                if kind == .CodeToken || declares || isMember {
+                    return LspRename.inSable(old, file, token.span.start + at)
+                }
+            }
+        }
+
+        return none
+    }
+
+    static fn inSable(_ name: String, _ file: LspFile, _ offset: Int) -> String {
+        return "'\(file.path)' names '\(name)' in Sable code, on line \(file.lines.line(of: offset) + 1), which is not edited"
+    }
+
+    // The attributes markup reads itself, and Sable's own words.
+    static let taken: String[] = [
+        "class", "id", "key", "ref", "slot",
+        "as", "await", "break", "case", "catch", "continue", "default", "defer", "do", "else", "enum", "extension", "false", "fn", "for", "guard", "if", "import", "in",
+        "init", "inout", "is", "let", "match", "module", "none", "protocol", "return", "self", "static", "struct", "throw", "throws", "true", "try", "union", "var", "while",
+    ]
+
+    static fn isIdentifier(_ name: String) -> Bool {
+        let bytes = name.utf8Bytes()
+        return !bytes.isEmpty && !(bytes[0] >= 0x30 && bytes[0] <= 0x39) && bytes.allSatisfy({ LspSableToken.isWordByte($0) })
+    }
+
+    // What checking the files with the edits made finds that it did not
+    // before; none for nothing.
+    static fn mistake(_ edits: (path: String, spans: TextSpan[])[:], _ name: String, _ analysis: LspAnalysis) -> String? {
+        var made: (path: String, text: String, kind: UiFileKind)[] = []
+        for file in analysis.files {
+            var text = file.text
+            if let edit = edits.first(where: { $0.path == file.path }) {
+                var written = ""
+                var at = 0
+                for span in edit.spans {
+                    written += file.lines.slice(at, span.start) + name
+                    at = span.end
+                }
+
+                text = written + file.lines.slice(at, file.lines.bytes.count)
+            }
+
+            made.append((path: file.path, text: text, kind: file.kind))
+        }
+
+        let after = LspAnalysis()
+        after.update(made)
+        defer {
+            after.types.takeApart()
+        }
+
+        for file in after.files {
+            let now = after.findings(of: file)
+            let before = analysis.findings(of: analysis.file(file.path)!)
+            if now.count > before.count {
+                let new = now.first(where: { each in
+                    !before.contains(where: { $0.message == each.message })
+                }) ?? now[0]
+
+                return new.text
+            }
+        }
+
+        return none
+    }
+}
