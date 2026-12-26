@@ -116,6 +116,10 @@ public final class LayoutTree {
     // anything a stamp vouches for. Wraps by clearing every stamp.
     var markEpoch: U16 = 1
 
+    // Whether a child was put in a node or taken out since whoever reads this
+    // last set it back.
+    package var linksMoved: Bool = false
+
     // The boxes the last pass refused to lay out, past
     // `LayoutLimits.maximumLayoutDepth`: see `refusedForDepth`. Empty in
     // every tree the pass lays out whole, and kept between passes.
@@ -212,6 +216,16 @@ public final class LayoutTree {
     // tree, `layoutChildCount` and `layoutChildAt` are the child list
     // itself and the passes pay nothing for a keyword they are not using.
     private var displayContentsCount = 0
+
+    // The boxes of no element that a table's or a row's children are wrapped
+    // in (CSS 2.1 § 17.2.1), and by node the one it is an item of, or -1.
+    // Both empty until there is one (`wrapRuns`).
+    private var anonymousBoxes: Set<Int> = Set()
+    private var anonymousHolders: Int[] = []
+
+    // How many live nodes make a container's list another than its children:
+    // the two above together, which is all `layoutChildCount` asks.
+    private var regroupingCount = 0
 
     // How many live nodes declare a `float` or a `clear`, kept exactly for
     // the same reason: it is what keeps every float path in the passes
@@ -442,7 +456,7 @@ public final class LayoutTree {
     }
 
     /// How many live nodes the tree holds.
-    public var nodeCount: Int => liveCount
+    public var nodeCount: Int => liveCount - anonymousBoxes.count
 
     /// How many child-list entries the tree has stepped over in its own
     /// bookkeeping since it was made: building each container's list of
@@ -738,6 +752,7 @@ public final class LayoutTree {
     private fn count(_ style: LayoutStyle, _ by: Int) {
         if style.display == .Contents {
             displayContentsCount += by
+            regroupingCount += by
         }
 
         if LayoutTree.takesPartInFloats(style) {
@@ -778,6 +793,10 @@ public final class LayoutTree {
         links[index] = LayoutLinks()
         flags[index] = .None
         layoutChildOffsets[index] = -1
+        if !anonymousHolders.isEmpty {
+            anonymousHolders[index] = -1
+        }
+
         if !measureFunctions.isEmpty {
             measureFunctions[index] = none
         }
@@ -891,6 +910,7 @@ public final class LayoutTree {
         }
 
         children.set(offset, index, childIndex)
+        linksMoved = true
         links[parentIndex].childCount += 1
         links[childIndex].parent = parentIndex
         if styles[childIndex].positionType == .Absolute || flags[childIndex].contains(.MayHoldAbsolute) {
@@ -990,8 +1010,13 @@ public final class LayoutTree {
             j += 1
         }
 
+        linksMoved = true
         links[parentIndex].childCount -= 1
         links[childIndex].parent = LayoutLinks.takenOut
+        if !anonymousHolders.isEmpty {
+            anonymousHolders[childIndex] = -1
+        }
+
         if !lineBoxStyles.isEmpty && lineBoxStyles[childIndex].holdsMarks {
             // Where it goes there may be no clamp.
             forgetMarks(childIndex)
@@ -1135,15 +1160,22 @@ public final class LayoutTree {
             invalidateChildOrder(links[index].parent, true)
         }
 
+        if tableBoxCount > 0 && (styles[index].display != style.display || styles[index].positionType != style.positionType) {
+            // Whether it is a row or a cell says what is wrapped with it.
+            invalidateChildOrder(links[index].parent, false)
+        }
+
         if wasContents != isContents {
             if isContents {
                 releaseOrderedBlock(index)
             } else if links[index].childCount > 0 {
                 queueChildOrder(index)
             }
-        } else if LayoutTree.holdsTableParts(styles[index].display) != LayoutTree.holdsTableParts(style.display)
+        } else if styles[index].display != style.display
+            && (LayoutTree.holdsTableParts(styles[index].display) || LayoutTree.holdsTableParts(style.display))
             && links[index].childCount > 0 {
-            // A table's rows are not in `order`, and a block's children are.
+            // A table's rows are not in `order`, and a block's children are;
+            // and what is wrapped in a table is another than in a row.
             queueChildOrder(index)
         }
 
@@ -3530,7 +3562,12 @@ public final class LayoutTree {
         get {
             var nodes: LayoutNodeId[] = []
             for index in refused where isRefused(index) {
-                nodes.append(LayoutNodeId(index))
+                var node = index
+                while isAnonymous(node) {
+                    node = links[node].parent
+                }
+
+                nodes.append(LayoutNodeId(node))
             }
 
             return nodes
@@ -3585,9 +3622,10 @@ public final class LayoutTree {
     /// The same box before it was put on the pixel grid.
     public fn unroundedLayout(of node: LayoutNodeId) -> LayoutBox {
         let index = validated(node)
+        let offset = hasAnonymousBoxes ? anonymousOffset(index) : (left: F32(0), top: F32(0))
         return LayoutBox(
-            left: results[index].position[Edge.Left.slot],
-            top: results[index].position[Edge.Top.slot],
+            left: results[index].position[Edge.Left.slot] + offset.left,
+            top: results[index].position[Edge.Top.slot] + offset.top,
             width: results[index].dimensions[Dimension.Width.slot],
             height: results[index].dimensions[Dimension.Height.slot]
         )
@@ -3743,7 +3781,8 @@ public final class LayoutTree {
 
     // Whether a node is a row or a cell of a table, whose margins CSS 2.1
     // § 17 does not apply: a row laid out in a table, or a cell laid out in
-    // such a row, whatever `display: contents` boxes are between them.
+    // such a row, whatever `display: contents` boxes are between them. A cell
+    // in the table itself is an anonymous one (`wrapRuns`).
     fn isTablePart(_ index: Int) -> Bool {
         let parent = layoutParent(index)
         if parent < 0 {
@@ -3751,7 +3790,7 @@ public final class LayoutTree {
         }
 
         let display = styles[index].display
-        if display == .TableRow {
+        if display == .TableRow || (display == .TableCell && styles[parent].display == .Table) {
             return styles[parent].display == .Table
         }
 
@@ -4332,23 +4371,27 @@ public final class LayoutTree {
     // this pair is read once per child per visit, which is the hottest
     // thing in the module.
     fn layoutChildCount(_ index: Int) -> Int =>
-        displayContentsCount == 0 ? links[index].childCount : flattenedChildCount(index)
+        regroupingCount == 0 ? links[index].childCount : flattenedChildCount(index)
 
     // The node at a place in that walk: `childAt`, since the block it
     // reads is the flattened one where there is one.
     fn layoutChildAt(_ index: Int, _ at: Int) -> Int => childAt(index, at)
 
-    // A container's items, where some `contents` box in the tree makes
-    // its list one that may differ from its children: the block's count
+    // A container's items, where some `contents` box or anonymous one in the
+    // tree makes its list one that may differ from its children: the block's count
     // where it has a block, and its own children where it has none.
     private fn flattenedChildCount(_ index: Int) -> Int =>
         hasOrderedBlock(index) ? orderedChildren[index].count : links[index].childCount
 
     // The node whose layout this one takes part in: its parent, or the
     // nearest ancestor that generates a box where the ones between do
-    // not. The root of the pass has one whatever it says: `contents` on
-    // it is `block` (CSS Display 3 § 2.8).
+    // not, or the anonymous box it is wrapped in. The root of the pass has
+    // one whatever it says: `contents` on it is `block` (CSS Display 3 § 2.8).
     fn layoutParent(_ index: Int) -> Int {
+        if !anonymousHolders.isEmpty && anonymousHolders[index] >= 0 {
+            return anonymousHolders[index]
+        }
+
         var parent = links[index].parent
         while parent >= 0 && styles[parent].display == .Contents && parent != passRoot {
             parent = links[parent].parent
@@ -4604,7 +4647,10 @@ public final class LayoutTree {
     // back and a stale copy to stop reading.
     private fn invalidateChildOrder(_ parent: Int, _ forced: Bool) {
         if parent < 0
-            || (!forced && !hasOrderedBlock(parent) && styles[parent].display != .Contents) {
+            || (!forced
+                && !hasOrderedBlock(parent)
+                && styles[parent].display != .Contents
+                && !LayoutTree.holdsTableParts(styles[parent].display)) {
             return
         }
 
@@ -4714,6 +4760,10 @@ public final class LayoutTree {
             }
         }
 
+        if !sorts && wrapRuns(index) {
+            flattened = true
+        }
+
         let count = orderScratch.count
         if !flattened && !ordered {
             // Every item defaulted and none is inside a `contents` box, so
@@ -4736,18 +4786,217 @@ public final class LayoutTree {
             orderScratch.sort(by: { left, right in self.styles[left].order < self.styles[right].order })
         }
 
+        keepItems(index, orderScratch, 0, count)
+    }
+
+    // Makes some of these a container's items, those from one place to
+    // before another.
+    private fn keepItems(_ index: Int, _ items: Int[], _ from: Int, _ to: Int) {
         // At least one entry, so that a container whose only children are
         // empty `contents` boxes still has a block saying it has no items.
+        let count = to - from
         ensureOrderedCapacity(index, count.max(other: 1))
         let offset = orderedChildren[index].offset
         var j = 0
         while j < count {
-            children.set(offset, j, orderScratch[j])
+            children.set(offset, j, items[from + j])
             j += 1
         }
 
         orderedChildren[index].count = count
         layoutChildOffsets[index] = offset
+    }
+
+    // ── The anonymous boxes of a table ──────────────────────────────────
+    //
+    // A run of a table's children that are no rows is wrapped in one row,
+    // and one of a row's that are no cells in one cell (CSS 2.1 § 17.2.1).
+    // Each such box is a node that is in no child list: its parent is the
+    // table or the row, whose list of items has it in the run's place, and
+    // the run is its own list. So every pass walks it as any other, and what
+    // goes by the document, the public tree, marking dirty and rounding, does
+    // not come to it: it is dirty where its container is
+    // (`settleAnonymousBoxes`), and an item's place in it is counted from the
+    // container as the item is rounded (`anonymousOffset`).
+    //
+    // A cell alone in a table is a row of one cell to `TablePass`, so a run
+    // with no cell in it has no row made for it.
+
+    // Wraps the runs among the items of a table or a row in `orderScratch`.
+    // Whether there were any.
+    private fn wrapRuns(_ index: Int) -> Bool {
+        let items = orderScratch
+        let part = styles[index].display == .Table ? Display.TableRow : .TableCell
+        var wrapped = false
+        orderScratch.removeAll(keepingCapacity: true)
+        var at = 0
+        while at < items.count {
+            if !joinsRun(items[at], part) {
+                orderScratch.append(items[at])
+                at += 1
+                continue
+            }
+
+            // To the last of them: a box out of flow, or one that is not
+            // shown, is in a run where it is between two of it.
+            var end = at + 1
+            var holdsCell = styles[items[at]].display == .TableCell
+            var next = end
+            while next < items.count && (isAside(items[next]) || styles[items[next]].display != part) {
+                if joinsRun(items[next], part) {
+                    end = next + 1
+                    holdsCell = holdsCell || styles[items[next]].display == .TableCell
+                }
+
+                next += 1
+            }
+
+            wrapped = true
+            orderScratch.append(makeAnonymousBox(index, holdsCell ? .TableRow : .TableCell, items, at, end))
+            at = end
+        }
+
+        if !wrapped {
+            return false
+        }
+
+        // The rows made here have runs of their own.
+        let own = orderScratch
+        for item in own where styles[item].display == .TableRow && isAnonymous(item) {
+            orderScratch.removeAll(keepingCapacity: true)
+            for i in 0..<orderedChildren[item].count {
+                orderScratch.append(childAt(item, i))
+            }
+
+            if wrapRuns(item) {
+                keepItems(item, orderScratch, 0, orderScratch.count)
+            }
+        }
+
+        orderScratch.removeAll(keepingCapacity: true)
+        orderScratch.append(contentsOf: own)
+        return true
+    }
+
+    private fn isAside(_ index: Int) -> Bool =>
+        styles[index].positionType == .Absolute || styles[index].display == .None
+
+    private fn joinsRun(_ index: Int, _ part: Display) -> Bool => !isAside(index) && styles[index].display != part
+
+    private fn makeAnonymousBox(_ container: Int, _ display: Display, _ items: Int[], _ from: Int, _ to: Int) -> Int {
+        let index = createNode().index
+        styles[index].display = display
+        styles[index].positionType = .Static
+        count(styles[index], 1)
+        regroupingCount += 1
+        links[index].parent = container
+        anonymousBoxes.insert(index)
+        if anonymousHolders.count < capacity {
+            anonymousHolders.append(repeating: -1, count: capacity - anonymousHolders.count)
+        }
+
+        for i in from..<to {
+            anonymousHolders[items[i]] = index
+        }
+
+        keepItems(index, items, from, to)
+        return index
+    }
+
+    private fn isAnonymous(_ index: Int) -> Bool => anonymousBoxes.contains(index)
+
+    // Lets go of the anonymous boxes among a container's items, with its list
+    // of them, and of its own items where it is one.
+    private fn releaseAnonymousBoxes(_ container: Int) {
+        let isOne = isAnonymous(container)
+        for i in 0..<orderedChildren[container].count {
+            // One that was destroyed may be another node by now.
+            let item = childAt(container, i)
+            if isOne && anonymousHolders[item] == container {
+                anonymousHolders[item] = -1
+            }
+
+            if isAnonymous(item) && links[item].parent == container {
+                destroy(item)
+                anonymousBoxes.remove(item)
+                regroupingCount -= 1
+            }
+        }
+    }
+
+    // Before a pass: what an anonymous box inherits (§ 17.2.1), and what of
+    // its container's marks are its own too.
+    @inline(never)
+    fn settleAnonymousBoxes() {
+        for index in anonymousBoxes {
+            settleAnonymousBox(index)
+        }
+
+        markAnonymousBoxes()
+    }
+
+    private fn settleAnonymousBox(_ index: Int) {
+        let container = links[index].parent
+        if isAnonymous(container) {
+            settleAnonymousBox(container)
+        }
+
+        styles[index].textAlign = styles[container].textAlign
+        if !struts.isEmpty {
+            struts[index] = struts[container]
+        }
+
+        if !writingModes.isEmpty {
+            writingModes[index] = writingModes[container]
+        }
+
+        vertical?.inherit(index, from: container)
+        if !lineBoxStyles.isEmpty {
+            lineBoxStyles[index].inherit(lineBoxStyles[container])
+        }
+
+        flags[index] = flags[index] | (flags[container] & (.MayHoldAbsolute | .MayHoldVertical))
+    }
+
+    // Marks the anonymous boxes in dirty containers: marking goes up by the
+    // document, past them.
+    @inline(never)
+    fn markAnonymousBoxes() {
+        for index in anonymousBoxes {
+            // The table or the row, round the row that may be made in it.
+            var container = links[index].parent
+            while isAnonymous(container) {
+                container = links[container].parent
+            }
+
+            if !flags[container].contains(.Dirty) {
+                continue
+            }
+
+            flags[index] = flags[index] | .Dirty
+            results[index].computedFlexBasis = .nan
+            results[index].clearMinContentSizes()
+        }
+    }
+
+    var hasAnonymousBoxes: Bool => !anonymousBoxes.isEmpty
+
+    // How far from the box its document parent is in, or is, an item of an
+    // anonymous box has its place counted from: where the box is, and the one
+    // that is in. Of the root of a pass, which is placed by itself, nothing.
+    @inline(never)
+    fn anonymousOffset(_ index: Int) -> (left: F32, top: F32) {
+        var left: F32 = 0
+        var top: F32 = 0
+        var holder = index == passRoot ? -1 : anonymousHolders[index]
+        while holder >= 0 {
+            left += results[holder].position[Edge.Left.slot]
+            top += results[holder].position[Edge.Top.slot]
+            let around = links[holder].parent
+            holder = isAnonymous(around) ? around : -1
+        }
+
+        return (left: left, top: top)
     }
 
     private fn ensureOrderedCapacity(_ index: Int, _ count: Int) {
@@ -4768,6 +5017,10 @@ public final class LayoutTree {
     private fn releaseOrderedBlock(_ index: Int) {
         if orderedChildren.isEmpty {
             return
+        }
+
+        if !anonymousBoxes.isEmpty && orderedChildren[index].offset >= 0 {
+            releaseAnonymousBoxes(index)
         }
 
         children.free(orderedChildren[index].offset, orderedChildren[index].capacity)
@@ -4824,6 +5077,10 @@ public final class LayoutTree {
         }
 
         layoutChildOffsets.append(repeating: -1, count: added)
+        if !anonymousHolders.isEmpty {
+            anonymousHolders.append(repeating: -1, count: added)
+        }
+
         if !orderedChildren.isEmpty {
             orderedChildren.append(repeating: OrderedChildren(), count: added)
         }

@@ -12,7 +12,13 @@ import Sable.Drawing
 ///
 /// Attached to a chart (`attach(to:)`), a change of state marks the chart
 /// to be drawn again; the chart lays its systems out every draw, so the
-/// next one shows it.
+/// next one shows it. A provider is of one chart: its roam and its boxes are
+/// that chart's, and another takes a provider of its own over the same
+/// `GeoMap`.
+///
+/// **Resized.** The place in the middle of a map stays there when its box
+/// becomes another, at the same zoom: its pan goes with the scale it is
+/// fitted at.
 ///
 /// **Roam.** A system whose options let it (`GeoOptions.roam`) is moved by
 /// the pointer over it (`roams(at:)`): the chart routes the wheel and a
@@ -24,7 +30,11 @@ import Sable.Drawing
 /// fitted to that region and its roam starts again, and `drillUp` goes
 /// back a level. ECharts and Highcharts drill by swapping in a finer map;
 /// here a finer map is new options (`set(_:at:)`), and the state is only
-/// which regions were drilled through.
+/// which regions were drilled through. A region that the projection cuts in
+/// two, at the antimeridian where it is centered on Greenwich, is shown whole:
+/// while it is drilled into, the map is projected about the region's own
+/// middle (`GeoProjection.centered(on:)`), where it is no wider than half a
+/// turn.
 ///
 /// ```sable
 /// let square = GeoPath([GeoPosition(longitude: 0, latitude: 0), GeoPosition(longitude: 10, latitude: 0),
@@ -56,15 +66,73 @@ public final class GeoProvider: CoordinateSystemProvider {
     public var count: Int => states.count
 
     /// Appends it to a chart's providers, and marks the chart to be drawn
-    /// again when its state changes.
-    public fn attach(to chart: Chart) {
+    /// again when its state changes. Nothing where it is that chart's
+    /// already; false, and nothing changed, where it is another's: it is let
+    /// go of first (`detach()`).
+    @discardable
+    public fn attach(to chart: Chart) -> Bool {
+        if let own = self.chart {
+            return own === chart
+        }
+
         chart.providers.append(self)
         self.chart = chart
         chart.invalidate(.Draw)
+        return true
+    }
+
+    /// Takes it off the chart it is attached to, which is drawn without its
+    /// maps; what it is roamed to and drilled into stays, for the chart it is
+    /// attached to next. Nothing where it is attached to none.
+    ///
+    /// ```sable
+    /// let geo = GeoProvider([GeoOptions(map: GeoMap(features: []))])
+    /// let (first, second) = (Chart(), Chart())
+    /// assert(geo.attach(to: first) && geo.attach(to: first) && !geo.attach(to: second))
+    /// geo.detach()
+    /// assert(first.providers.isEmpty && geo.attach(to: second))
+    /// ```
+    public fn detach() {
+        guard let own = chart else {
+            return
+        }
+
+        own.providers = own.providers.filter({ each in (each as? GeoProvider) !== self })
+        chart = none
+        for state in states {
+            state.laid = none
+        }
+
+        own.invalidate(.Draw)
     }
 
     /// The options of a system.
     public fn options(at index: Int = 0) -> GeoOptions => states[index].options
+
+    /// Changes a system's options in place. What it projected, its roam and
+    /// its drill-down stay, the zoom between its limits, unless the map or the
+    /// projection is another (`GeoProjection.isSame(as:)`), which starts them
+    /// again.
+    ///
+    /// ```sable
+    /// let geo = GeoProvider([GeoOptions(map: GeoMap(features: []))])
+    /// geo.zoom(by: 2, about: PointF(x: 0, y: 0))
+    /// geo.update { options in options.regionColor = .red }
+    /// assert(geo.options().regionColor == .red && geo.roam().zoom == 2)
+    /// ```
+    public fn update(at index: Int = 0, _ change: (inout GeoOptions) -> Void) {
+        let state = states[index]
+        var options = state.options
+        change(&options)
+        if options.map !== state.options.map || !options.projected.isSame(as: state.options.projected) {
+            set(options, at: index)
+            return
+        }
+
+        state.options = options
+        state.roam = GeoState.held(state.roam, options)
+        changed()
+    }
 
     /// Replaces a system's options — appends them at `count` — and starts
     /// its state again: what it projected, its roam, its drill-down.
@@ -93,9 +161,10 @@ public final class GeoProvider: CoordinateSystemProvider {
     /// A system's roam.
     public fn roam(at index: Int = 0) -> GeoRoam => states[index].roam
 
-    /// Sets a system's roam.
+    /// Sets a system's roam, its zoom kept between its options' limits, about
+    /// the middle of its box.
     public fn setRoam(_ roam: GeoRoam, at index: Int = 0) {
-        states[index].roam = roam
+        states[index].roam = GeoState.held(roam, states[index].options)
         changed()
     }
 
@@ -125,7 +194,7 @@ public final class GeoProvider: CoordinateSystemProvider {
         let box = state.area ?? RectF(x: 0, y: 0, width: 0, height: 0)
         let dx = F64(point.x - (box.x + box.width / 2))
         let dy = F64(point.y - (box.y + box.height / 2))
-        state.roam = state.roam.zoomed(by: factor, aboutX: dx, y: dy)
+        state.roam = state.roam.zoomed(by: factor, aboutX: dx, y: dy, within: state.options.zooms)
         changed()
     }
 
@@ -150,7 +219,7 @@ public final class GeoProvider: CoordinateSystemProvider {
         }
 
         state.drilled.append(named)
-        state.roam = GeoState.fresh(state.options)
+        state.again()
         changed()
         return true
     }
@@ -163,7 +232,7 @@ public final class GeoProvider: CoordinateSystemProvider {
         }
 
         state.drilled.removeLast()
-        state.roam = GeoState.fresh(state.options)
+        state.again()
         changed()
         return true
     }
@@ -194,18 +263,70 @@ public final class GeoProvider: CoordinateSystemProvider {
         }
 
         let state = states[index]
-        let projected = shapes(at: index)
+        var projected = shapes(at: index)
         var focus: GeoBounds? = none
         if let named = state.drilled.last {
             if let feature = projected.map.index(named: named) {
+                if state.turned == none, let meridian = GeoProvider.ownMeridian(of: projected.map.features[feature], in: projected.projection) {
+                    if let turned = projected.projection.centered(on: meridian) {
+                        state.turned = ProjectedMap(projected.map, projection: turned)
+                    }
+                }
+
+                projected = state.turned ?? projected
                 focus = projected.bounds(of: feature)
             }
         }
 
-        let made = GeoSystem(area: room, shapes: projected, options: state.options, focus: focus, roam: state.roam)
+        var made = GeoSystem(area: room, shapes: projected, options: state.options, focus: focus, roam: state.roam)
+        if let before = state.fitted, before != made.fitted {
+            // Fitted at another scale: the pan goes with it.
+            state.roam.panX *= made.fitted / before
+            state.roam.panY *= made.fitted / before
+            made = GeoSystem(area: room, shapes: projected, options: state.options, focus: focus, roam: state.roam)
+        }
+
+        state.fitted = made.fitted
         state.area = room
         state.laid = made
         return made
+    }
+
+    // The meridian in the middle of a region that its projection cuts in two,
+    // where it is no wider than half a turn; none for any other.
+    static fn ownMeridian(of feature: GeoFeature, in projection: any GeoProjection) -> F64? {
+        if projection.horizon != none {
+            return none
+        }
+
+        // How far east of the middle meridian each position is, 0 up to 360:
+        // a region across the cut, at 180, is on both sides of it.
+        var east: F64[] = []
+        var paths = feature.geometry.lines
+        for polygon in feature.geometry.polygons {
+            paths.append(contentsOf: polygon.rings)
+        }
+
+        for path in paths {
+            for longitude in path.longitudes {
+                if longitude.isFinite {
+                    let turned = GeoMath.wrap(longitude - projection.centralMeridian)
+                    east.append(turned < 0 ? turned + 360 : turned)
+                }
+            }
+        }
+
+        if east.isEmpty {
+            return none
+        }
+
+        let least = east.min()!
+        let most = east.max()!
+        if most - least > 180 + 1e-9 || least >= 180 - 1e-9 || most <= 180 + 1e-9 {
+            return none
+        }
+
+        return GeoMath.wrap(projection.centralMeridian + (least + most) / 2)
     }
 
     fn changed() {
@@ -222,10 +343,29 @@ final class GeoState {
     var area: RectF? = none
     var laid: GeoSystem? = none
 
+    // The map about the middle of the region it is drilled into, where that is
+    // cut in two by its own projection.
+    var turned: ProjectedMap? = none
+
+    // The scale it was last fitted at, which its pan is in pixels of.
+    var fitted: F64? = none
+
     init(_ options: GeoOptions) {
         self.options = options
         roam = GeoState.fresh(options)
     }
 
-    static fn fresh(_ options: GeoOptions) -> GeoRoam => GeoRoam(minZoom: options.minZoom ?? 0.25, maxZoom: options.maxZoom ?? 64)
+    // Starts its roam again, over another part of the map.
+    fn again() {
+        roam = GeoState.fresh(options)
+        turned = none
+        fitted = none
+    }
+
+    static fn fresh(_ options: GeoOptions) -> GeoRoam => GeoState.held(GeoRoam(), options)
+
+    // A roam with its zoom between its options' limits.
+    static fn held(_ roam: GeoRoam, _ options: GeoOptions) -> GeoRoam {
+        return roam.zoom > 0 && roam.zoom.isFinite ? roam.zoomed(by: 1, aboutX: 0, y: 0, within: options.zooms) : GeoState.held(GeoRoam(), options)
+    }
 }

@@ -4,17 +4,27 @@ import Anbu
 import Anbu.Input
 import Sable.Time
 
-/// Words shown beside something while the pointer rests on it: tag
-/// `tooltip`, opened a `delay` after the pointer enters what it is attached
-/// to (`attach(to:)`) and closed when it leaves.
+/// Words shown beside something while the pointer rests on it or it has the
+/// focus from the keys: tag `tooltip`, opened a `delay` after either comes to
+/// what it is attached to (`attach(to:)`) and closed once both have left.
 ///
 /// Ported from Vixen's `Tooltip`. **It is told the time; it does not keep
 /// it.** It runs on the frames of the document what it is attached to is
 /// in (`Document.advance(to:)`), as Vixen's ran on `UiDocument.Ticked`,
 /// asking for them while it waits and while it is open; the time the
-/// pointer entered is the entering event's own timestamp. A test drives
-/// both from a `TestClock`, so nothing here depends on the clock or on
-/// scheduling.
+/// pointer entered is the entering event's own timestamp, and the focus came
+/// at the first frame after it did. A test drives both from a `TestClock`, so
+/// nothing here depends on the clock or on scheduling.
+///
+/// **The innermost speaks.** While the pointer is on something with a tooltip
+/// of its own, those of what is around that are closed, and each waits its
+/// delay again once the pointer is back.
+///
+/// **Escape closes it** (`closeOnEscape`), and it stays closed until the
+/// pointer or the focus comes again.
+///
+/// **Its words describe what it is attached to** to assistive technology
+/// (`Element.describedBy`), open or not, unless something else does.
 ///
 /// ```sable
 /// let tip = Tooltip(label: "Saves the file")
@@ -49,9 +59,15 @@ public final class Tooltip: Overlay {
     /// How long the pointer rests before it shows.
     public var delay: Duration = .milliseconds(500)
 
-    var entered: Duration = .zero
-    var waiting: Bool = false
+    // What it is shown for or waits to be, since when it waits (none until a
+    // frame says the time), and whether the focus asked for it.
     weak var pending: Element? = none
+    var since: Duration? = none
+    var waiting: Bool = false
+    var byFocus: Bool = false
+
+    // The other handlers of each `attach(to:)`, by the one it returned.
+    var others: [Int: Int[]] = [:]
 
     /// A tooltip saying something.
     public init(label: String = "", id: String = "", classes: String[:] = []) {
@@ -71,28 +87,48 @@ public final class Tooltip: Overlay {
 
     public override var accessibleRole: AccessibleRole => .Tooltip
 
+    package override var describesLast: Bool => true
+
     /// Shows it for an element: when the pointer arrives on the element or
-    /// anything in it, it waits its delay, and when it leaves (the element
-    /// is no longer `:hover`) it closes. The element keeps it — what
-    /// markup's `use:help` makes is held by nothing else — and it keeps
-    /// nothing of the element's. Returns the handler it listens by, which
-    /// `detach(_:from:)` takes off again.
+    /// anything in it, or the element gets the focus from the keys
+    /// (`:focus-visible`), it waits its delay, and when both have left it
+    /// closes. Its words describe the element until it is detached
+    /// (`Element.accessibleDescription`), unless something else does. The
+    /// element keeps it — what markup's `use:help` makes is held by nothing
+    /// else — and it keeps nothing of the element's. Returns the handler it
+    /// listens by, which `detach(_:from:)` takes off again.
     ///
     /// ```sable
     /// let save = Element("save")
     /// Tooltip(label: "Saves the file").attach(to: save)
     /// // Kept by the element, though nothing else holds it, and not in its
     /// // tree until it opens.
-    /// assert(save.childCount == 0)
+    /// assert(save.childCount == 0 && save.accessibleDescription == "Saves the file")
     /// ```
     @discardable
     public fn attach(to target: Element) -> Int {
-        return EventRouter.addHandler(PointerEvent.self, on: target, strategy: .Direct) { element, event in
+        let handle = EventRouter.addHandler(PointerEvent.self, on: target, strategy: .Direct) { element, event in
             self.crossed(element, event.args)
         }
+
+        let focus = EventRouter.addHandler(FocusEvent.self, on: target, strategy: .Direct) { element, event in
+            self.focusMoved(element, gained: event.args.gained)
+        }
+
+        let word = EventRouter.addHandler(TooltipWord.self, on: target, strategy: .Direct) { element, event in
+            event.args.isHeard = true
+            self.told(element, event.args)
+        }
+
+        others[handle] = [focus, word]
+        if target.ownDescription == none {
+            target.describedBy = self
+        }
+
+        return handle
     }
 
-    /// Takes what `attach(to:)` added off an element — the handler it
+    /// Takes what `attach(to:)` added off an element — by the handler it
     /// returned — and closes it where it is shown, or waiting to show, for
     /// that element: what ends markup's `use:help`.
     ///
@@ -101,63 +137,166 @@ public final class Tooltip: Overlay {
     /// let tip = Tooltip(label: "Saves the file")
     /// let handle = tip.attach(to: save)
     /// tip.detach(handle, from: save)
-    /// assert(!tip.isOpen)
+    /// assert(!tip.isOpen && save.accessibleDescription == none)
     /// ```
     public fn detach(_ handle: Int, from target: Element) {
         EventRouter.removeHandler(handle, from: target)
-        if let shown = pending {
-            if shown === target {
-                waiting = false
-                pending = none
-                close()
-            }
+        for other in others.remove(handle) ?? [] {
+            EventRouter.removeHandler(other, from: target)
+        }
+
+        if target.ownDescription === self {
+            target.describedBy = none
+        }
+
+        if pending === target {
+            end()
+            pending = none
         }
     }
 
-    /// A frame: once the pointer has rested its delay, it opens; once it
-    /// has left what it is attached to, it closes. It wants frames while it
-    /// waits and while it is open.
+    /// A frame: once the pointer or the focus has rested its delay, it opens;
+    /// once both have left what it is attached to, it closes. It wants frames
+    /// while it waits and while it is open.
     public override fn onFrame(_ now: Duration) -> Bool {
-        // Left, taken out or freed: the pointer is on it no more, and
-        // nothing else tells of the last two.
-        var hovered = false
-        if let target = pending {
-            hovered = target.isAttached && target.state.contains(.Hover)
-        }
-
-        if !hovered {
-            waiting = false
-            close()
+        // Left, taken out or freed: neither is on it any more, and nothing
+        // else tells of the last two.
+        guard let target = pending, holds(target) else {
+            end()
             return false
         }
 
-        if !waiting || now - entered < delay {
-            return waiting || isOpen
+        if !waiting {
+            return isOpen
+        }
+
+        guard let from = since else {
+            since = now
+            return true
+        }
+
+        if now - from < delay {
+            return true
         }
 
         waiting = false
-        if let target = pending {
-            show(at: target)
+        show(at: target)
+        return isOpen
+    }
+
+    // Whether the pointer is on an element it is attached to, or the focus.
+    fn holds(_ target: Element) -> Bool {
+        return target.isAttached && (Tooltip.isPointed(at: target) || (byFocus && target.state.contains(.FocusVisible)))
+    }
+
+    // Waits to be shown for an element, or shows at once with no delay.
+    fn begin(_ target: Element, at time: Duration?) {
+        if pending === target && (waiting || isOpen) {
+            return
         }
 
-        return isOpen
+        if pending !== target {
+            end()
+        }
+
+        pending = target
+        if delay <= Duration.zero {
+            show(at: target)
+            return
+        }
+
+        since = time
+        waiting = true
+        target.document?.requestFrames(for: self)
+    }
+
+    fn end() {
+        waiting = false
+        byFocus = false
+        close()
     }
 
     fn crossed(_ target: Element, _ args: PointerEvent) {
         if args.phase == .Enter {
-            entered = args.timestamp
-            pending = target
-            if delay <= Duration.zero {
-                show(at: target)
-            } else {
-                waiting = true
-                if let document = target.document {
-                    document.requestFrames(for: self)
-                }
+            if !Tooltip.isPointed(at: target) {
+                // Something in it has one of its own.
+                return
             }
+
+            var at = target.parent
+            while let outer = at {
+                _ = EventRouter.direct(TooltipWord(ends: true, at: args.timestamp), at: outer)
+                at = outer.parent
+            }
+
+            begin(target, at: args.timestamp)
         } else if args.phase == .Leave {
-            waiting = false
-            close()
+            if pending === target && !(byFocus && target.state.contains(.FocusVisible)) {
+                end()
+            }
+
+            // Back on what is around it, which hears of no arrival.
+            if let outer = Tooltip.innermost(over: target.document) {
+                _ = EventRouter.direct(TooltipWord(begins: true, at: args.timestamp), at: outer)
+            }
         }
+    }
+
+    fn focusMoved(_ target: Element, gained: Bool) {
+        if gained {
+            if target.state.contains(.FocusVisible) {
+                begin(target, at: none)
+                byFocus = pending === target
+            }
+        } else if pending === target {
+            byFocus = false
+            if !Tooltip.isPointed(at: target) {
+                end()
+            }
+        }
+    }
+
+    fn told(_ target: Element, _ word: TooltipWord) {
+        if word.begins {
+            begin(target, at: word.time)
+        } else if word.ends && pending === target {
+            end()
+        }
+    }
+
+    // Whether the pointer is on an element and on nothing in it that has a
+    // tooltip of its own.
+    static fn isPointed(at target: Element) -> Bool {
+        return target.state.contains(.Hover) && innermost(over: target.document) === target
+    }
+
+    // The innermost element under the pointer that has a tooltip.
+    static fn innermost(over document: Document?) -> Element? {
+        var at = document?.hovered
+        while let element = at {
+            if EventRouter.direct(TooltipWord(), at: element).args.isHeard {
+                return element
+            }
+
+            at = element.parent
+        }
+
+        return none
+    }
+}
+
+// What one tooltip says to those of an element, straight to it: that the
+// pointer is back on it, or on something in it with one of its own; or nothing,
+// to know whether it has any.
+struct TooltipWord {
+    var begins: Bool = false
+    var ends: Bool = false
+    var time: Duration = .zero
+    var isHeard: Bool = false
+
+    init(begins: Bool = false, ends: Bool = false, at time: Duration = .zero) {
+        self.begins = begins
+        self.ends = ends
+        self.time = time
     }
 }
