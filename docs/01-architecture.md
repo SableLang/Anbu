@@ -7,11 +7,12 @@ that way, and each is a module here with the other side elsewhere:
 
 | Seam | Here | The other side |
 |---|---|---|
-| drawing | `Anbu.Draw`: the draw list, and a software back end over `Sable.Drawing` | the GPU back end, in vixen-engine |
-| input | `Anbu.Input`: the event types, as data | the devices that raise them, in vixen-platform |
-| windowing | `Surface`, a document's place on a window; `WindowRequest`; and the `Window` and `WindowHost` protocols a host conforms to (#199). Nothing here opens a window | the window host, in vixen-platform |
+| drawing | `Anbu.Draw`: the draw list, and a software back end over `Sable.Drawing` | the GPU back end, `platform-ui` in [SableLang/Platform](https://github.com/SableLang/Platform) |
+| input | `Anbu.Input`: the event types, as data | the devices that raise them, in SableLang/Platform |
+| windowing | `Surface`, a document's place on a window; `WindowRequest`; and the `Window` and `WindowHost` protocols a host conforms to (#199). Nothing here opens a window | the window host, `platform-ui` in SableLang/Platform, and `platform-ui-desktop` for the desktop |
 
-A dependency may point from vixen-engine or vixen-platform at Anbu. None
+A dependency may point from SableLang/Platform, or from an engine such as
+[SableLang/Engine](https://github.com/SableLang/Engine), at Anbu. None
 points the other way, and no file here names Vixen outside a comment saying
 what it was ported from.
 
@@ -64,9 +65,11 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
                     ^                            \          /    Anbu.Charts <-- Anbu.Charts.Geo
               Anbu.Terminal                      Anbu.Previews
                                           (Anbu.Terminal on Anbu.Input alone)
+              Anbu.CommandLine                  (on Anbu.Controls.Advanced, Anbu.Charts and Anbu.Previews)
 ```
 
-The bottom seven, and `Anbu.Symbols`, are extensions: nothing in the core imports them.
+All that is below `Anbu.Controls` here, and `Anbu.Symbols`, are extensions:
+nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
 reflection and its docking layout needs YAML.
 `Anbu.Terminal` is a terminal's screen with no element, on `Anbu.Input`
@@ -79,6 +82,7 @@ and `Anbu.HotReload`'s reloads.
 `Anbu.Charts` is built on the controls, and `Anbu.Charts.Geo` on
 `Anbu.Charts`; nothing in the core imports either, and only applications
 import `Anbu.Charts.Geo`.
+`Anbu.CommandLine` is the subcommands of the `anbu` command.
 
 ## The formats
 
