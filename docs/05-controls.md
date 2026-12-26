@@ -150,7 +150,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<CommandPalette>` | `command-palette` |  |
 | `<DataGrid>` | `data-grid` | `itemCount`, `multiSelect`, `frozenColumns` |
 | `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isSortable`, `isResizable`, `isHidden` |
-| `<DockPanel>` | `dock-panel` | `title`, `canClose` |
+| `<DockPanel>` | `dock-panel` | `title`, `canClose`, `icon` |
 | `<DockingHost>` | `docking-host` |  |
 | `<KeyBindingsView>` | `keybindings-view` |  |
 | `<MarkdownView>` | `markdown-view` | `markdown` |
