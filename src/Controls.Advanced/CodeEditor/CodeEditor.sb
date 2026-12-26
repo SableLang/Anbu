@@ -261,6 +261,13 @@ public final class CodeEditor: Control, TextInputTarget {
 
     // ---- The display options (#429, `CodeEditor+Display.sb`) ----
 
+    /// Whether characters that are not seen are marked
+    /// (`renderControlCharacters`). On by default, as Monaco's is.
+    public static let renderControlCharactersProperty = ElementProperty<Bool>("renderControlCharacters", on: CodeEditor.self, defaultValue: true)
+
+    /// Whether Tab moves the focus (`tabMovesFocus`). Off by default.
+    public static let tabMovesFocusProperty = ElementProperty<Bool>("tabMovesFocus", on: CodeEditor.self, defaultValue: false)
+
     /// Whether a minimap of the file is drawn down the right of the lines
     /// (`minimap`). Off by default, where Monaco's is on: an editor that
     /// does not ask for one pays nothing for it.
@@ -526,6 +533,13 @@ public final class CodeEditor: Control, TextInputTarget {
     var shownGeneration: Int = 0
     var scratch: CodeToken[] = []
 
+    // The runs of the line last read (`readRuns`), and what they were read
+    // of: the rows of a wrapped line are one reading of it.
+    var lineRuns: CodeToken[] = []
+    var readLine: Int = -1
+    var readGeneration: Int = -1
+    var readComposed: Bool = false
+
     // The decorations, the diagnostics among them, the zones, the lenses,
     // the widgets and the hover (`CodeEditor+Decorations.sb`); made at the
     // first of them. `decorated`, whether one of them was shown, so that
@@ -547,6 +561,8 @@ public final class CodeEditor: Control, TextInputTarget {
     // with no retain of `display`.
     var numbersVary: Bool = false
     var minimapMade: Bool = false
+    var marksUnseen: Bool = true
+    var tabLeaves: Bool = false
 
     // The diff editor it is a side of (#430): what F7 and Shift-F7 go
     // through, and what hears it given another buffer; none for an editor
@@ -635,6 +651,10 @@ public final class CodeEditor: Control, TextInputTarget {
 
     // How many characters from there the input method has selected.
     var composingSelected: Int = 0
+
+    // Whether what is composed took the place of a selection: the text it
+    // becomes is one step of undo with that.
+    var composedOver: Bool = false
     var dragging: Bool = false
     var presses: Int = 0
     var pressedAt: Duration = .zero
@@ -661,6 +681,13 @@ public final class CodeEditor: Control, TextInputTarget {
     // a retain, and a keystroke asks more than once.
     var listened: Bool = false
     var pending: CodeEdit? = none
+
+    // How many times its edits hold the buffer (`holdEdits`).
+    var holds: Int = 0
+
+    // How many of its edits were called off (`callOff`): what one replayed,
+    // which is not recorded, is told by.
+    var callOffs: Int = 0
     var run: CodeEdit? = none
     weak var runOn: UndoManager? = none
     var runVersion: Int = 0
@@ -679,6 +706,21 @@ public final class CodeEditor: Control, TextInputTarget {
     // else had taken it.
     var altEnters: Bool = false
     var caretInside: Bool = false
+
+    // The carets as `announce` last told of them.
+    var toldCaret: CodeSelection = CodeSelection(at: .start)
+    var toldOthers: CodeSelection[] = []
+
+    // What is to be shown once there is a view to show it in: a place
+    // revealed before the first layout, unless something scrolls meanwhile.
+    var unshown: TextPosition? = none
+    var showing: Bool = false
+
+    // Whether ranges are framed rather than filled, read once a drawing.
+    var framesRanges: Bool = false
+
+    // While a match is shown: it is not to be under the find widget.
+    var uncovering: Bool = false
     var modeStyle: CodeCursorStyle? = none
     var era: Int = 0
     var undoEra: UndoEra? = none
@@ -811,6 +853,9 @@ public final class CodeEditor: Control, TextInputTarget {
     /// all of the last file's text with all of the new one's, at the new
     /// buffer's version; and a `CaretMovedEvent` to the start.
     ///
+    /// Set by a handler that hears an edit of the last one, the rest of that
+    /// edit is not made, and it is no step of undo.
+    ///
     /// ```sable
     /// let editor = CodeEditor()
     /// editor.source = "one\ntwo"
@@ -824,6 +869,10 @@ public final class CodeEditor: Control, TextInputTarget {
         set {
             if newValue === store {
                 return
+            }
+
+            if editing || pending != none {
+                callOff()
             }
 
             // Of the last one, while it is still here to be given back what
@@ -866,6 +915,10 @@ public final class CodeEditor: Control, TextInputTarget {
 
             rowMap.build(newValue, columns: wrapColumns, tabSize: tabWidth)
             refresh()
+            // Another file is opened at its start, at once however it scrolls.
+            unshown = none
+            scroller.scrollTop = 0
+            scroller.scrollLeft = 0
             if let held = served {
                 serveNextBuffer(held)
             }
@@ -935,7 +988,9 @@ public final class CodeEditor: Control, TextInputTarget {
     }
 
     /// Whether a line too long for the view is broken across rows
-    /// (`wordWrapProperty`): after the last space that fits, so that a word
+    /// (`wordWrapProperty`): after the last space that fits, or the last
+    /// closing bracket, `-`, `/`, `.` and such or character of Chinese or
+    /// Japanese (`CodeRowMap`), so that a word
     /// is not cut while it has somewhere to break, and at the edge where it
     /// does not. Off by default, since a column of code means something — a
     /// compiler's column, a diff.
@@ -1202,6 +1257,10 @@ public final class CodeEditor: Control, TextInputTarget {
 
         realiseGutter()
         layersChanged()
+        if let find = finder {
+            // A match is on another row, or there are more rows.
+            find.ruler?.invalidate(.Draw)
+        }
     }
 
     // How wide the rows are: the longest line's cells, no more of them than
@@ -1433,6 +1492,30 @@ public final class CodeEditor: Control, TextInputTarget {
         return (words.slice(from: 0, to: at) + composing + words.slice(from: at, to: length), to)
     }
 
+    // A line's runs as every row of it shows them, in `lineRuns`: its
+    // tokenizer's, with the services' semantic tokens over them, but on a
+    // line being composed on, whose columns have moved. `words` is the line,
+    // with what is being composed put in where the row shows it.
+    fn readRuns(_ line: Int, _ words: String) {
+        let composed = isComposing && place.line == line && words.count != store.length(of: line)
+        if readLine == line && readGeneration == shownGeneration && readComposed == composed {
+            return
+        }
+
+        readLine = line
+        readGeneration = shownGeneration
+        readComposed = composed
+        lineRuns.removeAll(keepingCapacity: true)
+        _ = colouring.tokenize(words, state: lineStates.state(at: line, colouring, store), into: &lineRuns)
+        if serving != none && !(isComposing && place.line == line) {
+            layerSemantic(line, over: &lineRuns)
+        }
+
+        if marksUnseen && !words.isAscii {
+            CodeLine.partUnseen(words, &lineRuns)
+        }
+    }
+
     fn bind(_ line: CodeLine, _ row: Int) {
         if row >= rowMap.rowCount {
             return
@@ -1454,14 +1537,8 @@ public final class CodeEditor: Control, TextInputTarget {
         line.boundFrom = from
         line.boundTo = to
         line.boundGeneration = shownGeneration
-        scratch.removeAll(keepingCapacity: true)
-        _ = colouring.tokenize(words, state: lineStates.state(at: index, colouring, store), into: &scratch)
-        // The services' semantic tokens over the tokenizer's, but on a line
-        // being composed on, whose columns have moved.
-        if serving != none && !(isComposing && place.line == index) {
-            layerSemantic(index)
-        }
-
+        readRuns(index, words)
+        line.marksUnseen = marksUnseen
         // What is being composed moves the columns after it: its line's
         // runs are shown undecorated meanwhile.
         var marks: CodeLineMarks? = none
@@ -1474,7 +1551,7 @@ public final class CodeEditor: Control, TextInputTarget {
             }
         }
 
-        line.bind(words, scratch, from: from, to: to, tabSize: words.contains("\t") ? tabWidth : 0, marks: marks, last: isLastRowOf(row), hang: from > 0 ? hang(index) : 0)
+        line.bind(words, lineRuns, from: from, to: to, tabSize: words.contains("\t") ? tabWidth : 0, marks: marks, last: isLastRowOf(row), hang: from > 0 ? hang(index) : 0)
         if let given = marks {
             fillRow(line, given, index, from, to)
         }
@@ -1603,6 +1680,7 @@ public final class CodeEditor: Control, TextInputTarget {
     }
 
     fn scrolled() {
+        unshown = none
         realiseGutter()
         layersChanged()
         if completing {
@@ -1658,7 +1736,7 @@ public final class CodeEditor: Control, TextInputTarget {
 
     // Its size is what wraps the lines.
     public override fn onResized() {
-        refresh()
+        refreshSized()
         strutMoved = false
         if revealing {
             revealing = false
@@ -1672,7 +1750,18 @@ public final class CodeEditor: Control, TextInputTarget {
     // that changes how many characters fit, or how wide one is.
     fn remeasured() {
         if characterWidth != sizedCell || wrapColumns != rowMap.columns {
-            refresh()
+            refreshSized()
+        }
+    }
+
+    // Laid out at another size: with its first, what was to be shown is. That
+    // this settles where the view may be is no scroll (`scrolled`).
+    fn refreshSized() {
+        let wanted = unshown
+        refresh()
+        if let at = wanted {
+            unshown = at
+            showUnshown()
         }
     }
 
@@ -1737,6 +1826,10 @@ public final class CodeEditor: Control, TextInputTarget {
             dragEdited(change)
         }
 
+        if let at = unshown {
+            unshown = TrackedRange.moved(at, change, sticks: false)
+        }
+
         if boxing {
             boxLine = TrackedRange.moved(TextPosition(line: boxLine, column: 0), change, sticks: false).line
         }
@@ -1786,7 +1879,14 @@ public final class CodeEditor: Control, TextInputTarget {
             post(.TextChanged)
         }
 
+        let about = store
         CodeEditor.sourceProperty.readAgain(on: self)
+        // What is bound to it may have given the editor another buffer, which
+        // said so.
+        if store !== about {
+            return
+        }
+
         // What makes the edit shows it once it is done.
         if editing || isOwn || isBetween {
             EventRouter.raise(CodeChangedEvent(change: change, lineCount: store.lineCount), at: self)
@@ -1816,6 +1916,27 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         EventRouter.raise(CodeChangedEvent(change: change, lineCount: store.lineCount), at: self)
+        if caretsAreElsewhere {
+            announce()
+        }
+    }
+
+    // Whether a caret is not where it was last told to be: an edit from
+    // elsewhere moved it.
+    var caretsAreElsewhere: Bool {
+        get {
+            if toldCaret.caret != place || toldCaret.anchor != other || toldOthers.count != others.count {
+                return true
+            }
+
+            for index in 0..<others.count {
+                if others[index].selection != toldOthers[index] {
+                    return true
+                }
+            }
+
+            return false
+        }
     }
 
     // Whether the edit being heard is recorded into the manager this
@@ -2419,6 +2540,7 @@ public final class CodeEditor: Control, TextInputTarget {
     // multi-line selection is drawn a character past the end of each line it
     // takes the break of, on the line's last row.
     fn drawSelection(_ recorder: inout DrawRecorder) {
+        framesRanges = document?.media.forcedColors ?? false
         // What find matched, under every selection.
         if let find = finder {
             find.drawMatches(&recorder)
@@ -2504,14 +2626,21 @@ public final class CodeEditor: Control, TextInputTarget {
                     let base = rowBase(line, rowStart)
                     let left = cellAt(line, start)
                     let right = end > length ? cellAt(line, length) + end - length : cellAt(line, end)
-                    recorder.fill(
-                        rect: RectF(x: origin.x + F32(left - base) * width, y: origin.y + F32(row) * cell, width: F32(right - left) * width, height: cell),
-                        with: paint
-                    )
+                    fillRange(RectF(x: origin.x + F32(left - base) * width, y: origin.y + F32(row) * cell, width: F32(right - left) * width, height: cell), paint, &recorder)
                 }
             }
 
             row += 1
+        }
+    }
+
+    // What of a range is on one row. Framed in a forced palette: the text is
+    // over it in its own color, which no fill there is sure to go with.
+    fn fillRange(_ rect: RectF, _ paint: Paint, _ recorder: inout DrawRecorder) {
+        if framesRanges {
+            recorder.stroke(rect: RectF(x: rect.x + 0.5, y: rect.y + 0.5, width: rect.width - 1, height: rect.height - 1), Stroke(width: 1), with: paint)
+        } else {
+            recorder.fill(rect: rect, with: paint)
         }
     }
 
@@ -2709,8 +2838,12 @@ public final class CodeEditor: Control, TextInputTarget {
         let edit = begin()
         editing = true
         let at = deleteSelection()
-        place = put(inserted, at: at)
-        other = place
+        let end = put(inserted, at: at)
+        if isCalledOff {
+            return
+        }
+
+        select(end, anchor: end)
         editing = false
         commit(edit, typing: typing)
         refresh()
@@ -2835,8 +2968,11 @@ public final class CodeEditor: Control, TextInputTarget {
         let edit = begin()
         if hasSelection {
             editing = true
-            place = deleteSelection()
-            other = place
+            _ = deleteSelection()
+            if isCalledOff {
+                return
+            }
+
             editing = false
         } else {
             var to = forward ? store.forward(place) : store.back(place)
@@ -2850,8 +2986,12 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             editing = true
-            place = take(from: place, to: to)
-            other = place
+            let at = take(from: place, to: to)
+            if isCalledOff {
+                return
+            }
+
+            select(at, anchor: at)
             editing = false
         }
 
@@ -2866,8 +3006,10 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         let at = take(from: other, to: place)
-        place = at
-        other = at
+        if !isCalledOff {
+            select(at, anchor: at)
+        }
+
         return at
     }
 
@@ -2961,6 +3103,32 @@ public final class CodeEditor: Control, TextInputTarget {
         return edit
     }
 
+    // Whether the edit begun is over before it is made: what heard a part of
+    // it gave the editor another buffer, which the rest is not for. Whoever
+    // makes an edit asks this after each part, and does no more.
+    var isCalledOff: Bool => pending == none
+
+    // The edit under way is over (`isCalledOff`): nothing of it is recorded,
+    // and its buffer is let go of as `commit` would leave it.
+    @inline(never)
+    fn callOff() {
+        pending = none
+        editing = false
+        callOffs += 1
+        stepVersion = 0
+        stepRemoved = ""
+        stepFirst = 0
+        sinceStep.removeAll(keepingCapacity: true)
+        store.recordingInto = none
+        store.replaying = none
+        while holds > 0 {
+            holds -= 1
+            store.release()
+        }
+
+        rowMap.letGo()
+    }
+
     // Records an edit begun, if it changed anything: into the manager found,
     // or the editor's own stack. Typing where the run of typing ended
     // extends that run.
@@ -3005,7 +3173,7 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
-        if typing {
+        if typing || composedOver {
             if let current = run {
                 if let on = runOn {
                     // Only while the run is still the manager's top entry:
@@ -3029,7 +3197,7 @@ public final class CodeEditor: Control, TextInputTarget {
             }
         }
 
-        record(edit, typing: typing, on: manager)
+        record(edit, typing: typing || composedOver, on: manager)
     }
 
     // An edit registered on a manager as one step of undo, the run of
@@ -3055,6 +3223,10 @@ public final class CodeEditor: Control, TextInputTarget {
     // Puts text into the buffer, written into the edit being recorded;
     // where it ends.
     fn put(_ text: String, at: TextPosition) -> TextPosition {
+        if isCalledOff {
+            return at
+        }
+
         let step = beginStep(removing: "")
         return endStep(step, store.insert(text, at: store.clamp(at)))
     }
@@ -3078,6 +3250,11 @@ public final class CodeEditor: Control, TextInputTarget {
     // what was edited by those that heard it.
     fn endStep(_ outer: (Int, String), _ end: TextPosition) -> TextPosition {
         let own = stepVersion
+        if own == 0 {
+            // Called off: the place is of a buffer that is no longer here.
+            return end
+        }
+
         if stepFirst == own {
             stepFirst = 0
         }
@@ -3099,7 +3276,11 @@ public final class CodeEditor: Control, TextInputTarget {
     // Takes text out of the buffer, written into the edit being recorded;
     // where the hole is.
     fn take(from start: TextPosition, to finish: TextPosition) -> TextPosition {
-        let removed = pending != none ? store.slice(from: start, to: finish) : ""
+        if isCalledOff {
+            return start
+        }
+
+        let removed = store.slice(from: start, to: finish)
         let step = beginStep(removing: removed)
         return endStep(step, store.delete(from: start, to: finish))
     }
@@ -3107,7 +3288,11 @@ public final class CodeEditor: Control, TextInputTarget {
     // Puts text in place of what is between two places as one edit of the
     // buffer, written into the edit being recorded; where it ends.
     fn swap(from start: TextPosition, to finish: TextPosition, for text: String) -> TextPosition {
-        let removed = pending != none ? store.slice(from: start, to: finish) : ""
+        if isCalledOff {
+            return start
+        }
+
+        let removed = store.slice(from: start, to: finish)
         let step = beginStep(removing: removed)
         return endStep(step, store.replace(from: start, to: finish, with: text))
     }
@@ -3191,6 +3376,7 @@ public final class CodeEditor: Control, TextInputTarget {
         var between: CodeChange[] = []
         let count = edit.steps.count
         holdEdits(count > 1)
+        let calledOff = callOffs
         var index = 0
         while index < count {
             let step = edit.steps[forward ? index : count - 1 - index]
@@ -3205,6 +3391,11 @@ public final class CodeEditor: Control, TextInputTarget {
 
             let own = beginStep(removing: gone)
             _ = endStep(own, gone.isEmpty ? store.insert(back, at: start) : store.replace(from: start, to: end, with: back))
+            if callOffs != calledOff {
+                // What heard the step gave the editor another buffer.
+                return
+            }
+
             if !sinceStep.isEmpty {
                 between.append(contentsOf: sinceStep)
             }
@@ -3248,6 +3439,7 @@ public final class CodeEditor: Control, TextInputTarget {
     // moved once through all of them (`CodeBuffer.hold`).
     fn holdEdits(_ many: Bool) {
         if many {
+            holds += 1
             rowMap.hold()
             store.hold()
         }
@@ -3255,6 +3447,7 @@ public final class CodeEditor: Control, TextInputTarget {
 
     fn releaseEdits(_ many: Bool) {
         if many {
+            holds -= 1
             store.release()
             rowMap.release(store)
         }
@@ -3300,6 +3493,12 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        if scroller.bounds.height <= 0 {
+            unshown = position
+            return
+        }
+
+        unshown = none
         let cell = rowHeight
         let top = F32(row) * cell
         var wantedTop = scroller.scrollTop
@@ -3321,9 +3520,43 @@ public final class CodeEditor: Control, TextInputTarget {
             wantedLeft = x + width - scroller.bounds.width
         }
 
-        scroller.scrollTo(top: wantedTop, left: wantedLeft)
+        if uncovering {
+            let covered = coveredByFind(row, left: wantedLeft)
+            if covered > pinned && top < wantedTop + covered {
+                if top < covered && makeFindRoom(covered - top) {
+                    // The rows are others now.
+                    reveal(position, past: past)
+                    return
+                }
+
+                wantedTop = top - covered
+            }
+        }
+
+        if showing {
+            scroller.scrollTop = wantedTop
+            scroller.scrollLeft = wantedLeft
+        } else {
+            scroller.scrollTo(top: wantedTop, left: wantedLeft)
+        }
+
         if strut != none {
             revealAround()
+        }
+    }
+
+    // What was to be shown before there was a view, now that there is one: at
+    // once, however it scrolls.
+    fn showUnshown() {
+        if scroller.bounds.height <= 0 {
+            return
+        }
+
+        if let at = unshown {
+            unshown = none
+            showing = true
+            reveal(at, past: 0)
+            showing = false
         }
     }
 
@@ -3374,6 +3607,13 @@ public final class CodeEditor: Control, TextInputTarget {
             unfoldCarets()
         }
 
+        // What is composed is shown at the caret: on another row now.
+        if isComposing {
+            shownGeneration += 1
+            sizeContent()
+            panel.realise()
+        }
+
         if revealing && !following {
             reveal()
         }
@@ -3398,6 +3638,14 @@ public final class CodeEditor: Control, TextInputTarget {
     }
 
     fn announce() {
+        toldCaret = CodeSelection(anchor: other, caret: place)
+        if !others.isEmpty || !toldOthers.isEmpty {
+            toldOthers.removeAll(keepingCapacity: true)
+            for each in others {
+                toldOthers.append(each.selection)
+            }
+        }
+
         EventRouter.raise(CaretMovedEvent(caret: place, anchor: other), at: self)
         if listened {
             caretSpoken()
@@ -3517,6 +3765,10 @@ public final class CodeEditor: Control, TextInputTarget {
                     _ = take(from: TextPosition(line: line, column: 0), to: TextPosition(line: line, column: cut))
                 }
             }
+
+            if isCalledOff {
+                return
+            }
         }
 
         releaseEdits(lines.count > 1)
@@ -3580,6 +3832,7 @@ public final class CodeEditor: Control, TextInputTarget {
 
         // The text that ends a composition comes as typed text: what was
         // being composed goes before it goes in, or it would be drawn twice.
+        let composed = isComposing
         composing = ""
         shownGeneration += 1
         composingAt = 0
@@ -3591,6 +3844,13 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         insert(event.args.text, typed: true)
+        composedOverDone()
+        if composed {
+            // Drawn no more, also where nothing went in: a bracket stepped
+            // over, a text refused.
+            sizeContent()
+            panel.realise()
+        }
 
         if serving != none {
             servicesTyped(event.args.text)
@@ -3625,6 +3885,8 @@ public final class CodeEditor: Control, TextInputTarget {
         // caret's, where there are several. It is shown at the primary
         // caret, and what it becomes goes in at each.
         if !isComposing && anySelected {
+            run = none
+            composedOver = true
             replaceCarets(each(""), typed: false)
         }
 
@@ -3652,6 +3914,7 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         composing = ""
+        composedOverDone()
         shownGeneration += 1
         composingAt = 0
         composingSelected = 0
@@ -3662,6 +3925,50 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         layersChanged()
+    }
+
+    // The composition over a selection is over: what comes next is a step of
+    // its own.
+    fn composedOverDone() {
+        if composedOver {
+            composedOver = false
+            run = none
+        }
+    }
+
+    // A press ends what is composed, whose place the caret is about to leave.
+    // Where the point is, once that is gone from the row: what is after it
+    // on its row comes back by as much, and in it is at its start.
+    fn pressComposing(x: F32, y: F32) -> PointF {
+        let given = PointF(x: x, y: y)
+        let here = localPoint(given)
+        var across = here.x
+        let row = rowAt(place)
+        let origin = scroller.content.bounds
+        if row >= 0 && Int(((here.y - origin.y) / rowHeight).floor()) == row {
+            let left = origin.x + F32(cellsAcross(row, place.line, place.column)) * characterWidth
+            let wide = F32(CodeBuffer.cells(composing, to: composing.count, tabSize: tabWidth)) * characterWidth
+            across = across > left + wide ? across - wide : (across > left ? left : across)
+        }
+
+        cancelComposition()
+        if across == here.x || here == given {
+            return PointF(x: across == here.x ? x : across, y: y)
+        }
+
+        // Back through what it is drawn through: how its own space goes with
+        // a step across the surface, and with one down it.
+        let right = localPoint(PointF(x: x + 1, y: y))
+        let down = localPoint(PointF(x: x, y: y + 1))
+        let (rightX, rightY) = (right.x - here.x, right.y - here.y)
+        let (downX, downY) = (down.x - here.x, down.y - here.y)
+        let area = rightX * downY - downX * rightY
+        if area == 0 {
+            return given
+        }
+
+        let moved = across - here.x
+        return PointF(x: x + moved * downY / area, y: y - moved * rightY / area)
     }
 
     fn keyed(_ event: RoutedEvent<KeyEvent>) {
@@ -3690,6 +3997,10 @@ public final class CodeEditor: Control, TextInputTarget {
 
         if args.phase != .Down {
             return
+        }
+
+        if serving != none {
+            callOffHover()
         }
 
         if sequence.waiting != none || textDrag != none {
@@ -3780,7 +4091,7 @@ public final class CodeEditor: Control, TextInputTarget {
 
             newLine()
         } else if key == .Tab {
-            if isReadOnly {
+            if isReadOnly || tabLeaves {
                 return
             }
 
@@ -3792,6 +4103,10 @@ public final class CodeEditor: Control, TextInputTarget {
             if !execute(verb) {
                 return
             }
+        } else if key == .M && held == (KeyModifiers.Control | KeyModifiers.Shift) && keymap == .MacOs {
+            // Command-M, which the key map's chord is there, puts the window
+            // away.
+            toggleTabFocusMode()
         } else if held.contains(.Control) && key == .Space {
             if shift {
                 showSignatureHelp()
@@ -3824,6 +4139,9 @@ public final class CodeEditor: Control, TextInputTarget {
 
         if serving != none {
             pointedForDefinition(event)
+            if args.phase == .Down {
+                callOffHover()
+            }
         }
 
         // The gutter's presses, and with decorations its glyphs' drags and
@@ -3864,6 +4182,7 @@ public final class CodeEditor: Control, TextInputTarget {
                 document.takeSelection(for: self)
             }
 
+            let at = isComposing ? pressComposing(x: args.x, y: args.y) : PointF(x: args.x, y: args.y)
             if folded(event.source, x: args.x, y: args.y) {
                 event.handled = true
                 return
@@ -3875,7 +4194,7 @@ public final class CodeEditor: Control, TextInputTarget {
             if args.modifiers.contains(.Alt) {
                 // Alt adds a caret, and with Shift drags a column box.
                 presses = 0
-                dragging = altPressed(x: args.x, y: args.y, box: extending)
+                dragging = altPressed(x: at.x, y: at.y, box: extending)
                 if dragging {
                     document?.capturePointer(self)
                 }
@@ -3891,37 +4210,37 @@ public final class CodeEditor: Control, TextInputTarget {
             pressedX = args.x
             pressedY = args.y
             // A collapsed fold's placeholder: selected, then expanded.
-            if presses < 3 && !shownFolds.isEmpty && !extending && pressedPlaceholder(x: args.x, y: args.y, count: presses) {
+            if presses < 3 && !shownFolds.isEmpty && !extending && pressedPlaceholder(x: at.x, y: at.y, count: presses) {
                 event.handled = true
                 return
             }
 
             if presses == 2 {
-                selectWord(x: args.x, y: args.y)
+                selectWord(x: at.x, y: at.y)
                 event.handled = true
                 return
             }
 
             if presses == 3 {
-                selectLine(toPosition(x: args.x, y: args.y).line)
+                selectLine(toPosition(x: at.x, y: at.y).line)
                 event.handled = true
                 return
             }
 
             // A press on a placeholder that stays selects it whole (#575).
-            if presses == 1 && !extending && placeholding && pressedOnPlaceholder(x: args.x, y: args.y) {
+            if presses == 1 && !extending && placeholding && pressedOnPlaceholder(x: at.x, y: at.y) {
                 event.handled = true
                 return
             }
 
             // A press on what is selected drags it, and only a release
             // where it was pressed puts the caret there.
-            if presses == 1 && !extending && anySelected && startTextDrag(x: args.x, y: args.y) {
+            if presses == 1 && !extending && anySelected && startTextDrag(x: at.x, y: at.y) {
                 event.handled = true
                 return
             }
 
-            self.move(to: toPosition(x: args.x, y: args.y), extending: extending)
+            self.move(to: toPosition(x: at.x, y: at.y), extending: extending)
             dragging = true
             if let document = self.document {
                 document.capturePointer(self)
@@ -4001,13 +4320,25 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        // A line pinned is gone to, as by a press; the second tap of two is
+        // on what was gone to, and selects nothing.
+        if isPinned(event.source) {
+            if args.count == 1 {
+                _ = goToPinned(display!.sticky!, x: args.x, y: args.y)
+            }
+
+            event.handled = true
+            return
+        }
+
         if let row = gutterRow(event.source) {
             tappedOnGutter(row, event.source, args)
             event.handled = true
             return
         }
 
-        if !shownFolds.isEmpty && args.count <= 2 && pressedPlaceholder(x: args.x, y: args.y, count: args.count) {
+        let at = isComposing ? pressComposing(x: args.x, y: args.y) : PointF(x: args.x, y: args.y)
+        if !shownFolds.isEmpty && args.count <= 2 && pressedPlaceholder(x: at.x, y: at.y, count: args.count) {
             if let document = self.document {
                 document.focus(self)
             }
@@ -4022,13 +4353,13 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             // One that stays is selected whole, as by a press.
-            if !(placeholding && pressedOnPlaceholder(x: args.x, y: args.y)) {
-                self.move(to: toPosition(x: args.x, y: args.y))
+            if !(placeholding && pressedOnPlaceholder(x: at.x, y: at.y)) {
+                self.move(to: toPosition(x: at.x, y: at.y))
             }
 
             event.handled = true
         } else if args.count == 2 && !gutter.contains(event.source) {
-            selectWord(x: args.x, y: args.y)
+            selectWord(x: at.x, y: at.y)
             event.handled = true
         }
     }
@@ -4039,11 +4370,18 @@ public final class CodeEditor: Control, TextInputTarget {
             return
         }
 
+        // Nor what a line pinned hides.
+        if isPinned(event.source) {
+            event.handled = true
+            return
+        }
+
         if let document = self.document {
             document.focus(self)
         }
 
-        selectWord(x: args.x, y: args.y)
+        let at = isComposing ? pressComposing(x: args.x, y: args.y) : PointF(x: args.x, y: args.y)
+        selectWord(x: at.x, y: at.y)
         event.handled = true
     }
 
