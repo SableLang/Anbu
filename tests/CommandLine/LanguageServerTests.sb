@@ -169,6 +169,9 @@ fn initializeSaysWhatTheServerOffers() {
     expect(asBool(field(capabilities, "definitionProvider")!) == true)
     expect(asBool(field(capabilities, "hoverProvider")!) == true)
     expect(asBool(field(capabilities, "documentFormattingProvider")!) == true)
+    expect(asBool(field(capabilities, "referencesProvider")!) == true)
+    expect(asBool(field(capabilities, "documentSymbolProvider")!) == true)
+    expect(asBool(field(capabilities, "renameProvider")!) == true)
     let triggers = itemsOf(field(field(capabilities, "completionProvider")!, "triggerCharacters")!).map({ asText($0)! })
     expect(triggers.contains("<") && triggers.contains("@") && triggers.contains("."))
     expect(asText(field(field(field(reply, "result")!, "serverInfo")!, "name")!) == "anbu")
@@ -186,7 +189,7 @@ fn aRequestBeforeInitializeIsRefused() {
 fn anUnknownMethodIsMethodNotFound() {
     let client = Client()
     client.start()
-    let reply = client.request("textDocument/rename", #"{"newName":"x"}"#)
+    let reply = client.request("textDocument/moniker")
     expect(errorCode(reply) == -32601)
     expect(asInteger(field(reply, "id")!, as: Int.self) == 2)
     // An unknown notification is passed over, as the protocol says.
@@ -329,6 +332,59 @@ fn malformedInputIsAParseError() {
     expect(after.count == 1 && field(after[0], "result") != none)
 }
 
+// A wrong length costs its own message: 'initialize' and what follows it are
+// answered, whether they come with it or after.
+@test(arguments: ["Content-Length: 10", "Content-Length: 0", "Content-Length: none", "X-Length: 60", "Content-Length: 70", "Content-Length: 130", "Content-Length: 100000000000"])
+fn aWrongLengthCostsItsOwnMessage(_ header: String) {
+    let wrong = #"{"jsonrpc":"2.0","method":"$/note","params":{"text":"12345"}}"#
+    expect(wrong.utf8Count == 61)
+    var good: U8[] = []
+    for id in 1..<7 {
+        good.append(contentsOf: framed(#"{"jsonrpc":"2.0","id":"# + "\(id)" + #","method":"initialize","params":{}}"#))
+    }
+
+    for together in [true, false] {
+        let server = LanguageServer()
+        var bytes = "\(header)\r\n\r\n\(wrong)".utf8Bytes()
+        var written: U8[] = []
+        if together {
+            bytes.append(contentsOf: good)
+            written = server.receive(bytes[0...])
+        } else {
+            written = server.receive(bytes[0...])
+            // In pieces that end inside a header.
+            for at in stride(from: 0, to: good.count, by: 7) {
+                written.append(contentsOf: server.receive(good[at..<(at + 7 < good.count ? at + 7 : good.count)]))
+            }
+        }
+
+        var answered: Int[] = []
+        var refused = 0
+        for reply in unframed(written[0...]) {
+            if errorCode(reply) != none {
+                refused += 1
+            } else {
+                answered.append(asInteger(field(reply, "id")!, as: Int.self)!)
+            }
+        }
+
+        expect(answered == [1, 2, 3, 4, 5, 6], "\(header), \(together): \(answered)")
+        expect(refused == 1, "\(header): \(refused)")
+    }
+}
+
+// What is passed over is looked through, however long it is.
+@test
+fn aLongBodyWithAWrongLengthIsPassedOver() {
+    let server = LanguageServer()
+    var bytes = "Content-Length: 10\r\n\r\n\("x".repeated(50_000))".utf8Bytes()
+    let good = framed(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    bytes.append(contentsOf: good[..<9])
+    _ = server.receive(bytes[0...])
+    let replies = unframed(server.receive(good[9...]))
+    expect(replies.count == 1 && field(replies[0], "result") != none)
+}
+
 // ---- Diagnostics ---------------------------------------------------------------------
 
 @test
@@ -402,6 +458,170 @@ fn aRangeIsCountedInUtf16() throws {
     let found = client.open(page, "<Panel><label>é𝄞</label><Gague/></Panel>\n")
     expect(found.count == 1)
     expect(line(found[0]) == (0, 26) && line(found[0], "end") == (0, 31))
+}
+
+// The places on one long line, with letters of one, two and four bytes
+// between them.
+@test
+fn manyMistakesOnALongLineAreEachWhereTheyAre() throws {
+    let made = try folder([])
+    let page = "\(made.path.appending("ui/page.axml"))"
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    // '<label>aé𝄞</label>' is 19 units, '<Gague/>' 8.
+    let found = client.open(page, "<Panel>" + "<label>aé𝄞</label><Gague/>".repeated(200) + "</Panel>\n")
+    require(found.count == 200)
+    for at in 0..<200 {
+        let start = 7 + at * 27 + 20
+        require(line(found[at]) == (0, start) && line(found[at], "end") == (0, start + 5), "\(at): \(line(found[at]))")
+    }
+
+    // '/*é𝄞*/' is 7 units, 'a{colr:red}' 11.
+    let refused = client.open(sheet, "/*é𝄞*/a{colr:red}".repeated(200))
+    require(refused.count == 200)
+    for at in 0..<200 {
+        require(line(refused[at]) == (0, at * 18 + 9), "\(at): \(line(refused[at]))")
+    }
+}
+
+// ---- What a change costs ----------------------------------------------------------------
+
+// A change to a document as a message.
+fn change(_ path: String, _ version: Int, _ written: String) -> U8[] {
+    return framed(#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"# + quoted(uri(path)) + #","version":"# + "\(version)" + #"},"contentChanges":[{"text":"# + quoted(written) + "}]}}")
+}
+
+// The files a set of messages publishes diagnostics of, in order.
+fn published(_ said: JsonValue[]) -> String[] {
+    return said.filter({ field($0, "method").flatMap({ asText($0) }) == "textDocument/publishDiagnostics" }).map({ asText(field(field($0, "params")!, "uri")!)! })
+}
+
+// A workspace of ten components, ten sheets and ten pages.
+fn many() throws -> TempDirectory {
+    var files: (String, String)[] = []
+    for at in 0..<10 {
+        files.append(("ui/part\(at).axml", "@component Part\(at)\n@param quest: Quest\n<Panel class=\"part\"/>\n"))
+        files.append(("ui/sheet\(at).acss", "Part\(at) { color: red }\n"))
+        files.append(("ui/page\(at).axml", "<Part\(at) quest=\"@it\"/>\n"))
+    }
+
+    return try folder(files)
+}
+
+@test
+fn aChangeToOneOfManyReadsThatOne() throws {
+    let made = try many()
+    let page = "\(made.path.appending("ui/page3.axml"))"
+    let part = "\(made.path.appending("ui/part3.axml"))"
+    let sheet = "\(made.path.appending("ui/sheet3.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    let start = client.server.work
+    expect(start.parsed == 30 && start.loaded == 10, "\(start)")
+    // Opened as it is saved, nothing is read again.
+    expect(client.open(page, "<Part3 quest=\"@it\"/>\n").isEmpty)
+    expect(client.server.work == start, "\(client.server.work)")
+
+    // A page: itself, and no sheet.
+    _ = client.server.receive(change(page, 2, "<Gague/>\n")[0...])
+    let paged = client.server.work
+    expect(paged.parsed == start.parsed + 1 && paged.bound == start.bound + 1 && paged.loaded == start.loaded, "\(paged)")
+
+    // A sheet: itself, and no document.
+    _ = client.open(sheet, "Part3 { colr: red }\n")
+    let styled = client.server.work
+    expect(styled.parsed == paged.parsed + 1 && styled.bound == paged.bound && styled.loaded == paged.loaded + 1, "\(styled)")
+
+    // A component: itself is parsed, the documents are bound against it.
+    _ = client.open(part, "@component Part3\n@param quests: Quest\n<Panel/>\n")
+    let bound = client.server.work
+    expect(bound.parsed == styled.parsed + 1 && bound.bound == styled.bound + 20 && bound.loaded == styled.loaded, "\(bound)")
+
+    // Read again as it was, nothing.
+    _ = client.notify("workspace/didChangeWatchedFiles", #"{"changes":[]}"#)
+    expect(client.server.work == bound)
+}
+
+// The sheets are asked again what they name when the components' names
+// change, and are not loaded for it.
+@test
+fn aComponentsNameReachesTheSheets() throws {
+    let made = try many()
+    let part = "\(made.path.appending("ui/part3.axml"))"
+    let sheet = "\(made.path.appending("ui/sheet3.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    expect(client.open(sheet, "Part3 { color: red }\n").isEmpty)
+    let before = client.server.work.loaded
+    _ = client.open(part, "@component Other\n<Panel/>\n")
+    let found = client.diagnostics(of: sheet, in: client.notifications)
+    expect(found.count == 1 && asText(field(found[0], "message")!) == "'Part3' names a component no document declares")
+    expect(client.server.work.loaded == before)
+}
+
+@test
+fn changesThatComeTogetherAreCheckedOnce() throws {
+    let made = try many()
+    let page = "\(made.path.appending("ui/page3.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    _ = client.open(page, "<Panel/>\n")
+    let before = client.server.work.parsed
+    var bytes: U8[] = []
+    for version in 2..<32 {
+        bytes.append(contentsOf: change(page, version, "<Gague/>".repeated(version)))
+    }
+
+    bytes.append(contentsOf: framed(#"{"jsonrpc":"2.0","id":99,"method":"textDocument/hover","params":"# + client.at(page, 0, 1) + "}"))
+    // In two pieces, the first ending in the middle of a change.
+    var said = unframed(client.server.receive(bytes[..<3_000])[0...])
+    expect(said.isEmpty, "a change on its way is waited for")
+    said.append(contentsOf: unframed(client.server.receive(bytes[3_000...])[0...]))
+    expect(said.count == 2 && field(said[0], "id") != none, "the answer, then what is said once: \(said.count)")
+    expect(published(said) == [uri(page)])
+    let params = field(said[1], "params")!
+    expect(asInteger(field(params, "version")!, as: Int.self) == 31 && itemsOf(field(params, "diagnostics")!).count == 31)
+    expect(client.server.work.parsed == before + 1, "\(client.server.work.parsed - before)")
+}
+
+@test
+fn onlyWhatChangedIsPublished() throws {
+    let made = try many()
+    let page = "\(made.path.appending("ui/page3.axml"))"
+    let other = "\(made.path.appending("ui/page4.axml"))"
+    let part = "\(made.path.appending("ui/part4.axml"))"
+    let client = Client()
+    client.start("\(made.path)")
+    expect(published(client.notify("textDocument/didOpen", #"{"textDocument":{"uri":"# + quoted(uri(page)) + #","languageId":"axml","version":1,"text":"<Panel/>"}}"#)) == [uri(page)])
+    _ = client.open(other, "<Part4 quest=\"it\"/>\n")
+    expect(published(unframed(client.server.receive(change(page, 2, "<Gague/>")[0...])[0...])) == [uri(page)])
+    // A component's name reaches the page that has it.
+    let opened = client.notify("textDocument/didOpen", #"{"textDocument":{"uri":"# + quoted(uri(part)) + #","languageId":"axml","version":1,"text":"@component Other\n<Panel/>\n"}}"#)
+    expect(published(opened) == [uri(other), uri(part)])
+    expect(client.notify("textDocument/didSave", #"{"textDocument":{"uri":"# + quoted(uri(page)) + "}}").isEmpty)
+}
+
+// ---- Files changed outside the editor ---------------------------------------------------
+
+@test(arguments: [(#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}"#, true), (#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false}}}"#, false), (#"{"workspace":{}}"#, false), ("{}", false)])
+fn aClientThatCanWatchIsAskedTo(_ capabilities: String, _ isAsked: Bool) throws {
+    let client = Client()
+    _ = client.request("initialize", #"{"rootUri":null,"capabilities":"# + capabilities + "}")
+    let said = client.notify("initialized")
+    if !isAsked {
+        expect(said.isEmpty)
+        return
+    }
+
+    require(said.count == 1)
+    expect(asText(field(said[0], "method")!) == "client/registerCapability" && field(said[0], "id") != none)
+    let registration = itemsOf(field(field(said[0], "params")!, "registrations")!)[0]
+    expect(asText(field(registration, "method")!) == "workspace/didChangeWatchedFiles" && !asText(field(registration, "id")!)!.isEmpty)
+    let watchers = itemsOf(field(field(registration, "registerOptions")!, "watchers")!)
+    expect(watchers.map({ asText(field($0, "globPattern")!)! }) == ["**/ui/**/*.{axml,acss}"])
+    // Its reply asks for nothing.
+    expect(client.server.receive(framed(#"{"jsonrpc":"2.0","id":"# + render(field(said[0], "id")!) + #","result":null}"#)[0...]).isEmpty)
 }
 
 @test
@@ -1005,6 +1225,13 @@ enum SheetPlace {
     Colours
     Displays
     Neither
+    AtRules
+    NestedAtRules
+    PseudoClasses
+    PseudoElements
+    CustomProperties
+    Important
+    Borders
 }
 
 @test(arguments: [
@@ -1020,6 +1247,16 @@ enum SheetPlace {
     ("a { @media print { color: re| } }", .Colours), ("@layer x { a:hover { color: re| } }", .Colours), ("a { b:hover { color: re| } }", .Colours),
     ("a { display: /* ; { */ f| }", .Displays), ("a { content: \"}\"; display: f| }", .Displays),
     ("@keyframes x { fr| }", .Neither), ("a { color: /* re| */ }", .Neither),
+    ("@|", .AtRules), ("@me|", .AtRules), ("a { color: red }\n@me|\nb { color: red }", .AtRules), ("@layer base { @me| }", .AtRules),
+    ("a { @| }", .NestedAtRules), ("a { @me|", .NestedAtRules), ("a { color: red; @me| }", .NestedAtRules), ("a { @media print { @| } }", .NestedAtRules),
+    ("@media (|", .Neither), ("@media (|) { a { color: red } }", .Neither), ("@media | { }", .Neither), ("@container ca|", .Neither), ("@supports (dis|", .Neither),
+    ("@import |", .Neither), ("a { @media (wi|) { } }", .Neither), ("@scope (Pan|", .Neither), ("@scope (.|", .Classes), ("@media (width:|", .Neither), ("@layer a, b; Pan|", .Selectors),
+    ("[|", .Neither), ("[na|", .Neither), ("a[|] { }", .Neither), ("a[name=\"x|\"] { }", .Neither), ("a { b[| }", .Neither), ("a[name] Pan| { }", .Selectors),
+    ("a:|", .PseudoClasses), ("a:ho|", .PseudoClasses), ("a:ho| { color: red }", .PseudoClasses), ("a:not(:|)", .PseudoClasses), ("a { &:| }", .PseudoClasses), ("a { b:ho| }", .PseudoClasses),
+    ("a::|", .PseudoElements), ("a::be| { }", .PseudoElements), ("a { &::| }", .PseudoElements),
+    (":root { --brand: red }\na { color: var(--|", .CustomProperties), (":root { --brand: red }\na { color: var(| }", .CustomProperties),
+    ("@property --brand { syntax: \"*\"; inherits: true }\na { margin: 1px VAR( --br|) }", .CustomProperties), (":root { --brand: red }\na { color: var(--x, re|) }", .Colours),
+    ("a { color: red !|", .Important), ("a { color: red ! im|; }", .Important), ("a { border: 1px sol| }", .Borders), ("a { border:| }", .Borders), ("a { border-top: | }", .Borders),
 ])
 fn aPlaceInASheetIsWhatTheParserSays(_ written: String, _ expected: SheetPlace) throws {
     let made = try folder([("ui/tally.axml", "@component Tally\n<Panel class=\"dial\" id=\"main\"/>\n")])
@@ -1030,13 +1267,20 @@ fn aPlaceInASheetIsWhatTheParserSays(_ written: String, _ expected: SheetPlace) 
     _ = client.open(sheet, at.text)
     let labels = client.labels(sheet, at.line, at.character)
     match expected {
-        case .Selectors  => expect(labels.contains("Tally") && labels.contains("panel") && !labels.contains("color"), "\(labels.count)")
-        case .Classes    => expect(labels == ["dial"], "\(labels.count)")
-        case .Ids        => expect(labels == ["main"], "\(labels.count)")
-        case .Properties => expect(labels.contains("color") && labels.contains("margin") && labels.contains("panel") && !labels.contains("red"), "\(labels.count)")
-        case .Colours    => expect(labels.contains("red") && labels.contains("inherit") && !labels.contains("color") && !labels.contains("flex"), "\(labels.count)")
-        case .Displays   => expect(labels.contains("flex") && !labels.contains("red") && !labels.contains("color"), "\(labels.count)")
-        case .Neither    => expect(labels.isEmpty, "\(labels.count)")
+        case .Selectors        => expect(labels.contains("Tally") && labels.contains("panel") && !labels.contains("color"), "\(labels.count)")
+        case .Classes          => expect(labels == ["dial"], "\(labels.count)")
+        case .Ids              => expect(labels == ["main"], "\(labels.count)")
+        case .Properties       => expect(labels.contains("color") && labels.contains("margin") && labels.contains("panel") && !labels.contains("red"), "\(labels.count)")
+        case .Colours          => expect(labels.contains("red") && labels.contains("inherit") && !labels.contains("color") && !labels.contains("flex"), "\(labels.count)")
+        case .Displays         => expect(labels.contains("flex") && !labels.contains("red") && !labels.contains("color"), "\(labels.count)")
+        case .Neither          => expect(labels.isEmpty, "\(labels.count)")
+        case .AtRules          => expect(labels.contains("media") && labels.contains("keyframes") && labels.contains("import") && !labels.contains("panel") && !labels.contains("color"), "\(labels)")
+        case .NestedAtRules    => expect(labels.contains("media") && labels.contains("container") && !labels.contains("import") && !labels.contains("color"), "\(labels)")
+        case .PseudoClasses    => expect(labels.contains("hover") && labels.contains("nth-child") && labels.contains("not") && !labels.contains("before") && !labels.contains("red"), "\(labels)")
+        case .PseudoElements   => expect(labels.contains("before") && labels.contains("marker") && !labels.contains("hover"), "\(labels)")
+        case .CustomProperties => expect(labels == ["--brand"], "\(labels.count)")
+        case .Important        => expect(labels == ["important"], "\(labels.count)")
+        case .Borders          => expect(labels.contains("solid") && labels.contains("red") && labels.contains("inherit") && !labels.contains("color"), "\(labels.count)")
     }
 }
 
@@ -1060,4 +1304,238 @@ fn onlyAPropertyOfAStyleHasAHover(_ written: String, _ said: String?) throws {
     } else {
         expect(shown == none, shown ?? "")
     }
+}
+
+// What is offered is read: no at-rule or pseudo-class that is refused.
+@test
+fn whatASheetIsOfferedIsRead() throws {
+    let made = try folder([])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    for (written, place) in [("@|", 1), ("a { @| }", 5), ("a:|", 2), ("a::|", 3)] {
+        let at = caret(written)
+        _ = client.open(sheet, at.text)
+        for label in client.labels(sheet, 0, place) {
+            let isRule = written.contains("@")
+            let argument = label.hasPrefix("nth-") ? "(1)" : (label == "lang" ? "(en)" : (label == "dir" ? "(ltr)" : (["is", "not", "where", "has", "part", "slotted"].contains(label) ? "(b)" : "")))
+            let whole = written.replacing("|", with: label + (isRule ? " x { }" : argument + " { color: red }"))
+            let found = client.open(sheet, whole).map({ asText(field($0, "message")!)! })
+            expect(!found.contains(where: { $0.contains("no reading of") || $0.contains("is no pseudo-class") || $0.contains("generates a box") || $0.contains("argument") }), "\(whole): \(found)")
+        }
+    }
+}
+
+@test(arguments: [("transition", "ease-in-out"), ("font", "italic"), ("flex", "auto"), ("background", "no-repeat")])
+fn aShorthandTakesTheKeywordsOfItsLonghands(_ shorthand: String, _ keyword: String) throws {
+    let made = try folder([])
+    let sheet = "\(made.path.appending("ui/app.acss"))"
+    let client = Client()
+    client.start("\(made.path)")
+    let at = caret("a { \(shorthand): | }")
+    _ = client.open(sheet, at.text)
+    let labels = client.labels(sheet, at.line, at.character)
+    expect(labels.contains(keyword) && labels.contains("inherit"), "\(labels)")
+    expect(Set<String>(labels).count == labels.count, "each once")
+}
+
+// ---- Across files ---------------------------------------------------------------------------------
+
+// Two documents and a sheet that name one another.
+let tally = "@component Tally\n@param title: String\n@event picked: Int\n<Panel class=\"card wide\" id=\"main\">\n    <label>@title</label>\n</Panel>\n"
+let board = "<Panel>\n    <Tally title=\"a\"/>\n    <Tally bind:title=\"@it\"></Tally>\n    <label class=\"card\"/>\n</Panel>\n"
+let styles = "Tally { color: red }\n.card, Tally:hover .card { margin: 0 }\n#main { margin: 0 }\n"
+
+fn three() throws -> (TempDirectory, String[]) {
+    let made = try folder([("ui/board.axml", board), ("ui/styles.acss", styles), ("ui/tally.axml", tally)])
+    return (made, ["board.axml", "styles.acss", "tally.axml"].map({ "\(made.path.appending("ui/" + $0))" }))
+}
+
+// Places as 'file:line:character', the file by its name.
+fn places(_ found: JsonValue) -> String[] {
+    return isNull(found) ? [] : itemsOf(found).map({ each in
+        let at = line(each)
+        return "\(asText(field(each, "uri")!)!.split(separator: '/').last!):\(at.0):\(at.1)"
+    })
+}
+
+@test(arguments: [
+    (1, 0, 2, ["tally.axml:0:11"]), (1, 1, 9, ["tally.axml:0:11"]), (1, 1, 3, ["board.axml:3:18", "tally.axml:3:14"]), (1, 2, 3, ["tally.axml:3:29"]), (1, 0, 9, []),
+    (0, 1, 14, ["tally.axml:1:7"]), (0, 2, 18, ["tally.axml:1:7"]), (0, 1, 7, ["tally.axml:0:11"]),
+])
+fn aDefinitionCrossesFiles(_ file: Int, _ line: Int, _ character: Int, _ expected: String[]) throws {
+    let (made, paths) = try three()
+    let client = Client()
+    client.start("\(made.path)")
+    let found = places(client.result("textDocument/definition", client.at(paths[file], line, character)))
+    expect(found == expected, "\(found)")
+}
+
+let ofTally = ["board.axml:1:5", "board.axml:2:5", "board.axml:2:30", "styles.acss:0:0", "styles.acss:1:7", "tally.axml:0:11"]
+let ofCard = ["board.axml:3:18", "styles.acss:1:1", "styles.acss:1:20", "tally.axml:3:14"]
+let ofTitle = ["board.axml:1:11", "board.axml:2:16", "tally.axml:1:7", "tally.axml:4:12"]
+
+@test(arguments: [
+    (0, 1, 7, ofTally), (1, 0, 2, ofTally), (2, 0, 13, ofTally), (0, 3, 19, ofCard), (1, 1, 21, ofCard), (2, 3, 15, ofCard), (1, 2, 3, ["styles.acss:2:1", "tally.axml:3:29"]),
+    (0, 1, 13, ofTitle), (0, 2, 17, ofTitle), (2, 1, 9, ofTitle), (2, 4, 13, ofTitle), (0, 0, 2, []),
+])
+fn referencesAreFoundInEveryFile(_ file: Int, _ line: Int, _ character: Int, _ expected: String[]) throws {
+    let (made, paths) = try three()
+    let client = Client()
+    client.start("\(made.path)")
+    let found = places(client.result("textDocument/references", client.at(paths[file], line, character)))
+    expect(found == expected, "\(found)")
+}
+
+@test
+fn aDeclarationIsLeftOutWhereItIsNotAskedFor() throws {
+    let (made, paths) = try three()
+    let client = Client()
+    client.start("\(made.path)")
+    let asked = client.at(paths[0], 1, 7).trimmingSuffix("}") + #","context":{"includeDeclaration":false}}"#
+    let found = places(client.result("textDocument/references", asked))
+    expect(found == ofTally.filter({ $0 != "tally.axml:0:11" }), "\(found)")
+}
+
+// A component with a tag of its own is named by it in a sheet.
+@test
+fn aComponentsTagIsAReferenceToIt() throws {
+    let made = try folder([("ui/app.acss", "round-dial { color: red }\nDial { color: red }\n"), ("ui/dial.axml", "@component Dial\n@tag round-dial\n<Panel/>\n")])
+    let client = Client()
+    client.start("\(made.path)")
+    let found = places(client.result("textDocument/references", client.at("\(made.path.appending("ui/dial.axml"))", 0, 12)))
+    expect(found == ["app.acss:0:0", "dial.axml:0:11"], "\(found)")
+}
+
+// An outline as lines, each symbol's name after two spaces for what holds it.
+fn outline(_ symbols: JsonValue[], _ depth: Int = 0) -> String[] {
+    var found: String[] = []
+    for each in symbols {
+        found.append("  ".repeated(depth) + asText(field(each, "name")!)!)
+        // Its name is in it, as the protocol asks.
+        let all = field(each, "range")!
+        let name = field(each, "selectionRange")!
+        let starts = [line(object([member("range", all)])), line(object([member("range", name)]))]
+        let ends = [line(object([member("range", name)]), "end"), line(object([member("range", all)]), "end")]
+        for pair in [starts, ends] {
+            expect(pair[0].0 < pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 <= pair[1].1))
+        }
+
+        found.append(contentsOf: outline(field(each, "children").map({ itemsOf($0) }) ?? [], depth + 1))
+    }
+
+    return found
+}
+
+@test
+fn aFilesSymbolsAreItsOutline() throws {
+    let made = try folder([
+        ("ui/tally.axml", tally + "\n@code {\n    var total: Int = 1\n    fn grow() { }\n}\n"),
+        ("ui/styles.acss", "@import \"a.acss\";\n@media (width >\n    1px) {\n    .card, Tally { color: red; &:hover { color: red } }\n}\n@keyframes spin { from { opacity: 0 } }\n#main { margin: 0 }\n"),
+    ])
+    let client = Client()
+    client.start("\(made.path)")
+    let markup = itemsOf(client.result("textDocument/documentSymbol", client.at("\(made.path.appending("ui/tally.axml"))", 0, 0)))
+    expect(outline(markup) == ["title", "picked", "#main", "total", "grow"], "\(outline(markup))")
+    expect(asText(field(markup[0], "detail")!) == "String" && asText(field(markup[2], "detail")!) == "<Panel>")
+    expect(markup.map({ asInteger(field($0, "kind")!, as: Int.self)! }) == [7, 24, 19, 8, 12])
+    let sheet = itemsOf(client.result("textDocument/documentSymbol", client.at("\(made.path.appending("ui/styles.acss"))", 0, 0)))
+    expect(outline(sheet) == ["@import \"a.acss\"", "@media (width > 1px)", "  .card, Tally", "    &:hover", "@keyframes spin", "  from", "#main"], "\(outline(sheet))")
+}
+
+// ---- Rename ----------------------------------------------------------------------------------------
+
+// The files as a rename leaves them, by name; or why it is refused.
+fn renamed(_ files: (String, String)[], _ file: String, _ row: Int, _ character: Int, _ name: String) throws -> (files: [String: String], refusal: String) {
+    let made = try folder(files.map({ ("ui/" + $0.0, $0.1) }))
+    let client = Client()
+    client.start("\(made.path)")
+    let params = client.at("\(made.path.appending("ui/" + file))", row, character).trimmingSuffix("}}") + #"},"newName":"# + quoted(name) + "}"
+    let reply = client.request("textDocument/rename", params)
+    var texts: [String: String] = [:]
+    if let error = field(reply, "error") {
+        expect(asInteger(field(error, "code")!, as: Int.self) == -32803)
+        return (files: texts, refusal: asText(field(error, "message")!)!)
+    }
+
+    for (path, text) in files {
+        texts[path] = text
+    }
+
+    for change in membersOf(field(field(reply, "result")!, "changes")!) {
+        let path = "\(change.key.split(separator: '/').last!)"
+        // The last first, so that the places before it stay.
+        for edit in itemsOf(change.value).reversed() {
+            var lines = texts[path]!.split("\n")
+            let start = line(edit, "start")
+            let end = line(edit, "end")
+            require(start.0 == end.0)
+            lines[start.0] = cut(lines[start.0], at: start.1).before + asText(field(edit, "newText")!)! + cut(lines[start.0], at: end.1).after
+            texts[path] = lines.joined(separator: "\n")
+        }
+    }
+
+    return (files: texts, refusal: "")
+}
+
+let written: (String, String)[] = [("board.axml", board), ("styles.acss", styles), ("tally.axml", tally)]
+
+@test(arguments: [
+    ("styles.acss", 0, 1, "Tally", "Counter"), ("tally.axml", 0, 12, "Tally", "Counter"), ("board.axml", 1, 6, "Tally", "Counter"),
+    ("styles.acss", 1, 2, "card", "panel-card"), ("board.axml", 3, 19, "card", "b"), ("tally.axml", 1, 8, "title", "heading"), ("board.axml", 2, 17, "title", "heading"), ("tally.axml", 4, 13, "title", "heading"),
+])
+fn aRenameIsWrittenInEveryFile(_ file: String, _ line: Int, _ character: Int, _ old: String, _ name: String) throws {
+    let made = try renamed(written, file, line, character, name)
+    require(made.refusal.isEmpty, made.refusal)
+    // Each is written nowhere else in these.
+    for (path, text) in written {
+        expect(made.files[path]! == text.replacing(old, with: name), made.files[path]!)
+    }
+}
+
+@test(arguments: [
+    // What is no component, class or parameter; names that are none, or taken.
+    ("styles.acss", 2, 2, "side", "only a component"), ("board.axml", 0, 2, "Pane", "only a component"), ("tally.axml", 0, 12, "tally", "is not a component's name"),
+    ("tally.axml", 0, 12, "Button", "there is a 'Button' already"), ("tally.axml", 0, 12, "Tally Two", "is not a component's name"), ("styles.acss", 1, 2, "a b", "is not a class's name"),
+    ("styles.acss", 1, 2, "1st", "is not a class's name"), ("styles.acss", 1, 2, "wide", "has a class 'wide' already"), ("tally.axml", 1, 8, "class", "is no name for a '@param'"),
+    ("tally.axml", 1, 8, "picked", "declares a 'picked' already"), ("tally.axml", 1, 8, "a-b", "is no name for a '@param'"), ("tally.axml", 1, 8, "", "is no name for a '@param'"),
+])
+fn aRenameThatWouldBeWrongIsRefused(_ file: String, _ line: Int, _ character: Int, _ name: String, _ reason: String) throws {
+    let made = try renamed(written, file, line, character, name)
+    expect(made.refusal.hasPrefix("not renamed: ") && made.refusal.contains(reason), made.refusal)
+}
+
+// The name in a place that may mean it: with one more document, the rename of
+// what is at 'tally.axml's place is refused.
+@test(arguments: [
+    ("other.axml", "<label class=\"@(on ? \"card\" : \"\")\"/>\n", 3, 15, "it", "in Sable code, on line 1"), ("other.axml", "<label class=\"car@(d)\"/>\n", 3, 15, "it", "makes a class of 'car'"),
+    ("other.axml", "<Tally it=\"1\"/>\n", 1, 8, "it", "sets a 'it' of its 'Tally' already"),
+    ("other.acss", "[class=\"card\"] { color: red }\n", 3, 15, "it", "by its text"), ("other.axml", "<label class=\"card\">\n", 3, 15, "it", "does not parse"),
+    ("other.axml", "<Panel/>\n@code {\n    let made = Tally()\n}\n", 0, 12, "It", "in Sable code, on line 3"), ("other.axml", "@param it: Tally?\n<Panel/>\n", 0, 12, "It", "in Sable code, on line 1"),
+    ("other.axml", "@component Tally\n<Panel/>\n", 0, 12, "It", "two documents"), ("other.acss", "It { color: red }\n", 0, 12, "It", "has a rule for 'It' already"),
+])
+fn aNameThatMayBeMeantElsewhereIsNotRenamed(_ file: String, _ text: String, _ line: Int, _ character: Int, _ name: String, _ reason: String) throws {
+    var files = written
+    files.append((file, text))
+    let made = try renamed(files, "tally.axml", line, character, name)
+    expect(made.refusal.contains(reason), made.refusal)
+}
+
+// A parameter whose document has the name, or the new one, in code of its own.
+@test(arguments: [
+    ("@code {\n    var shown: String => title\n}\n", "in Sable code, on line 4"), ("@for (var title in titles) {\n<label>@title</label>\n}\n", "again"), ("<label>@(names.map({ title in title }))</label>\n", "in Sable code"),
+    ("<label>@(it.count)</label>\n", "names 'it' in Sable code"), ("@code {\n    let it = 1\n}\n", "declares a 'it' already"), ("@code {\n    let other = quest.title\n}\n", ""), ("<label>@quest.title</label>\n", ""),
+    ("<label>@(show(title: title))</label>\n", ""),
+])
+fn aParameterIsRenamedOnlyWhereItIsKnownToBeMeant(_ more: String, _ reason: String) throws {
+    let text = "@component Quote\n@param title: String\n" + more
+    let made = try renamed([("quote.axml", text)], "quote.axml", 1, 8, "it")
+    if !reason.isEmpty {
+        expect(made.refusal.contains(reason), made.refusal)
+        return
+    }
+
+    require(made.refusal.isEmpty, made.refusal)
+    let expected = "@component Quote\n@param it: String\n" + more.replacing("title: title", with: "title: it")
+    expect(made.files["quote.axml"]! == expected, made.files["quote.axml"]!)
 }

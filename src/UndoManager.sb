@@ -1,5 +1,7 @@
 module Anbu
 
+import Anbu.Reactive
+
 /// Somewhere to put an edit so that it can be taken back: a stack of what
 /// was done, each as a name and the two closures that undo and redo it.
 ///
@@ -18,6 +20,15 @@ module Anbu
 /// in an undo does not push the undo of the undo. **Bounded:** past
 /// `limit` the oldest edit is dropped.
 ///
+/// **Several edits can be one step** (`group(_:_:)`, or `beginGroup(_:)` and
+/// `endGroup()`): a replace all, or five shapes aligned, is taken back at
+/// once whatever recorded its parts.
+///
+/// **What it says can be followed.** `canUndo`, `undoName` and the others are
+/// read through its graph, so a binding or an effect that reads one runs
+/// again as the answer may have changed: a disabled Undo button, a menu's
+/// "Undo Typing", the mark of unsaved work (`isSaved`).
+///
 /// ```sable
 /// let manager = UndoManager()
 /// var value = 1
@@ -30,8 +41,11 @@ module Anbu
 /// assert(!manager.canUndo && manager.undoName == none)
 /// ```
 public final class UndoManager {
-    /// How many edits it keeps.
+    /// How many edits it keeps, a group being one.
     public let limit: Int
+
+    // The graph what it says is read through.
+    let graph: ReactiveGraph
 
     var done: UndoStep[] = []
     var undone: UndoStep[] = []
@@ -44,16 +58,37 @@ public final class UndoManager {
     // itself with it.
     var cleared: Bool = false
 
-    /// An empty manager that keeps the last `limit` edits.
-    public init(limit: Int = 128) {
+    // The group open now: how many deep, what the outermost is called, and
+    // what was recorded in it.
+    var depth: Int = 0
+    var groupName: String = ""
+    var grouped: UndoPart[] = []
+
+    // Each edit recorded has a number of its own, never used again. `last` is
+    // the latest given, `base` that of the last edit no longer kept, 0 for
+    // none, and `mark` that of the edit on top as it was saved; -1 once
+    // nothing it keeps leads back there.
+    var last: Int = 0
+    var base: Int = 0
+    var mark: Int = 0
+
+    // What `version` is read through, made the first time it is.
+    var cell: Signal<Int>? = none
+
+    /// An empty manager that keeps the last `limit` edits. What it says is
+    /// followed by what reads it in `graph`, that of the document it is for.
+    public init(limit: Int = 128, in graph: ReactiveGraph = ReactiveGraph.shared) {
         precondition(limit > 0, "a manager keeps at least one edit")
         self.limit = limit
+        self.graph = graph
     }
 
     /// How many times its stacks have changed: a recording, an undo, a
     /// redo, a clear. What a control that adds to its last entry (a run of
     /// typing) compares, so that it adds only while that entry is still the
-    /// one on top.
+    /// one on top. It moves too where such an entry has to end though the
+    /// stacks are as they were: as a group begins, and as the document is
+    /// saved.
     ///
     /// ```sable
     /// let manager = UndoManager()
@@ -61,18 +96,32 @@ public final class UndoManager {
     /// manager.register("Set", undo: { }, redo: { })
     /// assert(manager.version != before)
     /// ```
-    public private(set) var version: Int = 0
+    public var version: Int {
+        get {
+            follow()
+            return stamp
+        }
+    }
+
+    // `version`, for a control that records: an effect in which one edits
+    // does not follow the manager by it.
+    package private(set) var stamp: Int = 0
 
     /// Whether there is an edit to take back that is not stale.
-    public var canUndo: Bool => live(undoing: true) >= 0
+    public var canUndo: Bool => undoName != none
 
     /// Whether there is an edit to put back that is not stale.
-    public var canRedo: Bool => live(undoing: false) >= 0
+    public var canRedo: Bool => redoName != none
 
     /// What the next undo takes back, for a menu's "Undo Typing"; none for
-    /// nothing.
+    /// nothing. With a group open that holds something it is the group.
     public var undoName: String? {
         get {
+            follow()
+            if grouped.contains(where: { !$0.isStale }) {
+                return groupName
+            }
+
             let at = live(undoing: true)
             return at < 0 ? none : done[at].name
         }
@@ -81,13 +130,15 @@ public final class UndoManager {
     /// What the next redo puts back; none for nothing.
     public var redoName: String? {
         get {
+            follow()
             let at = live(undoing: false)
             return at < 0 ? none : undone[at].name
         }
     }
 
     /// Records an edit that has happened: what to call it, what puts the
-    /// world back and what does it again. Nothing while `isPerforming`.
+    /// world back and what does it again. Nothing while `isPerforming`; part
+    /// of the group while one is open.
     ///
     /// **An edit can go stale:** a code editor's, once its buffer has been
     /// changed by something it did not record, is of a text that is no
@@ -112,12 +163,85 @@ public final class UndoManager {
         }
 
         undone.removeAll()
-        done.append(UndoStep(name: name, undo: undo, redo: redo, era: era, mark: era?.value ?? 0))
-        if done.count > limit {
-            done.remove(at: 0)
+        last += 1
+        let part = UndoPart(undo: undo, redo: redo, era: era, mark: era?.value ?? 0)
+        era?.isKept(by: self)
+        if depth > 0 {
+            grouped.append(part)
+        } else {
+            push(UndoStep(name: name, parts: [part], number: last))
         }
 
-        version += 1
+        changed()
+    }
+
+    /// Opens a group: what is registered until `endGroup()` is one step of
+    /// undo, by this name, its edits undone backwards and redone forwards.
+    /// Groups nest, and the outermost records and names the step; one with
+    /// nothing in it records nothing. It counts once for `limit`. An edit in
+    /// it that has gone stale is passed over by itself, and the group with
+    /// them once all have.
+    ///
+    /// `undo()`, `redo()` and `markSaved()` close an open group first, and
+    /// its `endGroup()` does nothing then. `clear()` forgets what is in it
+    /// and leaves it open.
+    ///
+    /// ```sable
+    /// let manager = UndoManager()
+    /// var log: String[] = []
+    /// manager.beginGroup("Align")
+    /// for name in ["a", "b"] {
+    ///     manager.register(name, undo: { log.append("-" + name) }, redo: { log.append("+" + name) })
+    /// }
+    ///
+    /// manager.endGroup()
+    /// assert(manager.undoName == "Align" && manager.undo() && !manager.canUndo)
+    /// assert(manager.redo() && log == ["-b", "-a", "+a", "+b"])
+    /// ```
+    public fn beginGroup(_ name: String) {
+        depth += 1
+        if depth > 1 {
+            return
+        }
+
+        groupName = name
+        // A run of typing before it does not go on in it.
+        changed()
+    }
+
+    /// Closes the group `beginGroup(_:)` opened; the outermost records what
+    /// it holds. With none open it does nothing.
+    public fn endGroup() {
+        if depth == 0 {
+            return
+        }
+
+        depth -= 1
+        if depth == 0 {
+            closeGroup()
+        }
+    }
+
+    /// Runs what makes several edits as a group of them (`beginGroup(_:)`),
+    /// closed however it ends; what it gives back.
+    ///
+    /// ```sable
+    /// let manager = UndoManager()
+    /// manager.group("Replace All") {
+    ///     manager.register("Replace", undo: { }, redo: { })
+    ///     manager.register("Replace", undo: { }, redo: { })
+    /// }
+    ///
+    /// assert(manager.undoName == "Replace All" && manager.undo() && !manager.undo())
+    /// ```
+    @discardable
+    public fn group<T>(_ name: String, _ edits: () throws -> T) rethrows -> T {
+        beginGroup(name)
+        defer {
+            endGroup()
+        }
+
+        return try edits()
     }
 
     /// Takes back the most recent edit that is not stale, dropping the
@@ -128,10 +252,15 @@ public final class UndoManager {
             return false
         }
 
+        endGroups()
         let at = live(undoing: true)
         if at + 1 < done.count {
+            // What they did stays, and nothing here takes it back: no edit
+            // below is the document as it was, unless it is saved now.
+            let saved = mark == position
             done.removeLast(done.count - at - 1)
-            version += 1
+            mark = saved ? position : -1
+            changed()
         }
 
         if at < 0 {
@@ -139,11 +268,11 @@ public final class UndoManager {
         }
 
         let step = done.removeLast()
-        if perform(step.undo) {
+        if perform(step, undoing: true) {
             undone.append(step)
         }
 
-        version += 1
+        changed()
         return true
     }
 
@@ -155,10 +284,11 @@ public final class UndoManager {
             return false
         }
 
+        endGroups()
         let at = live(undoing: false)
         if at + 1 < undone.count {
             undone.removeLast(undone.count - at - 1)
-            version += 1
+            changed()
         }
 
         if at < 0 {
@@ -166,20 +296,113 @@ public final class UndoManager {
         }
 
         let step = undone.removeLast()
-        if perform(step.redo) {
+        if perform(step, undoing: false) {
             done.append(step)
         }
 
-        version += 1
+        changed()
         return true
     }
 
-    /// Forgets every edit.
+    /// Forgets every edit. What was saved is so still.
     public fn clear() {
+        base = position
         done.removeAll()
         undone.removeAll()
+        grouped.removeAll()
         cleared = isPerforming
-        version += 1
+        changed()
+    }
+
+    /// Remembers that the document as it is now is the one saved
+    /// (`isSaved`): what a program calls once it has written it, or read it.
+    /// A run of typing under way ends, as what is typed next is not saved.
+    public fn markSaved() {
+        if !isPerforming {
+            endGroups()
+        }
+
+        mark = position
+        changed()
+    }
+
+    /// Whether the edits made are those there were as `markSaved()` was
+    /// called, or none where it never was: false after an edit, and true
+    /// again once that is undone. After an undo past the saved state and
+    /// another edit, or once `limit` has dropped the edit it was saved
+    /// after, it is false until the next `markSaved()`. A change nobody
+    /// registered is not known to it.
+    ///
+    /// ```sable
+    /// let manager = UndoManager()
+    /// assert(manager.isSaved)
+    /// manager.register("Set", undo: { }, redo: { })
+    /// manager.markSaved()
+    /// manager.undo()
+    /// assert(!manager.isSaved)
+    /// manager.redo()
+    /// assert(manager.isSaved)
+    /// ```
+    public var isSaved: Bool {
+        get {
+            follow()
+            return mark == position
+        }
+    }
+
+    // The number of the edit the document is just after.
+    var position: Int => grouped.isEmpty ? (done.last?.number ?? base) : last
+
+    // Has what is reading go on from here once it has changed.
+    fn follow() {
+        if let made = cell {
+            _ = made.value
+            return
+        }
+
+        let made = Signal(stamp, in: graph)
+        cell = made
+        _ = made.value
+    }
+
+    fn changed() {
+        stamp += 1
+        cell?.value = stamp
+    }
+
+    // An era one of its edits was registered with has advanced.
+    fn eraAdvanced() {
+        cell?.invalidate()
+    }
+
+    fn push(_ step: UndoStep) {
+        done.append(step)
+        if done.count > limit {
+            base = done[0].number
+            if mark == base {
+                mark = -1
+            }
+
+            done.remove(at: 0)
+        }
+    }
+
+    fn endGroups() {
+        if depth > 0 {
+            depth = 0
+            closeGroup()
+        }
+    }
+
+    fn closeGroup() {
+        if grouped.isEmpty {
+            return
+        }
+
+        let parts = grouped
+        grouped = []
+        push(UndoStep(name: groupName, parts: parts, number: last))
+        changed()
     }
 
     // Where the topmost edit that is not stale is on one of the stacks; -1
@@ -187,27 +410,30 @@ public final class UndoManager {
     fn live(undoing: Bool) -> Int {
         let steps = undoing ? done : undone
         var at = steps.count - 1
-        while at >= 0 {
-            let step = steps[at]
-            guard let era = step.era else {
-                return at
-            }
-
-            if era.value == step.mark {
-                return at
-            }
-
+        while at >= 0 && steps[at].isStale {
             at -= 1
         }
 
-        return -1
+        return at
     }
 
-    // Undoes or redoes an edit; whether it is still the manager's to keep.
-    fn perform(_ action: () -> Void) -> Bool {
+    // Undoes or redoes a step; whether it is still the manager's to keep.
+    fn perform(_ step: UndoStep, undoing: Bool) -> Bool {
         isPerforming = true
         cleared = false
-        action()
+        let count = step.parts.count
+        for turn in 0..<count {
+            let part = step.parts[undoing ? count - 1 - turn : turn]
+            if part.isStale {
+                // It stays as it is, and so nothing is as it was saved.
+                mark = -1
+            } else if undoing {
+                part.undo()
+            } else {
+                part.redo()
+            }
+        }
+
         isPerforming = false
         return !cleared
     }
@@ -219,11 +445,32 @@ public final class UndoManager {
     static let hosted: Resource<UndoManager> = Resource(of: UndoManager.self)
 }
 
-// One edit on a manager's stack.
+// One step on a manager's stack: an edit, or a group of them, in the order
+// they were made.
 struct UndoStep {
     let name: String
+    let parts: UndoPart[]
+
+    // The number of its last edit.
+    let number: Int
+
+    var isStale: Bool => !parts.contains(where: { !$0.isStale })
+}
+
+// One edit of a step.
+struct UndoPart {
     let undo: () -> Void
     let redo: () -> Void
     let era: UndoEra?
     let mark: Int
+
+    var isStale: Bool {
+        get {
+            if let kept = era {
+                return kept.value != mark
+            }
+
+            return false
+        }
+    }
 }
