@@ -96,7 +96,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `items`, `placeholder`, `isRequired`, `values` |
-| `<NumericInput>` | `numeric-input` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
+| `<NumericInput>` | `numeric-input` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
@@ -109,9 +109,9 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
 | `<ScrollView>` | `scroll-view` |  |
-| `<SearchBox>` | `search-box` | `value`, `placeholder`, `isReadOnly`, `isRequired` |
+| `<SearchBox>` | `search-box` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
 | `<Section>` | `section` | `title` |
-| `<SecureTextBox>` | `secure-textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired` |
+| `<SecureTextBox>` | `secure-textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
 | `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `value` |
 | `<SegmentedControl>` | `segmented-control` | `value` |
 | `<Select>` | `select` | `items`, `value`, `placeholder`, `isRequired` |
@@ -121,13 +121,13 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
 | `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio` |
 | `<StatusBar>` | `status-bar` |  |
-| `<Stepper>` | `stepper` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
+| `<Stepper>` | `stepper` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault` |
 | `<TabItem>` | `tab` | `label`, `icon` |
 | `<Tabs>` | `tabs` | `selectedIndex` |
-| `<TextArea>` | `textarea` | `value`, `placeholder`, `isReadOnly`, `isRequired` |
+| `<TextArea>` | `textarea` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
 | `<TextBlock>` | `text` |  |
-| `<TextBox>` | `textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired` |
+| `<TextBox>` | `textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
 | `<Toast>` | `toast` | `message`, `duration` |
 | `<ToastHost>` | `toast-host` |  |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault` |
