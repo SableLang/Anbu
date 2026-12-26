@@ -83,7 +83,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Form>` | `form` |  |
 | `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `value`, `orientation`, `warning`, `critical`, `direction`, `sweep` |
 | `<GroupBox>` | `group-box` | `title` |
-| `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `art` |
+| `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `art`, `mirrors` |
 | `<IconButton>` | `icon-button` | `label`, `icon` |
 | `<Image>` | `image` | `source`, `description`, `slice`, `hollowCentre`, `sourceRect`, `pixels` |
 | `<KeyValueList>` | `key-value-list` |  |

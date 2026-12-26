@@ -5,8 +5,8 @@ module Anbu.Charts
 // folded in is O(1) for the averages and the sums (O(period) for a
 // window's extreme and CCI's mean deviation), and allocates nothing.
 //
-// A row whose inputs are missing makes a row of missing values and moves
-// nothing.
+// A row whose inputs are missing, or infinite, which no smoothing would ever
+// leave behind, makes a row of missing values and moves nothing.
 final class IndicatorState {
     let kind: IndicatorKind
     var smoothers: Smoother[] = []
@@ -25,8 +25,12 @@ final class IndicatorState {
     var marked = -1
     var markedCount = 0
     var markedSmoothers: Smoother[] = []
-    var markedWindows: (Int, Int, F64, F64, Int, F64, Int, F64, F64)[] = []
+    var markedWindows: RollingWindow.Mark[] = []
     var markedMemory: F64[] = []
+
+    // The cells of earlier rows a zigzag wrote as it folded the last row, and
+    // what they held: a column's row by its sequence number.
+    var written: (Int, F64)[] = []
 
     // The input's columns, or -1.
     var xColumn = -1
@@ -36,7 +40,7 @@ final class IndicatorState {
     var volumeColumn = -1
 
     init(_ kind: IndicatorKind) {
-        self.kind = kind
+        self.kind = kind.held
         reset()
     }
 
@@ -50,10 +54,7 @@ final class IndicatorState {
         match kind {
             case .Sma(let period)           => { windows.append(RollingWindow(size: period)) }
             case .Ema(let period, let seed) => { smoothers.append(.ema(period, seed)) }
-            case .Wma(let period) => {
-                windows.append(RollingWindow(size: period))
-                memory = [0]
-            }
+            case .Wma(let period)           => { windows.append(RollingWindow(size: period)) }
             case .Dema(let period, let seed) => {
                 smoothers.append(.ema(period, seed))
                 smoothers.append(.ema(period, seed))
@@ -77,7 +78,8 @@ final class IndicatorState {
                 windows.append(RollingWindow(size: base))
                 windows.append(RollingWindow(size: span))
                 windows.append(RollingWindow(size: span))
-                windows.append(RollingWindow(size: base + 1))
+                // The x and the sequence number of the rows its spans are
+                // still to be led on from, and the one they were just led to.
                 windows.append(RollingWindow(size: base + 1))
                 windows.append(RollingWindow(size: base + 1))
             }
@@ -142,10 +144,7 @@ final class IndicatorState {
                 // sequence, the highest and lowest so far and theirs.
                 memory = [0, .nan, -1, -F64.infinity, -1, .infinity, -1]
             }
-            case .LinearRegression(let period) => {
-                windows.append(RollingWindow(size: period))
-                memory = [0]
-            }
+            case .LinearRegression(let period) => { windows.append(RollingWindow(size: period)) }
         }
 
         row = F64[](repeating: .nan, count: 1 + kind.outputs.count)
@@ -182,18 +181,27 @@ final class IndicatorState {
 
             fold(input, at, output)
         }
+
+        lead(output)
     }
 
     // Folds the last row in again, written in place; false where it was
-    // not the last folded, or a zigzag's.
+    // not the last folded.
     fn rewrite(_ input: ChartData, from start: Int, into output: ChartData) -> Bool {
         let last = output.rowCount - 1
-        if zigzagDeviation >= 0 || marked < 0 || start != last || last >= input.rowCount || marked != input.firstSequence + last {
+        if marked < 0 || start != last || last >= input.rowCount || marked != input.firstSequence + last {
             return false
         }
 
         rewind()
+        // The latest first: one cell may have been written twice.
+        for (sequence, value) in written.reversed() {
+            put(value, at: sequence, column: 1, output)
+        }
+
+        written.removeAll(keepingCapacity: true)
         fold(input, last, output, rewriting: true)
+        lead(output)
         return true
     }
 
@@ -201,6 +209,7 @@ final class IndicatorState {
     fn mark(_ sequence: Int) {
         marked = sequence
         markedCount = count
+        written.removeAll(keepingCapacity: true)
         if markedSmoothers.count != smoothers.count {
             markedSmoothers = smoothers
         }
@@ -219,13 +228,15 @@ final class IndicatorState {
 
         if markedWindows.count != windows.count {
             markedWindows.removeAll(keepingCapacity: true)
-            for window in windows {
-                markedWindows.append(window.mark())
-            }
         }
 
         for index in 0..<windows.count {
-            markedWindows[index] = windows[index].mark()
+            let mark = windows[index].mark()
+            if index < markedWindows.count {
+                markedWindows[index] = mark
+            } else {
+                markedWindows.append(mark)
+            }
         }
     }
 
@@ -262,9 +273,10 @@ final class IndicatorState {
         }
 
         row[0] = x
-        let sequence = output.endSequence
-        if present(h, l, c, v) {
-            step(h, l, c, v, x)
+        let sequence = rewriting ? output.endSequence - 1 : output.endSequence
+        let isPresent = present(h, l, c, v)
+        if isPresent {
+            step(h, l, c, v, x, sequence)
             count += 1
         }
 
@@ -274,8 +286,46 @@ final class IndicatorState {
             output.appendRow(row)
         }
 
-        if zigzagDeviation >= 0 && present(h, l, c, v) {
+        if zigzagDeviation >= 0 && isPresent {
+            written.removeAll(keepingCapacity: true)
             zigzag(h, l, sequence, zigzagDeviation, output)
+        }
+
+        // The spans of the row `base` before are led to this one, whose x is
+        // known now.
+        if case .Ichimoku(_, _, _) = kind, isPresent && windows[6].isFull {
+            put(windows[6].value(back: 0), at: Int(windows[7].oldest), column: IndicatorState.leadingX, output)
+        }
+    }
+
+    // The column of the x an Ichimoku's leading spans are drawn at.
+    static let leadingX = 7
+
+    // Where the spans of the last `base` rows are led to: past the last row,
+    // as far apart as the last two rows are. Nothing for another kind.
+    fn lead(_ output: ChartData) {
+        guard case .Ichimoku(_, let base, _) = kind, windows[6].count > 0 else {
+            return
+        }
+
+        let last = windows[6].value(back: 0)
+        let step = windows[6].count > 1 ? last - windows[6].value(back: 1) : .nan
+        for back in 0..<(windows[6].count < base ? windows[6].count : base) {
+            put(last + F64(base - back) * step, at: Int(windows[7].value(back: back)), column: IndicatorState.leadingX, output)
+        }
+    }
+
+    // A value written into a row by its sequence number, where the output
+    // still has it and holds another.
+    fn put(_ value: F64, at sequence: Int, column: Int, _ output: ChartData) {
+        let at = sequence - output.firstSequence
+        if at < 0 || at >= output.rowCount {
+            return
+        }
+
+        let held = output.column(at: column).read(at)
+        if held != value && !(held.isNaN && value.isNaN) {
+            output.set(value, column: column, row: at)
         }
     }
 
@@ -283,11 +333,11 @@ final class IndicatorState {
     fn present(_ h: F64, _ l: F64, _ c: F64, _ v: F64) -> Bool {
         match kind {
             case .Sma(_), .Ema(_, _), .Wma(_), .Dema(_, _), .Tema(_, _), .BollingerBands(_, _), .PriceEnvelopes(_, _),
-                .Macd(_, _, _, _), .Rsi(_), .LinearRegression(_) => return !c.isNaN
-            case .Vwap, .Cmf(_), .Mfi(_)         => return !h.isNaN && !l.isNaN && !c.isNaN && !v.isNaN
-            case .Obv                            => return !c.isNaN && !v.isNaN
-            case .ParabolicSar(_, _), .ZigZag(_) => return !h.isNaN && !l.isNaN
-            case _                               => return !h.isNaN && !l.isNaN && !c.isNaN
+                .Macd(_, _, _, _), .Rsi(_), .LinearRegression(_) => return c.isFinite
+            case .Vwap, .Cmf(_), .Mfi(_)         => return h.isFinite && l.isFinite && c.isFinite && v.isFinite
+            case .Obv                            => return c.isFinite && v.isFinite
+            case .ParabolicSar(_, _), .ZigZag(_) => return h.isFinite && l.isFinite
+            case _                               => return h.isFinite && l.isFinite && c.isFinite
         }
     }
 
@@ -305,7 +355,7 @@ final class IndicatorState {
         return range
     }
 
-    fn step(_ h: F64, _ l: F64, _ c: F64, _ v: F64, _ x: F64) {
+    fn step(_ h: F64, _ l: F64, _ c: F64, _ v: F64, _ x: F64, _ sequence: Int) {
         match kind {
             case .Sma(_) => {
                 windows[0].push(c)
@@ -314,18 +364,8 @@ final class IndicatorState {
             case .Ema(_, _) => { row[1] = smoothers[0].push(c) }
             case .Wma(_) => {
                 let p = F64(windows[0].size)
-                if windows[0].isFull {
-                    memory[0] = memory[0] - windows[0].sum + p * c
-                } else {
-                    memory[0] += F64(windows[0].count + 1) * c
-                }
-
                 windows[0].push(c)
-                if windows[0].sinceExact == 0 {
-                    memory[0] = weightedSum(windows[0])
-                }
-
-                row[1] = windows[0].isFull ? memory[0] / (p * (p + 1) / 2) : .nan
+                row[1] = windows[0].isFull ? windows[0].weighted / (p * (p + 1) / 2) : .nan
             }
             case .Dema(let period, _) => {
                 let one = smoothers[0].push(c)
@@ -380,14 +420,13 @@ final class IndicatorState {
                 let span = midpoint(4, h, l)
                 row[1] = conversion
                 row[2] = base
-                windows[6].push((conversion + base) / 2)
-                windows[7].push(span)
-                windows[8].push(x)
+                row[3] = (conversion + base) / 2
+                row[4] = span
+                windows[6].push(x)
+                windows[7].push(F64(sequence))
                 if windows[6].isFull {
-                    row[3] = windows[6].oldest
-                    row[4] = windows[7].oldest
                     row[5] = c
-                    row[6] = windows[8].oldest
+                    row[6] = windows[6].oldest
                 }
             }
             case .PriceEnvelopes(_, let percent) => {
@@ -473,12 +512,17 @@ final class IndicatorState {
                 if windows[0].isFull {
                     let mean = windows[0].mean
                     var deviation: F64 = 0
+                    var isFlat = true
                     for back in 0..<windows[0].count {
-                        deviation += (windows[0].value(back: back) - mean).abs()
+                        let each = windows[0].value(back: back)
+                        deviation += (each - mean).abs()
+                        isFlat = isFlat && each == typical
                     }
 
+                    // The mean of equal prices may be off them by its
+                    // rounding, which is no deviation.
                     deviation /= F64(windows[0].count)
-                    row[1] = deviation == 0 ? 0 : (typical - mean) / (0.015 * deviation)
+                    row[1] = isFlat || deviation == 0 ? 0 : (typical - mean) / (0.015 * deviation)
                 }
             }
             case .Cmf(_) => {
@@ -519,17 +563,7 @@ final class IndicatorState {
             case .ZigZag(_)                           => { }
             case .LinearRegression(_) => {
                 let p = F64(windows[0].size)
-                if windows[0].isFull {
-                    memory[0] = memory[0] - (windows[0].sum - windows[0].oldest) + (p - 1) * c
-                } else {
-                    memory[0] += F64(windows[0].count) * c
-                }
-
                 windows[0].push(c)
-                if windows[0].sinceExact == 0 {
-                    memory[0] = indexedSum(windows[0])
-                }
-
                 if windows[0].isFull {
                     if windows[0].size == 1 {
                         row[1] = c
@@ -537,7 +571,9 @@ final class IndicatorState {
                         let sx = p * (p - 1) / 2
                         let sxx = (p - 1) * p * (2 * p - 1) / 6
                         let sy = windows[0].sum
-                        let slope = (p * memory[0] - sx * sy) / (p * sxx - sx * sx)
+                        // The oldest is at 0, not 1.
+                        let sxy = windows[0].weighted - sy
+                        let slope = (p * sxy - sx * sy) / (p * sxx - sx * sx)
                         let intercept = (sy - slope * sx) / p
                         row[1] = intercept + slope * (p - 1)
                     }
@@ -555,26 +591,6 @@ final class IndicatorState {
         }
 
         return (windows[first].highest() + windows[first + 1].lowest()) / 2
-    }
-
-    // Σ weight·value, the oldest weighing 1.
-    fn weightedSum(_ window: RollingWindow) -> F64 {
-        var total: F64 = 0
-        for back in 0..<window.count {
-            total += F64(window.count - back) * window.value(back: back)
-        }
-
-        return total
-    }
-
-    // Σ index·value, the oldest at 0.
-    fn indexedSum(_ window: RollingWindow) -> F64 {
-        var total: F64 = 0
-        for back in 0..<window.count {
-            total += F64(window.count - 1 - back) * window.value(back: back)
-        }
-
-        return total
     }
 
     fn adx(_ period: Int, _ h: F64, _ l: F64, _ c: F64) {
@@ -689,8 +705,7 @@ final class IndicatorState {
     }
 
     fn pivots(_ period: Int, _ h: F64, _ l: F64, _ c: F64) {
-        let length = period < 1 ? 1 : period
-        if count > 0 && count % length == 0 {
+        if count > 0 && count % period == 0 {
             let high = memory[0]
             let low = memory[1]
             let close = memory[2]
@@ -730,11 +745,11 @@ final class IndicatorState {
                 memory[6] = s
             }
 
-            if memory[3] >= memory[5] * (1 + deviation) && memory[6] < memory[4] {
-                IndicatorState.write(memory[5], at: memory[6], output)
+            if memory[3] >= IndicatorState.turn(memory[5], up: deviation) && memory[6] < memory[4] {
+                write(memory[5], at: memory[6], output)
                 start(1, memory[3], memory[4], output)
-            } else if memory[5] <= memory[3] * (1 - deviation) && memory[4] < memory[6] {
-                IndicatorState.write(memory[3], at: memory[4], output)
+            } else if memory[5] <= IndicatorState.turn(memory[3], up: -deviation) && memory[4] < memory[6] {
+                write(memory[3], at: memory[4], output)
                 start(-1, memory[5], memory[6], output)
             }
 
@@ -743,32 +758,38 @@ final class IndicatorState {
 
         if trend > 0 {
             if h > memory[1] {
-                IndicatorState.write(.nan, at: memory[2], output)
+                write(.nan, at: memory[2], output)
                 start(1, h, s, output)
-            } else if l <= memory[1] * (1 - deviation) {
+            } else if l <= IndicatorState.turn(memory[1], up: -deviation) {
                 start(-1, l, s, output)
             }
         } else {
             if l < memory[1] {
-                IndicatorState.write(.nan, at: memory[2], output)
+                write(.nan, at: memory[2], output)
                 start(-1, l, s, output)
-            } else if h >= memory[1] * (1 + deviation) {
+            } else if h >= IndicatorState.turn(memory[1], up: deviation) {
                 start(1, h, s, output)
             }
         }
     }
+
+    // Where the trend turns: a share of the extreme's size above it, or below
+    // it where the share is.
+    static fn turn(_ extreme: F64, up share: F64) -> F64 => extreme * (1 + (extreme < 0 ? -share : share))
 
     // A trend from an extreme, written where it is.
     fn start(_ trend: F64, _ extreme: F64, _ at: F64, _ output: ChartData) {
         memory[0] = trend
         memory[1] = extreme
         memory[2] = at
-        IndicatorState.write(extreme, at: at, output)
+        write(extreme, at: at, output)
     }
 
-    static fn write(_ value: F64, at sequence: F64, _ output: ChartData) {
+    // A turn written or taken out, and what it was written over kept.
+    fn write(_ value: F64, at sequence: F64, _ output: ChartData) {
         let at = Int(sequence) - output.firstSequence
         if at >= 0 && at < output.rowCount {
+            written.append((Int(sequence), output.column(at: 1).read(at)))
             output.set(value, column: 1, row: at)
         }
     }
