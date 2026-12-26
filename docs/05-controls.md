@@ -61,7 +61,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 |---|---|---|
 | `<Accordion>` | `accordion` | `allowsMultiple` |
 | `<Alert>` | `alert` | `title`, `message` |
-| `<Avatar>` | `avatar` | `name` |
+| `<Avatar>` | `avatar` | `name`, `initials`, `source` |
 | `<Badge>` | `badge` |  |
 | `<Breadcrumb>` | `breadcrumb` |  |
 | `<BreadcrumbItem>` | `breadcrumb-item` | `label`, `icon`, `value` |
