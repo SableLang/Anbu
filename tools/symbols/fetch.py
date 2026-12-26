@@ -98,7 +98,8 @@ def main() -> None:
                 sys.exit(f"{path}: not what the release gives")
         else:
             path.write_bytes(data)
-        print(f"{name}: {len(data):,} bytes, {data.count(b'\n'):,} lines")
+        lines = data.count(b"\n")
+        print(f"{name}: {len(data):,} bytes, {lines:,} lines")
 
 
 if __name__ == "__main__":
