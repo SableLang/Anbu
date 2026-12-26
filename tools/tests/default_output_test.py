@@ -9,6 +9,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import made_up_vixen  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "tools" / "conformance"
 
@@ -38,26 +41,7 @@ class DefaultOutput(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the scripts are shell scripts, run on Linux and macOS")
     @unittest.skipIf(shutil.which("git") is None, "git is not installed")
     def test_the_shell_scripts_write_beside_themselves(self):
-        # A checkout with the files they ask for, and a `dotnet` that builds
-        # nothing: what is collected before it is enough to say where.
-        vixen = self.root / "vixen"
-        for path in (
-            "Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt", "Core/Vixen.Ui/Vixen.Ui.csproj",
-            "Core/Vixen.Ui.Styling.Utilities/Vixen.Ui.Styling.Utilities.csproj",
-            "Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss", "Editor/Vixen.Editor.Ui/A.csproj", "Editor/Vixen.Editor.Ui/a.vxml",
-        ):
-            (vixen / path).parent.mkdir(parents=True, exist_ok=True)
-            (vixen / path).write_text("Vixen.Editor.Ui.Styling.targets\n")
-        tools = self.root / "bin"
-        tools.mkdir()
-        (tools / "dotnet").write_text("#!/bin/sh\nexit 1\n")
-        (tools / "dotnet").chmod(0o755)
-        environment = {
-            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "HOME": str(self.root), "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com",
-        }
-        for arguments in (["init", "--quiet"], ["add", "--all"], ["commit", "--quiet", "--message", "files"]):
-            subprocess.run(["git", "-C", str(vixen), *arguments], env=environment, check=True)
+        vixen, environment = made_up_vixen.make(self.root)
         for area in ("markup", "styling", "utilities"):
             with self.subTest(area):
                 script = self.root / "repo" / "tools" / "conformance" / area / "collect.sh"

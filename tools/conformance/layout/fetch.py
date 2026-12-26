@@ -51,6 +51,8 @@ borders and aspect ratio are all in scope and are never marked.
     "scrollbar"              a non-zero scrollbar width that takes up space
     "overflow-scroll"        overflow:scroll on either axis
     "contain"                the `contain` property (Taffy only)
+    "table"                  display:table, table-row or table-cell (WPT only)
+    "inline"                 display:inline or inline-block (WPT only)
     "text-align"             the `text-align` property (Taffy only, block layout)
     "vertical-writing-mode"  writing-mode:vertical-* (Taffy only)
     "flex-balance"           flex-wrap:balance / flex-line-count, from CSS
@@ -80,19 +82,24 @@ import os
 import re
 import sys
 import tarfile
-import urllib.request
+import zlib
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import download  # noqa: E402 (tools/conformance/download.py)
 
 # --- The pinned revisions -----------------------------------------------------
-# A full commit sha each. See "Raising the pinned revisions" above.
+# A full commit sha each. See "Raising the pinned revisions" above. The
+# SHA-256 of an archive is over the names and bytes of the files that are read
+# (`files_digest`), and not over the archive, which GitHub may pack otherwise
+# another day.
 
 YOGA_OWNER_REPO = "facebook/yoga"
 YOGA_REVISION = "3a201ff472877df6558e05a1719edd273c2373e7"
+YOGA_SHA256 = "b8670db85fa2e77c488751e0d08cf5f466b6ab049edc9b7539c63c419031b2d4"
 
 TAFFY_OWNER_REPO = "DioxusLabs/taffy"
 TAFFY_REVISION = "497de49c200daee81a18ce627bec98d5340ae57a"
+TAFFY_SHA256 = "e8fa7ed75769831ac1c7dfd2b5e8d69710c9fbc988bf41c9f4f2cb81697e7051"
 
 GENERATOR = "tools/conformance/layout/fetch.py"
 
@@ -100,9 +107,6 @@ GENERATOR = "tools/conformance/layout/fetch.py"
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CODELOAD = "https://codeload.github.com/{owner_repo}/tar.gz/{revision}"
-
-# A generic client name: never anything about the user or their project.
-USER_AGENT = "anbu-conformance-fetch/1 (python-urllib)"
 
 
 # ==============================================================================
@@ -118,22 +122,6 @@ def member_is_safe(name):
         return False
     parts = name.replace("\\", "/").split("/")
     return not any(p in ("", ".", "..") for p in parts)
-
-
-def fetch_tarball(url, cache_path, use_cache):
-    """Return the tarball's bytes, from the cache when it is there."""
-    if use_cache and os.path.exists(cache_path):
-        with open(cache_path, "rb") as handle:
-            return handle.read(), True
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    data = download.read(request)
-    if use_cache:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        tmp = cache_path + ".part"
-        with open(tmp, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp, cache_path)
-    return data, False
 
 
 def read_members(data, keep):
@@ -156,6 +144,33 @@ def read_members(data, keep):
                 continue
             out[relative] = handle.read()
     return out
+
+
+def files_digest(files):
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        digest.update(path.encode("utf-8") + b"\0" + len(files[path]).to_bytes(8, "big") + files[path])
+    return digest.hexdigest()
+
+
+def fetch_archive(spec, suite, cache_dir, use_cache):
+    """The files of an archive that are read, its address, their digest, and
+    whether it came from the cache."""
+
+    def accept(data):
+        try:
+            files = read_members(data, spec["keep"])
+        except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+            raise download.Refused("a damaged archive: %s" % error) from None
+        found = files_digest(files)
+        if found != spec["sha256"]:
+            raise download.Refused("SHA-256 %s over its %d files, expected %s" % (found, len(files), spec["sha256"]))
+        return files
+
+    url = CODELOAD.format(owner_repo=spec["owner_repo"], revision=spec["revision"])
+    path = os.path.join(cache_dir, "%s-%s.tar.gz" % (suite, spec["revision"]))
+    files, cached = download.cached(url, path, accept, use_cache)
+    return files, url, spec["sha256"], cached
 
 
 def decode(raw):
@@ -1243,7 +1258,8 @@ def convert_taffy(files):
 # elements. A <div> holding one word of text in Ahem is a measured leaf
 # whose measure carries the font size (`wpt_text_measure`). A file the
 # converter cannot read whole -- other text, an element other than <div>,
-# <span> and <br>, a selector or property it does not know, an external stylesheet, an
+# <span> and <br> (and a <p> of prose above the checked boxes, which is left
+# out, `wpt_is_prose`), a selector or property it does not know, an external stylesheet, an
 # assertion it cannot express -- is kept as an "unparsed" case with a note
 # saying why, so the test that reads it skips with that reason.
 
@@ -1251,47 +1267,74 @@ WPT_OWNER_REPO = "web-platform-tests/wpt"
 WPT_REVISION = "e18fbe34b8b26992a6908709dcdbc29f663f9228"
 WPT_RAW = "https://raw.githubusercontent.com/{owner_repo}/{revision}/{path}"
 
-WPT_FILES = (
-    "css/CSS2/floats/zero-space-between-floats-001.html",
-    "css/CSS2/floats/zero-space-between-floats-002.html",
-    "css/CSS2/floats/zero-space-between-floats-003.html",
-    "css/CSS2/floats/zero-space-between-floats-004.html",
-    "css/CSS2/normal-flow/auto-margins-used-values-with-floats.tentative.html",
-    "css/css-align/blocks/align-content-block-float-001.html",
-    "css/css-grid/grid-model/grid-float-002.html",
-    "css/css-overflow/scrollable-overflow-float.html",
-    "css/css-ruby/br-clear-all-000.html",
-    "css/css-sizing/keyword-sizes-on-floated-element.html",
-    "css/css-sizing/table-percentage-max-width-beside-float.html",
-    "css/css-sizing/table-percentage-min-width-below-float.html",
-    "css/css-sizing/table-percentage-min-width-beside-float.html",
-) + tuple(
+# Each with the SHA-256 of its bytes at that revision.
+WPT_FILES = {
+    "css/CSS2/floats/zero-space-between-floats-001.html":
+        "3525c325772b132120cf517640aba684a00e84d46ca4ad63085128ed78c255f7",
+    "css/CSS2/floats/zero-space-between-floats-002.html":
+        "4cedcc06ffc4fc0af9b2efd0b0ec18be059c1afa4b480ba8c400bb03279e9016",
+    "css/CSS2/floats/zero-space-between-floats-003.html":
+        "e37c72064a6d1e2b420054a69338a5c7eed48f6c04361de67e53e6ab8a3849ed",
+    "css/CSS2/floats/zero-space-between-floats-004.html":
+        "af23e65331e01c9e84cf294bb16171db32ddf65c0518a03b18dfc2e4a03da5ac",
+    "css/CSS2/normal-flow/auto-margins-used-values-with-floats.tentative.html":
+        "eefb9d0a04cf8a35931662550b42bd7eea16e5a68559c0c4d9878f67605fe9fa",
+    "css/css-align/blocks/align-content-block-float-001.html":
+        "b703bfb52c69b9cb4e55165691a63ca947d8bab88b2a52d447612f34b9e04753",
+    "css/css-grid/grid-model/grid-float-002.html":
+        "6a35945fb93e4e5e3aa6cfb9458f87eae48912abc7bba3bfb0e869076b06aafd",
+    "css/css-overflow/scrollable-overflow-float.html":
+        "dc77162f18e2583b3042c6b143ddbb7a2467eeceb1a0d81a5f2ece0e03806533",
+    "css/css-ruby/br-clear-all-000.html":
+        "f8a2309235c1fd50a0daf7d33982c041759fee7f89fb869897e04734d9d7d4e5",
+    "css/css-sizing/keyword-sizes-on-floated-element.html":
+        "6fd6448a07f806e2b971a8b576717568e6eb86fba4868c52a51b937a27e918b2",
+    "css/css-sizing/table-percentage-max-width-beside-float.html":
+        "4fde7c7776c3a0039a81d8682e06dce1fecac6c2f9932d2944a5cb3154fccc94",
+    "css/css-sizing/table-percentage-min-width-below-float.html":
+        "30dddd597243ab44d99476e1adc25d26ef606db8ef06b3d1f3d1d235b10bc6de",
+    "css/css-sizing/table-percentage-min-width-beside-float.html":
+        "34154c71842cceab6703c2d22c099cfa31fae6a51c0455a1cd2489c61fb66c47",
     # Every check-layout test of subgrids (CSS Grid 2 § 9) at WPT_REVISION:
     # the directory's other tests are reftests, crash tests and parsing
     # tests. `placement-invalidation-001.html` is left out because a script
     # changes the grid before it checks, and the converter reads the markup
     # as written; `SubgridTests` restates it.
-    "css/css-grid/subgrid/" + name
-    for name in (
-        "align-self-baseline-with-subgrid-mbp.html",
-        "alignment-in-subgridded-axes-001.html",
-        "subgrid-baseline-005.html",
-        "subgrid-baseline-006.html",
-        "subgrid-baseline-007.html",
-        "subgrid-baseline-008.html",
-        "subgrid-baseline-009.html",
-        "subgrid-baseline-010.html",
-        "subgrid-baseline-011.html",
-        "subgrid-baseline-013.html",
-        "subgrid-baseline-014.html",
-        "subgrid-baseline-015.html",
-        "subgrid-baseline-016.html",
-        "subgrid-baseline-017.html",
-        "subgrid-baseline-018.html",
-        "subgrid-item-aspect-ratio-001.html",
-        "subgridded-axis-content-distribution-001.html",
-    )
-)
+    "css/css-grid/subgrid/align-self-baseline-with-subgrid-mbp.html":
+        "9b5049aa7138cfe6913076d0c11b548ecc042e76994a63a7e7cd1ae2868dfe89",
+    "css/css-grid/subgrid/alignment-in-subgridded-axes-001.html":
+        "b2041131aa5db03206def1a3b3c84bbfaa6bbf76408418a8962b068fff92d6f2",
+    "css/css-grid/subgrid/subgrid-baseline-005.html":
+        "cccbaca7fce35b37084a583a808d3b1d65237ae1c27931eab21d8edce86eb701",
+    "css/css-grid/subgrid/subgrid-baseline-006.html":
+        "0f16a75517c657c9dc0de0d29d74dd18419f899056997df0f05007a8feb669fe",
+    "css/css-grid/subgrid/subgrid-baseline-007.html":
+        "c34fcf29235f165d7721ee0a912f73ea13be1b7c3d108e3b1a6e0efbc1e0b818",
+    "css/css-grid/subgrid/subgrid-baseline-008.html":
+        "af8a1188c2a53b28dcaddace0fd675cdcb1882fa6a874cfa411fed18e0b1f35f",
+    "css/css-grid/subgrid/subgrid-baseline-009.html":
+        "82d098d0045fdfd03ed4cf1305db1d24ad107a68675dad0f847800a988d38ec5",
+    "css/css-grid/subgrid/subgrid-baseline-010.html":
+        "cfd132660287e6eb9c3b30698c36cd0bd7ee3b21b7fb7f065d19065ca38cbef5",
+    "css/css-grid/subgrid/subgrid-baseline-011.html":
+        "28861b5695c40321893a982cdd7486ecb19b009da21fea0559793d26d77f4752",
+    "css/css-grid/subgrid/subgrid-baseline-013.html":
+        "f3a1078698915d6c2102c452344647d5d6352b4c993de2a55b1107b885a6ac08",
+    "css/css-grid/subgrid/subgrid-baseline-014.html":
+        "056f8c4e648d5dd3c8a09e2d938f63fcd9bb50b46ec1e2ca781992ce3e141c29",
+    "css/css-grid/subgrid/subgrid-baseline-015.html":
+        "86747a53ac779a3006cf0b007ac5fb988a8ce24ed4809584e6d38ff2ec905a74",
+    "css/css-grid/subgrid/subgrid-baseline-016.html":
+        "4d3e4fefcdd7e2e50ec17924571ddc0de160b952f9056c783f6eb5822a26e9ea",
+    "css/css-grid/subgrid/subgrid-baseline-017.html":
+        "91f14d597a87e68fce91a7857dc48a722d3d981e32ca522e54fa0026e59abfbe",
+    "css/css-grid/subgrid/subgrid-baseline-018.html":
+        "7672678fd22a15a014af7866c1ecf2e228544820f0edda6a9318b54835773b1b",
+    "css/css-grid/subgrid/subgrid-item-aspect-ratio-001.html":
+        "3847e86f89d5a3c9c076ed6c8127a6a1956001e58dbb544faf78a580102ddc2f",
+    "css/css-grid/subgrid/subgridded-axis-content-distribution-001.html":
+        "d114645d3296c8793d0f274f18b71d7dafc5837a8fb8b4fa2f45a97702e7b6c5",
+}
 
 # WPT's window, and the body's margin in every UA stylesheet.
 WPT_VIEWPORT_WIDTH = 800.0
@@ -2044,22 +2087,25 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
             expected["width"] = number
         elif attribute == "data-expected-height":
             expected["height"] = number
-        elif attribute == "data-expected-margin-left":
+        elif attribute in ("data-expected-margin-left", "data-expected-margin-right"):
             # A block-level box's border box starts at its containing block's
             # content edge plus its used margin-left (CSS 2.1 § 10.3.3).
+            side = attribute.rpartition("-")[2]
             if parent_mode != "horizontal-tb":
                 raise Unparsed("a used margin in a vertical writing mode")
             if style.get("float") or style.get("position") in ("absolute", "fixed"):
                 raise Unparsed("a used margin of a box that is not in flow")
-            padding = (parent_style.get("padding") or {}).get("left", point(0.0))
+            if side == "right" and (style.get("margin") or {}).get("right", point(0.0))["unit"] != UNIT_AUTO:
+                # Only an auto margin-right is what is left of the line. Of
+                # another, the browser gives back what was specified, wherever
+                # the box is: there is nothing of the layout to compare.
+                expected.setdefault("notCompared", []).append(attribute)
+                continue
+            padding = (parent_style.get("padding") or {}).get(side, point(0.0))
             if padding["unit"] != UNIT_POINT:
                 raise Unparsed("a used margin inside a percentage padding")
-            expected["left"] = parent_border["left"] + padding["value"] + number
-        elif attribute == "data-expected-margin-right":
-            # With margin-left read, margin-right says nothing more about the
-            # box (it is what is left of the line); it is kept as the width it
-            # implies only when the box's width is not already checked.
-            continue
+            # `right` is from the parent's right border edge to the box's.
+            expected[side] = parent_border[side] + padding["value"] + number
 
     node = {"style": style}
     if measure is not None:
@@ -2137,6 +2183,8 @@ def convert_wpt_case(path, source):
     kids = []
     expected_kids = []
     for child in body.children:
+        if wpt_is_prose(child, body, rules):
+            continue
         kid, kid_expected = wpt_node(
             child, rules, (root_style, WPT_NO_BORDER, direction, False, margins, "horizontal-tb"), features, None, font
         )
@@ -2157,6 +2205,22 @@ def convert_wpt_case(path, source):
     }
 
 
+def wpt_is_prose(element, body, rules):
+    """Whether it is a <p> that says what the page should look like, which a
+    case can do without: only text, above every checked box, and nothing
+    checked but sizes, so that how high its lines are is in no answer."""
+    if element.tag != "p" or element.children or element.attrs or wpt_cascade(element, rules):
+        return False
+    checked = [{name for name in one.attrs if name in WPT_CHECKED} for one in wpt_descendants(body)]
+    above = checked[:next(k for k, one in enumerate(wpt_descendants(body)) if one is element)]
+    return not any(above) and set().union(*checked) <= {"data-expected-width", "data-expected-height"}
+
+
+def wpt_descendants(element):
+    """The elements in one, in the order of the page."""
+    return [one for child in element.children for one in (child, *wpt_descendants(child))]
+
+
 def wpt_body_margin(text):
     length = wpt_length(text, "the body's margin")
     if length["unit"] != UNIT_POINT:
@@ -2165,26 +2229,23 @@ def wpt_body_margin(text):
 
 
 def wpt_has_expectation(expected):
-    if any(key in expected for key in ("left", "top", "width", "height", "offsetLeft", "offsetTop")):
+    if any(key in expected for key in ("left", "right", "top", "width", "height", "offsetLeft", "offsetTop")):
         return True
     return any(wpt_has_expectation(kid) for kid in expected.get("children", []))
 
 
-def fetch_wpt(spec, cache_dir, use_cache):
+def fetch_wpt(spec, suite, cache_dir, use_cache):
     """WPT is far too big to download whole: each file of WPT_FILES is fetched
     from raw.githubusercontent.com at the pinned revision, and cached."""
     files = {}
-    fetched = 0
-    digest = hashlib.sha256()
-    for path in WPT_FILES:
-        cache_path = os.path.join(cache_dir, "wpt-%s" % spec["revision"], *path.split("/"))
+    from_cache = True
+    for path, sha256 in WPT_FILES.items():
         url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path=path)
-        data, cached = fetch_tarball(url, cache_path, use_cache)
-        fetched += 0 if cached else 1
-        digest.update(path.encode("utf-8") + b"\0" + data)
-        files[path] = data
+        cache_path = os.path.join(cache_dir, "wpt-%s" % spec["revision"], *path.split("/"))
+        files[path], cached = download.cached(url, cache_path, download.sha256(sha256), use_cache)
+        from_cache = from_cache and cached
     url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path="…")
-    return files, url, digest, fetched == 0
+    return files, url, files_digest(files), from_cache
 
 
 def convert_wpt(files):
@@ -2211,7 +2272,9 @@ SUITES = {
     "yoga": {
         "owner_repo": YOGA_OWNER_REPO,
         "revision": YOGA_REVISION,
+        "sha256": YOGA_SHA256,
         "source": "https://github.com/" + YOGA_OWNER_REPO,
+        "fetch": fetch_archive,
         # The generated gtest files, plus the measure function they install.
         "keep": lambda p: p.startswith(YOGA_DIR) and p.endswith(".cpp"),
         "convert": convert_yoga,
@@ -2221,7 +2284,9 @@ SUITES = {
     "taffy": {
         "owner_repo": TAFFY_OWNER_REPO,
         "revision": TAFFY_REVISION,
+        "sha256": TAFFY_SHA256,
         "source": "https://github.com/" + TAFFY_OWNER_REPO,
+        "fetch": fetch_archive,
         "keep": lambda p: p.startswith(TAFFY_DIR) and p.endswith(".xml"),
         "convert": convert_taffy,
         "cases": 6696,
@@ -2234,7 +2299,7 @@ SUITES = {
         "fetch": fetch_wpt,
         "convert": convert_wpt,
         "cases": 30,
-        "unparsed": 7,
+        "unparsed": 4,
     },
 }
 
@@ -2308,18 +2373,15 @@ def suite_problems(spec, cases):
     return problems
 
 
+def assertions_left_out(expected):
+    """How many assertions of a case are not compared, over its boxes."""
+    return len(expected.get("notCompared", [])) + sum(assertions_left_out(kid) for kid in expected.get("children", []))
+
+
 def run_suite(suite, out_dir, cache_dir, use_cache):
     """Fetch, convert and write a suite; (how many cases, what is wrong)."""
     spec = SUITES[suite]
-    url = CODELOAD.format(owner_repo=spec["owner_repo"], revision=spec["revision"])
-    cache_path = os.path.join(cache_dir, "%s-%s.tar.gz" % (suite, spec["revision"]))
-
-    if "fetch" in spec:
-        files, url, digest, cached = spec["fetch"](spec, cache_dir, use_cache)
-    else:
-        data, cached = fetch_tarball(url, cache_path, use_cache)
-        files = read_members(data, spec["keep"])
-        digest = hashlib.sha256(data)
+    files, url, digest, cached = spec["fetch"](spec, suite, cache_dir, use_cache)
     cases, file_count = spec["convert"](files)
     cases.sort(key=lambda case: case["name"])
 
@@ -2340,12 +2402,15 @@ def run_suite(suite, out_dir, cache_dir, use_cache):
     print("suite      %s" % suite)
     print("url        %s%s" % (url, " (cached)" if cached else ""))
     print("revision   %s" % spec["revision"])
-    print("sha256     %s" % digest.hexdigest())
+    print("sha256     %s" % digest)
     print("sources    %d files" % file_count)
     print("cases      %d" % len(cases))
     unparsed = sum(1 for case in cases if "unparsed" in case["features"])
     if unparsed:
         print("unparsed   %d" % unparsed)
+    left_out = sum(assertions_left_out(case.get("expected") or {}) for case in cases)
+    if left_out:
+        print("left out   %d assertions of cases that run (`notCompared`)" % left_out)
     print("combined   %s" % out_path)
     print("index      %s" % index_path)
     print("cases dir  %s (%d files%s)"
@@ -2370,7 +2435,8 @@ def main(argv=None):
             "every case in one document, to read by hand, while "
             "<out>/<suite>/index.json plus <out>/<suite>/cases/<i>.json is the "
             "machine entry point, so a runner reads only the cases it runs. "
-            "The tarballs are cached under <out>/../cache keyed by revision. "
+            "What is downloaded is cached under <out>/cache, keyed by revision, "
+            "and compared with the SHA-256 pinned here each time it is read. "
             "Everything downloaded is untrusted data: it is read, never "
             "executed, and never committed."
         ),
@@ -2393,7 +2459,7 @@ def main(argv=None):
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="download even when a cached tarball for the revision is there",
+        help="download again, and replace what is cached",
     )
     args = parser.parse_args(argv)
 
@@ -2401,7 +2467,7 @@ def main(argv=None):
     if not os.path.isabs(out_dir):
         out_dir = os.path.join(BASE_DIR, out_dir)
     out_dir = os.path.normpath(out_dir)
-    cache_dir = os.path.normpath(os.path.join(out_dir, os.pardir, "cache"))
+    cache_dir = os.path.normpath(os.path.join(out_dir, "cache"))
 
     total = 0
     wrong = []
