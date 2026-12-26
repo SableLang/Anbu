@@ -1,70 +1,122 @@
 module Anbu.Testing
 
 import Sable.Concurrency
-import Sable.Diagnostics
 import Sable.Testing
 
-// The documents of the running test, for the failures that end it without
-// a word to any of them: a bare `require`, an `assert`, a `fail`. Each of
-// those ends the process by a trap (Sable.Testing's `stopTest`), so no
-// deinit runs; the program's panic hook does, and writes their traces.
-//
-// A bare `expect` that is not met only counts a failure that Sable.Testing
-// lets nobody read, and the test goes on: it is not seen (`TestTrace`).
+// The documents of the running test, whose traces its first failure writes
+// wherever that comes from: a bare `expect` tells no document of it, and a
+// trap ends the process with no deinit run.
 struct LiveTraces {
     static let kept: Mutex<LiveTraces> = Mutex(LiveTraces())
 
-    // How many traces a test leaves at most, a property's cases and a loop's
-    // documents included, unless every one is asked for (`ANBU_TRACE=1`).
+    // How many traces a test leaves at most, a loop's documents included,
+    // unless every one is asked for (`ANBU_TRACE=1`).
     static let most = 4
 
     // The oldest first.
     var documents: LiveDocument[] = []
 
-    // The test the hook was set for: the harness takes it out after each.
-    var test: String = ""
+    // The traces of documents the test has let go of, the last few: an error
+    // it throws is known only once its own are gone.
+    var gone: TestTrace[] = []
+
+    // The test these are of, or the try of it.
+    var test: TestContext? = none
     var written: Int = 0
 
-    // Outside a test there is nothing to leave a trace to, and the program's
-    // hook is its own.
+    // Outside a test there is nothing to leave a trace to.
     static fn add(_ document: TestDocument) {
-        if TestTrace.setting == "0" {
+        let test = TestContext.current
+        if TestTrace.setting == "0" || test.name.isEmpty {
             return
         }
 
-        let test = TestContext.current.name
-        if test.isEmpty {
-            return
+        // For each document, as what a property's case asks is of that case
+        // alone. Where the test has failed already it is run at once, for a
+        // failure that this document has no part in.
+        let ending = TestEnding()
+        test.onFailure {
+            if ending.isAwaited {
+                LiveTraces.write()
+            }
         }
 
-        let isFirst = kept.withLock { held in
+        ending.isAwaited = true
+
+        let before = kept.withLock { held -> TestTrace[] in
             held.documents.append(LiveDocument(document))
-            if held.test == test {
-                return false
+            if held.test === test {
+                return []
             }
 
             held.test = test
             held.written = 0
-            return true
+            return unsafe { held.takeGone() }
         }
 
-        if isFirst {
-            hook()
-        }
+        // Let go of outside the lock.
+        _ = before
     }
 
+    // The document is gone. Its trace is kept, without it, while the test may
+    // still fail; one of a document that lived through a failure no other
+    // trace was left for is written now.
     static fn remove(_ document: TestDocument) {
-        let gone = ObjectIdentity(document)
-        kept.withLock { held in
+        let trace = document.trace
+        let hasFailed = TestContext.current.failureCount > document.failuresBefore
+        if hasFailed || TestTrace.setting == "1" {
+            trace.attachOnce()
+        }
+
+        let isKept = trace.isOn && !trace.written
+        if isKept {
+            trace.letGoOfDocument()
+        }
+
+        let identity = ObjectIdentity(document)
+        let evicted = kept.withLock { held -> TestTrace? in
             var at = held.documents.count - 1
-            while at >= 0 && held.documents[at].identity != gone {
+            while at >= 0 && held.documents[at].identity != identity {
                 at -= 1
             }
 
-            if at >= 0 {
-                held.documents.remove(at: at)
+            // One that was made outside a test was never added.
+            if at < 0 {
+                return none
             }
+
+            held.documents.remove(at: at)
+            if !isKept {
+                return none
+            }
+
+            unsafe {
+                held.gone.append(trace)
+            }
+
+            if held.gone.count <= LiveTraces.most {
+                return none
+            }
+
+            return unsafe { held.gone.remove(at: 0) }
         }
+
+        _ = evicted
+    }
+
+    // The test is over, and passed: nothing is to be written any more.
+    static fn forget() {
+        let gone = kept.withLock { held -> TestTrace[] in
+            return unsafe { held.takeGone() }
+        }
+
+        _ = gone
+    }
+
+    mutating fn takeGone() -> TestTrace[] {
+        let taken = gone
+        gone = []
+        return taken
     }
 
     // Whether the test may leave one more, which is then counted.
@@ -75,35 +127,38 @@ struct LiveTraces {
         }
     }
 
-    // In front of whatever was there, which reports the trap first: what is
-    // wrong here is not to cost the test its report.
-    static fn hook() {
-        let before = Panic.takeHook()
-        Panic.setHook { info in
-            before(info)
-            LiveTraces.trapped(info)
-        }
-    }
-
-    // Any trap but the one that ends a failed test may be what the test
-    // wants (`@test(traps:)`, `expectPanic`), which nothing says: a trace is
-    // written of one only where every trace is asked for.
-    static fn trapped(_ info: PanicInfo) {
-        let failed = info.site.contains("Sable.Testing/Expectations.sb") || info.site.contains("Sable.Testing/Assertions.sb")
-        if !failed && TestTrace.setting != "1" {
+    // The test has failed: the traces of its last documents are written,
+    // those that are alive first.
+    static fn write() {
+        // Its time is up, and it goes on on another thread, which may be
+        // adding to them.
+        if let left = TestContext.current.timeLeft, left.isZero {
             return
         }
 
-        let documents = kept.withLock { $0.documents }
-        let first = documents.count - LiveTraces.most
+        let (documents, gone) = kept.withLock { held in
+            return unsafe { (held.documents, held.takeGone()) }
+        }
+
+        let first = documents.count - most
         for held in documents[(first < 0 ? 0 : first)...] {
             let document = unsafe { held.document.takeUnretainedValue() }
-            if failed {
-                document.trace.ended(document)
-            } else {
-                document.trace.trapped("\(info.message)\(info.site.isEmpty ? "" : "\n  at \(info.site)")")
-            }
+            document.trace.testFailed(document)
         }
+
+        for trace in gone.reversed() {
+            trace.testFailed(none)
+        }
+    }
+}
+
+// What a document asks to be run at a failure holds this, which goes as the
+// test ends: the traces kept until then go with it.
+final class TestEnding {
+    var isAwaited = false
+
+    deinit {
+        LiveTraces.forget()
     }
 }
 
