@@ -18,17 +18,24 @@
 #   FILES       the scanned files, as `vixen-path<TAB>local-path`; the files
 #               themselves are copied under sources/, so Anbu's scanner reads
 #               the very bytes Vixen's did
+#   sources/    those copies, each path with its `/` as `%`
 #   THEME.acss  the editor's '@theme' sheet
 #   SAFELIST    the safelist items, one a line
 #   CANDIDATES  every candidate Vixen's scanner found, ordinal order
 #   RULES       `candidate<TAB>kind<TAB>detail` per candidate: kind is
 #               `rule`, `unrecognised`, `value` or `variant` (VixenUtilities.cs)
+#   SURFACE     what Vixen's generator makes of a probe of every family and
+#               variant under the default theme, as rows of RULES
 #   REVISION    the Vixen commit, and whether the checkout has changes to it
 #
 # Vixen is a checkout on this machine, not a download. The files are what
 # its HEAD holds; the generator is built from the checkout's source with
 # `dotnet build`: that is the one program this runs, and it is Vixen's own.
 # Nothing is committed — tools/conformance/data is left out of git.
+#
+# It needs git and the .NET 11 SDK (`dotnet`), and nothing already collected is
+# touched before all of it has worked. The build leaves `obj` folders in the
+# checkout, beside the projects it builds, which Vixen's .gitignore covers.
 #
 # Usage: tools/conformance/utilities/collect.sh [--out DIR] [--vixen DIR]
 #
@@ -43,6 +50,7 @@ out=$(CDPATH= cd -- "$here/../../.." && pwd)/tools/conformance/data/utilities
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
 read_options "$@"
 require_checkout
+require_dotnet
 
 theme=Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss
 utilities=Core/Vixen.Ui.Styling.Utilities/Vixen.Ui.Styling.Utilities.csproj

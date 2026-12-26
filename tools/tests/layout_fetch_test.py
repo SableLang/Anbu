@@ -187,6 +187,46 @@ class Pages(unittest.TestCase):
         self.refused(page('<div style="border: 1em solid" data-expected-width="10"></div>'), "border-width")
         self.refused(page('<div style="border: calc(1px + 1px) solid" data-expected-width="10"></div>'), "border")
 
+    def checked(self, markup):
+        """What is expected of the first box in the first."""
+        case = page('<div style="width: 90px; padding: 5px; border: 1px solid">%s</div>' % markup)
+        self.assertNotIn("note", case, case.get("note"))
+        return case["expected"]["children"][0]["children"][0]
+
+    def test_an_auto_right_margin_is_the_boxs_right_edge(self):
+        # From the parent's right border edge: 1 of border, 5 of padding.
+        self.assertEqual(
+            self.checked('<div style="margin: auto" data-expected-margin-left="15" data-expected-margin-right="35"></div>'),
+            {"left": 21.0, "right": 41.0},
+        )
+        self.assertEqual(self.checked('<div style="margin-right: auto" data-expected-margin-right="7"></div>'), {"right": 13.0})
+
+    def test_a_right_margin_that_is_given_back_is_said_to_be_left_out(self):
+        expected = self.checked('<div style="margin-left: auto" data-expected-width="10" data-expected-margin-right="0"></div>')
+        self.assertEqual(expected, {"width": 10.0, "notCompared": ["data-expected-margin-right"]})
+        self.assertEqual(fetch.assertions_left_out({"children": [expected, {"children": [expected]}]}), 2)
+        self.refused(page('<div data-expected-margin-right="0"></div>'), "no box in it carries an expectation")
+
+    def test_a_right_margin_out_of_flow_is_refused(self):
+        self.refused(page('<div style="float: left; margin-right: auto" data-expected-margin-right="0"></div>'), "not in flow")
+
+    def test_prose_above_what_is_checked_is_left_out(self):
+        self.assertEqual(len(page("<p>There is a square below.</p>" + BOX)["root"]["children"]), 1)
+        self.assertEqual(self.first("<p>One.</p>" + BOX, "div:nth-child(2) { width: 50px }")["style"]["width"], fetch.point(50))
+        for refused in (
+            BOX + "<p>below</p>",
+            "<p>One <b>word</b></p>" + BOX,
+            '<p class="a">One.</p>' + BOX,
+            '<p>One.</p><div data-offset-y="10"></div>',
+            "<div><p>One.</p></div>" + BOX,
+        ):
+            self.refused(page(refused), "a <")
+        self.refused(page("<p>One.</p>" + BOX, "p { float: left }"), "a <p> element")
+
+    def test_a_table_is_read(self):
+        case = page('<div style="display: table; max-width: 50%" data-expected-width="50"></div>')
+        self.assertEqual((case["root"]["children"][0]["style"]["display"], "table" in case["features"]), ("table", True))
+
     def test_an_error_of_any_kind_is_one_cases(self):
         files = {"css/%s.html" % name: text.encode() for name, text in {
             "ratio": '<div style="aspect-ratio: 1 / 0" data-expected-width="10"></div>',
@@ -200,22 +240,61 @@ class Pages(unittest.TestCase):
 
 
 class Suites(unittest.TestCase):
-    def run_yoga(self, text, **counts):
-        """The exit status and what was said, of a run over one made-up file."""
+    def archive(self, text):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w:gz") as archive:
+            member = tarfile.TarInfo("yoga/tests/generated/a.cpp")
+            member.size = len(text)
+            archive.addfile(member, io.BytesIO(text))
+        return data.getvalue()
+
+    def run_yoga(self, text, cached=None, answer=AssertionError("no network"), arguments=(), **counts):
+        """The exit status, what was said and how many cases were written, of
+        a run over one made-up file, which is the pinned one. `cached` is what
+        is in the cache in its place, `answer` what a download gives."""
         with tempfile.TemporaryDirectory() as place:
-            os.mkdir(os.path.join(place, "cache"))
-            path = os.path.join(place, "cache", "yoga-%s.tar.gz" % fetch.YOGA_REVISION)
-            with tarfile.open(path, "w:gz") as archive:
-                member = tarfile.TarInfo("yoga/tests/generated/a.cpp")
-                member.size = len(text)
-                archive.addfile(member, io.BytesIO(text))
+            out = os.path.join(place, "out")
+            os.makedirs(os.path.join(out, "cache"))
+            path = os.path.join(out, "cache", "yoga-%s.tar.gz" % fetch.YOGA_REVISION)
+            with open(path, "wb") as file:
+                file.write(self.archive(text) if cached is None else cached)
             said = io.StringIO()
-            with mock.patch.dict(fetch.SUITES["yoga"], counts), \
-                    mock.patch.object(fetch.download, "read", side_effect=AssertionError("no network")), \
+            pinned = fetch.files_digest({"tests/generated/a.cpp": text})
+            with mock.patch.dict(fetch.SUITES["yoga"], {"sha256": pinned, **counts}), \
+                    mock.patch.object(fetch.download, "read", side_effect=[answer]), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
-                status = fetch.main(["--suite", "yoga", "--out", os.path.join(place, "out")])
-            with open(os.path.join(place, "out", "yoga", "index.json"), encoding="utf-8") as handle:
+                try:
+                    status = fetch.main(["--suite", "yoga", "--out", out, *arguments])
+                except SystemExit as end:
+                    self.assertFalse(os.path.exists(os.path.join(out, "yoga")))
+                    return end.code, said.getvalue(), os.path.exists(path)
+            with open(path, "rb") as file:
+                self.assertEqual(fetch.files_digest(fetch.read_members(file.read(), lambda _: True)), pinned)
+            with open(os.path.join(out, "yoga", "index.json"), encoding="utf-8") as handle:
                 return status, said.getvalue(), json.load(handle)["caseCount"]
+
+    def test_a_damaged_archive_in_the_cache_is_downloaded_again(self):
+        text = ("TEST(YogaTest, one) {\n" + YOGA_BODY % "").encode()
+        whole = self.archive(text)
+        for bad, why in ((whole[:200], "a damaged archive"), (b"nothing", "a damaged archive"), (self.archive(b"another"), "SHA-256")):
+            status, said, written = self.run_yoga(text, cached=bad, answer=whole, cases=1, unparsed=0)
+            self.assertEqual((status, written), (0, 1))
+            self.assertIn("yoga-%s.tar.gz: the cached copy is not what is pinned" % fetch.YOGA_REVISION, said)
+            self.assertIn(why, said)
+            self.assertEqual(self.run_yoga(text, cached=bad, answer=whole, arguments=["--no-cache"], cases=1, unparsed=0), (0, "", 1))
+
+    def test_a_download_that_is_not_the_pinned_one_ends_the_run(self):
+        ended, _, kept = self.run_yoga(b"one", cached=b"nothing", answer=self.archive(b"another"))
+        self.assertIn("codeload.github.com/facebook/yoga", ended)
+        self.assertIn("what was downloaded is not what is pinned: SHA-256", ended)
+        self.assertFalse(kept)
+
+    def test_a_page_that_is_not_the_pinned_one_is_named(self):
+        path = "css/css-ruby/br-clear-all-000.html"
+        with tempfile.TemporaryDirectory() as place, mock.patch.dict(fetch.WPT_FILES, {path: "0" * 64}, clear=True), \
+                mock.patch.object(fetch.download, "read", return_value=b"<p>"), self.assertRaises(SystemExit) as end:
+            fetch.main(["--suite", "wpt", "--out", place])
+        self.assertIn(path + ": what was downloaded is not what is pinned", str(end.exception))
 
     def test_other_counts_than_the_revisions_are_an_error(self):
         text = ("TEST(YogaTest, one) {\n" + YOGA_BODY % "").encode()

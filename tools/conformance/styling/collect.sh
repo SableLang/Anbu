@@ -21,7 +21,8 @@
 # (the editor's themes, and each sample's sheet over the controls' theme). It
 # makes a document from each case's own selectors, styles it with Vixen's
 # UiDocument, and writes the tree and every element's resolved style under
-# cases/, listed in INDEX. `CascadeConformanceTests` builds the same trees in
+# cases/, listed in INDEX, and in UNMATCHED the selectors that match nothing
+# in it, which are therefore not compared. `CascadeConformanceTests` builds the same trees in
 # Anbu and compares them element by element and property by property; what
 # is known to differ is enumerated in tests/Styling/VixenCascadeDifferences.txt.
 #
@@ -32,6 +33,10 @@
 # beside this script. The collected sheets are still data, read and never
 # executed, and nothing is committed — tools/conformance/data is left out of
 # git.
+#
+# It needs git and the .NET 11 SDK (`dotnet`), and nothing already collected is
+# touched before all of it has worked. The build leaves `obj` folders in the
+# checkout, beside the projects it builds, which Vixen's .gitignore covers.
 #
 # Usage: tools/conformance/styling/collect.sh [--out DIR] [--vixen DIR]
 #
@@ -46,6 +51,7 @@ out=$(CDPATH= cd -- "$here/../../.." && pwd)/tools/conformance/data/styling
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
 read_options "$@"
 require_checkout
+require_dotnet
 
 census=Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt
 ui=Core/Vixen.Ui/Vixen.Ui.csproj
@@ -109,6 +115,7 @@ cat > "$driver/VixenCascade.csproj" <<PROJECT
     </PropertyGroup>
     <ItemGroup>
         <Compile Include="$here/VixenCascade.cs" />
+        <Compile Include="$here/VixenTree.cs" />
         <ProjectReference Include="$vixen/$ui" />
     </ItemGroup>
 </Project>
@@ -123,3 +130,4 @@ echo "collect.sh: $count stylesheets, $lines lines, into $out/sheets"
 echo "collect.sh: the ExCSS census has $rows rows, in $out/CombinatorPairs.txt"
 echo "collect.sh: wrote $out/MANIFEST"
 echo "collect.sh: Vixen's cascade over $summary, in $out/cases"
+echo "collect.sh: what of them is not compared, and why, in $out/UNMATCHED"

@@ -13,7 +13,7 @@ in CSS pixels to a tenth, down positive, to tests/Text/DecorationChromeCases.tsv
 (or `--out`).
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
-one on the machine (see shadows.py for where it is looked for). The output
+one on the machine (see ../chrome.py for where it is looked for). The output
 is small and committed, because no CI runner has the browser to make it.
 
     python3 -I tools/conformance/painting/decorations.py [--chrome PATH] [--out PATH]
@@ -22,31 +22,19 @@ Python 3's standard library alone.
 """
 
 import argparse
-import html
-import http.server
 import os
-import re
 import struct
 import sys
 import tempfile
-import threading
 import zlib
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shadows import Quiet, ROOT, find_chrome, run_chrome  # noqa: E402
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import chrome as browser  # noqa: E402
 
 PAGE = "tools/conformance/painting/decorations.html"
 BAND = 80
 WIDTH = 300
 SCALE = 10
-
-
-def run(chrome, args, scale=1):
-    return run_chrome(
-        [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-         "--hide-scrollbars", "--force-device-scale-factor=%d" % scale, "--force-color-profile=srgb",
-         "--default-background-color=ffffffff", "--virtual-time-budget=10000"] + args
-    )
 
 
 def read_png(path):
@@ -92,33 +80,24 @@ def read_png(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Text", "DecorationChromeCases.tsv"))
+    browser.add_argument(parser)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Text", "DecorationChromeCases.tsv"))
     args = parser.parse_args()
 
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/%s" % (server.server_address[1], PAGE)
-    try:
-        dom = run(chrome, ["--dump-dom", url], SCALE)
-        match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
-        if match is None or not match.group(1).startswith("#"):
-            sys.exit("the page printed no baselines")
-        fixtures = [line.split("\t") for line in html.unescape(match.group(1)).splitlines()[1:]]
-        with tempfile.TemporaryDirectory() as scratch:
-            shot = os.path.join(scratch, "decorations.png")
-            run(chrome, ["--window-size=%d,%d" % (WIDTH, BAND * len(fixtures)), "--screenshot=" + shot, url], SCALE)
-            rows = read_png(shot)
-    finally:
-        server.shutdown()
+    chrome = browser.find_chrome(args.chrome)
+    version = browser.version(chrome)
+    with browser.Server() as server, tempfile.TemporaryDirectory() as scratch:
+        url = server.url(PAGE)
+        printed = browser.printed(browser.draw(chrome, ["--dump-dom", url], SCALE), "#")
+        fixtures = [line.split("\t") for line in printed.splitlines()[1:]]
+        shot = os.path.join(scratch, "decorations.png")
+        browser.shoot(chrome, url, shot, WIDTH, BAND * len(fixtures), SCALE)
+        server.check()
+        rows = read_png(shot)
 
     out = [
         "# Where Chrome draws the decorations of tools/conformance/painting/decorations.html (#344).",
-        "# Measured by decorations.py with %s; do not edit." % os.path.basename(chrome),
+        "# Measured by decorations.py with %s; do not edit." % version,
         "# top and bottom: the first and last device rows more than half black at the run's middle, at %d device pixels to a CSS pixel, in CSS pixels from the baseline, down positive." % SCALE,
         "# font\tsize\tline\tstyle\tthickness\toffset\ttop\tbottom",
     ]
@@ -135,7 +114,7 @@ def main():
 
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out) + "\n")
-    print("wrote %d fixtures to %s with %s" % (len(fixtures), os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %d fixtures to %s with %s (%s)" % (len(fixtures), os.path.relpath(args.out, browser.ROOT), version, chrome))
 
 
 if __name__ == "__main__":

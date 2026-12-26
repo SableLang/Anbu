@@ -5,6 +5,7 @@
 #
 #   read_options "$@"   --out, --vixen and --help
 #   require_checkout    that 'vixen' is one, a git worktree of it as well
+#   require_dotnet      for a script that builds Vixen
 #   collect_into FILE   a new folder beside 'out' to write into, as 'new', and
 #                       one for its own lists, as 'hold'. FILE is one that
 #                       only this script writes: a folder that is there
@@ -49,6 +50,13 @@ require_checkout() {
     fi
     vixen=$(cd "$vixen" && pwd)
     revision=$(git -C "$vixen" rev-parse --verify --quiet HEAD) || say_no "$vixen has no commit"
+}
+
+# The SDK Vixen is built with, looked for before anything is written.
+require_dotnet() {
+    command -v dotnet > /dev/null || say_no "dotnet is not installed: Vixen is built with the .NET 11 SDK"
+    dotnet --list-sdks | grep -Eq '^(1[1-9]|[2-9][0-9])\.' ||
+        say_no "this dotnet has no .NET 11 SDK, which Vixen is built with"
 }
 
 # The files HEAD holds, a line each, in 'hold/tracked'. git writes a name with
