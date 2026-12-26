@@ -6,7 +6,13 @@ module Anbu.Charts
 /// value is missing and adds nothing. The other columns are copied.
 ///
 /// It follows a live source by appends (`IncrementalTransform`): a row
-/// appended adds its value to the sum, O(1).
+/// appended adds its value to the sum, O(1). A value written in place changes
+/// the sums from its row on by the difference, and no others. In a ring the
+/// sums go on from the rows it has let go of, each with the value it had when
+/// it was last summed: a row can be corrected only while it is held, and what
+/// it adds then stays in every sum after it once it is gone. Where the chain
+/// starts again (more writes in place between two reads than data keeps, or
+/// data emptied) the sums start at the first row held.
 ///
 /// ```sable
 /// let data = ChartData(columns: [("x", [0, 1, 2, 3]), ("volume", [5, 1, 2, 3])])
@@ -30,9 +36,13 @@ public final class CumulativeTransform: IncrementalTransform {
     var sums: F64[] = []
 
     // The sums before the last row it folded, and that row's input
-    // sequence number (-1 for none): what folding it in again starts from.
+    // sequence number (-1 for none): what folding it in again starts from,
+    // however far back the row before with a sum is.
     var markedSums: F64[] = []
     var marked = -1
+
+    // The input's `rewriteCount` when it was last folded in.
+    var seen = 0
     var summed: Int[] = []
     var xColumn = -1
 
@@ -56,6 +66,7 @@ public final class CumulativeTransform: IncrementalTransform {
         summed = []
         sums = []
         marked = -1
+        seen = input.rewriteCount
         for dimension in columns {
             if let index = dimension.index(in: input) {
                 summed.append(index)
@@ -75,40 +86,23 @@ public final class CumulativeTransform: IncrementalTransform {
     }
 
     public fn extend(_ input: ChartData, from row: Int, into output: ChartData) {
+        seen = input.rewriteCount
         if row < 0 || row >= input.rowCount {
             return
         }
 
         for at in row..<input.rowCount {
             if at == input.rowCount - 1 {
-                marked = input.firstSequence + at
-                if markedSums.count != sums.count {
-                    markedSums = sums
-                }
-
-                for slot in 0..<sums.count {
-                    markedSums[slot] = sums[slot]
-                }
+                mark(input.firstSequence + at)
             }
 
-            var before = false
-            if let least = start {
-                let along = xColumn < 0 ? F64(input.firstSequence + at) : input.column(at: xColumn).read(at)
-                before = along.isNaN || along < least
-            }
-
+            let before = isBefore(input, at)
             for index in 0..<input.columnCount {
+                let column = input.column(at: index)
                 if let slot = summed.firstIndex(of: index) {
-                    let value = input.column(at: index).read(at)
-                    var shown = F64.nan
-                    if !before && !value.isNaN {
-                        sums[slot] += value
-                        shown = sums[slot]
-                    }
-
-                    output.columnList[index].appendNumber(shown)
+                    output.columnList[index].appendNumber(before ? .nan : add(column.read(at), to: slot))
                 } else {
-                    output.columnList[index].appendCopy(of: input.column(at: index), row: at)
+                    output.columnList[index].appendCopy(of: column, row: at)
                 }
             }
 
@@ -116,42 +110,100 @@ public final class CumulativeTransform: IncrementalTransform {
         }
     }
 
-    /// Sums the last row in again, written in place, from the sums before
-    /// it; false for an earlier row.
+    /// Sums the rows from `row` on in again, written in place, from the sum
+    /// before it; false where that is not to be had.
     public fn rewrite(_ input: ChartData, from row: Int, into output: ChartData) -> Bool {
         let last = output.rowCount - 1
-        if marked < 0 || row != last || last >= input.rowCount || marked != input.firstSequence + last || markedSums.count != sums.count {
+        if row < 0 || row > last || last >= input.rowCount {
             return false
         }
 
+        let isMarked = row == last && marked == input.firstSequence + last && markedSums.count == sums.count
         for slot in 0..<sums.count {
-            sums[slot] = markedSums[slot]
-        }
-
-        var before = false
-        if let least = start {
-            let along = xColumn < 0 ? F64(input.firstSequence + last) : input.column(at: xColumn).read(last)
-            before = along.isNaN || along < least
-        }
-
-        for index in 0..<input.columnCount {
-            let column = input.column(at: index)
-            guard let slot = summed.firstIndex(of: index) else {
-                output.writeCopy(of: column, from: last, column: index, row: last)
-                continue
+            let sum = isMarked ? markedSums[slot] : sum(of: slot, before: row, input, output)
+            if sum.isNaN {
+                return false
             }
 
-            let value = column.read(last)
-            var shown = F64.nan
-            if !before && !value.isNaN {
-                sums[slot] += value
-                shown = sums[slot]
-            }
-
-            output.write(shown, column: index, row: last)
+            sums[slot] = sum
         }
 
+        for at in row...last {
+            if at == last {
+                mark(input.firstSequence + at)
+            }
+
+            let before = isBefore(input, at)
+            for index in 0..<input.columnCount {
+                let column = input.column(at: index)
+                if let slot = summed.firstIndex(of: index) {
+                    output.write(before ? .nan : add(column.read(at), to: slot), column: index, row: at)
+                } else {
+                    output.writeCopy(of: column, from: at, column: index, row: at)
+                }
+            }
+        }
+
+        seen = input.rewriteCount
         output.changed(reset: false)
         return true
+    }
+
+    // Keeps the sums as those before the row of a sequence number.
+    fn mark(_ sequence: Int) {
+        marked = sequence
+        if markedSums.count != sums.count {
+            markedSums = sums
+        }
+
+        for slot in 0..<sums.count {
+            markedSums[slot] = sums[slot]
+        }
+    }
+
+    // Whether a row is before the first one summed.
+    fn isBefore(_ input: ChartData, _ row: Int) -> Bool {
+        guard let least = start else {
+            return false
+        }
+
+        let along = xColumn < 0 ? F64(input.firstSequence + row) : input.column(at: xColumn).read(row)
+        return along.isNaN || along < least
+    }
+
+    // A value added to a sum: the sum, or missing where the value is.
+    fn add(_ value: F64, to slot: Int) -> F64 {
+        if value.isNaN {
+            return .nan
+        }
+
+        sums[slot] += value
+        return sums[slot]
+    }
+
+    // The sum before a row, as the output has it: that of the nearest row
+    // before it with one; else, of the rows let go of, the first sum there is
+    // less the value it was made with.
+    fn sum(of slot: Int, before row: Int, _ input: ChartData, _ output: ChartData) -> F64 {
+        let shown = output.column(at: summed[slot])
+        var at = row - 1
+        while at >= 0 {
+            let sum = shown.read(at)
+            if !sum.isNaN {
+                return sum
+            }
+
+            at -= 1
+        }
+
+        for at in row..<output.rowCount {
+            let sum = shown.read(at)
+            if !sum.isNaN {
+                return sum - input.number(before: seen, column: summed[slot], row: at)
+            }
+        }
+
+        // Nothing held was added.
+        return sums[slot]
     }
 }
