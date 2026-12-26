@@ -13,7 +13,7 @@ both to `tests/Layout/SubgridChromeCases.json` (or `--out`), which
 `LayoutConformanceTests` lays out.
 
 Nothing is downloaded: the page is ours, and Chrome is the one on the
-machine (`--chrome`, `CHROME`, or the usual install paths). The output is
+machine (`--chrome`, `CHROME`, or where `painting/shadows.py` looks). The output is
 committed, unlike the other suites' data, because no CI runner has the
 browser to make it.
 
@@ -27,23 +27,17 @@ import html
 import importlib.util
 import json
 import os
+import pathlib
 import re
-import shutil
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "painting"))
+from shadows import find_chrome, run_chrome  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 PAGE = os.path.join(HERE, "subgrid.html")
 CASE_WIDTH = 600.0
-CANDIDATES = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-]
 
 
 def load_converter():
@@ -53,18 +47,6 @@ def load_converter():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def find_chrome(given):
-    for candidate in [given, os.environ.get("CHROME")] + CANDIDATES:
-        if not candidate:
-            continue
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
 
 
 def brief(node, defaults):
@@ -100,11 +82,10 @@ def main():
     if chrome is None:
         sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
 
-    dom = subprocess.run(
+    dom = run_chrome(
         [chrome, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-         "--window-size=800,600", "--dump-dom", "file://" + PAGE],
-        check=True, capture_output=True, text=True, timeout=120,
-    ).stdout
+         "--window-size=800,600", "--dump-dom", pathlib.Path(PAGE).as_uri()]
+    )
     match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
     if match is None:
         sys.exit("the page printed no measurements: " + dom[:200])

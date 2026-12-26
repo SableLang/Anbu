@@ -21,12 +21,11 @@ import html
 import http.server
 import os
 import re
-import subprocess
 import sys
 import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "painting"))
-from shadows import Quiet, ROOT, find_chrome  # noqa: E402
+from shadows import Quiet, ROOT, find_chrome, run_chrome  # noqa: E402
 
 PAGE = "tools/conformance/floats/float-lines.html"
 
@@ -45,7 +44,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         url = "http://127.0.0.1:%d/%s" % (server.server_address[1], PAGE)
-        printed = subprocess.run([chrome, "--headless", "--disable-gpu", "--virtual-time-budget=8000", "--dump-dom", url], capture_output=True, text=True, timeout=120).stdout
+        printed = run_chrome([chrome, "--headless", "--disable-gpu", "--virtual-time-budget=8000", "--dump-dom", url])
     finally:
         server.shutdown()
 
