@@ -1,0 +1,486 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Terminal
+import Sable.Drawing
+import Sable.Time
+
+// A terminal's selection: what the pointer selects, what its text is, and
+// what becomes of it as the program writes.
+extension TerminalView {
+    // A row of the panel counted from the first line the screen ever had,
+    // and back.
+    fn absolute(_ item: Int) -> Int => screen.droppedLines + (screen.isAlternate ? screen.scrollbackCount : 0) + item
+
+    fn item(_ row: Int) -> Int => row - screen.droppedLines - (screen.isAlternate ? screen.scrollbackCount : 0)
+
+    /// Whether anything is selected on the screen shown: what is selected on
+    /// the primary one is so again once a program puts the alternate one
+    /// away.
+    public var hasSelection: Bool {
+        get {
+            catchUp()
+            return chosen != none && selectedAlternate == screen.isAlternate
+        }
+    }
+
+    /// Selects the scrollback and the screen.
+    public fn selectAll() {
+        catchUp()
+        document?.takeSelection(for: self)
+        select(absolute(0), 0, absolute(screen.lineCount - 1), screen.columns)
+    }
+
+    /// Selects nothing.
+    public fn clearSelection() {
+        anchorRow = -1
+        headRow = -1
+        selectionChanged()
+    }
+
+    /// Something else in the document holds the selection: nothing is
+    /// selected here.
+    public override fn onSelectionTaken() {
+        super.onSelectionTaken()
+        if anchorRow >= 0 {
+            clearSelection()
+        }
+    }
+
+    // Selects from one column to before another, rows counted from the first
+    // the screen ever had.
+    fn select(_ firstRow: Int, _ start: Int, _ lastRow: Int, _ end: Int) {
+        anchorRow = firstRow
+        anchorColumn = start
+        anchorEdge = start
+        headRow = lastRow
+        headColumn = end > 0 ? end - 1 : 0
+        headEdge = end
+        unit = .Character
+        boxed = false
+        selectedAlternate = screen.isAlternate
+        selectionChanged()
+    }
+
+    // The selection drawn again, and which match it is said again.
+    fn selectionChanged() {
+        chosen = choose()
+        holdSelected()
+        selectionLayer.invalidate(.Draw)
+        finder?.selectionMoved()
+        if isAccessibilityObserved {
+            // Said by the next frame, once for a drag's many moves.
+            speaks = true
+            document?.requestFrames(for: self)
+        }
+    }
+
+    // The selection's end taken to where the pointer drags it.
+    fn extendSelection() {
+        if !selecting || anchorRow < 0 || selectedAlternate != screen.isAlternate {
+            return
+        }
+
+        let (item, column) = cell(atX: dragPlace.x, y: dragPlace.y)
+        headRow = absolute(item)
+        headColumn = column
+        headEdge = edge(atX: dragPlace.x, item)
+        selectionChanged()
+    }
+
+    // How far the drag that selects is past the top (less than nothing) or the
+    // bottom of the rows, in pixels, where there is more to scroll to.
+    var pull: F32 {
+        get {
+            if !selecting || anchorRow < 0 {
+                return 0
+            }
+
+            let area = panel.scroller.bounds
+            let y = localPoint(dragPlace).y
+            if y < area.y && panel.scroller.scrollTop > 0 {
+                return y - area.y
+            }
+
+            return y > area.maxY && !atEnd ? y - area.maxY : 0
+        }
+    }
+
+    // A frame: a selection dragged past an edge scrolls on, as the document's
+    // own does (`DocumentSelection.edgeRate`). Whether it goes on.
+    fn pullSelection(_ now: Duration) -> Bool {
+        let far = pull
+        if far == 0 {
+            pulledAt = none
+            return false
+        }
+
+        let before = pulledAt
+        pulledAt = now
+        if let last = before {
+            panel.scroller.scrollTop = panel.scroller.scrollTop + far * F32((now - last).inSeconds) * DocumentSelection.edgeRate
+            extendSelection()
+        }
+
+        return true
+    }
+
+    // What the ends of the selection select now, in order and widened to its
+    // unit; none for nothing.
+    fn choose() -> TerminalSelection? {
+        if anchorRow < 0 || selectedAlternate != screen.isAlternate {
+            return none
+        }
+
+        // By character the ends are boundaries between cells; else the cells
+        // they are in, both taken whole.
+        let byEdge = unit == .Character && !boxed
+        let anchorAt = byEdge ? anchorEdge : anchorColumn
+        let headAt = byEdge ? headEdge : headColumn
+        if unit == .Character && anchorRow == headRow && anchorAt == headAt {
+            return none
+        }
+
+        let isBack = headRow < anchorRow || (headRow == anchorRow && headAt < anchorAt)
+        var first = item(isBack ? headRow : anchorRow)
+        var start = isBack ? headAt : anchorAt
+        var last = item(isBack ? anchorRow : headRow)
+        var end = isBack ? anchorAt : headAt
+        let count = screen.lineCount
+        if last < 0 || first >= count {
+            return none
+        }
+
+        if first < 0 {
+            first = 0
+            start = boxed ? start : 0
+        }
+
+        if last >= count {
+            last = count - 1
+            end = boxed ? end : screen.columns
+        }
+
+        if boxed {
+            (start, end) = start < end ? (start, end + 1) : (end, start + 1)
+        } else if unit == .Word {
+            (first, start) = wordStart(first, start)
+            (last, end) = wordEnd(last, end)
+        } else if unit == .Paragraph {
+            while first > 0 && screen.line(at: first - 1).isWrapped {
+                first -= 1
+            }
+
+            while last < count - 1 && screen.line(at: last).isWrapped {
+                last += 1
+            }
+
+            start = 0
+            end = screen.columns
+        } else {
+            start = whole(first, start, screen.columns).0
+            end = whole(last, 0, end).1
+        }
+
+        return TerminalSelection(firstRow: absolute(first), start: start, lastRow: absolute(last), end: end, isBox: boxed)
+    }
+
+    // Keeps what the rows of the screen say where they are selected, which
+    // the program may write over; those of the scrollback stay as they are.
+    fn holdSelected() {
+        if chosen == none {
+            return
+        }
+
+        let top = absolute(screen.lineCount - screen.rows)
+        let last = absolute(screen.lineCount - 1)
+        var lines: TerminalSelectedLine[] = []
+        let from = chosen!.firstRow > top ? chosen!.firstRow : top
+        var row = from
+        while row <= chosen!.lastRow && row <= last {
+            let line = screen.line(at: item(row))
+            lines.append(TerminalSelectedLine(line, said: said(line, row, chosen!)))
+            row += 1
+        }
+
+        chosen!.heldRow = from
+        chosen!.lines = lines
+    }
+
+    // What a line says where it is selected as a row.
+    fn said(_ line: TerminalLine, _ row: Int, _ held: TerminalSelection) -> String {
+        let from = row == held.firstRow || held.isBox ? held.start : 0
+        let to = row == held.lastRow || held.isBox ? held.end : line.count
+        return line.text(from: from, to: to).trimmedEnd()
+    }
+
+    // The screen changed: a selection whose text the program wrote over is
+    // none any more, and one whose rows it moved goes with them.
+    fn followSelection() {
+        guard let held = chosen, selectedAlternate == screen.isAlternate else {
+            return
+        }
+
+        var at = 0
+        while at < held.lines.count {
+            let row = held.heldRow + at
+            let place = item(row)
+            let was = held.lines[at]
+            at += 1
+            if place < 0 {
+                // Gone from the top of the scrollback.
+                continue
+            }
+
+            if place < screen.lineCount {
+                let line = screen.line(at: place)
+                if line === was.line && line.version == was.version {
+                    continue
+                }
+
+                if said(line, row, held) == was.said {
+                    chosen!.lines[at - 1] = TerminalSelectedLine(line, said: was.said)
+                    continue
+                }
+            } else if was.said.isEmpty {
+                continue
+            }
+
+            if let by = moved(held) {
+                anchorRow += by
+                headRow += by
+                chosen!.move(by)
+                holdSelected()
+            } else {
+                clearSelection()
+            }
+
+            return
+        }
+    }
+
+    // How many rows down the lines selected were moved within the screen, as
+    // they were; none where they are not all there.
+    fn moved(_ held: TerminalSelection) -> Int? {
+        if held.lines.count != held.lastRow - held.firstRow + 1 {
+            return none
+        }
+
+        let end = screen.lineCount
+        var first = end - screen.rows
+        while first < end && screen.line(at: first) !== held.lines[0].line {
+            first += 1
+        }
+
+        if first + held.lines.count > end {
+            return none
+        }
+
+        for at in 0..<held.lines.count {
+            let line = screen.line(at: first + at)
+            if line !== held.lines[at].line || line.version != held.lines[at].version {
+                return none
+            }
+        }
+
+        return absolute(first) - held.firstRow
+    }
+
+    // The selection's ends in panel rows, first to last, the last column
+    // past the end; none for nothing.
+    fn span() -> (Int, Int, Int, Int)? {
+        guard let held = chosen, selectedAlternate == screen.isAlternate else {
+            return none
+        }
+
+        var first = item(held.firstRow)
+        var start = held.start
+        var last = item(held.lastRow)
+        var end = held.end < screen.columns ? held.end : screen.columns
+        let count = screen.lineCount
+        if last < 0 || first >= count {
+            return none
+        }
+
+        // Of a selection by lines the rows gone are whole ones; a box has
+        // the same columns in those that are left.
+        if first < 0 {
+            first = 0
+            start = held.isBox ? start : 0
+        }
+
+        if last >= count {
+            last = count - 1
+            end = held.isBox ? end : screen.columns
+        }
+
+        return (first, start, last, end)
+    }
+
+    // The columns of a row from one to before another, widened to the whole
+    // of a wide character either cuts.
+    fn whole(_ item: Int, _ from: Int, _ to: Int) -> (Int, Int) {
+        let cells = screen.line(at: item).cells
+        let cutsFirst = from > 0 && from < cells.count && cells[from].width == 0
+        let cutsLast = to > 0 && to < cells.count && cells[to].width == 0
+        return (cutsFirst ? from - 1 : from, cutsLast ? to + 1 : to)
+    }
+
+    // Where the run of one kind of character a cell is in starts and ends,
+    // over the rows its line was cut into: letters, digits and the characters
+    // of paths and addresses; white space; anything else. The row and column
+    // of its first cell, and the row of its last with the column past it.
+    fn wordStart(_ item: Int, _ column: Int) -> (Int, Int) {
+        var row = item
+        var line = screen.line(at: row)
+        var at = column >= line.count ? line.count - 1 : column
+        let kind = TerminalView.kind(line, at)
+        while true {
+            while at > 0 && TerminalView.kind(line, at - 1) == kind {
+                at -= 1
+            }
+
+            if at > 0 || row == 0 {
+                return (row, at)
+            }
+
+            // The gap a wide character left at a row's end is no part of it.
+            let above = screen.line(at: row - 1)
+            let end = above.written
+            if !above.isWrapped || end == 0 || TerminalView.kind(above, end - 1) != kind {
+                return (row, at)
+            }
+
+            row -= 1
+            line = above
+            at = end - 1
+        }
+    }
+
+    fn wordEnd(_ item: Int, _ column: Int) -> (Int, Int) {
+        var row = item
+        var line = screen.line(at: row)
+        let from = column >= line.count ? line.count - 1 : column
+        let kind = TerminalView.kind(line, from)
+        var at = from + 1
+        while true {
+            let end = line.isWrapped ? line.written : line.count
+            while at < end && TerminalView.kind(line, at) == kind {
+                at += 1
+            }
+
+            if at < end || !line.isWrapped || row + 1 >= screen.lineCount {
+                return (row, at)
+            }
+
+            let below = screen.line(at: row + 1)
+            if TerminalView.kind(below, 0) != kind {
+                return (row, at)
+            }
+
+            row += 1
+            line = below
+            at = 1
+        }
+    }
+
+    // The second cell of a wide character is of the kind of its first.
+    static fn kind(_ line: TerminalLine, _ at: Int) -> Int {
+        let cell = line.cell(at: line.cell(at: at).width == 0 && at > 0 ? at - 1 : at)
+        if cell.isBlank || cell.codePoint == 0x20 {
+            return 0
+        }
+
+        for character in cell.text {
+            if character.isAlphanumeric || "-_./~:@%+#?=&".contains(character) {
+                return 1
+            }
+
+            break
+        }
+
+        return 2
+    }
+
+    /// The text selected: each line's from its first column to its last,
+    /// its blanks at the end left off, a line the text wrapped in joined to
+    /// the next; empty for nothing.
+    ///
+    /// ```sable
+    /// let terminal = TerminalView(screen: TerminalScreen(columns: 10, rows: 2))
+    /// terminal.feed("one two\r\nthree")
+    /// terminal.selectAll()
+    /// assert(terminal.selectedText == "one two\nthree")
+    /// ```
+    public var selectedText: String {
+        get {
+            catchUp()
+            guard let (first, start, last, end) = span() else {
+                return ""
+            }
+
+            // Joined once: a selection may be the whole scrollback.
+            var pieces: String[] = []
+            var at = first
+            while at <= last {
+                let line = screen.line(at: at)
+                var from = at == first || boxed ? start : 0
+                var to = at == last || boxed ? end : line.count
+                if boxed {
+                    (from, to) = whole(at, from, to)
+                }
+
+                let joins = line.isWrapped && !boxed && at != last && to >= line.count
+                var piece = line.text(from: from, to: joins ? line.written : (to > line.count ? line.count : to))
+                if !joins {
+                    piece = piece.trimmedEnd()
+                }
+
+                pieces.append(piece)
+                if at != last && !joins {
+                    pieces.append("\n")
+                }
+
+                at += 1
+            }
+
+            // The empty rows under the last that has text are not copied.
+            return pieces.joined(separator: "").trimmedEnd()
+        }
+    }
+
+    /// Whether something is selected to copy, and the document has a
+    /// clipboard.
+    public var canCopy: Bool => document?.clipboard != none && !selectedText.isEmpty
+
+    /// Puts the selected text on the document's clipboard; whether there
+    /// was any.
+    @discardable
+    public fn copy() -> Bool {
+        let text = selectedText
+        guard let board = document?.clipboard else {
+            return false
+        }
+
+        if text.isEmpty {
+            return false
+        }
+
+        board.write(text)
+        return true
+    }
+
+    fn drawSelection(_ recorder: inout DrawRecorder, _ color: Color) {
+        // What find matched, under the selection.
+        finder?.drawMatches(&recorder)
+        guard let (first, start, last, end) = span() else {
+            return
+        }
+
+        recorder.pushLayer(opacity: 0.5)
+        drawCells(first, start, last, end, &recorder, color, boxed: boxed)
+        recorder.popLayer()
+    }
+}
