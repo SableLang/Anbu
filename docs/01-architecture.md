@@ -106,6 +106,17 @@ import `Anbu.Charts.Geo`.
   is a component): a document's code names the types of `Anbu`,
   `Anbu.Controls` or `Sable.Time` once that file imports them, and needs
   no import of its own (#493).
+  Either macro gives its enum the same functions, each empty where no
+  document has anything for it: `markupCode()`,
+  `markupComponents()`, `markupFiles()` and `markupPreviews()`, so a program
+  that calls them builds whatever its documents hold. The two of
+  `Anbu.Markup`'s types, `markupComponents()` and `markupPreviews()`, are
+  there where the enum's file imports that module or a document is a
+  component. On a `public enum` they are public too, as is `markupText`
+  of an `@markup`, so a library's components are registered by the program
+  that uses it; the classes of the code stay internal. An argument a macro
+  does not take fails the build, and so does one that is no list of string
+  literals, of which a build knows nothing.
   An expression of the markup (`@…` in content and attributes, the headers
   of `@if`, `@for` and `@switch`) — a name and a literal as much as any
   other — is Sable (#436): the same generator writes each one as a method
@@ -198,7 +209,8 @@ import `Anbu.Charts.Geo`.
   optional, else its type's zero (`""`, `0`, `false`, an empty list), and
   is required where its type has none (M334: the element is not made).
   Text converts only to a type the registry converts it to, or to an enum
-  that derives `CaseIterable`, by a case's name (M333 otherwise), and a
+  that derives `CaseIterable`, by a case's name in small letters with a
+  hyphen between its words, as ACSS writes a keyword (M333 otherwise), and a
   value of another type is reported where it is given (M415).
   A component's previews are declared beside its parameters too (#639),
   SwiftUI's `#Preview`: `@preview "Wide" (width: 240, scheme: .Dark) {
@@ -505,7 +517,14 @@ import `Anbu.Charts.Geo`.
   (`generators/AcssPropertyTable.sb`, kept equal to it by a test), and
   warns of a selector naming a component no document declares, or a class
   or an id none gives where the program says which classes its code sets
-  (`@markupCode(classes: […])`, `SelectorVocabulary`). At run time a
+  (`@markupCode(classes: […])`, `SelectorVocabulary`). A property that a
+  control of the program's own reads is listed beside them
+  (`@markupCode(properties: ["needle-width", "gauge-*"])`, an entry ending
+  in `*` a prefix): it is known, and its value is not judged; a document is
+  told of it by `document.support.declare`. The build reads a sheet's
+  selectors, at-rules and keyframe places too, and leaves what is in an
+  at-rule's prelude, a value with a function, and what utilities are written
+  with to the loader (`generators/MarkupSheets.sb` lists it). At run time a
   document with `checksStyleSheets` — a hot reload host's — reports the
   same in `styles.diagnostics`, and the values only a reader can judge, and a hot reload keeps the last version of
   a sheet a save gave a mistake.
