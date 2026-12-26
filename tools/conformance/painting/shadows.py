@@ -62,13 +62,23 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def run_chrome(command):
+    """What Chrome printed; where it fails, the script ends with its words."""
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        sys.exit("%s did not end in 120 seconds" % command[0])
+    if done.returncode != 0:
+        sys.exit("%s ended with %d:\n%s" % (command[0], done.returncode, (done.stderr or done.stdout).strip()))
+    return done.stdout
+
+
 def shoot(chrome, url, path, width, height):
-    subprocess.run(
+    run_chrome(
         [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
          "--hide-scrollbars", "--force-device-scale-factor=1", "--force-color-profile=srgb",
          "--default-background-color=ffffffff", "--window-size=%d,%d" % (width, height),
-         "--virtual-time-budget=2000", "--screenshot=" + path, url],
-        check=True, capture_output=True, text=True, timeout=120,
+         "--virtual-time-budget=2000", "--screenshot=" + path, url]
     )
 
 
