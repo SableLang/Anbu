@@ -116,27 +116,35 @@ It is built with the release profile. Run it again to update it, and
 anbu -- <command>` runs it without installing.
 
 ```bash
-anbu check [dir]
+anbu check [--json] [paths...]
 ```
 
-checks every `.axml` and `.acss` file under a folder (`ui/` unless one is
-named) as a running program does: each document bound against the
-toolkit's controls and the folder's components, each sheet loaded by a
-document that checks its sheets. It says each mistake as
-`file:line: M301: message` (a sheet's own refusals as `file:line: error:
-message`, a warning with `warning:`) and ends with 1 when there is an error.
+checks `.axml` and `.acss` files, those named and those under the folders
+named (`ui/` for none), as a running program does: each document bound
+against the toolkit's controls and the components among the files, each sheet
+loaded by a document that checks its sheets. The files are checked together,
+so a component in one folder is known in another, and a file named alone is
+checked with the components of those given and no others. It says each
+mistake as `file:line:column: M301: message` (a sheet's own refusals as
+`file:line:column: error: message`, a warning with `warning:`; columns count
+UTF-16 units from 1) and ends with 1 when there is an error. With `--json`
+each is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
+`severity` and `message`, for an editor or a CI's annotations.
 What only the program knows is taken on trust: the types its `@param`s
 name, and the `@code` and expressions it compiles, which `sable check`
 checks (`CheckCommand` says exactly what).
 
 ```bash
 anbu fmt [--check] [paths...]
+anbu fmt --stdin-path card.acss - < card.acss
 ```
 
 lays out `.axml` and `.acss` files as `sable fmt` lays out `.sb`, under the
 current folder unless paths are given (hidden folders and `target/` are
 skipped). With `--check` it changes nothing, lists the files it would change
-and ends with 1 when there is one. A file with an error in it is left as it
+and ends with 1 when there is one. With `-` it lays out the standard input to
+the standard output, `--stdin-path` naming what it holds; where that has a
+mistake in it, nothing is written there and the status is 1. A file with an error in it is left as it
 is and its errors said. The layout is conservative — only white space
 changes, and a file it would read back differently is refused — and its
 rules are written in `AcssFormatter` (a declaration a line, blocks indented
@@ -154,12 +162,18 @@ any editor's LSP client can run. Its diagnostics are `anbu check`'s, made as
 you type, of the documents as the editor has them; it completes element
 names, attributes (properties and `@param`s), `@` names (`@param`s,
 `@inject`s, the `@code`'s members), classes in `class="…"`, and in sheets
-selectors, property names and the keywords a property takes; it goes from
-a component's tag to its document, from `@name` to its declaration and from
-a class to the rules that select it; its hover says an attribute's type and
-an element's computed style; and it formats a whole document as `anbu fmt`
-does. Components, classes, ids and sheets are found under the workspace
-folder's `ui/`, read again when a file is saved or changes.
+selectors, pseudo-classes, at-rules, property names, the keywords a property
+or a shorthand takes and the custom properties of `var(...)`; it goes from
+a component's tag to its document, from an attribute to its `@param`, from
+`@name` to its declaration, from a class to the rules that select it, and in
+a sheet from a component, a class or an id to the documents; it finds the
+references to a component, a class, an id or a `@param`, and renames all but
+an id, or says why it does not (what Sable code names is not edited, and the
+program's `.sb` files are not read); it lists a file's symbols for an
+outline; its hover says an attribute's type and an element's computed style;
+and it formats a whole document as `anbu fmt` does. Components, classes, ids
+and sheets are found under the workspace folder's `ui/`, read again when a
+file is saved or changes, which it asks the editor to watch for.
 
 To wire it into VS Code, until Anbu has an extension of its own, give the
 two languages names and point a generic LSP client at it. With

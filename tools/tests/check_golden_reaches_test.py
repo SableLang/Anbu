@@ -1,0 +1,66 @@
+"""tools/check-golden-reaches.py, run over small trees."""
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "check-golden-reaches.py"
+
+MANIFEST = """\
+let manifest = Package {
+    tests: TestSelection {
+        reaches: [
+            // TestReach { code: ["tests/golden/draw/"], tests: ["tests/LateTests.sb"] },
+            TestReach { code: ["tests/fonts/"] },
+            TestReach {
+                code: ["tests/golden/draw/", "tests/Draw.tsv"],
+                tests: ["tests/ATests.sb", "tests/BTests.sb"],
+            },
+            TestReach { code: ["tests/golden/charts/"], tests: ["tests/ATests.sb"] },
+        ],
+    },
+}
+"""
+
+
+class CheckGoldenReachesTest(unittest.TestCase):
+    def check(self, tests, manifest=MANIFEST):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            for golden in ("draw/paths", "charts/bar-hover"):
+                file = root / "tests" / "golden" / f"{golden}.png"
+                file.parent.mkdir(parents=True)
+                file.write_bytes(b"")
+            for name, text in tests.items():
+                (root / "tests" / name).write_text(text, encoding="utf-8")
+            if manifest is not None:
+                (root / "package.sb").write_text(manifest, encoding="utf-8")
+            return subprocess.run([sys.executable, "-I", str(SCRIPT), folder], capture_output=True, text=True, encoding="utf-8")
+
+    def test_a_test_whose_folders_all_name_it_passes(self):
+        done = self.check({"ATests.sb": 'ui.expectImage("charts/\\(name)")\nGoldenImage("draw/paths")\n'})
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+
+    def test_a_test_no_reach_of_the_folder_names_is_reported_once_with_its_line(self):
+        done = self.check({
+            "BTests.sb": '@test(arguments: ["charts/bar-hover"])\nfn drawn(_ name: String) { ui.expectImage(name) }\nlet again = "charts/bar-hover"\n',
+            "LateTests.sb": '\nGoldenImage("draw/paths")\n',
+        })
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout.splitlines(), [
+            "tests/BTests.sb:1: compares a golden of tests/golden/charts/, and no reach of that folder in package.sb names the file",
+            "tests/LateTests.sb:2: compares a golden of tests/golden/draw/, and no reach of that folder in package.sb names the file",
+        ])
+
+    def test_a_string_that_begins_no_golden_s_name_is_passed_over(self):
+        done = self.check({"CTests.sb": 'GoldenImage("fresh", directory: made)\nlet kind = "draw/plain"\n', "DTests.sb": 'let path = "draw/paths"\n'})
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+
+    def test_a_folder_with_no_manifest_is_refused(self):
+        self.assertEqual(self.check({}, manifest=None).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

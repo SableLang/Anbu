@@ -7,9 +7,16 @@ AGENTS.md: one public type per file, named after it. A private type that
 serves only the type of its file may stay in that file; the moment it is
 used elsewhere it gets its own file. This checks the second half: for every
 top-level type in src/ that is not the one its file is named after, it looks
-for the type's name in every other .sb file of the repository (src, tests,
-benches, examples, fuzz), comments left out, and lists each file that names
-it. Exit status 1 when there is any, 0 when there is none.
+for the type's name in every other .sb file that can name it, comments and
+strings left out (but not what a string interpolates), and lists each file
+that does, with the line. Exit status 1 when there is any, 0 when there is
+none, 2 for a ROOT with no src/ to check.
+
+Which files can name it: none for a private type; for one that is not
+public or package, those of its module and the tests, benches and fuzzers
+that import it; for any other, every file that imports its module too. A
+name after a '.', as an enum's case has, is no use, but for one after its
+module's own name.
 
 What it cannot see is a use that never names the type: another file passing
 `.Class` where a function of the type's file takes the enum, or matching on
@@ -21,56 +28,176 @@ import pathlib
 import re
 import sys
 
+# At the start of a line, after what may be written before it on that line.
 DECLARATION = re.compile(
-    r"^(?:[a-z]+ )*(?:struct|class|enum|protocol|typealias|union|actor) ([A-Z][A-Za-z0-9_]*)"
+    r"^(?:@[\w.]+(?:\((?:[^()\n]|\([^()\n]*\))*\))?[ \t]+)*"
+    r"(?P<modifiers>(?:[a-z]+ )*)(?:struct|class|enum|protocol|alias|union|actor) (?P<name>[A-Z]\w*)",
+    re.M,
 )
+MODULE = re.compile(r"^module ([\w.]+)", re.M)
+IMPORT = re.compile(r"^import ([\w.]+)", re.M)
+WORD = re.compile(r"\w+")
 
-SEARCHED = ["src", "tests", "benches", "examples", "fuzz"]
+# What starts something that is not plain code.
+STARTS = re.compile(r"//|/\*|#*\"|'(?:\\[^'\n]+|[^'\\\n])'")
+COMMENT_MARKS = re.compile(r"/\*|\*/")
+
+SEARCHED = ["src", "tests", "benches", "examples", "fuzz", "cli", "generators"]
+
+# The folders whose files see what is internal to a module they import.
+TESTING = ["tests", "benches", "fuzz"]
 
 
-def code_of(path):
-    """The file's text with its line comments blanked out, line by line."""
-    lines = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        at = line.find("//")
-        lines.append(line if at < 0 else line[:at])
-    return lines
+def blank(text):
+    """As many spaces, the line breaks kept."""
+    return re.sub(r"[^\n]", " ", text)
+
+
+def code_of(text):
+    """The text with its comments and strings blanked out, at the same places."""
+    out = []
+    code(text, 0, out, nested=False)
+    return "".join(out)
+
+
+def code(text, at, out, nested):
+    """Code from a place, to the text's end, or where it is nested in a
+    string to past the ')' that closes it. Where it ended."""
+    depth = 0
+    while at < len(text):
+        found = STARTS.search(text, at)
+        end = found.start() if found else len(text)
+        if nested:
+            for i in range(at, end):
+                depth += (text[i] == "(") - (text[i] == ")")
+                if depth < 0:
+                    out.append(text[at : i + 1])
+                    return i + 1
+        out.append(text[at:end])
+        if not found:
+            return end
+        mark = found.group()
+        if mark == "//":
+            at = text.find("\n", end)
+            at = len(text) if at < 0 else at
+            out.append(blank(text[end:at]))
+        elif mark == "/*":
+            at = comment_end(text, end)
+            out.append(blank(text[end:at]))
+        elif mark[0] == "'":
+            at = found.end()
+            out.append(blank(mark))
+        else:
+            at = string(text, end, mark.count("#"), out)
+    return at
+
+
+def comment_end(text, at):
+    """Past a block comment, which may hold others."""
+    depth = 0
+    for mark in COMMENT_MARKS.finditer(text, at):
+        depth += 1 if mark.group() == "/*" else -1
+        if depth == 0:
+            return mark.end()
+    return len(text)
+
+
+def string(text, start, hashes, out):
+    """A string blanked, but for the code in its '\\(…)'; where it ended."""
+    at = start + hashes
+    quote = '"""' if text.startswith('"""', at) else '"'
+    closing = quote + "#" * hashes
+    at += len(quote)
+    out.append(" " * (at - start))
+    while at < len(text):
+        if text.startswith(closing, at):
+            out.append(" " * len(closing))
+            return at + len(closing)
+        if text[at] == "\\" and hashes == 0:
+            if text.startswith("(", at + 1):
+                out.append("  ")
+                at = code(text, at + 2, out, nested=True)
+            else:
+                out.append(blank(text[at : at + 2]))
+                at += 2
+            continue
+        if text[at] == "\n" and quote == '"':
+            return at
+        out.append("\n" if text[at] == "\n" else " ")
+        at += 1
+    return at
+
+
+class Source:
+    """A file: its text, its words, its module and what it imports, and its
+    code once it is asked for."""
+
+    def __init__(self, root, path):
+        self.stem = path.stem
+        self.name = path.relative_to(root).as_posix()
+        self.folder = self.name.split("/")[0]
+        self.text = path.read_text(encoding="utf-8")
+        self.words = set(WORD.findall(self.text))
+        module = MODULE.search(self.text)
+        self.module = module.group(1) if module else ""
+        self.imports = set(IMPORT.findall(self.text))
+        self.held = None
+
+    @property
+    def code(self):
+        if self.held is None:
+            self.held = code_of(self.text)
+        return self.held
+
+    def line(self, at):
+        return self.text.count("\n", 0, at) + 1
+
+    def can_name(self, home, is_public):
+        if self.module == home.module:
+            return True
+        return home.module in self.imports and (is_public or self.folder in TESTING)
 
 
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-    files = sorted(
-        path
+    if not (root / "src").is_dir():
+        print(f"check-type-files.py: {root} has no src/ to check: run it from the repository's root, or name that", file=sys.stderr)
+        return 2
+    files = [
+        Source(root, path)
         for folder in SEARCHED
         if (root / folder).is_dir()
-        for path in (root / folder).rglob("*.sb")
+        for path in sorted((root / folder).rglob("*.sb"))
         if "target" not in path.relative_to(root).parts
-    )
-    code = {path: code_of(path) for path in files}
-
-    secondary = []
-    for path in files:
-        if path.relative_to(root).parts[0] != "src":
-            continue
-        for number, line in enumerate(code[path], start=1):
-            found = DECLARATION.match(line)
-            if found and found.group(1) != path.stem:
-                secondary.append((found.group(1), path, number))
+    ]
 
     failures = 0
-    for name, home, number in secondary:
-        word = re.compile(r"\b" + re.escape(name) + r"\b")
-        users = [
-            path.relative_to(root).as_posix()
-            for path in files
-            if path != home and any(word.search(line) for line in code[path])
-        ]
-        if users:
-            failures += 1
-            print(
-                f"{home.relative_to(root).as_posix()}:{number}: '{name}' is used from "
-                f"{', '.join(users)}; give it a file of its own, {name}.sb"
-            )
+    for home in files:
+        if home.folder != "src":
+            continue
+        # Read as it is written first: few files declare a second type.
+        if all(found["name"] == home.stem for found in DECLARATION.finditer(home.text)):
+            continue
+        for found in DECLARATION.finditer(home.code):
+            name = found["name"]
+            modifiers = found["modifiers"].split()
+            if name == home.stem or "private" in modifiers or "fileprivate" in modifiers:
+                continue
+            is_public = "public" in modifiers or "package" in modifiers or "open" in modifiers
+            # A '.' before it is a case's or a member's, and '..' a range's.
+            use = re.compile(rf"(?<!\w)(?:(?<!(?<!\.)\.)|(?<={re.escape(home.module)}\.)){name}\b")
+            users = []
+            for file in files:
+                if file is home or name not in file.words or not file.can_name(home, is_public):
+                    continue
+                if used := use.search(file.code):
+                    users.append(f"{file.name}:{file.line(used.start())}")
+            if users:
+                failures += 1
+                print(
+                    f"{home.name}:{home.line(found.start('name'))}: '{name}' is used from "
+                    f"{', '.join(users)}; give it a file of its own, {name}.sb"
+                )
 
     if failures:
         print(f"{failures} type(s) declared in another type's file are used elsewhere")
