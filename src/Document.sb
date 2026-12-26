@@ -382,7 +382,9 @@ public final class Document: ContainerBoxes {
     // next style pass loads it, and the sheet it was loaded as (the theme's
     // replacement, or its own); whether any waits for that pass; and the
     // type last found among them, which most elements' type is.
-    var typeSheets: (TypeStyles, Int, LoadedSheet?)[] = []
+    // The last says whether it was asked for, and not only required by
+    // another (`replace(_:with:)`).
+    var typeSheets: (TypeStyles, Int, LoadedSheet?, Bool)[] = []
     var typesWaiting = false
     var typeLastUsed: TypeStyles? = none
 
@@ -530,6 +532,7 @@ public final class Document: ContainerBoxes {
         builder.markPaint(builder.blockBorderStyles[1], LayoutStyleBuilder.borderStyleMark)
 
         StackingProperties(styles.properties).mark(builder, PaintProperties.filterMark)
+        builder.pinnedMark = PaintProperties.filterMark
         // What layout, text and paint read, which every declaration is judged
         // by.
         styles.declaresSupport = [weak self] { (support) in self?.declareSupport(support) }
@@ -865,6 +868,12 @@ public final class Document: ContainerBoxes {
         if grid != fontGrid {
             fontGrid = grid
             refont()
+            // `lh` anywhere may have moved, and in a query.
+            reapplyAll = true
+            for surface in surfaces {
+                surface.root.invalidate(.Measure)
+                change(styles.media(on: surface.slot), on: surface)
+            }
         }
     }
 
@@ -1239,10 +1248,11 @@ public final class Document: ContainerBoxes {
     /// assert(document.fontVariations(for: document.handle(of: font, variations: wide)) == wide)
     /// ```
     public fn fontVariations(for handle: FontHandle) -> FontVariation[] {
-        var index = Int(handle.id) - 1
-        if index < 0 {
+        if handle.id == 0 || handle.id > U64(Int.max) {
             return []
         }
+
+        var index = Int(handle.id) - 1
 
         if let chain = fontChain {
             if index < chain.count {
@@ -1294,10 +1304,11 @@ public final class Document: ContainerBoxes {
     /// assert(document.font(for: FontHandle.unresolved) == none)
     /// ```
     public fn font(for handle: FontHandle) -> Font? {
-        var index = Int(handle.id) - 1
-        if index < 0 {
+        if handle.id == 0 || handle.id > U64(Int.max) {
             return none
         }
+
+        var index = Int(handle.id) - 1
 
         if let chain = fontChain {
             if index < chain.count {
@@ -1510,14 +1521,20 @@ public final class Document: ContainerBoxes {
     public var theme: Theme? {
         get => currentTheme
         set {
+            // A theme does not change once made, so the same one is the same
+            // look: nothing is styled again for it.
+            if newValue === currentTheme {
+                return
+            }
+
             // The types' sheets the new theme replaces, or no longer does.
             var at = 0
             while at < typeSheets.count {
-                let (type, handle, loaded) = typeSheets[at]
+                let (type, handle, loaded, asked) = typeSheets[at]
                 if let was = loaded {
                     let wanted = newValue?.sheet(for: type) ?? type.loaded
                     if wanted !== was {
-                        typeSheets[at] = (type, handle, wanted)
+                        typeSheets[at] = (type, handle, wanted, asked)
                         _ = place(wanted, over: handle)
                     }
                 }
@@ -1568,12 +1585,29 @@ public final class Document: ContainerBoxes {
     /// assert(document.uses(styles) && document.styles.order.count == 2)
     /// ```
     public fn use(_ styles: TypeStyles) {
+        if typeLastUsed === styles {
+            return
+        }
+
+        take(styles)
+        for at in 0..<typeSheets.count {
+            if typeSheets[at].0 === styles {
+                typeSheets[at].3 = true
+                break
+            }
+        }
+
+        typeLastUsed = styles
+    }
+
+    // Loads a type's styles and those it requires, unless it has them.
+    fn take(_ styles: TypeStyles) {
         if uses(styles) {
             return
         }
 
         for each in styles.requires {
-            use(each)
+            take(each)
         }
 
         var place = 0
@@ -1586,7 +1620,7 @@ public final class Document: ContainerBoxes {
             typeSheets.reserveCapacity(32)
         }
 
-        typeSheets.insert((styles, -1, none), at: place)
+        typeSheets.insert((styles, -1, none, false), at: place)
         typesWaiting = true
         restructured()
     }
@@ -1598,9 +1632,8 @@ public final class Document: ContainerBoxes {
             return true
         }
 
-        for (type, _, _) in typeSheets {
+        for (type, _, _, _) in typeSheets {
             if type === styles {
-                typeLastUsed = type
                 return true
             }
         }
@@ -1609,8 +1642,9 @@ public final class Document: ContainerBoxes {
     }
 
     /// Puts a type's styles in the place of others it has, and what they
-    /// require in the place of what the others required, one for one where
-    /// they differ: what hot reload does with a component whose `<style>`
+    /// require in the place of what the others required, but for a sheet
+    /// another type requires or was asked for itself, which stays. What only
+    /// the others required is taken out. It is what hot reload does with a component whose `<style>`
     /// changed (#447). The next style pass is cold. A document that does
     /// not have `old` is not given `new` by this: it takes it with the
     /// first element of the type it shows.
@@ -1633,34 +1667,77 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        if old.requires.count == new.requires.count {
-            for at in 0..<old.requires.count {
-                replace(old.requires[at], with: new.requires[at])
-            }
+        if !uses(old) {
+            return
         }
 
-        var at = 0
-        while at < typeSheets.count {
-            let (type, handle, _) = typeSheets[at]
-            if type === old {
-                var loaded: LoadedSheet? = none
-                if handle >= 0 {
-                    var sheet = new.loaded
-                    if let replaced = currentTheme?.sheet(for: new) {
-                        sheet = replaced
-                    }
+        exchange(old, new)
+        for each in new.requires {
+            take(each)
+        }
 
-                    styles.replace(handle, sheet, resolving: false)
-                    loaded = sheet
+        dropUnasked()
+        typeLastUsed = none
+        restructured()
+    }
+
+    // Puts one type's sheet, and then those it requires, in the place of
+    // another's, where nothing else needs the other's.
+    fn exchange(_ old: TypeStyles, _ new: TypeStyles) {
+        guard let at = typeSheets.firstIndex(where: { $0.0 === old }), old !== new else {
+            return
+        }
+
+        let (_, handle, _, asked) = typeSheets[at]
+        if let there = typeSheets.firstIndex(where: { $0.0 === new }) {
+            // It has the other as well, which nothing asks for now.
+            typeSheets[there].3 = typeSheets[there].3 || asked
+            typeSheets[at].3 = false
+            return
+        }
+
+        var loaded: LoadedSheet? = none
+        if handle >= 0 {
+            let sheet = currentTheme?.sheet(for: new) ?? new.loaded
+            styles.replace(handle, sheet, resolving: false)
+            loaded = sheet
+        }
+
+        typeSheets[at] = (new, handle, loaded, asked)
+        if old.requires.count == new.requires.count {
+            for each in 0..<old.requires.count {
+                let before = old.requires[each]
+                if !typeSheets.contains(where: { $0.0 === before && $0.3 }) && !isRequired(before) {
+                    exchange(before, new.requires[each])
                 }
+            }
+        }
+    }
 
-                typeSheets[at] = (new, handle, loaded)
-                typeLastUsed = none
-                restructured()
-                return
+    // Whether a type the document has requires another's styles.
+    fn isRequired(_ styles: TypeStyles) -> Bool {
+        return typeSheets.contains(where: { held in held.0.requires.contains(where: { $0 === styles }) })
+    }
+
+    // Takes out the sheets nothing needs, those a type required coming after
+    // that type.
+    fn dropUnasked() {
+        var at = typeSheets.count - 1
+        while at >= 0 {
+            let (type, handle, _, asked) = typeSheets[at]
+            if asked || isRequired(type) {
+                at -= 1
+                continue
             }
 
-            at += 1
+            if handle >= 0 {
+                styles.remove(handle, resolving: false)
+            }
+
+            typeSheets.remove(at: at)
+            // One it required may be above its place, where hot reload put
+            // others in the place of the ones before.
+            at = typeSheets.count - 1
         }
     }
 
@@ -1683,7 +1760,7 @@ public final class Document: ContainerBoxes {
         var after = themeSheet
         var at = 0
         while at < typeSheets.count {
-            let (type, handle, _) = typeSheets[at]
+            let (type, handle, _, asked) = typeSheets[at]
             if handle >= 0 {
                 after = handle
             } else {
@@ -1693,7 +1770,7 @@ public final class Document: ContainerBoxes {
                 }
 
                 after = styles.load(sheet, after: after)
-                typeSheets[at] = (type, after, sheet)
+                typeSheets[at] = (type, after, sheet, asked)
             }
 
             at += 1
@@ -2412,6 +2489,12 @@ public final class Document: ContainerBoxes {
     /// assert(document.styleLength(of: list, "--wide") == none && document.styleLength(of: list, "--none") == none)
     /// ```
     public fn styleLength(of element: Element, _ property: String) -> F32? {
+        if property == "font-size" {
+            // Measured against the parent's font as it was applied, and the
+            // root's by the platform's scale.
+            return styleId(of: element, property) == none ? none : element.computedFontSize
+        }
+
         guard let (read, context) = styleValue(of: element, property) else {
             return none
         }
@@ -2493,6 +2576,15 @@ public final class Document: ContainerBoxes {
         var context = LengthContext(fontSize: element.computedFontSize, rootFontSize: root.computedFontSize, viewportWidth: viewWidth, viewportHeight: viewHeight, containersOf: element.node, in: styles)
         context.lineHeight = lineHeight(of: element)
         context.rootLineHeight = lineHeight(of: root)
+        if property == "line-height" {
+            // There `lh` is the parent's, and the initial one above the root.
+            let above = element.parentLink.map({ self.lineHeight(of: $0) }) ?? usedLineHeight(.Normal, Document.initialFontSize, fontChain)
+            context.lineHeight = above
+            if element === root {
+                context.rootLineHeight = above
+            }
+        }
+
         context.fontUnits = fontUnits(element.family, element.orientation)
         context.rootFontUnits = fontUnits(root.family, root.orientation)
         context.rootIsVertical = rootVertical
@@ -2522,8 +2614,11 @@ public final class Document: ContainerBoxes {
     /// one, as `styles.setMedia` does.
     public var owed: Invalidation => owedPasses | engineOwes
 
-    /// How many style passes have resolved anything: what a control that
-    /// reads the cascade (`styleLength`) keeps what it read against, to
+    /// A number that moves whenever `styleLength`, `stylePosition` or
+    /// `styleColor` may answer otherwise: at a style pass that resolved
+    /// anything, and where what lengths are measured against changed (the
+    /// size of a surface or of a query container, `textScale`, the fonts).
+    /// What a control that reads the cascade keeps what it read against, to
     /// read it again only once it may have changed.
     public var styleVersion: Int => stylesChanged
 
@@ -2698,8 +2793,7 @@ public final class Document: ContainerBoxes {
         placeLayout()
         noteShaping()
         if reapplyAll {
-            reapplyAll = false
-            _ = apply(force: true)
+            reapply()
         }
 
         noteProbing()
@@ -2739,6 +2833,8 @@ public final class Document: ContainerBoxes {
                 }
 
                 if !styles.remeasured.isEmpty {
+                    // A length in `cqw` is another now.
+                    stylesChanged += 1
                     applyContained()
                 }
 
@@ -2760,13 +2856,21 @@ public final class Document: ContainerBoxes {
         return ran
     }
 
+    // Every style applied again, where what lengths are measured against
+    // moved and no style did: what was read of one may be another now.
+    @inline(never)
+    fn reapply() {
+        reapplyAll = false
+        stylesChanged += 1
+        _ = apply(force: true)
+    }
+
     // What applying styles left to be done before the tree is laid out:
     // every element applied again where one moved what all may depend on,
     // and the edges of the text on lines others share.
     fn settleApplied() {
         if reapplyAll {
-            reapplyAll = false
-            _ = apply(force: true)
+            reapply()
         }
 
         // Where this pass applied a language or collapsed an element.
@@ -2926,8 +3030,18 @@ public final class Document: ContainerBoxes {
 
     // Lists those of an element's children that are on its lines, and keeps
     // the ones with no box (`display: contents`), whose children are on them
-    // too, for `enlistBoxless`.
+    // too, for `enlistBoxless`. The boxes it generates are on them as well.
     fn enlistChildren(of element: Element) {
+        if generated != none {
+            if let pair = generated!.pair(of: element) {
+                for box in [pair.marker, pair.before, pair.after] as Element?[3] {
+                    if let box {
+                        enlist(box)
+                    }
+                }
+            }
+        }
+
         for i in 0..<element.childCount {
             let child = element.child(at: i)
             enlist(child)
@@ -3153,10 +3267,20 @@ public final class Document: ContainerBoxes {
         // Told after the pass, with every box in place, rather than during
         // it: what they change is owed and run by the next passes.
         if !resizedLast.isEmpty {
+            // Each once, however often it asked (`tellArranged`).
             let told = resizedLast
             resizedLast = []
+            var seen: [Int: Bool] = [:]
             for element in told {
                 if holds(element) {
+                    if told.count > 1 {
+                        if seen[element.node.index] != none {
+                            continue
+                        }
+
+                        seen[element.node.index] = true
+                    }
+
                     element.onResized()
                 }
             }
@@ -3684,6 +3808,11 @@ public final class Document: ContainerBoxes {
     // Whether a text's lines are where the node's fragments put its pieces.
     @inline(never)
     fn fitsPieces(_ laid: TextLayout, _ pens: F32[], _ id: LayoutNodeId, _ count: Int, _ insetX: F32, _ insetY: F32, _ vertical: Bool) -> Bool {
+        if laid.justified || laid.leveled {
+            // As below, of the lines it has.
+            return false
+        }
+
         for k in 0..<count {
             let line = laid.lines[k]
             let piece = layout.textPiece(of: id, at: k)
@@ -4242,9 +4371,9 @@ public final class Document: ContainerBoxes {
 
         if zIndexedCount > 0 && (context || formsContext(element)) {
             let stacked = gather(element, level.visibility, depth)
-            recordStacked(stacked, below: true)
+            recordStacked(stacked, of: element, below: true)
             recordContent(element, level.visibility, depth)
-            recordStacked(stacked, below: false)
+            recordStacked(stacked, of: element, below: false)
         } else {
             recordContent(element, level.visibility, depth)
         }
@@ -4342,9 +4471,9 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // The stacked elements below 0, or above it, each inside the clips of
-    // the ancestors it was found under.
-    fn recordStacked(_ stacked: StackedElement[:], below: Bool) {
+    // The stacked elements of a context below 0, or above it, each inside the
+    // clips and the decorations of the ancestors it was found under.
+    fn recordStacked(_ stacked: StackedElement[:], of top: Element, below: Bool) {
         for each in stacked {
             if below ? each.z > 0 : each.z < 0 {
                 continue
@@ -4362,7 +4491,12 @@ public final class Document: ContainerBoxes {
                 }
             }
 
+            let decorated = enterDecorations(above: each.element, in: top)
             recordOrdered(each.element, each.visibility, each.depth, context: true)
+            for _ in 0..<decorated {
+                leaveDecorations()
+            }
+
             shown = seen
             for clip in each.clips {
                 if clip.paint.endsAtClamp {
@@ -4505,7 +4639,8 @@ public final class Document: ContainerBoxes {
     // Whether it is the root of a stacking context (CSS 2 § 9.9.1,
     // Compositing 1 § 3.2, Transforms 1 § 6): its `z-index` applies and is
     // not `auto`, or its `opacity` is below 1, or it has a `filter`, a
-    // `backdrop-filter`, a mask or a transform, or `isolation: isolate`.
+    // `backdrop-filter`, a mask or a transform, or `isolation: isolate`, or
+    // it is `fixed` or `sticky`.
     fn formsContext(_ element: Element) -> Bool {
         if element.paint.opacity < 1 {
             return true
@@ -4933,9 +5068,14 @@ public final class Document: ContainerBoxes {
         let options = svgRenderOptions(table)
         let scrolled = element.scrollExtent
         if let colour = extras.maskedBackground {
-            openClipMask(element, id, box, radii, Int(extras.maskedClip))
-            recorder.fill(rect: box, with: .Solid(colour))
-            recorder.popMask()
+            let clip = Int(extras.maskedClip)
+            if BackgroundLayer.isMasked(clip) {
+                openClipMask(element, id, box, radii, clip)
+                recorder.fill(rect: box, with: .Solid(colour))
+                recorder.popMask()
+            } else {
+                BackgroundLayer.fill(&recorder, clip, BackgroundLayer.pick(clip, box, padding, content), box, radii, colour)
+            }
         }
 
         nameFonts(&recorder)
@@ -5243,7 +5383,7 @@ public final class Document: ContainerBoxes {
         imagesSeen = ImageTable.namesChanged
         for at in 0..<bySlot.count {
             if let element = bySlot[at] {
-                if element.paint.hasBackgroundImage {
+                if element.paint.hasBackgroundImage || element.paint.extras?.mask != none {
                     element.invalidate(.Draw)
                 }
 
@@ -5342,7 +5482,7 @@ public final class Document: ContainerBoxes {
         let bottom = sides.bottom ? layout.resolvedBorder(of: id, .Bottom) : 0
         let radii = paint.radius > 0 ? fragmentRadii(paint, id, fragment, rect) : .zero
         if paint.hasShadows {
-            fragmentShadows(paint, radii, rect, sides, left, top, right, bottom, false)
+            fragmentShadows(paint, id, fragment, radii, rect, sides, inset: false)
         }
 
         if paint.radius > 0 && sides.hasCorners && rect.width > 0 && rect.height > 0 {
@@ -5359,7 +5499,7 @@ public final class Document: ContainerBoxes {
         }
 
         if paint.hasShadows {
-            fragmentShadows(paint, radii, rect, sides, left, top, right, bottom, true)
+            fragmentShadows(paint, id, fragment, radii, rect, sides, inset: true)
         }
 
         if paint.borderStyled {
@@ -5370,11 +5510,29 @@ public final class Document: ContainerBoxes {
         squareBorder(paint, rect, left, top, right, bottom)
     }
 
-    // A fragment's outer or inset shadows: each fragment casts its own, its
-    // corners rounded only on the sides it carries.
+    // A fragment's outer or inset shadows: those of the box it is a part of,
+    // which is cut where the box was (CSS Fragmentation 3 § 5.4: no shadow is
+    // drawn at a broken edge). One that carries every side casts its own.
     @inline(never)
-    fn fragmentShadows(_ paint: PaintStyle, _ radii: CornerRadii, _ rect: RectF, _ sides: FragmentSides, _ left: F32, _ top: F32, _ right: F32, _ bottom: F32, _ inset: Bool) {
-        shadows(paint, rect, sides.rounded(radii), left, top, right, bottom, inset)
+    fn fragmentShadows(_ paint: PaintStyle, _ id: LayoutNodeId, _ fragment: LayoutFragment, _ radii: CornerRadii, _ rect: RectF, _ sides: FragmentSides, inset: Bool) {
+        let left = layout.resolvedBorder(of: id, .Left)
+        let top = layout.resolvedBorder(of: id, .Top)
+        let right = layout.resolvedBorder(of: id, .Right)
+        let bottom = layout.resolvedBorder(of: id, .Bottom)
+        if sides.left && sides.top && sides.right && sides.bottom {
+            shadows(paint, rect, radii, left, top, right, bottom, inset)
+            return
+        }
+
+        // As far as any shadow goes on the sides it carries.
+        let far: F32 = 65536
+        let minX = rect.x - (sides.left ? far : 0)
+        let minY = rect.y - (sides.top ? far : 0)
+        let maxX = rect.x + rect.width + (sides.right ? far : 0)
+        let maxY = rect.y + rect.height + (sides.bottom ? far : 0)
+        recorder.pushClip(rect: RectF(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+        shadows(paint, strip(id, fragment, rect), radii, left, top, right, bottom, inset)
+        recorder.popClip()
     }
 
     // A fragment with a rounded corner on at least one side: its background
@@ -5409,7 +5567,7 @@ public final class Document: ContainerBoxes {
         }
 
         if paint.hasShadows {
-            fragmentShadows(paint, radii, rect, sides, left, top, right, bottom, true)
+            fragmentShadows(paint, id, fragment, radii, rect, sides, inset: true)
         }
 
         if left == 0 && top == 0 && right == 0 && bottom == 0 {
@@ -5445,14 +5603,16 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        if element.paint.radius > 0 && !element.paint.cornered && left > 0 && left == top && left == right && left == bottom
+        if element.paint.radius > left / 2 && !element.paint.cornered && left > 0 && left == top && left == right && left == bottom
             && element.paint.borderLeft == element.paint.borderTop && element.paint.borderLeft == element.paint.borderRight && element.paint.borderLeft == element.paint.borderBottom {
             // A rounded box with one border all round is stroked along its
             // curve, at the middle of the band, so that the corners follow
-            // the background's rather than standing square over them.
+            // the background's rather than standing square over them. Only
+            // where that curve has a radius: a border twice as thick as the
+            // corner has no curve in its middle, and one outside.
             let half = left / 2
             let inner = RectF(x: box.x + half, y: box.y + half, width: box.width - left, height: box.height - left)
-            let radius = element.paint.radius > half ? element.paint.radius - half : 0
+            let radius = element.paint.radius - half
             recorder.stroke(roundedRect: inner, radiusX: radius, radiusY: radius, Stroke(width: left), with: .Solid(element.paint.borderLeft))
             return
         }
@@ -5559,7 +5719,11 @@ public final class Document: ContainerBoxes {
 
         let inner = outline.inner(element.box)
         for (outward, thick, style, colour) in outline.bands {
-            if style != .Solid || element.paint.cornered {
+            // An offset below zero may leave a curve outside the band and none
+            // in its middle.
+            let round = StyleOutline.grown(element.paint.radius, by: outline.offset + outward + thick / 2)
+            let isCurvedOutside = round <= 0 && StyleOutline.grown(element.paint.radius, by: outline.offset + outward + thick) > 0
+            if style != .Solid || element.paint.cornered || isCurvedOutside {
                 StyledBorder(
                     box: StyleOutline.grown(inner, by: outward + thick),
                     radii: StyleOutline.grown(element.paint.radii, by: outline.offset + outward + thick),
@@ -5572,7 +5736,6 @@ public final class Document: ContainerBoxes {
             }
 
             let rect = StyleOutline.grown(inner, by: outward + thick / 2)
-            let round = StyleOutline.grown(element.paint.radius, by: outline.offset + outward + thick / 2)
             if round > 0 {
                 recorder.stroke(roundedRect: rect, radiusX: round, radiusY: round, Stroke(width: thick), with: .Solid(colour))
             } else {
@@ -5834,8 +5997,8 @@ public final class Document: ContainerBoxes {
 
     // The four corners where the style holds a writing-relative one
     // (`border-start-start-radius`), which is the corner on the sides the
-    // direction and the writing mode give and, as a writing-relative margin does, wins over
-    // that corner's own property.
+    // direction and the writing mode give. Of it and that corner's own
+    // property the style holds the one that won the cascade (`LogicalSides`).
     fn logicalRadiiOf(_ style: ComputedStyle, _ context: LengthContext, _ rightToLeft: Bool, into made: inout PaintStyle) {
         let logical = paintIds.logicalRadii
         let physical = paintIds.radii
@@ -6103,6 +6266,18 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        if positioned {
+            // One whose `z-index` is `auto` forms a context too (CSS
+            // Positioned Layout 3 § 2.2).
+            if let word = paintKeyword(style, ids.position) {
+                if word == ids.fixed || word == ids.sticky {
+                    let entry = placed ?? PaintStacking()
+                    entry.isolates = true
+                    placed = entry
+                }
+            }
+        }
+
         guard let found = placed else {
             return
         }
@@ -6222,9 +6397,10 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // The background colour drawn through the text or the border's area where
-    // the bottom layer's clip is that (CSS Backgrounds 3 § 2.2: the colour is
-    // clipped as the bottom layer is): moved from `hasBackground` to the
+    // The background colour drawn in the padding or the content box, or
+    // through the text or the border's area, where the bottom layer's clip is
+    // that (CSS Backgrounds 3 § 2.2: the colour is clipped as the bottom
+    // layer is): moved from `hasBackground` to the
     // layers' drawing.
     @inline(never)
     fn maskedClipOf(_ style: ComputedStyle, _ context: LengthContext, into made: inout PaintStyle) {
@@ -6243,7 +6419,7 @@ public final class Document: ContainerBoxes {
 
         let bottom = clips[(layers > 0 ? layers - 1 : 0) % clips.count]
         let clip = BackgroundLayer.clipOf(bottom, styles.parser.keywords) ?? BackgroundLayer.borderBox
-        if BackgroundLayer.isMasked(clip) {
+        if BackgroundLayer.isMasked(clip) || clip == BackgroundLayer.paddingBox || clip == BackgroundLayer.contentBox {
             made.hasBackground = false
             made.inlineBackground = false
             made.hasBackgroundImage = true
@@ -6835,6 +7011,34 @@ public final class Document: ContainerBoxes {
                 }
             }
         }
+    }
+
+    // Opens the decorations of the ancestors an element is drawn apart from,
+    // those between it and its stacking context's root, the outermost first;
+    // how many, for as many `leaveDecorations`.
+    @inline(never)
+    fn enterDecorations(above element: Element, in top: Element) -> Int {
+        var opened: Element[] = []
+        var above = element.parentLink
+        while let owner = above {
+            if owner === top {
+                break
+            }
+
+            if owner.paint.changesDecorations {
+                opened.append(owner)
+            }
+
+            above = owner.parentLink
+        }
+
+        var at = opened.count - 1
+        while at >= 0 {
+            enterDecorations(opened[at])
+            at -= 1
+        }
+
+        return opened.count
     }
 
     // Empties what a draw left open, which only one cut short leaves: a
@@ -10000,6 +10204,10 @@ public final class Document: ContainerBoxes {
             // A leaf with no text and a size of its own (`naturalSize`)
             // is measured by that size.
             if leaf && !wants && element.naturalSize != none {
+                if generated != none {
+                    dropBoxes(of: element)
+                }
+
                 if element.sizing {
                     layout.markDirty(id)
                     return false
@@ -10031,6 +10239,10 @@ public final class Document: ContainerBoxes {
                 element.sizing = false
                 layout.setMeasureFunction(id, none)
                 moved = true
+                if styles.namesPseudoElements || styles.namesListItems {
+                    // It may make boxes now, which a style pass looks for.
+                    element.invalidate(.Style)
+                }
             }
         }
 
@@ -10617,6 +10829,16 @@ public final class Document: ContainerBoxes {
     // A box given its content: made where its element has none of the
     // kind, or given what moved. 1 where it applied a style to it.
     fn fill(_ element: Element, _ pseudo: PseudoElement, _ existing: GeneratedBox?, _ read: GeneratedContent) -> Int {
+        if element.isSizedByItself {
+            // A replaced element's content is what it shows, and it makes no
+            // boxes beside that (CSS Content 3 § 1.2).
+            if let box = existing {
+                drop(box)
+            }
+
+            return 0
+        }
+
         // What counts is given its text by the walk after this pass.
         var text = read.counts ? (existing?.text ?? "") : read.text(element)
         if read.image != none {
@@ -10742,6 +10964,17 @@ public final class Document: ContainerBoxes {
         }
 
         rehouseText(element)
+    }
+
+    // Drops every box an element generated: one that has a size of its own
+    // now (`fill`).
+    @inline(never)
+    fn dropBoxes(of element: Element) {
+        for pseudo in [.Marker, .Before, .After] as PseudoElement[3] {
+            if let box = generated?.pair(of: element)?.box(pseudo) {
+                drop(box)
+            }
+        }
     }
 
     // A box out of the style store and the document's tables; its layout
