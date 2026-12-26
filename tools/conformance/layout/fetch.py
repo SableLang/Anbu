@@ -51,6 +51,8 @@ borders and aspect ratio are all in scope and are never marked.
     "scrollbar"              a non-zero scrollbar width that takes up space
     "overflow-scroll"        overflow:scroll on either axis
     "contain"                the `contain` property (Taffy only)
+    "table"                  display:table, table-row or table-cell (WPT only)
+    "inline"                 display:inline or inline-block (WPT only)
     "text-align"             the `text-align` property (Taffy only, block layout)
     "vertical-writing-mode"  writing-mode:vertical-* (Taffy only)
     "flex-balance"           flex-wrap:balance / flex-line-count, from CSS
@@ -65,9 +67,10 @@ Raising the pinned revisions
 --------------------------------------------------------------------------------
 Pick the new commit, put its FULL sha in YOGA_REVISION / TAFFY_REVISION below,
 re-run this script, and say in the commit message why the revision was raised and
-how the case counts moved. Nothing else needs changing unless the suites change
-shape -- if they do, the parser will say so by marking cases "unparsed" rather
-than dropping them.
+how the case counts moved. The counts stand beside each suite in SUITES, and the
+script ends with an error where they differ from what it read. If a suite changes
+shape, the parser marks cases "unparsed" rather than dropping them, and that
+count moves.
 """
 
 import argparse
@@ -79,19 +82,24 @@ import os
 import re
 import sys
 import tarfile
-import urllib.request
+import zlib
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import download  # noqa: E402 (tools/conformance/download.py)
 
 # --- The pinned revisions -----------------------------------------------------
-# A full commit sha each. See "Raising the pinned revisions" above.
+# A full commit sha each. See "Raising the pinned revisions" above. The
+# SHA-256 of an archive is over the names and bytes of the files that are read
+# (`files_digest`), and not over the archive, which GitHub may pack otherwise
+# another day.
 
 YOGA_OWNER_REPO = "facebook/yoga"
 YOGA_REVISION = "3a201ff472877df6558e05a1719edd273c2373e7"
+YOGA_SHA256 = "b8670db85fa2e77c488751e0d08cf5f466b6ab049edc9b7539c63c419031b2d4"
 
 TAFFY_OWNER_REPO = "DioxusLabs/taffy"
 TAFFY_REVISION = "497de49c200daee81a18ce627bec98d5340ae57a"
+TAFFY_SHA256 = "e8fa7ed75769831ac1c7dfd2b5e8d69710c9fbc988bf41c9f4f2cb81697e7051"
 
 GENERATOR = "tools/conformance/layout/fetch.py"
 
@@ -99,9 +107,6 @@ GENERATOR = "tools/conformance/layout/fetch.py"
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CODELOAD = "https://codeload.github.com/{owner_repo}/tar.gz/{revision}"
-
-# A generic client name: never anything about the user or their project.
-USER_AGENT = "anbu-conformance-fetch/1 (python-urllib)"
 
 
 # ==============================================================================
@@ -117,22 +122,6 @@ def member_is_safe(name):
         return False
     parts = name.replace("\\", "/").split("/")
     return not any(p in ("", ".", "..") for p in parts)
-
-
-def fetch_tarball(url, cache_path, use_cache):
-    """Return the tarball's bytes, from the cache when it is there."""
-    if use_cache and os.path.exists(cache_path):
-        with open(cache_path, "rb") as handle:
-            return handle.read(), True
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    data = download.read(request)
-    if use_cache:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        tmp = cache_path + ".part"
-        with open(tmp, "wb") as handle:
-            handle.write(data)
-        os.replace(tmp, cache_path)
-    return data, False
 
 
 def read_members(data, keep):
@@ -155,6 +144,33 @@ def read_members(data, keep):
                 continue
             out[relative] = handle.read()
     return out
+
+
+def files_digest(files):
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        digest.update(path.encode("utf-8") + b"\0" + len(files[path]).to_bytes(8, "big") + files[path])
+    return digest.hexdigest()
+
+
+def fetch_archive(spec, suite, cache_dir, use_cache):
+    """The files of an archive that are read, its address, their digest, and
+    whether it came from the cache."""
+
+    def accept(data):
+        try:
+            files = read_members(data, spec["keep"])
+        except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+            raise download.Refused("a damaged archive: %s" % error) from None
+        found = files_digest(files)
+        if found != spec["sha256"]:
+            raise download.Refused("SHA-256 %s over its %d files, expected %s" % (found, len(files), spec["sha256"]))
+        return files
+
+    url = CODELOAD.format(owner_repo=spec["owner_repo"], revision=spec["revision"])
+    path = os.path.join(cache_dir, "%s-%s.tar.gz" % (suite, spec["revision"]))
+    files, cached = download.cached(url, path, accept, use_cache)
+    return files, url, spec["sha256"], cached
 
 
 def decode(raw):
@@ -208,9 +224,21 @@ class Unparsed(Exception):
     """Raised when the parser cannot fully understand a case."""
 
 
-# The parser is strict on purpose: when a suite changes shape, a case is kept and
-# marked "unparsed" with a note rather than dropped or crashing the run.
-PARSE_ERRORS = (Unparsed, ValueError, KeyError, IndexError, TypeError)
+def converted(convert, placeholder):
+    """`convert()`, or `placeholder(note)` where it cannot read the case.
+
+    The parser is strict on purpose: when a suite changes shape, a case is kept
+    and marked "unparsed" with a note rather than dropped. An error of any kind
+    is one case's, a division by zero or a page nested too deep among them, so
+    that the others are still written; and so is a number JSON has none for."""
+    try:
+        case = convert()
+        json.dumps(case, allow_nan=False)
+        return case
+    except Unparsed as error:
+        return placeholder(str(error))
+    except Exception as error:  # noqa: BLE001
+        return placeholder("%s: %s" % (type(error).__name__, error))
 
 
 def unparsed_case(name, path, direction, note, defaults):
@@ -361,6 +389,10 @@ YOGA_EDGE_KEYS = {
 _NUM = r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?f?"
 
 YOGA_TEST_RE = re.compile(r"^TEST\(YogaTest, ([A-Za-z_]\w*)\) \{$")
+# The head of a test however it is written: of another macro or fixture, or
+# broken over lines.
+YOGA_ANY_TEST_RE = re.compile(r"^\s*(?:[A-Z]+_)*TEST(?:_[A-Z]+)*\s*(?:\(|$)")
+YOGA_ANY_NAME_RE = re.compile(r"^\s*\w+\s*\(\s*\w+\s*,\s*(\w+)")
 YOGA_NEW_RE = re.compile(r"^YGNodeRef (\w+) = YGNodeNewWithConfig\(config\);$")
 YOGA_INSERT_RE = re.compile(r"^YGNodeInsertChild\((\w+), (\w+), (\d+)\);$")
 YOGA_CONTEXT_RE = re.compile(r'^YGNodeSetContext\((\w+), \(void\*\)"(.*)"\);$')
@@ -470,21 +502,34 @@ def yoga_apply_style(node, setter, args):
 
 
 def yoga_split_test(text):
-    """Yield (name, body_lines) for each TEST(YogaTest, ...) in a file."""
-    lines = text.split("\n")
+    """Yield (name, body_lines, why) for each gtest test in a file: `why` it
+    cannot be read, and no body, for one that does not start or end as they
+    do."""
+    lines = text.replace("\r\n", "\n").split("\n")
     index = 0
     while index < len(lines):
-        match = YOGA_TEST_RE.match(lines[index])
+        start = index
+        index += 1
+        match = YOGA_TEST_RE.match(lines[start])
         if match is None:
-            index += 1
+            if YOGA_ANY_TEST_RE.match(lines[start]):
+                head = " ".join(lines[start : start + 4])
+                name = YOGA_ANY_NAME_RE.match(head)
+                yield (
+                    name.group(1) if name else "line-%d" % (start + 1),
+                    None,
+                    "a test that starts %r" % lines[start].strip()[:72],
+                )
             continue
         body = []
-        index += 1
-        while index < len(lines) and lines[index] != "}":
+        while index < len(lines) and lines[index] != "}" and not YOGA_ANY_TEST_RE.match(lines[index]):
             body.append(lines[index])
             index += 1
+        if index == len(lines) or lines[index] != "}":
+            yield match.group(1), None, "a test with no end"
+            continue
         index += 1
-        yield match.group(1), body
+        yield match.group(1), body, None
 
 
 def yoga_parse_test(body):
@@ -600,6 +645,9 @@ def yoga_parse_test(body):
 
 def yoga_node_json(node, defaults):
     style = dict(defaults)
+    if "flex" in node.style:
+        # `flex` is what they come to where they are not set themselves.
+        del style["flexGrow"], style["flexShrink"]
     style.update(node.style)
     out = {"style": style}
     if node.measure is not None:
@@ -657,13 +705,17 @@ def convert_yoga(files):
     cases = []
     for path in sorted(files):
         text = decode(files[path])
-        for name, body in yoga_split_test(text):
+        for name, body, why in yoga_split_test(text):
+            def refused(note, name=name, direction="ltr"):
+                return unparsed_case(name, path, direction, note, YOGA_DEFAULTS)
+
+            if body is None:
+                cases.append(refused(why))
+                continue
             try:
                 root, blocks = yoga_parse_test(body)
-            except PARSE_ERRORS as error:
-                cases.append(
-                    unparsed_case(name, path, "ltr", str(error), YOGA_DEFAULTS)
-                )
+            except Exception as error:  # noqa: BLE001 (see `converted`)
+                cases.append(refused(str(error)))
                 continue
 
             seen = set()
@@ -672,8 +724,9 @@ def convert_yoga(files):
                 while case_name in seen:
                     case_name += "'"
                 seen.add(case_name)
-                try:
-                    case = {
+
+                def convert():
+                    return {
                         "name": case_name,
                         "file": path,
                         "direction": direction,
@@ -682,12 +735,8 @@ def convert_yoga(files):
                         "root": yoga_node_json(root, YOGA_DEFAULTS),
                         "expected": yoga_expected_json(root, layouts),
                     }
-                except PARSE_ERRORS as error:
-                    case = unparsed_case(
-                        case_name, path, direction, str(error), YOGA_DEFAULTS
-                    )
-                    case["viewport"] = viewport
-                cases.append(case)
+
+                cases.append(converted(convert, lambda note: refused(note, case_name, direction)))
     return cases, len(files)
 
 
@@ -912,14 +961,15 @@ def taffy_child_elements(element, name=None):
 def taffy_viewport_axis(text):
     value = text.strip()
     # max-content is Taffy's "undefined / shrink to fit" available space.
-    if value in ("max-content", "min-content", "auto"):
+    if value in ("max-content", "auto"):
         return None
+    # A min-content viewport is another question, which a case cannot ask.
     if value.endswith("px"):
         return float(value[:-2])
     raise Unparsed("could not read the viewport size %r" % value)
 
 
-def taffy_style(attrs, case_direction):
+def taffy_style(attrs, parent_direction):
     style = dict(TAFFY_DEFAULTS)
     used = set(TAFFY_HANDLED_ELSEWHERE)
 
@@ -927,10 +977,8 @@ def taffy_style(attrs, case_direction):
         used.add(attr)
         if attr in attrs:
             style[key] = camel(attrs[attr])
-    # Taffy's align-self / justify-self are Option<AlignSelf>; "auto" and an
-    # absent attribute are the same "inherit from the container" state.
-    if style.get("alignSelf") == "normal":
-        style["alignSelf"] = "auto"
+    # `normal` stays itself, for align-self and justify-self too: `auto` is
+    # what takes the container's.
 
     for attr, key in TAFFY_SIZE_ATTRS.items():
         used.add(attr)
@@ -967,8 +1015,7 @@ def taffy_style(attrs, case_direction):
     ):
         used.add(attr)
         if attr in attrs:
-            value = camel(attrs[attr])
-            style[key] = "auto" if value == "normal" else value
+            style[key] = camel(attrs[attr])
 
     for attr, key in (("float", "float"), ("clear", "clear"), ("contain", "contain")):
         used.add(attr)
@@ -998,9 +1045,9 @@ def taffy_style(attrs, case_direction):
         if attr in attrs:
             style.setdefault(key, {})[side] = attrs[attr].strip()
 
-    # `direction` is set on every node by the generator; it is written only when
-    # it differs from the case's own direction, which is the default.
-    if attrs.get("direction", case_direction) != case_direction:
+    # `direction` is set on every node by the generator; it is written only where
+    # it differs from the parent's, as a box of a layout tree inherits it.
+    if attrs.get("direction", parent_direction) != parent_direction:
         style["direction"] = attrs["direction"]
 
     unknown = sorted(set(attrs) - used)
@@ -1009,26 +1056,31 @@ def taffy_style(attrs, case_direction):
     return style
 
 
-def taffy_node_json(element, case_direction, features):
+def taffy_node_json(element, parent_direction, features):
     if element.name not in ("div", "text"):
         raise Unparsed("unknown input element <%s>" % element.name)
-    style = taffy_style(element.attrs, case_direction)
+    style = taffy_style(element.attrs, parent_direction)
+    direction = element.attrs.get("direction", parent_direction)
+    if direction not in ("ltr", "rtl"):
+        raise Unparsed("unknown direction %r" % direction)
     out = {"style": style}
+    mode = element.attrs.get("writing-mode", "horizontal-tb")
+    if mode not in WPT_WRITING_MODES:
+        raise Unparsed("writing-mode: %s" % mode)
 
     children = taffy_child_elements(element)
     if children:
         if element.text.strip():
             raise Unparsed("an element with both text and child elements")
         out["children"] = [
-            taffy_node_json(child, case_direction, features) for child in children
+            taffy_node_json(child, direction, features) for child in children
         ]
     else:
         text = element.text.strip()
         if text:
             # Every non-empty leaf is given the Ahem text measure function;
             # the writing mode defaults to horizontal.
-            mode = element.attrs.get("writing-mode", "horizontal-tb")
-            vertical = "vertical" in mode
+            vertical = mode != "horizontal-tb"
             out["measure"] = {
                 "kind": "text",
                 "text": text,
@@ -1037,6 +1089,9 @@ def taffy_node_json(element, case_direction, features):
             features.add("text")
             if vertical:
                 features.add("vertical-writing-mode")
+    if mode != "horizontal-tb" and "measure" not in out:
+        # Only a leaf's measure says one.
+        raise Unparsed("writing-mode: %s on a box with no text" % mode)
 
     # Feature detection, from the attributes as written.
     attrs = element.attrs
@@ -1151,20 +1206,22 @@ def convert_taffy(files):
     """Convert the Taffy XML fixtures to cases. Returns (cases, file_count)."""
     cases = []
     for path in sorted(files):
-        try:
-            case = convert_taffy_case(path, decode(files[path]))
-        except PARSE_ERRORS as error:
-            case = unparsed_case(
-                os.path.splitext(os.path.basename(path))[0],
-                path,
-                "rtl" if path.endswith("_rtl.xml") else "ltr",
-                str(error),
-                TAFFY_DEFAULTS,
+        cases.append(
+            converted(
+                lambda: convert_taffy_case(path, decode(files[path])),
+                lambda note: unparsed_case(
+                    os.path.splitext(os.path.basename(path))[0],
+                    path,
+                    "rtl" if path.endswith("_rtl.xml") else "ltr",
+                    note,
+                    TAFFY_DEFAULTS,
+                ),
             )
-        cases.append(case)
+        )
 
     # Taffy's names repeat across the test groups; make the duplicates unique by
-    # the group they come from, deterministically.
+    # the group they come from, deterministically. Two of one name in one group
+    # are told apart by nothing, which `run_suite` finds.
     by_name = {}
     for case in cases:
         by_name.setdefault(case["name"], []).append(case)
@@ -1201,7 +1258,8 @@ def convert_taffy(files):
 # elements. A <div> holding one word of text in Ahem is a measured leaf
 # whose measure carries the font size (`wpt_text_measure`). A file the
 # converter cannot read whole -- other text, an element other than <div>,
-# <span> and <br>, a selector or property it does not know, an external stylesheet, an
+# <span> and <br> (and a <p> of prose above the checked boxes, which is left
+# out, `wpt_is_prose`), a selector or property it does not know, an external stylesheet, an
 # assertion it cannot express -- is kept as an "unparsed" case with a note
 # saying why, so the test that reads it skips with that reason.
 
@@ -1209,47 +1267,74 @@ WPT_OWNER_REPO = "web-platform-tests/wpt"
 WPT_REVISION = "e18fbe34b8b26992a6908709dcdbc29f663f9228"
 WPT_RAW = "https://raw.githubusercontent.com/{owner_repo}/{revision}/{path}"
 
-WPT_FILES = (
-    "css/CSS2/floats/zero-space-between-floats-001.html",
-    "css/CSS2/floats/zero-space-between-floats-002.html",
-    "css/CSS2/floats/zero-space-between-floats-003.html",
-    "css/CSS2/floats/zero-space-between-floats-004.html",
-    "css/CSS2/normal-flow/auto-margins-used-values-with-floats.tentative.html",
-    "css/css-align/blocks/align-content-block-float-001.html",
-    "css/css-grid/grid-model/grid-float-002.html",
-    "css/css-overflow/scrollable-overflow-float.html",
-    "css/css-ruby/br-clear-all-000.html",
-    "css/css-sizing/keyword-sizes-on-floated-element.html",
-    "css/css-sizing/table-percentage-max-width-beside-float.html",
-    "css/css-sizing/table-percentage-min-width-below-float.html",
-    "css/css-sizing/table-percentage-min-width-beside-float.html",
-) + tuple(
+# Each with the SHA-256 of its bytes at that revision.
+WPT_FILES = {
+    "css/CSS2/floats/zero-space-between-floats-001.html":
+        "3525c325772b132120cf517640aba684a00e84d46ca4ad63085128ed78c255f7",
+    "css/CSS2/floats/zero-space-between-floats-002.html":
+        "4cedcc06ffc4fc0af9b2efd0b0ec18be059c1afa4b480ba8c400bb03279e9016",
+    "css/CSS2/floats/zero-space-between-floats-003.html":
+        "e37c72064a6d1e2b420054a69338a5c7eed48f6c04361de67e53e6ab8a3849ed",
+    "css/CSS2/floats/zero-space-between-floats-004.html":
+        "af23e65331e01c9e84cf294bb16171db32ddf65c0518a03b18dfc2e4a03da5ac",
+    "css/CSS2/normal-flow/auto-margins-used-values-with-floats.tentative.html":
+        "eefb9d0a04cf8a35931662550b42bd7eea16e5a68559c0c4d9878f67605fe9fa",
+    "css/css-align/blocks/align-content-block-float-001.html":
+        "b703bfb52c69b9cb4e55165691a63ca947d8bab88b2a52d447612f34b9e04753",
+    "css/css-grid/grid-model/grid-float-002.html":
+        "6a35945fb93e4e5e3aa6cfb9458f87eae48912abc7bba3bfb0e869076b06aafd",
+    "css/css-overflow/scrollable-overflow-float.html":
+        "dc77162f18e2583b3042c6b143ddbb7a2467eeceb1a0d81a5f2ece0e03806533",
+    "css/css-ruby/br-clear-all-000.html":
+        "f8a2309235c1fd50a0daf7d33982c041759fee7f89fb869897e04734d9d7d4e5",
+    "css/css-sizing/keyword-sizes-on-floated-element.html":
+        "6fd6448a07f806e2b971a8b576717568e6eb86fba4868c52a51b937a27e918b2",
+    "css/css-sizing/table-percentage-max-width-beside-float.html":
+        "4fde7c7776c3a0039a81d8682e06dce1fecac6c2f9932d2944a5cb3154fccc94",
+    "css/css-sizing/table-percentage-min-width-below-float.html":
+        "30dddd597243ab44d99476e1adc25d26ef606db8ef06b3d1f3d1d235b10bc6de",
+    "css/css-sizing/table-percentage-min-width-beside-float.html":
+        "34154c71842cceab6703c2d22c099cfa31fae6a51c0455a1cd2489c61fb66c47",
     # Every check-layout test of subgrids (CSS Grid 2 § 9) at WPT_REVISION:
     # the directory's other tests are reftests, crash tests and parsing
     # tests. `placement-invalidation-001.html` is left out because a script
     # changes the grid before it checks, and the converter reads the markup
     # as written; `SubgridTests` restates it.
-    "css/css-grid/subgrid/" + name
-    for name in (
-        "align-self-baseline-with-subgrid-mbp.html",
-        "alignment-in-subgridded-axes-001.html",
-        "subgrid-baseline-005.html",
-        "subgrid-baseline-006.html",
-        "subgrid-baseline-007.html",
-        "subgrid-baseline-008.html",
-        "subgrid-baseline-009.html",
-        "subgrid-baseline-010.html",
-        "subgrid-baseline-011.html",
-        "subgrid-baseline-013.html",
-        "subgrid-baseline-014.html",
-        "subgrid-baseline-015.html",
-        "subgrid-baseline-016.html",
-        "subgrid-baseline-017.html",
-        "subgrid-baseline-018.html",
-        "subgrid-item-aspect-ratio-001.html",
-        "subgridded-axis-content-distribution-001.html",
-    )
-)
+    "css/css-grid/subgrid/align-self-baseline-with-subgrid-mbp.html":
+        "9b5049aa7138cfe6913076d0c11b548ecc042e76994a63a7e7cd1ae2868dfe89",
+    "css/css-grid/subgrid/alignment-in-subgridded-axes-001.html":
+        "b2041131aa5db03206def1a3b3c84bbfaa6bbf76408418a8962b068fff92d6f2",
+    "css/css-grid/subgrid/subgrid-baseline-005.html":
+        "cccbaca7fce35b37084a583a808d3b1d65237ae1c27931eab21d8edce86eb701",
+    "css/css-grid/subgrid/subgrid-baseline-006.html":
+        "0f16a75517c657c9dc0de0d29d74dd18419f899056997df0f05007a8feb669fe",
+    "css/css-grid/subgrid/subgrid-baseline-007.html":
+        "c34fcf29235f165d7721ee0a912f73ea13be1b7c3d108e3b1a6e0efbc1e0b818",
+    "css/css-grid/subgrid/subgrid-baseline-008.html":
+        "af8a1188c2a53b28dcaddace0fd675cdcb1882fa6a874cfa411fed18e0b1f35f",
+    "css/css-grid/subgrid/subgrid-baseline-009.html":
+        "82d098d0045fdfd03ed4cf1305db1d24ad107a68675dad0f847800a988d38ec5",
+    "css/css-grid/subgrid/subgrid-baseline-010.html":
+        "cfd132660287e6eb9c3b30698c36cd0bd7ee3b21b7fb7f065d19065ca38cbef5",
+    "css/css-grid/subgrid/subgrid-baseline-011.html":
+        "28861b5695c40321893a982cdd7486ecb19b009da21fea0559793d26d77f4752",
+    "css/css-grid/subgrid/subgrid-baseline-013.html":
+        "f3a1078698915d6c2102c452344647d5d6352b4c993de2a55b1107b885a6ac08",
+    "css/css-grid/subgrid/subgrid-baseline-014.html":
+        "056f8c4e648d5dd3c8a09e2d938f63fcd9bb50b46ec1e2ca781992ce3e141c29",
+    "css/css-grid/subgrid/subgrid-baseline-015.html":
+        "86747a53ac779a3006cf0b007ac5fb988a8ce24ed4809584e6d38ff2ec905a74",
+    "css/css-grid/subgrid/subgrid-baseline-016.html":
+        "4d3e4fefcdd7e2e50ec17924571ddc0de160b952f9056c783f6eb5822a26e9ea",
+    "css/css-grid/subgrid/subgrid-baseline-017.html":
+        "91f14d597a87e68fce91a7857dc48a722d3d981e32ca522e54fa0026e59abfbe",
+    "css/css-grid/subgrid/subgrid-baseline-018.html":
+        "7672678fd22a15a014af7866c1ecf2e228544820f0edda6a9318b54835773b1b",
+    "css/css-grid/subgrid/subgrid-item-aspect-ratio-001.html":
+        "3847e86f89d5a3c9c076ed6c8127a6a1956001e58dbb544faf78a580102ddc2f",
+    "css/css-grid/subgrid/subgridded-axis-content-distribution-001.html":
+        "d114645d3296c8793d0f274f18b71d7dafc5837a8fb8b4fa2f45a97702e7b6c5",
+}
 
 # WPT's window, and the body's margin in every UA stylesheet.
 WPT_VIEWPORT_WIDTH = 800.0
@@ -1351,13 +1436,34 @@ WPT_BORDER_STYLES = {
     "groove", "ridge", "inset", "outset",
 }
 
+WPT_COLOUR_RE = re.compile(r"^(?:#[0-9A-Fa-f]+|[A-Za-z]+|(?:rgb|hsl)a?\([^()]*\))$")
+
 # One compound selector: a type, then ids, classes and `:nth-child(<n>)`.
 WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*|\*)?((?:[.#][A-Za-z_][\w-]*|:nth-child\(\d+\))*)$")
 WPT_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
 
+# The attributes read, or that change no box: any other refuses the page, as
+# `dir` and `hidden` would change it. The `data-` ones are the assertions,
+# each looked at in `wpt_node`.
+WPT_ATTRIBUTES = {"class", "id", "style", "title", "lang"}
+
+# What the scripts of a page may do: load the harness, and check the layout as
+# it is, once the page or its fonts are there. One that does more may change
+# the page before it is measured.
+WPT_SCRIPT_SOURCES = {
+    "/resources/testharness.js",
+    "/resources/testharnessreport.js",
+    "/resources/check-layout-th.js",
+}
+_CHECK = r"checkLayout\(\s*(?:'[^']*'|\"[^\"]*\")\s*(?:,\s*(?:true|false)\s*)?\)"
+WPT_SCRIPT_RE = re.compile(r"^(?:document\.fonts\.ready\.then\(\s*\(\)\s*=>\s*" + _CHECK + r"\s*\)|" + _CHECK + r")?\s*;?$")
+
+
 class WptElement:
-    __slots__ = ("tag", "attrs", "children", "text", "parent", "spaced")
+    # `place` is which child of its parent it is, from 1, the elements that
+    # are not kept (<script>, <style>) counted; `count` how many it has.
+    __slots__ = ("tag", "attrs", "children", "text", "parent", "spaced", "place", "count")
 
     def __init__(self, tag, attrs, parent):
         self.tag = tag
@@ -1367,6 +1473,11 @@ class WptElement:
         self.parent = parent
         # Whether white space comes after it, before its next sibling.
         self.spaced = False
+        self.count = 0
+        self.place = 1
+        if parent is not None:
+            parent.count += 1
+            self.place = parent.count
 
 
 class WptDocument(html.parser.HTMLParser):
@@ -1377,7 +1488,12 @@ class WptDocument(html.parser.HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
+        # The root element, whose first child is the <head> there is even
+        # where none is written.
+        self.html = WptElement("html", {}, None)
+        self.html.count = 1
         self.body = None
+        self.scripts = []
         self.stack = []
         self.sheets = []
         self.links = []
@@ -1386,26 +1502,35 @@ class WptDocument(html.parser.HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = {k: (v if v is not None else "") for k, v in attrs}
+        if tag in ("style", "script", "link") and self.stack:
+            self.stack[-1].count += 1
         if tag == "style":
             self.in_style = True
             self.sheets.append("")
             return
         if tag == "script":
             self.in_script = True
+            if "src" in attrs:
+                if attrs["src"] not in WPT_SCRIPT_SOURCES:
+                    raise Unparsed("the script %s" % attrs["src"])
+            self.scripts.append("")
             return
         if tag == "link":
             if "stylesheet" in attrs.get("rel", "").split():
                 self.links.append(attrs.get("href", ""))
             return
         if tag == "body":
-            self.body = WptElement("body", attrs, None)
+            self.body = WptElement("body", attrs, self.html)
             self.stack = [self.body]
             return
         if self.body is None:
-            if tag in ("html", "head", "meta", "title"):
+            if tag == "html":
+                self.html.attrs = attrs
+                return
+            if tag in ("head", "meta", "title"):
                 return
             # Content before an explicit <body>: HTML opens the body for it.
-            self.body = WptElement("body", {}, None)
+            self.body = WptElement("body", {}, self.html)
             self.stack = [self.body]
         parent = self.stack[-1]
         element = WptElement(tag, attrs, parent)
@@ -1433,7 +1558,7 @@ class WptDocument(html.parser.HTMLParser):
         if self.in_style:
             self.sheets[-1] += data
         elif self.in_script:
-            return
+            self.scripts[-1] += data
         elif self.stack:
             parent = self.stack[-1]
             parent.text += data
@@ -1447,7 +1572,9 @@ def wpt_compound(text):
     if not text or not match:
         raise Unparsed("the selector %r" % text)
     tag = match.group(1)
-    tag = None if tag == "*" else tag
+    # A type selector ignores case in HTML, whose names html.parser gives in
+    # small letters.
+    tag = None if tag in ("*", None) else tag.lower()
     ids = re.findall(r"#([\w-]+)", match.group(2))
     classes = re.findall(r"\.([\w-]+)", match.group(2))
     nth = [int(n) for n in re.findall(r":nth-child\((\d+)\)", match.group(2))]
@@ -1529,8 +1656,7 @@ def wpt_matches_compound(element, compound):
     if not all(one in have for one in classes):
         return False
     if nth:
-        siblings = element.parent.children if element.parent is not None else [element]
-        if any(siblings.index(element) + 1 != n for n in nth):
+        if any(element.place != n for n in nth):
             return False
     return True
 
@@ -1574,6 +1700,16 @@ def wpt_cascade(element, rules):
     return declared
 
 
+def wpt_attributes(element):
+    """Refuses an attribute that is not known to change no box."""
+    for name, value in element.attrs.items():
+        if name in WPT_ATTRIBUTES or name.startswith("data-"):
+            continue
+        if name == "onload" and element.tag == "body" and WPT_SCRIPT_RE.match(value.strip()):
+            continue
+        raise Unparsed("the attribute '%s' of a <%s>" % (name, element.tag))
+
+
 def wpt_length(text, what):
     value = text.strip()
     if value in TAFFY_DIMENSION_KEYWORDS:
@@ -1604,6 +1740,7 @@ def wpt_font(declared, inherited):
     properties and its parent's: the font a text leaf is measured in.
     Pixel sizes only; a line height is kept as written."""
     size, family, line_height = inherited
+    own = False
     for name, value in declared.items():
         if name == "font":
             match = re.match(r"^(\d+(?:\.\d+)?)px(?:/(\S+))?\s+(.+)$", value)
@@ -1611,6 +1748,7 @@ def wpt_font(declared, inherited):
                 raise Unparsed("font: %s" % value)
             size = float(match.group(1))
             line_height = match.group(2) or "normal"
+            own = True
             family = match.group(3).strip().strip("'\"")
         elif name == "font-size":
             size = wpt_length(value, name)
@@ -1621,6 +1759,11 @@ def wpt_font(declared, inherited):
             family = value.strip().strip("'\"")
         elif name == "line-height":
             line_height = value
+            own = True
+    if own and line_height.endswith("%"):
+        # Inherited as the pixels it comes to here, whatever size the text in
+        # it has (CSS Inline 3 § 5.2).
+        line_height = "%gpx" % (size * float(line_height[:-1]) / 100)
     return size, family, line_height
 
 
@@ -1637,7 +1780,7 @@ def wpt_text_measure(element, font, mode):
     size, family, line_height = font
     if family.lower() != "ahem":
         raise Unparsed("text in a font other than Ahem")
-    if line_height not in ("1", "normal", "%gpx" % size, "100%"):
+    if line_height not in ("1", "normal", "%gpx" % size):
         raise Unparsed("line-height: %s" % line_height)
     axis = "horizontal" if mode == "horizontal-tb" else "vertical"
     return {"kind": "text", "text": text, "writingMode": axis, "fontSize": size}
@@ -1676,12 +1819,14 @@ def wpt_border(value):
     """(width or None, style or None) of a `border` shorthand's value."""
     width = None
     style = None
-    for token in value.split():
+    # The words of a function are one token.
+    for token in re.sub(r"\s+(?=[^()]*\))", "", value).split():
         if token in WPT_BORDER_STYLES:
             style = token
-        elif token in WPT_BORDER_WIDTHS or token.endswith("px") or token == "0":
+        elif token in WPT_BORDER_WIDTHS or re.match(r"[-+.\d]", token):
             width = token
-        # Anything else is its colour.
+        elif not WPT_COLOUR_RE.match(token):
+            raise Unparsed("border: %s" % value)
     return width, style
 
 
@@ -1733,7 +1878,7 @@ def wpt_style(declared, direction="ltr", mode="horizontal-tb", display="block"):
     widths = {side: "medium" for side in WPT_SIDES}
     styles = {side: "none" for side in WPT_SIDES}
     for name, value in declared.items():
-        if name in WPT_PAINT_ONLY or name in WPT_FONT_PROPERTIES or name.startswith("-"):
+        if name in WPT_PAINT_ONLY or name in WPT_FONT_PROPERTIES:
             continue
         name = wpt_physical(name, direction, mode)
         if name in ("margin-block", "margin-inline", "padding-block", "padding-inline"):
@@ -1808,12 +1953,19 @@ def wpt_style(declared, direction="ltr", mode="horizontal-tb", display="block"):
             else:
                 row = column = value
             for side, token in (("row", row), ("column", column)):
-                if (name in ("gap", "grid-gap") or name.startswith(side)) and token != "normal":
+                if name not in ("gap", "grid-gap") and not name.startswith(side):
+                    continue
+                if token == "normal":
+                    # Over a gap declared before it.
+                    style.get("gap", {}).pop(side, None)
+                else:
                     style.setdefault("gap", {})[side] = wpt_length(token, name)
         elif name == "aspect-ratio":
             numbers = [part.strip() for part in value.split("/")]
             if len(numbers) > 2 or any(not re.match(r"^\d+(\.\d+)?$", one) for one in numbers):
                 raise Unparsed("aspect-ratio: %s" % value)
+            if any(float(one) == 0 for one in numbers):
+                raise Unparsed("aspect-ratio: %s, which is as auto" % value)
             style["aspectRatio"] = float(numbers[0]) / (float(numbers[1]) if len(numbers) == 2 else 1.0)
         elif name in ("flex-grow", "flex-shrink"):
             style["flexGrow" if name == "flex-grow" else "flexShrink"] = float(value)
@@ -1875,6 +2027,7 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
     parent_style, parent_border, parent_direction, parent_positioned, body_margins, parent_mode = parent
     if element.tag not in WPT_ELEMENTS:
         raise Unparsed("a <%s> element" % element.tag)
+    wpt_attributes(element)
     declared = wpt_cascade(element, rules)
     direction = declared.get("direction", parent_direction)
     if direction not in ("ltr", "rtl"):
@@ -1934,22 +2087,25 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
             expected["width"] = number
         elif attribute == "data-expected-height":
             expected["height"] = number
-        elif attribute == "data-expected-margin-left":
+        elif attribute in ("data-expected-margin-left", "data-expected-margin-right"):
             # A block-level box's border box starts at its containing block's
             # content edge plus its used margin-left (CSS 2.1 § 10.3.3).
+            side = attribute.rpartition("-")[2]
             if parent_mode != "horizontal-tb":
                 raise Unparsed("a used margin in a vertical writing mode")
             if style.get("float") or style.get("position") in ("absolute", "fixed"):
                 raise Unparsed("a used margin of a box that is not in flow")
-            padding = (parent_style.get("padding") or {}).get("left", point(0.0))
+            if side == "right" and (style.get("margin") or {}).get("right", point(0.0))["unit"] != UNIT_AUTO:
+                # Only an auto margin-right is what is left of the line. Of
+                # another, the browser gives back what was specified, wherever
+                # the box is: there is nothing of the layout to compare.
+                expected.setdefault("notCompared", []).append(attribute)
+                continue
+            padding = (parent_style.get("padding") or {}).get(side, point(0.0))
             if padding["unit"] != UNIT_POINT:
                 raise Unparsed("a used margin inside a percentage padding")
-            expected["left"] = parent_border["left"] + padding["value"] + number
-        elif attribute == "data-expected-margin-right":
-            # With margin-left read, margin-right says nothing more about the
-            # box (it is what is left of the line); it is kept as the width it
-            # implies only when the box's width is not already checked.
-            continue
+            # `right` is from the parent's right border edge to the box's.
+            expected[side] = parent_border[side] + padding["value"] + number
 
     node = {"style": style}
     if measure is not None:
@@ -1985,12 +2141,25 @@ def convert_wpt_case(path, source):
     for href in document.links:
         if href != "/fonts/ahem.css":
             raise Unparsed("the stylesheet %s, which is not read" % href)
+    for script in document.scripts:
+        if not WPT_SCRIPT_RE.match(" ".join(script.split())):
+            raise Unparsed("a script that does more than check the layout")
     if document.body is None:
         raise Unparsed("no <body>")
     rules = wpt_rules(document.sheets)
     body = document.body
     if body.text.strip():
         raise Unparsed("text in the body")
+    wpt_attributes(document.html)
+    wpt_attributes(body)
+    # The root element has no box of its own in a case: what is said of it has
+    # to be what it is without.
+    for name, value in wpt_cascade(document.html, rules).items():
+        if name in WPT_PAINT_ONLY:
+            continue
+        if name in ("margin", "padding") and all(wpt_length(t, name)["value"] == 0 for t in value.split()):
+            continue
+        raise Unparsed("the root element's '%s'" % name)
 
     declared = wpt_cascade(body, rules)
     font = wpt_font(declared, WPT_DEFAULT_FONT)
@@ -1999,9 +2168,9 @@ def convert_wpt_case(path, source):
         if name in WPT_FONT_PROPERTIES:
             continue
         if name == "margin":
-            margins = {s: wpt_length(t, name)["value"] for s, t in wpt_box_sides(value).items()}
+            margins = {s: wpt_body_margin(t) for s, t in wpt_box_sides(value).items()}
         elif name.startswith("margin-") and name[7:] in WPT_SIDES:
-            margins[name[7:]] = wpt_length(value, name)["value"]
+            margins[name[7:]] = wpt_body_margin(value)
         elif name in ("padding",) and all(wpt_length(t, name)["value"] == 0 for t in value.split()):
             continue
         elif name not in WPT_PAINT_ONLY:
@@ -2014,6 +2183,8 @@ def convert_wpt_case(path, source):
     kids = []
     expected_kids = []
     for child in body.children:
+        if wpt_is_prose(child, body, rules):
+            continue
         kid, kid_expected = wpt_node(
             child, rules, (root_style, WPT_NO_BORDER, direction, False, margins, "horizontal-tb"), features, None, font
         )
@@ -2034,39 +2205,60 @@ def convert_wpt_case(path, source):
     }
 
 
+def wpt_is_prose(element, body, rules):
+    """Whether it is a <p> that says what the page should look like, which a
+    case can do without: only text, above every checked box, and nothing
+    checked but sizes, so that how high its lines are is in no answer."""
+    if element.tag != "p" or element.children or element.attrs or wpt_cascade(element, rules):
+        return False
+    checked = [{name for name in one.attrs if name in WPT_CHECKED} for one in wpt_descendants(body)]
+    above = checked[:next(k for k, one in enumerate(wpt_descendants(body)) if one is element)]
+    return not any(above) and set().union(*checked) <= {"data-expected-width", "data-expected-height"}
+
+
+def wpt_descendants(element):
+    """The elements in one, in the order of the page."""
+    return [one for child in element.children for one in (child, *wpt_descendants(child))]
+
+
+def wpt_body_margin(text):
+    length = wpt_length(text, "the body's margin")
+    if length["unit"] != UNIT_POINT:
+        raise Unparsed("the body's margin: %s" % text)
+    return length["value"]
+
+
 def wpt_has_expectation(expected):
-    if any(key in expected for key in ("left", "top", "width", "height", "offsetLeft", "offsetTop")):
+    if any(key in expected for key in ("left", "right", "top", "width", "height", "offsetLeft", "offsetTop")):
         return True
     return any(wpt_has_expectation(kid) for kid in expected.get("children", []))
 
 
-def fetch_wpt(spec, cache_dir, use_cache):
+def fetch_wpt(spec, suite, cache_dir, use_cache):
     """WPT is far too big to download whole: each file of WPT_FILES is fetched
     from raw.githubusercontent.com at the pinned revision, and cached."""
     files = {}
-    fetched = 0
-    digest = hashlib.sha256()
-    for path in WPT_FILES:
-        cache_path = os.path.join(cache_dir, "wpt-%s" % spec["revision"], *path.split("/"))
+    from_cache = True
+    for path, sha256 in WPT_FILES.items():
         url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path=path)
-        data, cached = fetch_tarball(url, cache_path, use_cache)
-        fetched += 0 if cached else 1
-        digest.update(path.encode("utf-8") + b"\0" + data)
-        files[path] = data
+        cache_path = os.path.join(cache_dir, "wpt-%s" % spec["revision"], *path.split("/"))
+        files[path], cached = download.cached(url, cache_path, download.sha256(sha256), use_cache)
+        from_cache = from_cache and cached
     url = WPT_RAW.format(owner_repo=spec["owner_repo"], revision=spec["revision"], path="…")
-    return files, url, digest, fetched == 0
+    return files, url, files_digest(files), from_cache
 
 
 def convert_wpt(files):
     cases = []
     for path in sorted(files):
-        try:
-            case = convert_wpt_case(path, decode(files[path]))
-        except PARSE_ERRORS as error:
-            case = unparsed_case(
-                os.path.splitext(path)[0].replace("/", "__"), path, "ltr", str(error), WPT_DEFAULTS
+        cases.append(
+            converted(
+                lambda: convert_wpt_case(path, decode(files[path])),
+                lambda note: unparsed_case(
+                    os.path.splitext(path)[0].replace("/", "__"), path, "ltr", note, WPT_DEFAULTS
+                ),
             )
-        cases.append(case)
+        )
     return cases, len(files)
 
 
@@ -2074,21 +2266,31 @@ def convert_wpt(files):
 # The suites, and the driver
 # ==============================================================================
 
+# `cases` and `unparsed` are how many come of the pinned revision: what is
+# dropped, or no longer understood, is a count that moved.
 SUITES = {
     "yoga": {
         "owner_repo": YOGA_OWNER_REPO,
         "revision": YOGA_REVISION,
+        "sha256": YOGA_SHA256,
         "source": "https://github.com/" + YOGA_OWNER_REPO,
+        "fetch": fetch_archive,
         # The generated gtest files, plus the measure function they install.
         "keep": lambda p: p.startswith(YOGA_DIR) and p.endswith(".cpp"),
         "convert": convert_yoga,
+        "cases": 1086,
+        "unparsed": 0,
     },
     "taffy": {
         "owner_repo": TAFFY_OWNER_REPO,
         "revision": TAFFY_REVISION,
+        "sha256": TAFFY_SHA256,
         "source": "https://github.com/" + TAFFY_OWNER_REPO,
+        "fetch": fetch_archive,
         "keep": lambda p: p.startswith(TAFFY_DIR) and p.endswith(".xml"),
         "convert": convert_taffy,
+        "cases": 6696,
+        "unparsed": 0,
     },
     "wpt": {
         "owner_repo": WPT_OWNER_REPO,
@@ -2096,6 +2298,8 @@ SUITES = {
         "source": "https://github.com/" + WPT_OWNER_REPO,
         "fetch": fetch_wpt,
         "convert": convert_wpt,
+        "cases": 30,
+        "unparsed": 4,
     },
 }
 
@@ -2105,7 +2309,7 @@ CASE_FILE_RE = re.compile(r"^\d+\.json$")
 
 def write_json(path, document):
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, indent=1, sort_keys=True)
+        json.dump(document, handle, indent=1, sort_keys=True, allow_nan=False)
         handle.write("\n")
 
 
@@ -2152,17 +2356,32 @@ def write_split(suite, spec, cases, out_dir):
     return index_path, cases_dir, stale
 
 
-def run_suite(suite, out_dir, cache_dir, use_cache):
-    spec = SUITES[suite]
-    url = CODELOAD.format(owner_repo=spec["owner_repo"], revision=spec["revision"])
-    cache_path = os.path.join(cache_dir, "%s-%s.tar.gz" % (suite, spec["revision"]))
+def suite_problems(spec, cases):
+    """What is wrong with a suite as a whole: other counts than its revision
+    has, and names that are not one case's, by which the runner keeps them."""
+    unparsed = sum(1 for case in cases if "unparsed" in case["features"])
+    problems = []
+    for what, found, wanted in (("cases", len(cases), spec["cases"]), ("unparsed cases", unparsed, spec["unparsed"])):
+        if found != wanted:
+            problems.append("%d %s, where the pinned revision has %d" % (found, what, wanted))
+    files = {}
+    for case in cases:
+        files.setdefault(case["name"], []).append(case["file"])
+    for name in sorted(files):
+        if len(files[name]) > 1:
+            problems.append("%d cases named %s: %s" % (len(files[name]), name, ", ".join(files[name])))
+    return problems
 
-    if "fetch" in spec:
-        files, url, digest, cached = spec["fetch"](spec, cache_dir, use_cache)
-    else:
-        data, cached = fetch_tarball(url, cache_path, use_cache)
-        files = read_members(data, spec["keep"])
-        digest = hashlib.sha256(data)
+
+def assertions_left_out(expected):
+    """How many assertions of a case are not compared, over its boxes."""
+    return len(expected.get("notCompared", [])) + sum(assertions_left_out(kid) for kid in expected.get("children", []))
+
+
+def run_suite(suite, out_dir, cache_dir, use_cache):
+    """Fetch, convert and write a suite; (how many cases, what is wrong)."""
+    spec = SUITES[suite]
+    files, url, digest, cached = spec["fetch"](spec, suite, cache_dir, use_cache)
     cases, file_count = spec["convert"](files)
     cases.sort(key=lambda case: case["name"])
 
@@ -2183,18 +2402,24 @@ def run_suite(suite, out_dir, cache_dir, use_cache):
     print("suite      %s" % suite)
     print("url        %s%s" % (url, " (cached)" if cached else ""))
     print("revision   %s" % spec["revision"])
-    print("sha256     %s" % digest.hexdigest())
+    print("sha256     %s" % digest)
     print("sources    %d files" % file_count)
     print("cases      %d" % len(cases))
     unparsed = sum(1 for case in cases if "unparsed" in case["features"])
     if unparsed:
         print("unparsed   %d" % unparsed)
+    left_out = sum(assertions_left_out(case.get("expected") or {}) for case in cases)
+    if left_out:
+        print("left out   %d assertions of cases that run (`notCompared`)" % left_out)
     print("combined   %s" % out_path)
     print("index      %s" % index_path)
     print("cases dir  %s (%d files%s)"
           % (cases_dir, len(cases), ", %d stale removed" % stale if stale else ""))
+    problems = suite_problems(spec, cases)
+    for problem in problems:
+        print("error      %s" % problem)
     print()
-    return len(cases)
+    return len(cases), problems
 
 
 def main(argv=None):
@@ -2210,7 +2435,8 @@ def main(argv=None):
             "every case in one document, to read by hand, while "
             "<out>/<suite>/index.json plus <out>/<suite>/cases/<i>.json is the "
             "machine entry point, so a runner reads only the cases it runs. "
-            "The tarballs are cached under <out>/../cache keyed by revision. "
+            "What is downloaded is cached under <out>/cache, keyed by revision, "
+            "and compared with the SHA-256 pinned here each time it is read. "
             "Everything downloaded is untrusted data: it is read, never "
             "executed, and never committed."
         ),
@@ -2233,7 +2459,7 @@ def main(argv=None):
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        help="download even when a cached tarball for the revision is there",
+        help="download again, and replace what is cached",
     )
     args = parser.parse_args(argv)
 
@@ -2241,13 +2467,18 @@ def main(argv=None):
     if not os.path.isabs(out_dir):
         out_dir = os.path.join(BASE_DIR, out_dir)
     out_dir = os.path.normpath(out_dir)
-    cache_dir = os.path.normpath(os.path.join(out_dir, os.pardir, "cache"))
+    cache_dir = os.path.normpath(os.path.join(out_dir, "cache"))
 
     total = 0
+    wrong = []
     for suite in args.suite or sorted(SUITES):
-        total += run_suite(suite, out_dir, cache_dir, not args.no_cache)
+        count, problems = run_suite(suite, out_dir, cache_dir, not args.no_cache)
+        total += count
+        wrong += ["%s: %s" % (suite, problem) for problem in problems]
     print("%d cases in all" % total)
-    return 0
+    for problem in wrong:
+        print(problem, file=sys.stderr)
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":

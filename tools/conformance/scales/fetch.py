@@ -10,8 +10,9 @@ ticks, tickIncrement and tickStep tests, and d3-scale 4.0.2's linear, log and
 utcTime tests (ISC licence). They are JavaScript, and none of it is run or
 evaluated: each assertion of a shape this script knows is read with a
 regular expression, and its numbers are parsed as numbers (NaN, Infinity and
--Infinity included). An assertion of another shape is not a case. What is
-recognised:
+-Infinity included). An assertion of another shape is not a case, but a row of
+skipped.tsv, as one of a known shape that is left out is: cases.tsv and
+skipped.tsv together have every assertion of the six files. What is recognised:
 
     ticks        assert.deepStrictEqual(ticks(a, b, n), [ ... ])
     increment    assert.strictEqual(tickIncrement(a, b, n), x)
@@ -32,14 +33,14 @@ What it writes, under <out> (default tools/conformance/data/scales):
                    expected  the expected numbers, comma-separated; a
                              utc(...) is its milliseconds since 1970
                    rounded   1 where d3 rounds both sides to 1e-12 first
-    skipped.tsv  name, reason: each assertion of a known shape left out
+    skipped.tsv  name, reason: each assertion that is no case
 
 Everything downloaded is untrusted data, read as text. Python 3's standard
 library only.
 """
 
 import argparse
-import hashlib
+import bisect
 import pathlib
 import re
 import sys
@@ -113,21 +114,33 @@ def days_from_civil(year, month, day):
 
 def fetch(repository, path, digest):
     url = f"https://raw.githubusercontent.com/d3/{repository.split('/')[0]}/{repository.split('/')[1]}/{path}"
-    data = download.read(url)
-    actual = hashlib.sha256(data).hexdigest()
-    if actual != digest:
-        sys.exit(f"{url}: SHA-256 {actual}, expected {digest}")
-    return data.decode("utf-8")
+    return download.pinned(url, download.sha256(digest)).decode("utf-8")
 
 
 def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
 
 
+ASSERTION = re.compile(r"(?<![\w.])assert\w*(?:\.\w+)?\(")
+
+
 def digest(name, text, cases, skipped):
     short = name.split("/")[-1]
+    # Comments made blank, each character for one, so that the lines stay.
+    text = re.sub(r"(?m)^([ \t]*)(//.*)$", lambda line: line.group(1) + " " * len(line.group(2)), text)
+    assertions = [match.start() for match in ASSERTION.finditer(text)]
+    known = set()
+
+    def place(offset):
+        """The name of the assertion that something is found in, which is
+        then a case or skipped with a reason of its own."""
+        at = bisect.bisect_right(assertions, offset) - 1
+        if at >= 0:
+            known.add(assertions[at])
+        return f"{short}:{line_of(text, offset)}"
+
     for match in re.finditer(r"assert\.deepStrictEqual\(ticks\(([^)]*)\), \[([^\]]*)\]\);", text):
-        where = f"{short}:{line_of(text, match.start())}"
+        where = place(match.start())
         try:
             args = numbers(match.group(1))
             expected = numbers(match.group(2))
@@ -140,7 +153,7 @@ def digest(name, text, cases, skipped):
         cases.append(("ticks", where, args, expected, 0))
     for kind, function in (("increment", "tickIncrement"), ("step", "tickStep")):
         for match in re.finditer(r"assert\.strictEqual\(" + function + r"\(([^)]*)\), (" + NUMBER + r")\);", text):
-            where = f"{short}:{line_of(text, match.start())}"
+            where = place(match.start())
             try:
                 args = numbers(match.group(1))
                 expected = [number(match.group(2))]
@@ -152,20 +165,25 @@ def digest(name, text, cases, skipped):
                 continue
             cases.append((kind, where, args, expected, 0))
     for match in re.finditer(r"scaleLinear\(\)\.domain\(\[([^\]]*)\]\)\.nice\((\d*)\)\.domain\(\), \[([^\]]*)\]\)", text):
-        where = f"{short}:{line_of(text, match.start())}"
-        domain = numbers(match.group(1))
+        where = place(match.start())
+        try:
+            domain = numbers(match.group(1))
+            expected = numbers(match.group(3))
+        except ValueError as error:
+            skipped.append((where, f"not a number: {error}"))
+            continue
         if len(domain) != 2:
             skipped.append((where, "a domain of more than two values"))
             continue
         count = float(match.group(2) or 10)
-        cases.append(("nice", where, domain + [count], numbers(match.group(3)), 0))
+        cases.append(("nice", where, domain + [count], expected, 0))
     log_scale = re.compile(r"(?:scaleLog\(\)|\bs)\.domain\(\[([^\]]*)\]\)\.ticks\((\d*)\)(\.map\(round\))?, \[([^\]]*)\](\.reverse\(\))?\)")
     for match in log_scale.finditer(text):
-        where = f"{short}:{line_of(text, match.start())}"
         block_start = text.rfind("\nit(", 0, match.start())
         block = text[block_start:match.start()]
         if not match.group(0).startswith("scaleLog") and "const s = scaleLog();" not in block:
             continue
+        where = place(match.start())
         if ".base(" in block:
             skipped.append((where, "a base other than 10"))
             continue
@@ -185,7 +203,7 @@ def digest(name, text, cases, skipped):
         if not scale:
             continue
         for match in re.finditer(r"x\.ticks\(([^)]*)\), \[(.*?)\]\);", block, re.S):
-            where = f"{short}:{line_of(text, block_match.start(1) + match.start())}"
+            where = place(block_match.start(1) + match.start())
             if not re.fullmatch(r"\d+", match.group(1).strip()):
                 skipped.append((where, f"ticks({match.group(1).strip()}): an interval, not a count"))
                 continue
@@ -193,11 +211,15 @@ def digest(name, text, cases, skipped):
             expected = [float(utc(date)) for date in dates]
             domain = [float(utc(scale.group(1))), float(utc(scale.group(2)))]
             cases.append(("utcticks", where, domain + [float(match.group(1))], expected, 0))
+    for start in assertions:
+        if start not in known:
+            skipped.append((f"{short}:{line_of(text, start)}", "a shape the script does not read"))
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="tools/conformance/data/scales")
+    root = pathlib.Path(__file__).resolve().parents[3]
+    parser.add_argument("--out", default=str(root / "tools/conformance/data/scales"), help="default: %(default)s")
     out = pathlib.Path(parser.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
     cases = []

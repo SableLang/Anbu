@@ -18,11 +18,12 @@ not committed) and refused unless its SHA-256 is SHA256. It is data, never run.
 import argparse
 import hashlib
 import os
-import shutil
 import struct
 import subprocess
 import sys
-import urllib.request
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import download  # noqa: E402 (tools/conformance/download.py)
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 URL = "https://github.com/adobe-fonts/source-han-sans/raw/2.005R/SubsetOTF/JP/SourceHanSansJP-Regular.otf"
@@ -37,16 +38,7 @@ LICENCE = "SIL Open Font License 1.1, https://openfontlicense.org"
 
 def fetch(cache):
     path = os.path.join(cache, "SourceHanSansJP-Regular.otf")
-    if not os.path.isfile(path):
-        os.makedirs(cache, exist_ok=True)
-        request = urllib.request.Request(URL, headers={"User-Agent": "anbu-conformance-fetch/1 (python-urllib)"})
-        with urllib.request.urlopen(request) as reply, open(path + ".part", "wb") as out:
-            shutil.copyfileobj(reply, out)
-        os.replace(path + ".part", path)
-    with open(path, "rb") as file:
-        found = hashlib.sha256(file.read()).hexdigest()
-    if found != SHA256:
-        sys.exit("%s is not the font expected: SHA-256 %s" % (path, found))
+    download.cached(URL, path, download.sha256(SHA256))
     return path
 
 
