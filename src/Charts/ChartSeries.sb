@@ -12,7 +12,8 @@ import Sable.Drawing
 /// What is worked out from it — the least and greatest value — is worked
 /// out once before the chart is recorded, and only when the data moved
 /// since (`prepareCount` counts it), so a change to one series costs the
-/// others nothing. An append only folds the new rows in.
+/// others nothing. An append only folds the new rows in, and a row
+/// dropped from the front costs none of those that stay (`rowsRead`).
 ///
 /// ```sable
 /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", id: "cpu", data: [3, 1, 4])]))
@@ -131,12 +132,56 @@ public final class ChartSeries {
             }
 
             if let sheet = sheetStyle {
-                plot.style = SeriesStyle.layered(sheet, plot.style)
+                plot.style = SeriesStyle.laid(plot.style, over: sheet)
             }
 
             return plot
         }
     }
+
+    /// Its options with what the stylesheet says under what they give
+    /// (`SeriesOptions.laid(over:)`): what a kind with options of its own
+    /// draws from, as one of `PlotSeriesOptions` does from `plotOptions`.
+    /// The sheet's opacity is not in them where the series is drawn in a
+    /// layer of it (`layerOpacity`).
+    public var drawnOptions: any SeriesOptions {
+        get {
+            guard var sheet = sheetStyle else {
+                return options
+            }
+
+            if layerOpacity != none {
+                sheet.opacity = none
+            }
+
+            return options.laid(over: sheet)
+        }
+    }
+
+    // How opaque all of it is drawn, where the stylesheet says and its kind
+    // does not see to it itself: links and candles have no style an opacity
+    // could be in. One its options give wins, as every other look does.
+    var layerOpacity: F32? {
+        get {
+            guard let opacity = sheetStyle?.opacity else {
+                return none
+            }
+
+            return options is PlotSeriesOptions || options.style?.opacity != none ? none : opacity
+        }
+    }
+
+    /// The color a row is drawn in: its own (`ChartData.setColor`), or the
+    /// series'.
+    ///
+    /// ```sable
+    /// import Sable.Drawing
+    ///
+    /// let series = Chart(ChartOptions(series: [PlotSeriesOptions(kind: "bar", data: [1, 2], color: .blue)])).series(at: 0)!.series
+    /// series.data.setColor(.red, at: 1)
+    /// assert(series.color(at: 0) == .blue && series.color(at: 1) == .red)
+    /// ```
+    public fn color(at row: Int) -> Color => data.color(at: row) ?? color
 
     /// Whether it is shown: a legend hides a series, and a hidden one is
     /// neither drawn nor part of its axes' extents.
@@ -240,8 +285,8 @@ public final class ChartSeries {
             }
 
             let values = data.column(at: column)
-            if sorted && end > first && data.ringCapacity > 0 && count >= ChartSeries.pyramidThreshold && index < channelPyramids.count {
-                if let kept = channelPyramids[index] {
+            if sorted && end > first && index < channelExtents.count {
+                if let kept = channelExtents[index].pyramid {
                     if kept.column === values {
                         let (low, high) = kept.extent(rows: first..<end)
                         show(low)
@@ -265,7 +310,7 @@ public final class ChartSeries {
         for row in first..<end {
             let along = x(at: row)
             if along >= from && along <= to {
-                show(ChartSeries.placed(values.number(at: row), places))
+                show(ChartSeries.placed(values.read(row), places))
             }
         }
     }
@@ -442,8 +487,15 @@ public final class ChartSeries {
     /// The least and greatest of its y column over any run of rows, kept
     /// in step as it is prepared: what M4 and a sliding window read a long
     /// series through. Made for a long ring at once, for other data when a
-    /// reduction asks (`ensurePyramid`).
-    public internal(set) var pyramid: MinMaxPyramid? = none
+    /// reduction asks (`ensurePyramid`) or rows are dropped from its front;
+    /// none for a series of fewer rows than `pyramidThreshold`.
+    public var pyramid: MinMaxPyramid? => count >= ChartSeries.pyramidThreshold ? yExtent.pyramid : none
+
+    // The extents of its x and y columns and of its other channels'
+    // (`extentSlots`), as last prepared.
+    var xExtent = ColumnExtent()
+    var yExtent = ColumnExtent()
+    var channelExtents: ColumnExtent[] = []
 
     // What the kind that draws it keeps of it between draws.
     var memory = SeriesMemory()
@@ -479,10 +531,6 @@ public final class ChartSeries {
     var gapResets = -1
     var gapRewrites = -1
     var gapEnd = -1
-
-    // A pyramid for each of its value channels (y0, open, high, low,
-    // close), kept where it reads a long ring.
-    var channelPyramids: (MinMaxPyramid?)[] = []
 
     /// Whether a value counts toward an extent: a finite number. A missing
     /// value (NaN) does not, and neither does ±∞, which no axis can show;
@@ -535,13 +583,16 @@ public final class ChartSeries {
     public var ownsData: Bool => data === own
 
     /// A row's y value, as drawn: mid-way from its old value while it
-    /// animates to a new one (`ChartAnimator`); NaN for a missing one.
+    /// animates to a new one (`ChartAnimator`); NaN for a missing one, and
+    /// for a row it does not have.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", data: [3, 1, 4])]))
+    /// let series = chart.series(at: 0)!.series
+    /// assert(series.value(at: 2) == 4 && series.value(at: 3).isNaN && series.x(at: -1).isNaN)
+    /// ```
     public fn value(at row: Int) -> F64 {
-        guard let column = yData else {
-            return .nan
-        }
-
-        let value = yPlaces.isEmpty ? column.number(at: row) : ChartSeries.placed(column.number(at: row), yPlaces)
+        let value = rawValue(at: row)
         if isHidden(row) {
             // A row a legend hid draws as a missing one.
             return .nan
@@ -551,25 +602,24 @@ public final class ChartSeries {
             return value
         }
 
-        let from = row < tweenFrom.count ? tweenFrom[row] : (tweenFrom.isEmpty ? value : tweenFrom[tweenFrom.count - 1])
-        if from.isNaN || value.isNaN {
-            return value
-        }
-
-        return from + (value - from) * tweenAmount
+        // The values it animates from are kept by sequence number, so that a
+        // row dropped meanwhile leaves the others theirs.
+        let at = row + (tweenFirst < 0 ? 0 : data.firstSequence - tweenFirst)
+        let from = at >= 0 && at < tweenFrom.count ? tweenFrom[at] : (tweenFrom.isEmpty ? value : tweenFrom[tweenFrom.count - 1])
+        // There is no way to or from a missing or an infinite one, nor
+        // between two farther apart than a number holds.
+        let way = value - from
+        return way.isFinite ? from + way * tweenAmount : value
     }
 
-    /// A row's y value as its data holds it, never animated.
+    /// A row's y value as its data holds it, never animated; NaN for a
+    /// missing one, and for a row it does not have.
     public fn rawValue(at row: Int) -> F64 {
-        guard let column = yData else {
+        guard let column = yData, row >= 0 && row < column.count else {
             return .nan
         }
 
-        if row < 0 || row >= count {
-            return .nan
-        }
-
-        return yPlaces.isEmpty ? column.number(at: row) : ChartSeries.placed(column.number(at: row), yPlaces)
+        return yPlaces.isEmpty ? column.read(row) : ChartSeries.placed(column.read(row), yPlaces)
     }
 
     // A row's y value as its data holds it, NaN for one a legend hid: what
@@ -582,8 +632,10 @@ public final class ChartSeries {
     /// 1; 1 when it is not animating.
     public internal(set) var tweenAmount: F64 = 1
 
-    // The values it is animating from, by row.
+    // The values it is animating from, and the sequence number of the row
+    // the first of them is for; -1 until it is given its new values.
     var tweenFrom: F64[] = []
+    var tweenFirst = -1
 
     // Keeps its values as they are now, to animate from.
     fn captureTween() {
@@ -594,18 +646,24 @@ public final class ChartSeries {
         }
 
         tweenFrom = kept
+        tweenFirst = -1
         tweenAmount = 0
     }
 
     /// A row's x value: its x column's, or the row's sequence number
     /// (`ChartData.firstSequence` plus its position) where it has none. A
-    /// category is where its axis has its name, NaN where it has not.
+    /// category is where its axis has its name, NaN where it has not. NaN for
+    /// a row it does not have.
     public fn x(at row: Int) -> F64 {
         guard let column = xData else {
-            return F64(data.firstSequence + row)
+            return row >= 0 && row < count ? F64(data.firstSequence + row) : .nan
         }
 
-        return xPlaces.isEmpty ? column.number(at: row) : ChartSeries.placed(column.number(at: row), xPlaces)
+        if row < 0 || row >= column.count {
+            return .nan
+        }
+
+        return xPlaces.isEmpty ? column.read(row) : ChartSeries.placed(column.read(row), xPlaces)
     }
 
     /// Its y values, copied out.
@@ -692,9 +750,9 @@ public final class ChartSeries {
 
     /// Works out what is drawn from its values, if they moved since it last
     /// was: only the new rows after an append, the rewritten ones and on
-    /// after a write in place (all of them, through its pyramid where it
-    /// has one, where a write overwrote its least or greatest), all of them
-    /// after a reset.
+    /// after a write in place, all of them after a reset. Where its least or
+    /// greatest may be gone, as rows were dropped from the front or written
+    /// over, they are found again through a pyramid (`MinMaxPyramid`).
     public fn prepare() {
         if !needsPrepare {
             return
@@ -706,63 +764,45 @@ public final class ChartSeries {
             yData = yColumn < 0 || yColumn >= data.columnCount ? none : data.column(at: yColumn)
         }
 
-        var from = 0
-        var continues = preparedFirst == data.firstSequence && preparedReset == data.resetCount && preparedEnd >= data.firstSequence
-        var slides = !continues && preparedReset == data.resetCount && data.ringCapacity > 0 && preparedEnd >= data.firstSequence && preparedFirst <= data.firstSequence
-        if continues || slides {
-            from = preparedEnd - data.firstSequence
-        }
-
-        // Rows written in place: folded in again from the first of them; the
-        // extents worked out again only where a write overwrote one of them.
-        var rescan = false
+        // What stays is not read again where rows were only appended, dropped
+        // from the front or written in place: `from` is the first new one,
+        // or -1 where all are.
+        let dropped = preparedFirst != data.firstSequence
         let rewritten = preparedRewrites != data.rewriteCount
-        if (continues || slides) && preparedRewrites != data.rewriteCount {
-            if let row = data.firstRewritten(since: preparedRewrites) {
+        var from = -1
+        if preparedReset == data.resetCount && preparedEnd >= data.firstSequence && preparedFirst <= data.firstSequence {
+            from = preparedEnd - data.firstSequence
+            if rewritten {
+                let row = data.firstRewritten(since: preparedRewrites) ?? -1
                 from = row < from ? row : from
-                rescan = data.rewrote(since: preparedRewrites, column: yColumn, either: minimum, or: maximum)
-                    || (xColumn >= 0 && data.rewrote(since: preparedRewrites, column: xColumn, either: xMinimum, or: xMaximum))
-                    || (spanEnd >= 0 && data.rewrote(since: preparedRewrites, column: spanEnd, either: xMinimum, or: xMaximum))
-            } else {
-                continues = false
-                slides = false
-                from = 0
             }
         }
 
-        let folded = continues || slides ? from : -1
-        keepPyramid(from: folded)
-        if continues && !rescan {
-            // Only the new and rewritten rows are folded in.
-        } else if (slides || rescan) && pyramid != none {
-            // A full ring dropped rows from its front: the y extent is the
-            // pyramid's, in O(log n); x is sorted or the sequence.
-            let (low, high) = pyramid!.extent(rows: 0..<count)
-            minimum = low
-            maximum = high
-            xMinimum = .infinity
-            xMaximum = -F64.infinity
-            foldX(0, from)
+        // A long ring keeps a pyramid of its values from the start, for its
+        // sliding extent; other data only once one is asked for.
+        let isLong = data.ringCapacity > 0 && count >= ChartSeries.pyramidThreshold
+        yExtent = follow(yExtent, yColumn, yPlaces, from, dropped, rewritten, isLong)
+        if xData == none {
+            xExtent.low = count > 0 ? F64(data.firstSequence) : .infinity
+            xExtent.high = count > 0 ? F64(data.endSequence - 1) : -F64.infinity
         } else {
-            minimum = .infinity
-            maximum = -F64.infinity
-            xMinimum = .infinity
-            xMaximum = -F64.infinity
-            from = 0
+            xExtent = follow(xExtent, xColumn, xPlaces, from, dropped, rewritten, false)
         }
 
-        // Missing rows skipped; an infinite value, which counts toward no
-        // extent, is rare, so looked for only where one reached an end.
-        let kept = (minimum, maximum, xMinimum, xMaximum)
-        fold(from)
-        if minimum == -F64.infinity || maximum == .infinity || xMinimum == -F64.infinity || xMaximum == .infinity {
-            minimum = kept.0
-            maximum = kept.1
-            xMinimum = kept.2
-            xMaximum = kept.3
-            foldStrictly(from)
+        if !channelColumns.isEmpty {
+            while channelExtents.count < ChartSeries.extentSlots.count {
+                channelExtents.append(ColumnExtent())
+            }
+
+            for (index, slot) in ChartSeries.extentSlots.enumerated() {
+                channelExtents[index] = follow(channelExtents[index], channelColumns[slot], [], from, dropped, rewritten, isLong && index < ChartSeries.valueSlots.count)
+            }
         }
 
+        minimum = yExtent.low
+        maximum = yExtent.high
+        xMinimum = xExtent.low
+        xMaximum = xExtent.high
         preparedFirst = data.firstSequence
         preparedEnd = data.endSequence
         preparedReset = data.resetCount
@@ -770,61 +810,61 @@ public final class ChartSeries {
         prepareCount += 1
         lowest = minimum
         highest = maximum
-        widenByChannels(from: folded)
+        widenByChannels()
         preparedZeroes = zeroesMissing
         if preparedZeroes {
             // A row written in place may no longer be the missing one.
-            findMissing(from: rewritten ? 0 : from)
+            findMissing(from: rewritten || from < 0 ? 0 : from)
             if missingAt >= data.firstSequence {
                 widen(0, 0)
             }
         }
     }
 
-    // Takes the rows from `from` on into the extents, those that are no
-    // number left out.
-    fn fold(_ from: Int) {
-        for row in from..<count {
-            let along = x(at: row)
-            if !along.isNaN {
-                xMinimum = along < xMinimum ? along : xMinimum
-                xMaximum = along > xMaximum ? along : xMaximum
-            }
-
-            let value = rawValue(at: row)
-            if value.isNaN {
-                continue
-            }
-
-            if value < minimum {
-                minimum = value
-            }
-
-            if value > maximum {
-                maximum = value
-            }
+    // A column's extent brought in step with its rows from `from` on; one of
+    // nothing for a column there is none of.
+    fn follow(_ kept: ColumnExtent, _ index: Int, _ places: Int[], _ from: Int, _ dropped: Bool, _ rewritten: Bool, _ keeps: Bool) -> ColumnExtent {
+        var extent = kept
+        if index < 0 || index >= data.columnCount {
+            extent.low = .infinity
+            extent.high = -F64.infinity
+            extent.pyramid = none
+            extent.column = none
+            return extent
         }
+
+        // A category's place is not what the log of writes has of it.
+        let rescans = dropped || (rewritten && (!places.isEmpty || data.rewrote(since: preparedRewrites, column: index, either: extent.low, or: extent.high)))
+        extent.follow(data.column(at: index), places, from: from, rescans: rescans, keeps: keeps)
+        return extent
     }
 
-    // `fold(_:)`, the infinite values left out too.
-    fn foldStrictly(_ from: Int) {
-        for row in from..<count {
-            let along = x(at: row)
-            if ChartSeries.counts(along) {
-                xMinimum = along < xMinimum ? along : xMinimum
-                xMaximum = along > xMaximum ? along : xMaximum
+    /// How many rows were read to work out its extents, all prepares
+    /// together: an append, a row written in place and one dropped from the
+    /// front add a number that does not grow with the rows it has.
+    ///
+    /// ```sable
+    /// let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", id: "s", data: [3, 1, 4])]))
+    /// let handle = chart.series(id: "s")!
+    /// handle.series.prepare()
+    /// let read = handle.series.rowsRead
+    /// handle.append(5)
+    /// handle.series.prepare()
+    /// assert(handle.series.rowsRead == read + 1)
+    /// ```
+    public var rowsRead: Int {
+        get {
+            var total = xExtent.readCount + yExtent.readCount
+            for each in channelExtents {
+                total += each.readCount
             }
 
-            let value = rawValue(at: row)
-            if ChartSeries.counts(value) {
-                minimum = value < minimum ? value : minimum
-                maximum = value > maximum ? value : maximum
-            }
+            return total
         }
     }
 
     /// A row's value of a channel its encoding maps (`Encode`): NaN where
-    /// it maps none, or the value is missing. X and Y are `x(at:)` and
+    /// it maps none, the value is missing or it has no such row. X and Y are `x(at:)` and
     /// `value(at:)`.
     ///
     /// ```sable
@@ -852,7 +892,7 @@ public final class ChartSeries {
             return .nan
         }
 
-        return data.column(at: column).number(at: row)
+        return data.column(at: column).read(row)
     }
 
     /// Whether its encoding maps a channel to a column.
@@ -888,103 +928,25 @@ public final class ChartSeries {
     // The slots of the value channels other than y.
     static let valueSlots: Int[] = [0, 5, 6, 7, 8]
 
-    // The value channels other than y widen what the value axis shows: a
-    // range's y0, a candle's open, high, low and close. A long ring keeps a
-    // pyramid a channel, so that a live candle chart's extent costs its new
-    // rows and O(log n), not every row a frame (#144); `folded` is how many
-    // rows were taken in before, -1 for none, or -2 (where not said) for
-    // the pyramids as they are.
-    // The column of its spans' ends, which widen x as its own column does;
-    // -1 for none.
-    var spanEnd: Int {
-        get {
-            let slot = ChartSeries.slot(.X2)
-            let column = slot < channelColumns.count ? channelColumns[slot] : -1
-            return column < data.columnCount ? column : -1
-        }
-    }
+    // Those slots and that of its spans' ends, which widen x: what
+    // `channelExtents` are of, in order.
+    static let extentSlots: Int[] = [0, 5, 6, 7, 8, 9]
 
-    fn widenByChannels(from folded: Int = -2) {
+    // The value channels other than y widen what the value axis shows (a
+    // range's y0, a candle's open, high, low and close), and a span's end
+    // widens x, as they were when it was last prepared.
+    fn widenByChannels() {
         if channelColumns.isEmpty {
             return
         }
 
-        var index = -1
-        for slot in ChartSeries.valueSlots {
-            index += 1
-            let column = channelColumns[slot]
-            if column < 0 || column >= data.columnCount {
-                continue
+        for (index, extent) in channelExtents.enumerated() {
+            if index < ChartSeries.valueSlots.count {
+                widen(extent.low, extent.high)
+            } else {
+                xMinimum = extent.low < xMinimum ? extent.low : xMinimum
+                xMaximum = extent.high > xMaximum ? extent.high : xMaximum
             }
-
-            let values = data.column(at: column)
-            if data.ringCapacity > 0 && count >= ChartSeries.pyramidThreshold {
-                widen(values, folded, index)
-                continue
-            }
-
-            for row in 0..<data.rowCount {
-                let value = values.number(at: row)
-                if !ChartSeries.counts(value) {
-                    continue
-                }
-
-                lowest = value < lowest ? value : lowest
-                highest = value > highest ? value : highest
-            }
-        }
-
-        // A span's end widens x.
-        let end = spanEnd
-        if end >= 0 {
-            let values = data.column(at: end)
-            for row in 0..<data.rowCount {
-                let value = values.number(at: row)
-                if ChartSeries.counts(value) {
-                    xMinimum = value < xMinimum ? value : xMinimum
-                    xMaximum = value > xMaximum ? value : xMaximum
-                }
-            }
-        }
-    }
-
-    // A channel's extent through its pyramid, kept in step with the rows
-    // folded in, or made again.
-    fn widen(_ values: DataColumn, _ folded: Int, _ index: Int) {
-        while channelPyramids.count <= index {
-            channelPyramids.append(none)
-        }
-
-        var low = F64.nan
-        var high = F64.nan
-        var kept = false
-        if let pyramid = channelPyramids[index] {
-            if pyramid.column === values && folded != -1 {
-                if folded >= 0 {
-                    pyramid.update(rows: folded..<count)
-                }
-
-                let extent = pyramid.extent(rows: 0..<count)
-                low = extent.0
-                high = extent.1
-                kept = true
-            }
-        }
-
-        if !kept {
-            let made = MinMaxPyramid(values)
-            channelPyramids[index] = made
-            let extent = made.extent(rows: 0..<count)
-            low = extent.0
-            high = extent.1
-        }
-
-        if ChartSeries.counts(low) {
-            lowest = low < lowest ? low : lowest
-        }
-
-        if ChartSeries.counts(high) {
-            highest = high > highest ? high : highest
         }
     }
 
@@ -1003,67 +965,16 @@ public final class ChartSeries {
         highest = -F64.infinity
     }
 
-    // x's extent over rows that are already there, after a slide: the ends
-    // where x is sorted, every row where it is not.
-    fn foldX(_ start: Int, _ end: Int) {
-        if end <= start {
-            return
-        }
-
-        let a = x(at: start)
-        let b = x(at: end - 1)
-        if xIsSorted && ChartSeries.counts(a) && ChartSeries.counts(b) {
-            xMinimum = a < b ? a : b
-            xMaximum = a < b ? b : a
-            return
-        }
-
-        for row in start..<end {
-            let along = x(at: row)
-            if ChartSeries.counts(along) {
-                xMinimum = along < xMinimum ? along : xMinimum
-                xMaximum = along > xMaximum ? along : xMaximum
-            }
-        }
-    }
-
     /// Its pyramid, made now if it is long enough to want one and has none:
     /// what M4 asks for before it reads a long series through it.
     @discardable
     public fn ensurePyramid() -> MinMaxPyramid? {
-        if pyramid == none && yColumn >= 0 && yPlaces.isEmpty && count >= ChartSeries.pyramidThreshold {
-            pyramid = MinMaxPyramid(data.column(at: yColumn))
+        // Placed categories are not what the column holds.
+        if yExtent.pyramid == none && yColumn >= 0 && yPlaces.isEmpty && count >= ChartSeries.pyramidThreshold {
+            yExtent.index(data.column(at: yColumn))
         }
 
         return pyramid
-    }
-
-    // The pyramid kept in step: the new rows' slots taken in, or, where the
-    // rows were rewritten, built again; made once the series is long.
-    fn keepPyramid(from: Int) {
-        // Placed categories are not what the column holds.
-        if yColumn < 0 || !yPlaces.isEmpty {
-            pyramid = none
-            return
-        }
-
-        let column = data.column(at: yColumn)
-        guard let kept = pyramid else {
-            // A ring keeps one from the start, for its sliding extent; other
-            // data only once a reduction asks (`ensurePyramid`).
-            if count >= ChartSeries.pyramidThreshold && data.ringCapacity > 0 {
-                pyramid = MinMaxPyramid(column)
-            }
-
-            return
-        }
-
-        if !(kept.column === column) || from < 0 {
-            pyramid = count >= ChartSeries.pyramidThreshold ? MinMaxPyramid(column) : none
-            return
-        }
-
-        kept.update(rows: from..<count)
     }
 
     // Reads `source` through `encode`.
@@ -1106,5 +1017,6 @@ public final class ChartSeries {
         }
 
         data.appendColumn(newValues, into: yColumn < 0 ? 0 : yColumn)
+        tweenFirst = data.firstSequence
     }
 }

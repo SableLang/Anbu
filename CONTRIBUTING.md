@@ -6,6 +6,7 @@
 |---|---|
 | `package.sb` | the manifest: the modules and their tiers |
 | `sable-toolchain` | the toolchain version this repository is built with |
+| `cli/` | the `anbu` command's entry; its subcommands are `Anbu.CommandLine` |
 | `src/lib.sb` | the `Anbu` module's index: its comment, and no declarations |
 | `src/<Type>.sb` | one file per type of `Anbu` itself |
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
@@ -18,7 +19,11 @@
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
 | `tools/terminal/` | the script that records the terminal's test sessions |
-| `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |
+| `tools/symbols/` | the script that writes the icons of `Anbu.Symbols` |
+| `tools/check-*.py` | what CI asks of the tree itself: a file for each type (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
+| `tools/tests/` | the tests of these scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
+| `benches/` | `@bench` programs, with a C# port where there was C# to compare with, where `sable bench` finds them |
+| `fuzz/` | the fuzz targets' seeds |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
 
@@ -54,9 +59,7 @@ sable test --coverage
 
 `--affected origin/master` runs only the tests a change since master can
 reach (`--list` says which and why); a pull request's CI runs the same, and
-master's CI runs every test. Locally the default mode is enough: CI also
-runs each test unspecialised (`SABLE_GENERICS=unspecialised`) and with the
-shared-reference checks (`SABLE_CHECK_SHARED=1`).
+master's CI runs every test.
 
 A failed test names the files it leaves in `target/test-attachments`: the
 images of a golden that did not match, and `trace.html`, each step of the test
@@ -100,6 +103,10 @@ python3 -I tools/conformance/markdown/fetch.py --run
 ```
 
 ```bash
+python3 -I tools/conformance/tailwind/fetch.py
+```
+
+```bash
 tools/conformance/styling/collect.sh --vixen ~/Projects/Vixen
 ```
 
@@ -113,7 +120,7 @@ tools/conformance/utilities/collect.sh --vixen ~/Projects/Vixen
 
 None of them runs in the unit-test job, and a test that reads a suite skips
 with the reason until its script has been run. The layout, CSS, shaping,
-text and scales ones run nightly in CI, with the golden-image comparisons
+text, scales, markdown and tailwind ones run nightly in CI, with the golden-image comparisons
 (`.github/workflows/conformance.yml`); the styling, markup and utilities
 ones read a Vixen checkout on the machine, so they are local only, and will
 stay that way — a job for any of them could only skip every case and report

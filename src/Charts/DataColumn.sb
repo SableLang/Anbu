@@ -8,7 +8,11 @@ import Sable.Time
 ///
 /// In a ring (`ChartData.ring(capacity:)`) the buffer has a fixed size and
 /// a row appended to a full column overwrites the oldest: no allocation,
-/// and no moving. Row 0 is always the oldest row still held.
+/// and no moving. Row 0 is always the oldest row still held. A column that
+/// grows keeps the room of the rows dropped from its front until that is
+/// half of its buffer, and only then moves the rows that are left
+/// (`movedCount`). To read or to write a row it does not hold is a mistake
+/// in either, and stops the program.
 ///
 /// Whether the values never go down is tracked as they are appended
 /// (`isSorted`), so a look-up by value on a sorted column — the visible
@@ -50,8 +54,8 @@ public final class DataColumn {
     // change (`dropNames`).
     var renumbered = false
 
-    // The ring: a fixed capacity, or 0 for a column that grows, and where
-    // row 0 is in the buffer.
+    // The ring: a fixed capacity, or 0 for a column that grows; and where
+    // row 0 is in the buffer, past the rows dropped from the front.
     var capacity: Int
     var start = 0
     var held = 0
@@ -67,6 +71,20 @@ public final class DataColumn {
     /// write in place beside a missing value.
     public private(set) var scanCount = 0
 
+    /// How many rows were moved to the front of the buffer of a column that
+    /// grows, as rows were dropped from it: fewer than were dropped.
+    ///
+    /// ```sable
+    /// let data = ChartData(columns: [("y", [1, 2, 3, 4, 5])])
+    /// data.removeFirst()
+    /// assert(data.column(at: 0).number(at: 0) == 2 && data.column(at: 0).movedCount == 0)
+    /// ```
+    public private(set) var movedCount = 0
+
+    // A ring of more rows than this makes room for them as they come, up to
+    // its capacity: a document may ask for any number.
+    static let mostReserved: Int = 1 << 20
+
     /// Whether no value is less than the one before it (missing values
     /// aside), as tracked by every write.
     public internal(set) var isSorted = true
@@ -75,7 +93,7 @@ public final class DataColumn {
         self.name = name
         self.type = type
         self.capacity = capacity
-        if capacity > 0 {
+        if capacity > 0 && capacity <= DataColumn.mostReserved {
             reserve(capacity, filling: true)
         }
     }
@@ -102,24 +120,7 @@ public final class DataColumn {
     /// A row's value as a number: a float as it is, an integer converted,
     /// an instant as milliseconds since 1970, a category as its code; NaN
     /// for a missing one. What a scale maps.
-    public fn number(at row: Int) -> F64 {
-        let slot = self.slot(row)
-        match type {
-            case .Number => return floats[slot]
-            case .Category => {
-                let code = codes[slot]
-                return code == .max ? .nan : F64(code)
-            }
-            case .Time => {
-                let nanoseconds = integers[slot]
-                return nanoseconds == .min ? .nan : F64(nanoseconds) / 1000000
-            }
-            case .Integer => {
-                let value = integers[slot]
-                return value == .min ? .nan : F64(value)
-            }
-        }
-    }
+    public fn number(at row: Int) -> F64 => number(slot: slot(row))
 
     /// A row's whole number, or an instant's nanoseconds; `I64.min` for a
     /// missing one, and a float truncated, or `I64.min` where no `I64`
@@ -192,7 +193,7 @@ public final class DataColumn {
     public fn lowerBound(of value: F64) -> Int {
         if !isSorted {
             for row in 0..<held {
-                if number(at: row) >= value {
+                if read(row) >= value {
                     return row
                 }
             }
@@ -208,11 +209,11 @@ public final class DataColumn {
             // present one before it is asked, and where there is none, the
             // rows up to the middle are all missing.
             var present = middle
-            while present >= low && number(at: present).isNaN {
+            while present >= low && read(present).isNaN {
                 present -= 1
             }
 
-            if present < low || number(at: present) < value {
+            if present < low || read(present) < value {
                 low = middle + 1
             } else {
                 high = present
@@ -221,6 +222,10 @@ public final class DataColumn {
 
         return low
     }
+
+    // A row's value as a number, for the charts' own loops, whose rows are
+    // those it holds: the row is not checked, as `number(at:)` does.
+    fn read(_ row: Int) -> F64 => number(slot: place(row))
 
     // The value in a slot of the buffer as a number: what a pyramid reads.
     fn number(slot: Int) -> F64 {
@@ -232,23 +237,35 @@ public final class DataColumn {
             }
             case _ => {
                 let value = integers[slot]
-                return value == .min ? .nan : (type == .Time ? F64(value) / 1000000 : F64(value))
+                return value == .min ? .nan : (type == .Time ? DataColumn.milliseconds(value) : F64(value))
             }
         }
     }
 
-    // How many slots the buffer has: the ring's capacity, or the rows held.
-    var slotCount: Int => capacity > 0 ? capacity : held
+    // How many slots the buffer has: a ring's capacity once it was full, and
+    // the rows held and those dropped before them in a column that grows.
+    var slotCount: Int {
+        get {
+            match type {
+                case .Number   => return floats.count
+                case .Category => return codes.count
+                case _         => return integers.count
+            }
+        }
+    }
 
     // ---- Writing --------------------------------------------------------------
 
+    // Where a row it holds is in the buffer.
     fn slot(_ row: Int) -> Int {
-        if capacity == 0 {
-            return row
-        }
+        precondition(row >= 0 && row < held, "row \(row) of a column of \(held) rows")
+        return place(row)
+    }
 
+    // Where a row is, or would be.
+    fn place(_ row: Int) -> Int {
         let at = start + row
-        return at < capacity ? at : at - capacity
+        return capacity == 0 || at < capacity ? at : at - capacity
     }
 
     fn reserve(_ rows: Int, filling: Bool = false) {
@@ -280,8 +297,9 @@ public final class DataColumn {
         }
     }
 
-    // Where the next row goes: the end of a growing column, the oldest
-    // slot of a full ring (whose row is then dropped).
+    // Where the next row goes: the end of the buffer (-1), of a growing
+    // column or of a ring with no room made yet, or the oldest slot of a full
+    // ring (whose row is then dropped).
     fn nextSlot() -> Int {
         if capacity == 0 {
             held += 1
@@ -290,7 +308,8 @@ public final class DataColumn {
 
         if held < capacity {
             held += 1
-            return slot(held - 1)
+            let at = place(held - 1)
+            return at < slotCount ? at : -1
         }
 
         let at = start
@@ -320,14 +339,37 @@ public final class DataColumn {
         return value > F64(I64.min) && value < F64(I64.max) ? I64(value) : .min
     }
 
+    // An instant's nanoseconds as milliseconds: the whole ones apart, as an
+    // instant of today has more digits in nanoseconds than an F64 holds.
+    static fn milliseconds(_ nanoseconds: I64) -> F64 => F64(nanoseconds / 1000000) + F64(nanoseconds % 1000000) / 1000000
+
+    // A millisecond short of the most an `I64` holds the nanoseconds of, for
+    // the part of one that is added.
+    static let mostMilliseconds = F64(9223372036853)
+
+    // The nanoseconds of an instant given in milliseconds, so that
+    // `milliseconds(_:)` gives them back; `I64.min`, a missing one, for one
+    // that is no number or that no `I64` holds.
+    static fn nanoseconds(_ milliseconds: F64) -> I64 {
+        if !(milliseconds > -DataColumn.mostMilliseconds && milliseconds < DataColumn.mostMilliseconds) {
+            return .min
+        }
+
+        let whole = milliseconds.floor()
+        return I64(whole) * 1000000 + I64(((milliseconds - whole) * 1000000).rounded())
+    }
+
+    // A number as this column of instants or whole numbers holds it.
+    fn held(_ value: F64) -> I64 => type == .Time ? DataColumn.nanoseconds(value) : DataColumn.whole(value)
+
     // A number as a category's code: `U32.max`, a missing one, for one that
     // is no code.
     static fn code(_ value: F64) -> U32 => value >= 0 && value < F64(U32.max) ? U32(value) : .max
 
-    // A value was put in a slot, the last row's where it is below 0.
+    // A value was put in a slot, the buffer's last where it is below 0.
     fn note(_ at: Int, _ isPresent: Bool) {
         if present != none {
-            present!.set(at < 0 ? held - 1 : at, isPresent)
+            present!.set(at < 0 ? slotCount - 1 : at, isPresent)
         }
     }
 
@@ -345,7 +387,17 @@ public final class DataColumn {
                 note(at, !value.isNaN)
             }
             case .Category => appendCode(DataColumn.code(value))
-            case _         => appendInteger(DataColumn.whole(value))
+            case .Time => {
+                // A whole number of milliseconds, as most are, is read as it
+                // was given.
+                let whole = value > -DataColumn.mostMilliseconds && value < DataColumn.mostMilliseconds ? I64(value) : 0
+                if F64(whole) == value {
+                    put(whole * 1000000, readAs: value)
+                } else {
+                    appendInteger(DataColumn.nanoseconds(value))
+                }
+            }
+            case _ => appendInteger(DataColumn.whole(value))
         }
     }
 
@@ -361,7 +413,13 @@ public final class DataColumn {
         }
 
         // In the numbers the column is read by: an instant's milliseconds.
-        track(value == .min ? .nan : (type == .Time ? F64(value) / 1000000 : F64(value)))
+        put(value, readAs: value == .min ? .nan : (type == .Time ? DataColumn.milliseconds(value) : F64(value)))
+    }
+
+    // Appends to a column of instants or whole numbers one that is read as
+    // `number`.
+    fn put(_ value: I64, readAs number: F64) {
+        track(number)
         let at = nextSlot()
         if at < 0 {
             integers.append(value)
@@ -417,7 +475,7 @@ public final class DataColumn {
     fn dropNames() {
         var used = Bool[](repeating: false, count: names.count)
         for row in 0..<held {
-            let code = Int(codes[slot(row)])
+            let code = Int(codes[place(row)])
             if code < used.count {
                 used[code] = true
             }
@@ -460,9 +518,10 @@ public final class DataColumn {
         }
 
         match value {
-            case .Missing          => appendNumber(.nan)
-            case .Number(let n)    => appendNumber(n)
-            case .Integer(let n)   => appendInteger(n)
+            case .Missing       => appendNumber(.nan)
+            case .Number(let n) => appendNumber(n)
+            // Milliseconds among instants, as any other number is.
+            case .Integer(let n)   => type == .Time ? appendNumber(F64(n)) : appendInteger(n)
             case .Time(let moment) => appendInteger(DataValue.nanoseconds(moment) ?? .min)
             case .Text(_)          => appendNumber(value.number)
         }
@@ -470,19 +529,58 @@ public final class DataColumn {
 
     // A value of a column of names: its text, or missing where it has none.
     fn appendName(_ value: DataValue) {
+        appendCode(code(naming: value))
+    }
+
+    // The code of the name a value reads as, made where it has none yet.
+    fn code(naming value: DataValue) -> U32 {
         var name = ""
         match value {
-            case .Text(let text) => {
-                appendCode(intern(text))
-                return
-            }
+            case .Text(let text)   => return intern(text)
             case .Number(let n)    => name = ChartDataExport.text(n)
             case .Integer(let n)   => name = "\(n)"
             case .Time(let moment) => name = CartesianGrid.instant(F64(TimeInterval.millisecondsOf(moment)), .utc)
             case .Missing          => { }
         }
 
-        appendCode(name.isEmpty ? .max : intern(name))
+        return name.isEmpty ? .max : intern(name)
+    }
+
+    // A value written over a row already here, as `appendValue` would append
+    // it.
+    fn write(_ value: DataValue, at row: Int) {
+        if type == .Category {
+            // Its code first: a new name may give the others new codes.
+            let code = self.code(naming: value)
+            codes[slot(row)] = code
+            keepOrder(at: row)
+            return
+        }
+
+        var whole: I64 = .min
+        match value {
+            case .Integer(let n) => {
+                if type != .Integer {
+                    write(F64(n), at: row)
+                    return
+                }
+
+                whole = n
+            }
+            case .Time(let moment) => whole = DataValue.nanoseconds(moment) ?? .min
+            case _ => {
+                write(value.number, at: row)
+                return
+            }
+        }
+
+        if type == .Number {
+            floats[slot(row)] = whole == .min ? .nan : F64(whole)
+        } else {
+            integers[slot(row)] = whole
+        }
+
+        keepOrder(at: row)
     }
 
     fn write(_ value: F64, at row: Int) {
@@ -492,7 +590,7 @@ public final class DataColumn {
         } else if type == .Category {
             codes[at] = DataColumn.code(value)
         } else {
-            integers[at] = DataColumn.whole(value)
+            integers[at] = held(value)
         }
 
         keepOrder(at: row)
@@ -608,7 +706,7 @@ public final class DataColumn {
 
         var made = PresentRows()
         for row in 0..<held {
-            made.set(slot(row), !number(at: row).isNaN)
+            made.set(place(row), !read(row).isNaN)
         }
 
         present = made
@@ -620,7 +718,7 @@ public final class DataColumn {
         lastValue = .nan
         var last = F64.nan
         for row in 0..<held {
-            let value = number(at: row)
+            let value = read(row)
             if value.isNaN {
                 continue
             }
@@ -643,44 +741,49 @@ public final class DataColumn {
         }
 
         if capacity > 0 {
-            start = slot(dropped)
+            start = place(dropped)
             held -= dropped
             return
         }
 
+        start += dropped
+        held -= dropped
+        if start >= held {
+            compact()
+        }
+    }
+
+    // Moves the rows of a column that grows to the front of its buffer. Done
+    // once as many were dropped as are left, so that a row dropped costs a
+    // move at most.
+    fn compact() {
         present = none
-        let kept = held - dropped
+        movedCount += held
         match type {
             case .Number => {
-                for row in 0..<kept {
-                    floats[row] = floats[row + dropped]
+                for row in 0..<held {
+                    floats[row] = floats[start + row]
                 }
 
-                for _ in 0..<dropped {
-                    floats.removeLast()
-                }
+                floats.removeLast(start)
             }
             case .Category => {
-                for row in 0..<kept {
-                    codes[row] = codes[row + dropped]
+                for row in 0..<held {
+                    codes[row] = codes[start + row]
                 }
 
-                for _ in 0..<dropped {
-                    codes.removeLast()
-                }
+                codes.removeLast(start)
             }
             case _ => {
-                for row in 0..<kept {
-                    integers[row] = integers[row + dropped]
+                for row in 0..<held {
+                    integers[row] = integers[start + row]
                 }
 
-                for _ in 0..<dropped {
-                    integers.removeLast()
-                }
+                integers.removeLast(start)
             }
         }
 
-        held = kept
+        start = 0
     }
 
     // A row of another column of the same type appended as it is held: a
@@ -698,6 +801,26 @@ public final class DataColumn {
             }
             case _ => appendInteger(source.integer(at: row))
         }
+    }
+
+    // Makes a column that grows, and has dropped nothing, a ring of its rows
+    // and more: its buffer grows up to the capacity as rows come.
+    fn makeRing(of capacity: Int) {
+        self.capacity = capacity
+    }
+
+    // Rows that are missing, before any was appended: what a column added
+    // late has.
+    fn fillMissing(_ rows: Int) {
+        for _ in slotCount..<(rows > slotCount ? rows : slotCount) {
+            match type {
+                case .Number   => floats.append(.nan)
+                case .Category => codes.append(.max)
+                case _         => integers.append(.min)
+            }
+        }
+
+        held = rows
     }
 
     fn removeAll() {

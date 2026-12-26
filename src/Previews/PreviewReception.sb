@@ -1,0 +1,146 @@
+module Anbu.Previews
+
+import Sable.Concurrency
+import Sable.IO
+import Sable.IO.Ipc
+
+// The listening end of a connection (`PreviewConnection.listen`): who
+// connects by the name, and which of them is the program. That is the first
+// to say its whole greeting: one that only looks whether the name is taken,
+// as `LocalListener.bind` does, says none, and leaves the rest listened for.
+// Once there is a program every other is let go at once. The name stays taken
+// until `close`, and is free when that returns.
+@immutable
+final class PreviewReception: Sendable {
+    let listener: LocalListener
+    let incoming: Channel<U8[]>
+    let outgoing: Channel<U8[]>
+    let waiting: Mutex<Int>
+    let callers: Mutex<PreviewCallers> = Mutex(PreviewCallers())
+
+    init(_ listener: LocalListener, _ incoming: Channel<U8[]>, _ outgoing: Channel<U8[]>, _ waiting: Mutex<Int>) {
+        self.listener = listener
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.waiting = waiting
+    }
+
+    var isClosed: Bool => callers.withLock { (held: inout PreviewCallers) in held.isClosed }
+
+    // Hears whoever connects, each in a task of its own, until it is closed.
+    fn listen() async {
+        while !isClosed {
+            do {
+                let stream = try await listener.accept()
+                if enter(stream) {
+                    _ = Task.detached { await self.hear(stream) }
+                } else {
+                    stream.close()
+                }
+            } catch {
+                // One that had gone before it could be asked whose it is. Not
+                // at once again, should the system refuse them all.
+                if !isClosed {
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+            }
+        }
+    }
+
+    // Whether one that connected is to be heard: not once there is a program.
+    fn enter(_ stream: LocalStream) -> Bool {
+        return callers.withLock { (held: inout PreviewCallers) in
+            if held.isClosed || held.isTaken {
+                return false
+            }
+
+            held.streams.append(stream)
+            return true
+        }
+    }
+
+    // One that ended, or said what is no greeting, is closed.
+    fn leave(_ stream: LocalStream) {
+        callers.withLock { (held: inout PreviewCallers) in
+            held.streams.removeAll { $0 === stream }
+        }
+
+        stream.close()
+    }
+
+    // Whether one that greeted is the program: the first is, and the others
+    // are let go.
+    fn take(_ stream: LocalStream) -> Bool {
+        let others = callers.withLock { (held: inout PreviewCallers) -> LocalStream[]? in
+            if held.isClosed || held.isTaken {
+                return none
+            }
+
+            held.isTaken = true
+            let rest = held.streams.filter { $0 !== stream }
+            held.streams = [stream]
+            return rest
+        }
+
+        guard let rest = others else {
+            return false
+        }
+
+        for each in rest {
+            each.close()
+        }
+
+        return true
+    }
+
+    fn hear(_ stream: LocalStream) async {
+        var said: U8[] = []
+        while !PreviewMessage.isWhole(said) {
+            let bytes = (try? await stream.read(upTo: 65_536)) ?? []
+            if bytes.isEmpty {
+                leave(stream)
+                return
+            }
+
+            said.append(contentsOf: bytes)
+        }
+
+        let greeting = PreviewMessage.greeting(said)
+        if greeting == .Other || !take(stream) {
+            leave(stream)
+            return
+        }
+
+        // Heard before the program is sent a thing, so that an answer to what
+        // it is sent is never the first that is heard of it. One that greets
+        // as no program of this version does is sent nothing.
+        incoming.trySend(said)
+        await PreviewConnection.carry(stream, incoming, outgoing, waiting, writes: greeting == .Ours, { })
+        close()
+    }
+
+    // Lets everyone go, and the name.
+    fn close() {
+        let streams = callers.withLock { (held: inout PreviewCallers) in
+            held.isClosed = true
+            let all = held.streams
+            held.streams = []
+            return all
+        }
+
+        listener.close()
+        for stream in streams {
+            stream.close()
+        }
+
+        incoming.close()
+    }
+}
+
+// Who is connected to a listening end, whether one of them is the program,
+// and whether all is over.
+struct PreviewCallers {
+    var streams: LocalStream[] = []
+    var isTaken: Bool = false
+    var isClosed: Bool = false
+}

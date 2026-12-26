@@ -542,7 +542,10 @@ public final class StyleEngine {
             animator.palette.forcedColors = context.forcedColors
         }
 
-        if !rules.conditions.evaluate(in: context, on: surface, parser: parser) {
+        // What was inherited by an element of another scheme than its parent's
+        // is settled for the scheme of the document.
+        let turned = surface == ConditionGroups.document && resolver.turn(to: context.colorScheme)
+        if !rules.conditions.evaluate(in: context, on: surface, parser: parser) && !turned {
             return false
         }
 
@@ -626,6 +629,10 @@ public final class StyleEngine {
     /// lengths are in one is not restyled for that, as its style is what it
     /// was: it is listed in `remeasured`, for the host to measure again.
     ///
+    /// A container is what its own generated boxes ask (CSS Conditional 5
+    /// § 5.1), so where a sheet names one, a container that answers them
+    /// otherwise than before is restyled itself, and counted.
+    ///
     /// ```sable
     /// struct Panels: ContainerBoxes {
     ///     var width: F32
@@ -648,12 +655,18 @@ public final class StyleEngine {
     /// assert(engine.text(of: title, "color") == none)
     /// ```
     public fn contain<Boxes: ContainerBoxes>(_ boxes: Boxes) -> Int {
+        queried.removeAll(keepingCapacity: true)
+        containLooked += tree.count
         updater.grow()
         let typeId = properties.intern("container-type")
         let nameId = properties.intern("container-name")
         var moved: StyleNodeId[] = []
         // The scope each of them was in.
         var left: Int[] = []
+        // The containers whose own scope is another, and what it was.
+        let asksOfBoxes = rules.hasPseudoElementRules && rules.conditions.hasContainerGroups
+        var owners: StyleNodeId[] = []
+        var were: Int[] = []
         // After a reset every scope id an element holds is stale, even one
         // that happens to be re-entered under the same number.
         remeasured.removeAll(keepingCapacity: true)
@@ -674,7 +687,9 @@ public final class StyleEngine {
             let type = containerType(style.value(of: typeId))
             let names = containerName(style.value(of: nameId))
             if type != .Normal || !names.isEmpty {
-                if var box = boxes.box(of: element) {
+                let measured = boxes.box(of: element)
+                queried.append((element, measured))
+                if var box = measured {
                     if rules.conditions.containersAskViewport {
                         let shown = media(on: tree.surface(of: element))
                         box.viewportWidth = shown.width
@@ -693,6 +708,14 @@ public final class StyleEngine {
                 }
             }
 
+            if asksOfBoxes {
+                let was = tree.providedScope(of: element)
+                if (forgotten || provides != was) && (provides != asks || was != tree.containerScope(of: element)) {
+                    owners.append(element)
+                    were.append(was)
+                }
+            }
+
             tree.setContainerScope(element, asks: asks, provides: provides)
         }
 
@@ -703,6 +726,13 @@ public final class StyleEngine {
             asked = askedAgain(moved, left, answered)
         }
 
+        var asking = 0
+        if !owners.isEmpty {
+            let again = askedAgain(owners, were, answered, ofBoxes: true)
+            asking = again.count
+            asked.append(contentsOf: again)
+        }
+
         if containers.count > scopeLimit {
             // Only now, as it numbers the scopes left anew.
             forgetScopes()
@@ -710,20 +740,60 @@ public final class StyleEngine {
         }
 
         updater.containersMoved(asked)
-        return moved.count
+        return moved.count + asking
+    }
+
+    // The elements the last `contain(_:)` found to be query containers, each
+    // with the box it had; and how many elements it looked at in all, for a
+    // test.
+    var queried: (StyleNodeId, ContainerBox?)[] = []
+    package var containLooked: Int = 0
+
+    /// Whether the last `contain(_:)` found any query container.
+    public var hasContainers: Bool => !queried.isEmpty
+
+    /// Whether any query container the last `contain(_:)` found is of
+    /// another size now, or none any more. While none is, and no style nor
+    /// surface moved since, `contain(_:)` would move nothing, and need not go
+    /// over the elements to say so.
+    ///
+    /// ```sable
+    /// struct Fixed: ContainerBoxes {
+    ///     var width: F32
+    ///     fn box(of node: StyleNodeId) -> ContainerBox? {
+    ///         return ContainerBox(width: width, height: 300)
+    ///     }
+    /// }
+    /// let engine = StyleEngine()
+    /// engine.load(".panel { container-type: size }")
+    /// _ = engine.tree.createElement("panel", classes: ["panel"])
+    /// engine.updater.resolveAll()
+    /// _ = engine.contain(Fixed(width: 400))
+    /// assert(!engine.containersMoved(Fixed(width: 400)))
+    /// assert(engine.containersMoved(Fixed(width: 300)))
+    /// ```
+    public fn containersMoved<Boxes: ContainerBoxes>(_ boxes: Boxes) -> Bool {
+        for (element, box) in queried {
+            if !tree.isAlive(element) || boxes.box(of: element) != box {
+                return true
+            }
+        }
+
+        return false
     }
 
     // Those of the elements moved from the scopes they left whose new scope
     // answers some group otherwise, or whose old one was not among those
     // answered when they were styled. Most neighbours moved alike, so the
-    // last answer is kept.
-    fn askedAgain(_ moved: StyleNodeId[], _ left: Int[], _ answered: Int) -> StyleNodeId[] {
+    // last answer is kept. `ofBoxes` asks by the scope of the elements' generated
+    // boxes.
+    fn askedAgain(_ moved: StyleNodeId[], _ left: Int[], _ answered: Int, ofBoxes: Bool = false) -> StyleNodeId[] {
         var asked: StyleNodeId[] = []
         var from = -1
         var to = -1
         var alike = false
         for (at, element) in moved.enumerated() {
-            let scope = tree.containerScope(of: element)
+            let scope = ofBoxes ? tree.providedScope(of: element) : tree.containerScope(of: element)
             if left[at] != from || scope != to {
                 from = left[at]
                 to = scope
@@ -923,6 +993,41 @@ public final class StyleEngine {
     /// gives.
     public fn inlineDeclarations(_ property: String, _ value: String) -> Declaration[] {
         return noted(loader.declarations(of: property, value))
+    }
+
+    // Whether two properties set some of the same, so that of the two the one
+    // written last wins there: a shorthand and one of its longhands, two
+    // shorthands that share one, or a side in two spellings.
+    package fn overlap(_ one: String, _ other: String) -> Bool {
+        if one == other {
+            return true
+        }
+
+        if InheritedProperties.isCustom(one) || InheritedProperties.isCustom(other) {
+            return false
+        }
+
+        if one == "all" || other == "all" {
+            return true
+        }
+
+        let first = properties.intern(one)
+        let second = properties.intern(other)
+        let shorthands = made.shorthands
+        if !shorthands.isShorthand(first) && !shorthands.isShorthand(second) {
+            return made.sides.meet(first, second)
+        }
+
+        let all = shorthands.isShorthand(second) ? shorthands.longhands(of: second) : [second]
+        for each in shorthands.isShorthand(first) ? shorthands.longhands(of: first) : [first] {
+            for longhand in all {
+                if made.sides.meet(each, longhand) {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     fn noted(_ read: Declaration[]) -> Declaration[] {
@@ -1332,6 +1437,7 @@ public final class StyleEngine {
         let moving = animator
         animator = Animator(rules: rules)
         animator.carry(from: moving)
+        resolver.scheme = animator.palette.colorScheme
         let passed = updater
         let was = updater.now
         if let made = base {

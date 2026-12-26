@@ -35,8 +35,11 @@ What it writes, under <out> (default tools/conformance/data/shaping):
     fonts/        the fonts the kept cases name, as they are, and a
                   TrueType-flavoured copy of each CFF one (its outlines
                   left out, an empty glyf and loca added: shaping reads no
-                  outline), as Sable's runner shapes them
-    cases.tsv     one kept case a line, tab-separated:
+                  outline), as Sable's runner shapes them; and of each whose
+                  cmap is of format 10 or 13, which Font does not read
+                  (Rikarin/Sable#5634), a copy with one of format 12 for
+                  the code points its cases use
+    cases.tsv     one kept case a line, tab-separated, eleven fields:
                     name      suite/file.tests:line
                     font      the font's path under <out>/fonts
                     codes     the code points, hex, comma-separated
@@ -50,6 +53,8 @@ What it writes, under <out> (default tools/conformance/data/shaping):
                               each glyph's name made its id from the
                               font's post table
                     direction ltr or rtl
+                    ignorables removed where hb-shape was given
+                              --remove-default-ignorables, else '-'
     skipped.tsv   name, reason: each case left out, and why
 
 Everything downloaded is untrusted data: the archive is opened in memory,
@@ -267,10 +272,47 @@ class Sfnt:
             return self.names[glyph]
         return f"gid{glyph}"
 
-    def truetype(self):
+    def unread_cmap(self):
+        """The offset in the cmap table of the subtable Font would read, and
+        its format, where that is 10 or 13, neither of which it reads; else
+        None."""
+        cmap = self.table("cmap")
+        records = [struct.unpack_from(">HHI", cmap, 4 + 8 * k) for k in range(struct.unpack_from(">H", cmap, 2)[0])]
+        # Font's order (Sable.Drawing's chooseCmap).
+        for wanted in ((3, 0), (3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (1, 0)):
+            for platform, encoding, offset in records:
+                if (platform, encoding) == wanted:
+                    fmt = struct.unpack_from(">H", cmap, offset)[0]
+                    return (offset, fmt) if fmt in (10, 13) else None
+        return None
+
+    def cmap12(self, codes):
+        """A cmap of format 12 alone, that maps those of the code points
+        the unread subtable maps, to the glyphs it does."""
+        cmap = self.table("cmap")
+        at, fmt = self.unread_cmap()
+        first, count = struct.unpack_from(">II", cmap, at + 12) if fmt == 10 else (0, struct.unpack_from(">I", cmap, at + 12)[0])
+        groups = [] if fmt == 10 else [struct.unpack_from(">III", cmap, at + 16 + 12 * k) for k in range(count)]
+        mapped = []
+        for code in sorted(codes):
+            glyph = 0
+            if fmt == 10 and first <= code < first + count:
+                glyph = struct.unpack_from(">H", cmap, at + 20 + 2 * (code - first))[0]
+            for low, high, one in groups:
+                if low <= code <= high:
+                    glyph = one
+            if glyph:
+                mapped.append((code, code, glyph))
+        body = b"".join(struct.pack(">III", *group) for group in mapped)
+        return struct.pack(">HHHHI", 0, 1, 3, 10, 12) + struct.pack(">HHIII", 12, 0, 16 + len(body), 0, len(mapped)) + body
+
+    def truetype(self, cmap=None):
         """The font as a TrueType-flavoured sfnt: its tables, an empty
-        glyf, a short loca of zeros, and head saying so."""
+        glyf, a short loca of zeros, and head saying so; with another cmap
+        where one is given."""
         tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca", "CFF ", "CFF2", "VORG")}
+        if cmap is not None:
+            tables["cmap"] = cmap
         head = bytearray(tables["head"])
         struct.pack_into(">h", head, 50, 0)
         tables["head"] = bytes(head)
@@ -360,7 +402,7 @@ def features_of(text):
 
 def read_case(options, codes):
     """What to ask and how the answer is written, or Skip."""
-    want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False}
+    want = {"names": True, "positions": True, "clusters": True, "advances": True, "size": None, "utf8": False, "remove": False}
     features, script, language, direction = "", "-", "-", guessed_direction(codes)
     for option in shlex.split(options):
         key, _, value = option.partition("=")
@@ -406,6 +448,7 @@ def read_case(options, codes):
         elif key == "--bot" and codes and unicodedata.category(chr(codes[0]))[0] == "M":
             raise Skip("the beginning of the text before a mark (a dotted circle)")
         elif key in ("--remove-default-ignorables", "--bot", "--eot", "--preserve-default-ignorables"):
+            want["remove"] = want["remove"] or key == "--remove-default-ignorables"
             if any(unicodedata.category(chr(c)) == "Cf" or 0xFE00 <= c <= 0xFE0F or c == 0xAD for c in codes):
                 raise Skip("default ignorables handled otherwise")
         else:
@@ -489,6 +532,22 @@ def expected_ids(font, expected, want):
     return "[" + "|".join(parts) + "]"
 
 
+def code_points(text):
+    """The code points of a case, `U+0041,U+0042`; some files leave out the
+    `U+`."""
+    return [int(u.strip().removeprefix("U+"), 16) for u in text.split(",") if u.strip()]
+
+
+def asked(codes):
+    """The code points shaping a text may look up: its own, those it is
+    composed and decomposed to, and the ones a shaper puts in."""
+    text = "".join(chr(c) for c in codes)
+    found = {0x20, 0x25CC, 0x2010, *codes}
+    for form in ("NFC", "NFD"):
+        found.update(ord(c) for c in unicodedata.normalize(form, text))
+    return found
+
+
 def disabled(files):
     """The test files a suite's DISABLED file lists, which HarfBuzz does not
     run either, each with the comment above it (why)."""
@@ -517,6 +576,7 @@ def main(argv):
     fonts_dir = out / "fonts"
     fonts_dir.mkdir(parents=True, exist_ok=True)
     fonts = {}
+    recoded = {}
     kept = []
     skipped = []
     off = disabled(files)
@@ -539,7 +599,7 @@ def main(argv):
                     raise Skip(f"disabled in HarfBuzz: {off[(suite, rest.rsplit('/', 1)[-1])]}")
                 if expected.strip() == "*":
                     raise Skip("HarfBuzz expects no glyphs in particular")
-                codes = [int(u.strip()[2:], 16) for u in unicodes.split(",") if u.strip()]
+                codes = code_points(unicodes)
                 font_path = os.path.normpath(f"{suite}/tests/{font_name}").replace("\\", "/")
                 if font_path not in files:
                     raise Skip("the font is not in the data")
@@ -562,7 +622,10 @@ def main(argv):
                     raise Skip("CFF glyph names")
                 written = expected_ids(font, expected, want)
                 stem = font_path.replace("/", "_")
-                if font.cff or "glyf" not in font.tables or "loca" not in font.tables:
+                if font.unread_cmap():
+                    stem = os.path.splitext(stem)[0] + ".cmap12.ttf"
+                    recoded.setdefault(stem, (font, set()))[1].update(asked(codes))
+                elif font.cff or "glyf" not in font.tables or "loca" not in font.tables:
                     stem = os.path.splitext(stem)[0] + ".tt.ttf"
                     target = fonts_dir / stem
                     if not target.exists():
@@ -578,7 +641,11 @@ def main(argv):
             kept.append("\t".join([
                 name, stem, ",".join(f"{c:X}" for c in codes), features or "-", script, language or "-",
                 str(want["size"]) if want["size"] else "-", flags or "-", written, direction,
+                "removed" if want["remove"] else "-",
             ]))
+    for stem, (font, codes) in recoded.items():
+        # Only now are the code points of all its cases known.
+        (fonts_dir / stem).write_bytes(font.truetype(font.cmap12(codes)))
     (out / "cases.tsv").write_text("".join(row + "\n" for row in kept), encoding="utf-8")
     (out / "skipped.tsv").write_text("".join(f"{n}\t{r}\n" for n, r in skipped), encoding="utf-8")
     (out / "REVISION").write_text(f"harfbuzz {RELEASE} {SHA256}\n", encoding="utf-8")

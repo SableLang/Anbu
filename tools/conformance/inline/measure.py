@@ -26,9 +26,11 @@ import http.server
 import os
 import re
 import shutil
-import subprocess
 import sys
 import threading
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "painting"))
+from shadows import run_chrome  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 # Each page's file, and the device pixel ratio it is measured at: what the
@@ -82,11 +84,10 @@ def main():
     try:
         # The page measures once its fonts have loaded; the budget is for
         # that, and --dump-dom prints the document once it is spent.
-        dom = subprocess.run(
+        dom = run_chrome(
             [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-             "--force-device-scale-factor=%d" % PAGES[args.page][1], "--virtual-time-budget=10000", "--dump-dom", url],
-            check=True, capture_output=True, text=True, timeout=120,
-        ).stdout
+             "--force-device-scale-factor=%d" % PAGES[args.page][1], "--virtual-time-budget=10000", "--dump-dom", url]
+        )
     finally:
         server.shutdown()
 

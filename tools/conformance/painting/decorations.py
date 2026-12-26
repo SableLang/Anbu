@@ -27,14 +27,13 @@ import http.server
 import os
 import re
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shadows import Quiet, ROOT, find_chrome  # noqa: E402
+from shadows import Quiet, ROOT, find_chrome, run_chrome  # noqa: E402
 
 PAGE = "tools/conformance/painting/decorations.html"
 BAND = 80
@@ -43,12 +42,11 @@ SCALE = 10
 
 
 def run(chrome, args, scale=1):
-    return subprocess.run(
+    return run_chrome(
         [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
          "--hide-scrollbars", "--force-device-scale-factor=%d" % scale, "--force-color-profile=srgb",
-         "--default-background-color=ffffffff", "--virtual-time-budget=10000"] + args,
-        check=True, capture_output=True, text=True, timeout=120,
-    ).stdout
+         "--default-background-color=ffffffff", "--virtual-time-budget=10000"] + args
+    )
 
 
 def read_png(path):
