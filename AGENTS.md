@@ -13,8 +13,9 @@ commands; this file is what to hold to while changing things.
   never pulled in.
 - **No engine, no GPU, no window.** Nothing here opens a window, touches
   Vulkan or names Vixen. The draw list (`Anbu.Draw`) is the seam: the
-  software back end over `Sable.Drawing` lives here, the GPU one in
-  vixen-engine, the window host in vixen-platform. A dependency may point
+  software back end over `Sable.Drawing` lives here, the GPU one and the
+  window host in [SableLang/Platform](https://github.com/SableLang/Platform)
+  (`platform-ui`). A dependency may point
   from those at Anbu, never the other way.
 - **A gap in Sable is fixed in Sable.** Where the fix is too big for the
   change at hand, a workaround may stay only with an issue here that shows
@@ -73,8 +74,6 @@ sable fmt --check
 - A changed file `--affected` lists as unmapped (a data file, a script)
   reaches no test: declare it in the manifest's `[tests]` inputs or data, or
   run the tests that read it by name.
-- Run the tests in the default mode only. CI runs the other modes
-  (`SABLE_GENERICS=unspecialised`, `SABLE_CHECK_SHARED=1`).
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
 
