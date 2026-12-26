@@ -32,8 +32,8 @@ as is every candidate of a toEqual('') call. What is not a case, and why,
 is a row of skipped.tsv: candidates that are not string literals (a
 variable, a spread, a loop's template literal), an input sheet that
 declares more than a theme ('@utility', '@custom-variant', '@plugin', ...:
-Anbu's utilities have no reading of those), run()'s options, and any other
-matcher.
+Anbu's utilities have no reading of those), run()'s options, any
+other matcher, and an expect() of anything but one run() alone.
 
 What it writes, under <out> (default tools/conformance/data/tailwind):
 
@@ -60,11 +60,9 @@ library only.
 """
 
 import argparse
-import hashlib
 import pathlib
 import re
 import sys
-import urllib.request
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parent.parent))
 import download  # noqa: E402 (tools/conformance/download.py)
@@ -75,7 +73,6 @@ FILES = [
     ("packages/tailwindcss/src/utilities.test.ts", "365794eb75876e33c43c1ee28ce4683c522ddf895ef9972760b7a5fa779a3f16"),
     ("packages/tailwindcss/src/variants.test.ts", "a7a771edcdf4b07a69c6bcf4041882667195f17fd8623a9f81d4a32f5ddebbd1"),
 ]
-USER_AGENT = "anbu-conformance-fetch"
 
 # At-rules an input sheet may hold and still be a theme over the defaults.
 THEME_AT_RULES = {"@theme", "@tailwind", "@layer"}
@@ -86,17 +83,8 @@ def escape(text):
 
 
 def fetch(path, digest, cache):
-    if cache.exists():
-        data = cache.read_bytes()
-    else:
-        url = f"https://raw.githubusercontent.com/tailwindlabs/tailwindcss/{COMMIT}/{path}"
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        data = download.read(request)
-    actual = hashlib.sha256(data).hexdigest()
-    if actual != digest:
-        sys.exit(f"{path}: SHA-256 {actual}, expected {digest}")
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_bytes(data)
+    url = f"https://raw.githubusercontent.com/tailwindlabs/tailwindcss/{COMMIT}/{path}"
+    data, _ = download.cached(url, cache, download.sha256(digest))
     return data.decode("utf-8")
 
 
@@ -131,6 +119,19 @@ def skip_comment(text, at):
     if end < 0:
         raise ValueError(f"unterminated comment at {at}")
     return end + 2
+
+
+def skip_space(text, at):
+    """The index of the next code at or after `at`: past white space and
+    comments."""
+    while at < len(text):
+        if text[at].isspace():
+            at += 1
+        elif text.startswith("//", at) or text.startswith("/*", at):
+            at = skip_comment(text, at)
+        else:
+            break
+    return at
 
 
 def match_bracket(text, at):
@@ -180,7 +181,7 @@ def code_positions(text, word):
 
 
 def split_top(text):
-    """`text` split at its top-level commas."""
+    """`text` split at its top-level commas, its comments left out."""
     parts = []
     depth = 0
     start = 0
@@ -497,11 +498,25 @@ def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
 
 
+# The start of a line that begins a test or a group of them, in every form:
+# test(...), it.skip(...), test.each(...)(...), describe(...).
+TEST = re.compile(r"^[ \t]*(?:test|it|describe)((?:\s*\.\s*\w+)*)\s*(?=[(`])", re.M)
+
+
 def test_names(text):
-    """(offset, name) of each test(...) / it(...), in order."""
+    """(offset, name) of each test or group of them, in order."""
     names = []
-    for match in re.finditer(r"^\s*(?:test|it)\(\s*(['\"`])(.*?)\1", text, re.M):
-        names.append((match.start(), match.group(2)))
+    for match in TEST.finditer(text):
+        at = match.end()
+        try:
+            if re.search(r"\.\s*(?:each|for|skipIf|runIf)$", match.group(1)):
+                # Its first arguments are what it runs with, not its name.
+                at = skip_string(text, at) if text[at] == "`" else match_bracket(text, at) + 1
+                at = skip_space(text, at)
+        except ValueError:
+            pass
+        title = re.compile(r"\(\s*(['\"`])(.*?)\1").match(text, at)
+        names.append((match.start(), title.group(2) if title else ""))
     return names
 
 
@@ -525,18 +540,37 @@ def input_sheet(text):
     return None
 
 
-def named_sheet(text, name, before):
-    """The css`...` a `let`/`const` of that name was last given before
-    `before`, in the same test."""
-    found = None
-    for match in re.finditer(r"\b(?:let|const)\s+" + re.escape(name) + r"\s*=\s*(?=css`)", text[:before]):
-        found = match
-    if found is None:
-        return None
-    if re.search(r"^\s*(?:test|it)\(", text[found.end():before], re.M):
-        return None
-    end = skip_string(text, found.end() + 3)
-    return raw_template(text[found.end():end])
+def named_sheet(text, name, names, before):
+    """The css`...` the variable `name` was last given before `before`, in
+    the same test; None where it was given something else, or nothing."""
+    first = max((start for start, _ in names if start <= before), default=0)
+    here = text[first:before]
+    sheet = None
+    for at in code_positions(here, name):
+        given = re.compile(re.escape(name) + r"\s*(?::[^=;]*)?([-+*/%&|^?<>]*)=(?![=>])\s*").match(here, at)
+        if given is None:
+            continue
+        end = given.end()
+        sheet = None
+        if not given.group(1) and here.startswith("css`", end):
+            end = skip_string(here, end + 3)
+            if re.match(r"\s*(?:[;,)}]|\n|$)", here[end:]):
+                sheet = raw_template(here[given.end():end])
+    return sheet
+
+
+def matcher_after(text, at):
+    """The name of the matcher called at `at`, and where its arguments
+    open; (None, 0) for one after `not`, or none."""
+    at = skip_space(text, at)
+    if text[at:at + 1] != ".":
+        return None, 0
+    at = skip_space(text, at + 1)
+    name = re.compile(r"[A-Za-z]+").match(text, at)
+    if name is None:
+        return None, 0
+    open_at = skip_space(text, name.end())
+    return (name.group(0), open_at) if text[open_at:open_at + 1] == "(" else (None, 0)
 
 
 def digest(name, text, themes, cases, skipped):
@@ -545,20 +579,26 @@ def digest(name, text, themes, cases, skipped):
     for start in code_positions(text, "expect("):
         where = f"{short}:{line_of(text, start)}"
         close = match_bracket(text, start + len("expect"))
-        argument = text[start + len("expect("):close].strip()
-        tail = re.match(r"\s*\.\s*(not\s*\.\s*)?([A-Za-z]+)\(", text[close + 1:])
-        if not argument.startswith("await run("):
+        run = re.compile(r"await(?=[\s/])").match(text, skip_space(text, start + len("expect(")))
+        at = skip_space(text, run.end()) if run else 0
+        run_open = skip_space(text, at + len("run")) if run and text.startswith("run", at) else 0
+        if not run_open or text[run_open] != "(":
+            skipped.append((where, "an expect() of something else than `await run(...)`"))
             continue
-        if not tail or tail.group(1):
+        run_close = match_bracket(text, run_open)
+        end = skip_space(text, run_close + 1)
+        if text[end] == ",":
+            end = skip_space(text, end + 1)
+        if end != close:
+            skipped.append((where, "the expect() does something with what run() gives"))
+            continue
+        matcher, open_at = matcher_after(text, close + 1)
+        if matcher is None:
             skipped.append((where, "a matcher this does not read"))
             continue
-        matcher = tail.group(2)
-        open_at = close + 1 + tail.end() - 1
         matched = text[open_at + 1:match_bracket(text, open_at)].strip().rstrip(",").strip()
-        run_open = text.index("await run(", start) + len("await run")
-        run_close = match_bracket(text, run_open)
         args = split_top(text[run_open + 1:run_close])
-        if not args or not args[0].startswith("["):
+        if not args or not args[0].startswith("[") or match_bracket(args[0], 0) != len(args[0]) - 1:
             skipped.append((where, "the candidates are not an array literal"))
             continue
         candidates = [string_literal(item) for item in split_top(args[0][1:-1])]
@@ -572,7 +612,7 @@ def digest(name, text, themes, cases, skipped):
         if len(args) == 2:
             sheet = raw_template(args[1])
             if sheet is None and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", args[1]):
-                sheet = named_sheet(text, args[1], start)
+                sheet = named_sheet(text, args[1], names, start)
             if sheet is None:
                 skipped.append((where, "the input sheet is not a css`...` literal without holes"))
                 continue
@@ -611,7 +651,8 @@ def digest(name, text, themes, cases, skipped):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="tools/conformance/data/tailwind")
+    root = pathlib.Path(__file__).resolve().parents[3]
+    parser.add_argument("--out", default=str(root / "tools/conformance/data/tailwind"), help="default: %(default)s")
     out = pathlib.Path(parser.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
     themes = {"@tailwind utilities;": 0}
@@ -633,8 +674,11 @@ def main():
         for where, reason in skipped:
             file.write(f"{escape(where)}\t{escape(reason)}\n")
     (out / "REVISION").write_text("\n".join(revision) + "\n", encoding="utf-8")
+    # The row of a candidate has it after its place.
+    calls = sum(1 for where, _ in skipped if " " not in where)
     rules = sum(1 for case in cases if case[4] == "rule")
-    print(f"tailwindcss {TAG} ({COMMIT}): {len(cases)} cases, {rules} of them a rule and {len(cases) - rules} refused; {len(skipped)} skipped; in {out}")
+    print(f"tailwindcss {TAG} ({COMMIT}): {len(cases)} cases, {rules} of them a rule and {len(cases) - rules} refused; "
+          f"skipped: {calls} calls and {len(skipped) - calls} candidates of others; in {out}")
 
 
 if __name__ == "__main__":

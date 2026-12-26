@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure where Chrome draws vertical text, as references for VerticalTextDrawingTests (#369).
+"""Measure where Chrome draws vertical text, as references for VerticalTextTests (#369).
 
 `vertical-text.html` beside this script draws each fixture — a run of one
 vertical line, its glyphs or its decoration black — on a band of its own,
@@ -11,7 +11,7 @@ content area's top left corner, in CSS pixels to a tenth, to
 tests/Text/VerticalInkChromeCases.tsv (or `--out`).
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
-one on the machine (see shadows.py for where it is looked for).
+one on the machine (see ../chrome.py for where it is looked for).
 
     python3 -I tools/conformance/painting/vertical-text.py [--chrome PATH] [--out PATH]
 
@@ -19,17 +19,14 @@ Python 3's standard library alone.
 """
 
 import argparse
-import html
-import http.server
 import os
-import re
 import sys
 import tempfile
-import threading
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from decorations import SCALE, read_png, run  # noqa: E402
-from shadows import Quiet, ROOT, find_chrome  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path += [HERE, os.path.dirname(HERE)]
+import chrome as browser  # noqa: E402
+from decorations import SCALE, read_png  # noqa: E402
 
 PAGE = "tools/conformance/painting/vertical-text.html"
 BAND = 80
@@ -38,39 +35,29 @@ WIDTH = 120
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Text", "VerticalInkChromeCases.tsv"))
+    browser.add_argument(parser)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Text", "VerticalInkChromeCases.tsv"))
     args = parser.parse_args()
 
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/%s" % (server.server_address[1], PAGE)
-    try:
-        dom = run(chrome, ["--dump-dom", url], SCALE)
-        match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
-        if match is None or not match.group(1).startswith("#"):
-            sys.exit("the page printed no boxes")
-        fixtures = [line.split("\t") for line in html.unescape(match.group(1)).splitlines()[1:]]
-        with tempfile.TemporaryDirectory() as scratch:
-            shot = os.path.join(scratch, "vertical.png")
-            # In parts: a screenshot has a greatest height.
-            rows = []
-            part = 20
-            for first in range(0, len(fixtures), part):
-                count = min(part, len(fixtures) - first)
-                run(chrome, ["--window-size=%d,%d" % (WIDTH, BAND * count), "--screenshot=" + shot,
-                             "%s?from=%d" % (url, first)], SCALE)
-                rows += read_png(shot)[:BAND * count * SCALE]
-    finally:
-        server.shutdown()
+    chrome = browser.find_chrome(args.chrome)
+    version = browser.version(chrome)
+    with browser.Server() as server, tempfile.TemporaryDirectory() as scratch:
+        url = server.url(PAGE)
+        printed = browser.printed(browser.draw(chrome, ["--dump-dom", url], SCALE), "#")
+        fixtures = [line.split("\t") for line in printed.splitlines()[1:]]
+        shot = os.path.join(scratch, "vertical.png")
+        # In parts: a screenshot has a greatest height.
+        rows = []
+        part = 20
+        for first in range(0, len(fixtures), part):
+            count = min(part, len(fixtures) - first)
+            browser.shoot(chrome, "%s?from=%d" % (url, first), shot, WIDTH, BAND * count, SCALE)
+            server.check()
+            rows += read_png(shot)[:BAND * count * SCALE]
 
     out = [
         "# Where Chrome draws the vertical text of tools/conformance/painting/vertical-text.html (#369).",
-        "# Measured by vertical-text.py with %s at %d device pixels to a CSS pixel; do not edit." % (os.path.basename(chrome), SCALE),
+        "# Measured by vertical-text.py with %s at %d device pixels to a CSS pixel; do not edit." % (version, SCALE),
         "# ink: the left, top, right and bottom of the pixels more than half black, in CSS pixels from the run's content area.",
         "# mode\torientation\tfont\tsize\ttext\tline\toffset\twidth\theight\tink",
     ]
@@ -87,7 +74,7 @@ def main():
 
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out) + "\n")
-    print("wrote %d fixtures to %s with %s" % (len(fixtures), os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %d fixtures to %s with %s (%s)" % (len(fixtures), os.path.relpath(args.out, browser.ROOT), version, chrome))
 
 
 if __name__ == "__main__":

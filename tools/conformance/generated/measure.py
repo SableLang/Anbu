@@ -14,7 +14,7 @@ to `tests/GeneratedChromeCases.tsv` (or `--out`), which
 `GeneratedContentConformanceTests` reads and lays out again.
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
-one on the machine (`--chrome`, `CHROME`, or the usual install paths). The
+one on the machine (see ../chrome.py for where it is looked for). The
 output is small and committed, as no CI runner has the browser to make it.
 
     python3 -I tools/conformance/generated/measure.py [--chrome PATH] [--out PATH]
@@ -23,45 +23,17 @@ Python 3's standard library alone.
 """
 
 import argparse
-import http.server
+import contextlib
 import json
 import os
-import shutil
 import subprocess
 import sys
-import threading
 import time
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import chrome as browser  # noqa: E402
+
 SCALE = 2
-CANDIDATES = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-]
-
-
-def find_chrome(given):
-    for candidate in [given, os.environ.get("CHROME")] + CANDIDATES:
-        if not candidate:
-            continue
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
-
-
-class Quiet(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=ROOT, **kwargs)
-
-    def log_message(self, *args):
-        pass
 
 
 class Pipe:
@@ -172,18 +144,12 @@ def read(snapshot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "GeneratedChromeCases.tsv"), help="the file to write")
+    browser.add_argument(parser)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "GeneratedChromeCases.tsv"), help="the file to write")
     args = parser.parse_args()
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/tools/conformance/generated/generated.html" % server.server_address[1]
-    pipe = Pipe(chrome)
-    try:
+    chrome = browser.find_chrome(args.chrome)
+    with browser.Server() as server, contextlib.closing(Pipe(chrome)) as pipe:
+        url = server.url("tools/conformance/generated/generated.html")
         target = pipe.call("Target.createTarget", {"url": "about:blank"})["targetId"]
         session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         pipe.call("Page.navigate", {"url": url}, session)
@@ -195,6 +161,7 @@ def main():
                 break
             time.sleep(0.05)
         else:
+            server.check()
             sys.exit("the page never said it was ready")
         agent = evaluate("navigator.userAgent")
         fixtures = evaluate("FIXTURES.map(f => [f[0], BASE + f[1]])")
@@ -215,13 +182,11 @@ def main():
                 lines.append("\t".join(["node", str(id), str(parent), tag, field(classes), field(text), rect(rects[id])]))
             for owner, kind, text, bounds in boxes:
                 lines.append("\t".join(["box", str(owner), kind, field(text), rect(bounds)]))
-    finally:
-        pipe.close()
-        server.shutdown()
+        server.check()
 
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
-    print("wrote %d fixtures to %s with %s" % (len(fixtures), os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %d fixtures to %s with %s" % (len(fixtures), os.path.relpath(args.out, browser.ROOT), chrome))
 
 
 if __name__ == "__main__":

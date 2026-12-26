@@ -18,7 +18,7 @@ what it was ported from.
 
 ## The passes
 
-An element tree is taken through four passes, in order. A test runs them one
+An element tree is taken through three passes, in order. A test runs them one
 at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
 
 1. **Style** — `Anbu.Styling` matches selectors against the tree and settles
@@ -29,23 +29,22 @@ at a time (`Anbu.Testing`'s `TestPass`) rather than waiting for a frame.
    where shaping and line breaking happen.
 3. **Draw** — the tree records into `Anbu.Draw`'s list: paths, glyph runs,
    images, clips, layers and transforms, and nothing device-specific.
-4. **Input** — `Anbu.Input`'s events are hit-tested against what was
-   arranged and routed to elements, which may change state and so start the
-   next pass. A pointer event, once routed, is told to the document's
-   `GestureRecognizer` (`Document.gestures`), which raises `TapEvent`,
-   `LongPressEvent`, `DragEvent` and `TransformEvent` at the element the
-   press landed on. Time is the events' `timestamp` and what
-   `Document.advance(to:)` is told, which a host keeps on one clock; the
-   thresholds are the application's (`GestureSettings`). A control that
-   raises a `ClickEvent` is tapped as well, and markup's `click` hears the
-   one and not the other (`ControlTypes`). Text dragged from one element to
-   another (`Document.startDrag`) has the pointer until it is let go: what it
-   is over hears `DragOverEvent` and then `DropEvent`, as for a drag from
-   outside the window. A trackpad's pinch, which its platform says as a
-   whole, is a host's `TransformEvent` to dispatch; two fingers on a screen
-   are the recogniser's.
+Input is no pass: `Anbu.Input`'s events are hit-tested against what was
+arranged and routed to elements as they come, which may change state and so
+start the passes again. A pointer event, once routed, is told to the
+document's `GestureRecognizer` (`Document.gestures`), which raises
+`TapEvent`, `LongPressEvent`, `DragEvent` and `TransformEvent` at the element
+the press landed on. Time is the events' `timestamp` and what
+`Document.advance(to:)` is told, which a host keeps on one clock; the
+thresholds are the application's (`GestureSettings`). A control that raises a
+`ClickEvent` is tapped as well, and markup's `click` hears the one and not the
+other (`ControlTypes`). Text dragged from one element to another
+(`Document.startDrag`) has the pointer until it is let go: what it is over
+hears `DragOverEvent` and then `DropEvent`, as for a drag from outside the
+window. A trackpad's pinch, which its platform says as a whole, is a host's
+`TransformEvent` to dispatch; two fingers on a screen are the recognizer's.
 
-`Anbu.Reactive` sits under all four: an element reads state through it, and a
+`Anbu.Reactive` sits under all of it: an element reads state through it, and a
 change marks what read it as needing the passes again.
 
 ## The dependency graph
@@ -57,8 +56,8 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
       |             |            |
       |        Anbu.Text    Anbu.Draw            (both on Sable.Drawing)
       |             |            |
-      +------- Anbu (the element tree) <-- Anbu.Markup (on Sable.Syntax)
-                    |
+      +------- Anbu (the element tree) <-- Anbu.Markup <-- Anbu.Markup.Core
+                    |                                      (on Anbu.Reactive and Sable.Syntax)
               Anbu.Controls
                     |
               Anbu.Controls.Advanced   Anbu.Testing   Anbu.HotReload
@@ -68,6 +67,10 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
               Anbu.CommandLine                  (on Anbu.Controls.Advanced, Anbu.Charts and Anbu.Previews)
 ```
 
+`Anbu.Markup.Core` reads markup and names no element: the `.axml` parser and
+its tree, and building one into whatever target it is given
+(`MarkupTarget`), on `Anbu.Reactive` alone of Anbu. `Anbu.Markup` gives it the
+element tree, and a program for the web a page's nodes with none of the rest.
 All that is below `Anbu.Controls` here, and `Anbu.Symbols`, are extensions:
 nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
@@ -156,7 +159,9 @@ import `Anbu.Charts.Geo`.
   over what is no sequence fails where its list is written. What an element
   is, is read from its class (#646): `@markupElement("Gauge", slots:
   ["header"])` names the tags that make one and the slots its `namedHost`
-  has, `needsId: true` that it needs an `id`, and its properties are its
+  has, `needsId: true` that it needs an `id`, `tag: "dial"` what a sheet
+  names it by where that is not its name in small letters with a `-` between
+  the words, and its properties are its
   statics named for them, `levelProperty`, an `ElementProperty<F32>`, and
   those of what it derives from. Anbu's classes say so, and a program's own may, which has them
   checked as Anbu's are; `elements:` is for a type registered under a name
@@ -478,18 +483,22 @@ import `Anbu.Charts.Geo`.
   | css-scoping | 1 | FPWD | `@scope`; `:host`, `:host()` and `::slotted()` in a component's `<style>` |
   | css-shadow-parts | 1 | WD | `::part()` into a component |
   | css-contain | 3 | WD | container queries, `@container` |
-  | css-conditional | 4 | CR | `@supports`; Level 5 (WD) tracked |
+  | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
   | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `oklch()`, `oklab()`; Level 5 (WD) for `color-mix()`; relative colours are not read yet |
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
+  | css-lists | 3 | WD | `list-style-*`, `::marker` and the counters, without an image for a marker |
+  | css-counter-styles | 3 | CR | `@counter-style`, without an image for a symbol |
 
   A declaration of a value its property surely does not take
   (`PropertySupport.refuses`) is left out of the cascade, so a valid one
-  before it stands. A sheet's mistakes are reported, not passed over (#638):
-  such a value, and a property nothing in Anbu reads, as a misspelt one is
-  (`PropertySupport.knows`).
+  before it stands. A sheet's mistakes are reported where that is asked for
+  (#638), such a value, and a property nothing in Anbu reads, as a misspelt
+  one is (`PropertySupport.knows`): by a build, by `anbu check`, and in a
+  program whose document has `checksStyleSheets` set, which it has not by
+  default. A sheet a program loads without it is said nothing of.
   `@markupCode` fails the build at the file and line of each `.acss` among
   the inputs, and each `<style>` of a document bound against Anbu's
   elements, that has one (`@markup` too, for its own), from a table of what a `Document` reads

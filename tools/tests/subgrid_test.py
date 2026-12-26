@@ -18,8 +18,8 @@ class SubgridTest(unittest.TestCase):
         """The script, copied under the folder, with the text as its Chrome."""
         with tempfile.TemporaryDirectory() as made:
             root = pathlib.Path(made).resolve() / folder
-            for part in ("layout", "painting"):
-                shutil.copytree(TOOLS / "conformance" / part, root / "tools" / "conformance" / part)
+            shutil.copytree(TOOLS / "conformance" / "layout", root / "tools" / "conformance" / "layout")
+            shutil.copy(TOOLS / "conformance" / "chrome.py", root / "tools" / "conformance")
             browser = root / "chrome"
             browser.write_text("#!/bin/sh\n" + chrome)
             browser.chmod(0o755)

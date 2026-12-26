@@ -15,27 +15,29 @@ fonts/ they name. Nothing of HarfBuzz is run or built.
 
 A line of a .tests file is the font, hb-shape's options, the code points and
 the glyphs HarfBuzz shapes them to. This script reads each as data (the
-options split as a shell would, never run) and decides what to skip exactly
-as Sable's tools/conformance/drawing/shape.py does at v0.9.0 -- the code
-below is ported from it -- so that the cases run here are the cases Sable
-runs against OpenTypeShaper: a script no tier shapes yet (Hangul jamo...),
-a vertical direction, variations, AAT tables, a cluster level other than 0,
-context before or after the text, the beginning of the text before a mark,
-features over a range, a glyph name of CFF's standard strings, font
-collections and the files a suite's DISABLED list names (which HarfBuzz
-does not run either) are skipped, with the reason. Indic, Khmer, Myanmar,
-Thai, Lao and the Universal Shaping Engine's scripts are kept: Sable 0.9.0
-shapes them (Rikarin/Sable#559).
-A case keeps the direction hb-shape is given, or the one it would guess
-from the first character of a script (Arabic's and Hebrew's right to left).
+options split as a shell would, never run) and decides what to skip by the
+rules of Sable's tools/conformance/drawing/shape.py, which the code below is
+ported from, so that the cases run here are the cases Sable runs against
+OpenTypeShaper. The two were last compared at Sable v0.26.0; compare them
+again when sable-toolchain is raised. Skipped, with the reason, are: a script
+no tier shapes yet (Hangul jamo...), variations, AAT tables, a cluster level
+other than 0, context before or after the text, the beginning of the text
+before a mark, features over a range, a glyph name of CFF's standard strings,
+font collections and the files a suite's DISABLED list names (which HarfBuzz
+does not run either).
+A case keeps the direction hb-shape is given (down the page, from the top or
+the bottom, too), or the one it would guess from the first character of a
+script (Arabic's and Hebrew's right to left).
 
 What it writes, under <out> (default tools/conformance/data/shaping):
 
     REVISION      the release and the archive's SHA-256
-    fonts/        the fonts the kept cases name, as they are, and a
-                  TrueType-flavoured copy of each CFF one (its outlines
-                  left out, an empty glyf and loca added: shaping reads no
-                  outline), as Sable's runner shapes them; and of each whose
+    fonts/        the fonts the kept cases name and nothing else, as they
+                  are, and a TrueType-flavoured copy of each CFF one (its
+                  outlines left out, an empty glyf and loca added: shaping
+                  along a line reads no outline, and a case down the page
+                  has the font itself), as Sable's runner shapes them; and
+                  of each whose
                   cmap is of format 10 or 13, which Font does not read
                   (Rikarin/Sable#5634), a copy with one of format 12 for
                   the code points its cases use
@@ -52,10 +54,11 @@ What it writes, under <out> (default tools/conformance/data/shaping):
                     expected  HarfBuzz's glyphs as hb-shape writes them,
                               each glyph's name made its id from the
                               font's post table
-                    direction ltr or rtl
+                    direction ltr, rtl, ttb or btt
                     ignorables removed where hb-shape was given
                               --remove-default-ignorables, else '-'
-    skipped.tsv   name, reason: each case left out, and why
+    skipped.tsv   name, reason: each case left out, and why, and each line
+                  that is no comment and no case
 
 Everything downloaded is untrusted data: the archive is opened in memory,
 member paths are checked (no absolute paths, no '..', regular files only),
@@ -63,7 +66,6 @@ and only test/shape/data is read. Python 3's standard library only.
 """
 
 import argparse
-import hashlib
 import io
 import os
 import pathlib
@@ -72,7 +74,6 @@ import struct
 import sys
 import tarfile
 import unicodedata
-import urllib.request
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import download  # noqa: E402 (tools/conformance/download.py)
@@ -85,10 +86,7 @@ URL = f"https://github.com/harfbuzz/harfbuzz/archive/refs/tags/{RELEASE}.tar.gz"
 SHA256 = "c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88"
 SUITES = ("in-house", "aots", "text-rendering-tests")
 
-# A generic client name: never anything about the user or their project.
-USER_AGENT = "anbu-conformance-fetch/1 (python-urllib)"
-
-# ---- From Sable v0.9.0's tools/conformance/drawing/shape.py ---------------
+# ---- From Sable v0.26.0's tools/conformance/drawing/shape.py ---------------
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
@@ -360,7 +358,7 @@ def tiers_one_to_three(code):
     """Whether the character is of a script tiers 1 to 3 shape, or of none."""
     if any(low <= code <= high for low, high in TIER_TWO + TIER_THREE):
         return True
-    if code < 0x370:
+    if code < 0x370 or 0x1680 <= code <= 0x169F:
         return True
     if 0x370 <= code <= 0x52F or 0x1C80 <= code <= 0x1C8F or 0x1D00 <= code <= 0x1DFF or 0x1E00 <= code <= 0x1FFF:
         return True
@@ -434,8 +432,12 @@ def read_case(options, codes):
                 direction = "ltr"
             elif value.lower() in ("rtl", "r"):
                 direction = "rtl"
+            elif value.lower() in ("ttb", "t"):
+                direction = "ttb"
+            elif value.lower() in ("btt", "b"):
+                direction = "btt"
             else:
-                raise Skip("a vertical direction")
+                raise Skip(f"the direction {value}")
         elif key == "--script":
             if value.lower() not in SCRIPTS:
                 raise Skip("a script of a later tier")
@@ -475,16 +477,7 @@ def member_is_safe(name):
 
 def fetch(cache):
     """The archive's bytes, from the cache when it is there, checked."""
-    if cache.exists():
-        data = cache.read_bytes()
-    else:
-        request = urllib.request.Request(URL, headers={"User-Agent": USER_AGENT})
-        data = download.read(request)
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != SHA256:
-        sys.exit(f"{URL}: SHA-256 {digest}, expected {SHA256}")
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_bytes(data)
+    data, _ = download.cached(URL, cache, download.sha256(SHA256))
     return data
 
 
@@ -566,17 +559,58 @@ def disabled(files):
     return off
 
 
-def main(argv):
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
-    args = parser.parse_args(argv)
-    out = args.out.resolve()
-    data = fetch(out / "cache" / f"harfbuzz-{RELEASE}.tar.gz")
-    files = read_data(data)
-    fonts_dir = out / "fonts"
-    fonts_dir.mkdir(parents=True, exist_ok=True)
+class Fonts:
+    """The files of fonts/, each under a name no other font has."""
+
+    def __init__(self):
+        self.files = {}
+        self.owners = {}
+        self.recoded = {}
+
+    def name(self, path, ending=""):
+        """The name of a font's file: its path with the folders in it, and
+        what the copy is, where it is one."""
+        name = path.replace("/", "_") + ending
+        while self.owners.setdefault(name, (path, ending)) != (path, ending):
+            name = "_" + name
+        return name
+
+    def add(self, path, font, data, codes, vertical):
+        """The name of the file a case shapes the font from."""
+        if font.unread_cmap():
+            if vertical:
+                # The copy has no outlines, which its glyphs hang from.
+                raise Skip("a font Font does not read (Rikarin/Sable#5634)")
+            name = self.name(path, ".cmap12.ttf")
+            self.recoded.setdefault(name, (font, set()))[1].update(asked(codes))
+        elif font.cff and not vertical or not font.cff and ("glyf" not in font.tables or "loca" not in font.tables):
+            name = self.name(path, ".tt.ttf")
+            if name not in self.files:
+                self.files[name] = font.truetype()
+        else:
+            name = self.name(path)
+            self.files[name] = data
+        return name
+
+    def write(self, folder):
+        """Leaves in the folder these files and no other: one of an earlier
+        run may be cut short, or another release's."""
+        for name, (font, codes) in self.recoded.items():
+            # Only now are the code points of all its cases known.
+            self.files[name] = font.truetype(font.cmap12(codes))
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.iterdir():
+            if old.is_file():
+                old.unlink()
+        for name, data in self.files.items():
+            (folder / name).write_bytes(data)
+
+
+def digest(files):
+    """The fonts, the rows of cases.tsv and the rows of skipped.tsv: each
+    line of a .tests file that is no comment is in one of the two."""
+    made = Fonts()
     fonts = {}
-    recoded = {}
     kept = []
     skipped = []
     off = disabled(files)
@@ -589,12 +623,12 @@ def main(argv):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            fields = line.split(";")
-            if len(fields) != 4:
-                continue
-            font_name, options, unicodes, expected = fields
             name = f"{suite}/{rest[len('tests/'):]}:{number}"
+            fields = line.split(";")
             try:
+                if len(fields) != 4:
+                    raise Skip(f"a line of {len(fields)} fields, where a case has four")
+                font_name, options, unicodes, expected = fields
                 if (suite, rest.rsplit("/", 1)[-1]) in off:
                     raise Skip(f"disabled in HarfBuzz: {off[(suite, rest.rsplit('/', 1)[-1])]}")
                 if expected.strip() == "*":
@@ -621,19 +655,7 @@ def main(argv):
                 if font.cff and want["names"] and font.names is None:
                     raise Skip("CFF glyph names")
                 written = expected_ids(font, expected, want)
-                stem = font_path.replace("/", "_")
-                if font.unread_cmap():
-                    stem = os.path.splitext(stem)[0] + ".cmap12.ttf"
-                    recoded.setdefault(stem, (font, set()))[1].update(asked(codes))
-                elif font.cff or "glyf" not in font.tables or "loca" not in font.tables:
-                    stem = os.path.splitext(stem)[0] + ".tt.ttf"
-                    target = fonts_dir / stem
-                    if not target.exists():
-                        target.write_bytes(font.truetype())
-                else:
-                    target = fonts_dir / stem
-                    if not target.exists():
-                        target.write_bytes(files[font_path])
+                stem = made.add(font_path, font, files[font_path], codes, direction in ("ttb", "btt"))
             except Skip as why:
                 skipped.append((name, str(why)))
                 continue
@@ -643,9 +665,16 @@ def main(argv):
                 str(want["size"]) if want["size"] else "-", flags or "-", written, direction,
                 "removed" if want["remove"] else "-",
             ]))
-    for stem, (font, codes) in recoded.items():
-        # Only now are the code points of all its cases known.
-        (fonts_dir / stem).write_bytes(font.truetype(font.cmap12(codes)))
+    return made, kept, skipped
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    args = parser.parse_args(argv)
+    out = args.out.resolve()
+    made, kept, skipped = digest(read_data(fetch(out / "cache" / f"harfbuzz-{RELEASE}.tar.gz")))
+    made.write(out / "fonts")
     (out / "cases.tsv").write_text("".join(row + "\n" for row in kept), encoding="utf-8")
     (out / "skipped.tsv").write_text("".join(f"{n}\t{r}\n" for n, r in skipped), encoding="utf-8")
     (out / "REVISION").write_text(f"harfbuzz {RELEASE} {SHA256}\n", encoding="utf-8")

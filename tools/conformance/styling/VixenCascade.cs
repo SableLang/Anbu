@@ -21,9 +21,10 @@
 // states; a descendant combinator puts a `box` between the two, a child
 // combinator nests directly, `+` makes the next a following sibling and `~`
 // puts a `box` between the two siblings. `:is()` / `:where()` take their
-// first alternative, `:has()` builds its argument beneath the element, and
-// `:not()` and the structural pseudo-classes are left to fall where the
-// chain puts them. A chain with a state is built twice, with and without,
+// first alternative of one compound, `:has()` builds its argument beneath the
+// element, a structural pseudo-class gives the element as many `box`es beside
+// it as put it in its place, under a parent of their own, and any other
+// `:not()` is left to fall where the chain puts it (VixenTree.cs). A chain with a state is built twice, with and without,
 // so that both sides of every `:hover` are resolved. Every case is resolved
 // twice, with the root plain and with the root `.dark`, since that is what
 // Vixen's themes switch on.
@@ -42,6 +43,11 @@
 //   <case>.<variant>.styles
 //                  `style<TAB>property<TAB>value`: each distinct style, its
 //                  properties in ordinal order
+//
+//   UNMATCHED      `case<TAB>selector<TAB>why`: what is not compared, because
+//                  no element of either variant matches it, Vixen makes no
+//                  rule of it, or the rule is where none is read (`@scope`,
+//                  a rule in another's block)
 //
 // Values are written as Vixen interned them; a tab, a line feed, a carriage
 // return and a backslash are written `\t`, `\n`, `\r` and `\\`.
@@ -67,6 +73,7 @@ var styleNodeProperty = typeof(UiElement).GetProperty("StyleNode", BindingFlags.
 
 string[] variants = ["plain", "dark"];
 var casesLines = new List<string>();
+var unmatched = new List<string>();
 var totalElements = 0;
 var totalProperties = 0;
 
@@ -79,8 +86,9 @@ foreach (var spec in args.Skip(2)) {
     var texts = paths.Select(path => File.ReadAllText(Path.Combine(sheetsDir, path))).ToArray();
 
     var tree = new TreeBuilder();
+    var unread = new List<string>();
     foreach (var text in texts) {
-        foreach (var selector in Sheet.Selectors(text)) {
+        foreach (var selector in Sheet.Selectors(text, unread)) {
             tree.Add(selector);
         }
     }
@@ -88,6 +96,8 @@ foreach (var spec in args.Skip(2)) {
     var treeLines = tree.Nodes.Select((node, index) => node.Line(index)).ToArray();
     File.WriteAllLines(Path.Combine(outDir, "cases", $"{name}.tree"), treeLines);
 
+    var matched = new HashSet<string>(StringComparer.Ordinal);
+    var ruled = new HashSet<string>(StringComparer.Ordinal);
     foreach (var variant in variants) {
         // Built from the written lines, exactly as Anbu reads them.
         var nodes = File.ReadAllLines(Path.Combine(outDir, "cases", $"{name}.tree")).Select(Node.Parse).ToArray();
@@ -141,428 +151,35 @@ foreach (var spec in args.Skip(2)) {
         File.WriteAllText(Path.Combine(outDir, "cases", $"{name}.{variant}.resolved"), resolved.ToString());
         File.WriteAllText(Path.Combine(outDir, "cases", $"{name}.{variant}.styles"), described.ToString());
         Console.Error.WriteLine($"{name}.{variant}: {elements.Length} elements, {styles.Count} distinct styles");
+
+        // Now that all is written, each selector is given to Vixen again as a
+        // rule of its own, and its matcher asked of every element.
+        foreach (var selector in tree.Selectors) {
+            var rules = document.Styles.Rules.Count;
+            document.Styles.Load(selector + " { color: red; }");
+            for (var rule = rules; rule < document.Styles.Rules.Count; rule++) {
+                ruled.Add(selector);
+                var compiled = document.Styles.Rules[rule].Selector;
+                if (!matched.Contains(selector) && elements.Any(element =>
+                        document.Styles.Matcher.Matches(document.Styles.Tree, (StyleNodeId)styleNodeProperty.GetValue(element)!, compiled))) {
+                    matched.Add(selector);
+                }
+            }
+        }
     }
+
+    foreach (var selector in tree.Selectors.Where(selector => !matched.Contains(selector))) {
+        unmatched.Add($"{name}\t{Escape(selector)}\t{(ruled.Contains(selector) ? "no element matches it" : "Vixen makes no rule of it")}");
+    }
+    unmatched.AddRange(unread.Distinct().Select(rule => $"{name}\t{Escape(rule)}\ta rule where none is read"));
 
     casesLines.Add($"{name}\t{string.Join(',', sheets)}");
 }
 
 File.WriteAllLines(Path.Combine(outDir, "INDEX"), casesLines);
-Console.WriteLine($"{casesLines.Count} cases, {totalElements} elements, {totalProperties} resolved properties");
+File.WriteAllLines(Path.Combine(outDir, "UNMATCHED"), unmatched);
+Console.WriteLine($"{casesLines.Count} cases, {totalElements} elements, {totalProperties} resolved properties, {unmatched.Count} selectors not compared");
 return 0;
 
 static string Escape(string value) =>
     value.Replace("\\", "\\\\").Replace("\t", "\\t").Replace("\n", "\\n").Replace("\r", "\\r");
-
-// One element of a generated document.
-sealed class Node {
-    public int Parent;
-    public string Tag = "box";
-    public string Id = "";
-    public List<string> ClassList = [];
-    public List<(string, string)> Attributes = [];
-    public int State;
-
-    public string[] Classes => ClassList.ToArray();
-
-    public string Line(int index) =>
-        string.Join('\t',
-            index.ToString(),
-            Parent.ToString(),
-            Tag,
-            Id,
-            string.Join(' ', ClassList),
-            string.Join('\u001f', Attributes.Select(pair => $"{pair.Item1}={pair.Item2}")),
-            State.ToString());
-
-    public static Node Parse(string line) {
-        var parts = line.Split('\t');
-        var node = new Node {
-            Parent = int.Parse(parts[1]),
-            Tag = parts[2],
-            Id = parts[3],
-            State = int.Parse(parts[6]),
-        };
-        if (parts[4].Length > 0) {
-            node.ClassList.AddRange(parts[4].Split(' '));
-        }
-        if (parts[5].Length > 0) {
-            foreach (var pair in parts[5].Split('\u001f')) {
-                var equals = pair.IndexOf('=');
-                node.Attributes.Add((pair[..equals], pair[(equals + 1)..]));
-            }
-        }
-        return node;
-    }
-}
-
-// The style rules' selector lists, read out of a sheet's text. Vixen's
-// sheets use no nesting, so a rule's prelude is its selector list; the
-// blocks of `@layer`, `@media`, `@supports` and `@container` hold rules and
-// are descended into, every other at-rule's block is skipped.
-static class Sheet {
-    public static IEnumerable<string> Selectors(string text) {
-        var plain = StripComments(text);
-        var selectors = new List<string>();
-        Walk(plain, 0, plain.Length, selectors);
-        return selectors;
-    }
-
-    static void Walk(string text, int start, int end, List<string> selectors) {
-        var at = start;
-        while (at < end) {
-            var open = IndexOfTopLevel(text, at, end, '{', ';');
-            if (open < 0) {
-                return;
-            }
-            var prelude = text[at..open].Trim();
-            if (text[open] == ';') {
-                at = open + 1;
-                continue;
-            }
-            var close = MatchingBrace(text, open);
-            if (prelude.StartsWith('@')) {
-                var keyword = prelude.Split([' ', '\t', '\n', '\r', '('], 2)[0];
-                if (keyword is "@layer" or "@media" or "@supports" or "@container") {
-                    Walk(text, open + 1, close, selectors);
-                }
-            } else if (prelude.Length > 0) {
-                foreach (var selector in SplitTopLevel(prelude, ',')) {
-                    var trimmed = selector.Trim();
-                    if (trimmed.Length > 0) {
-                        selectors.Add(trimmed);
-                    }
-                }
-            }
-            at = close + 1;
-        }
-    }
-
-    static string StripComments(string text) {
-        var builder = new StringBuilder(text.Length);
-        var at = 0;
-        while (at < text.Length) {
-            if (text[at] is '"' or '\'') {
-                var quote = text[at];
-                var start = at++;
-                while (at < text.Length && text[at] != quote) {
-                    at += text[at] == '\\' ? 2 : 1;
-                }
-                at = Math.Min(at + 1, text.Length);
-                builder.Append(text, start, at - start);
-            } else if (at + 1 < text.Length && text[at] == '/' && text[at + 1] == '*') {
-                var close = text.IndexOf("*/", at + 2, StringComparison.Ordinal);
-                at = close < 0 ? text.Length : close + 2;
-                builder.Append(' ');
-            } else {
-                builder.Append(text[at++]);
-            }
-        }
-        return builder.ToString();
-    }
-
-    static int IndexOfTopLevel(string text, int start, int end, char first, char second) {
-        var depth = 0;
-        for (var at = start; at < end; at++) {
-            var c = text[at];
-            if (c == '\\') {
-                at++;
-            } else if (c is '"' or '\'') {
-                at = SkipString(text, at);
-            } else if (c is '(' or '[') {
-                depth++;
-            } else if (c is ')' or ']') {
-                depth--;
-            } else if (depth == 0 && (c == first || c == second)) {
-                return at;
-            }
-        }
-        return -1;
-    }
-
-    static int MatchingBrace(string text, int open) {
-        var depth = 0;
-        for (var at = open; at < text.Length; at++) {
-            var c = text[at];
-            if (c == '\\') {
-                at++;
-            } else if (c is '"' or '\'') {
-                at = SkipString(text, at);
-            } else if (c == '{') {
-                depth++;
-            } else if (c == '}' && --depth == 0) {
-                return at;
-            }
-        }
-        return text.Length - 1;
-    }
-
-    static int SkipString(string text, int at) {
-        var quote = text[at++];
-        while (at < text.Length && text[at] != quote) {
-            at += text[at] == '\\' ? 2 : 1;
-        }
-        return at;
-    }
-
-    public static List<string> SplitTopLevel(string text, char separator) {
-        var parts = new List<string>();
-        var depth = 0;
-        var start = 0;
-        for (var at = 0; at < text.Length; at++) {
-            var c = text[at];
-            if (c == '\\') {
-                at++;
-            } else if (c is '"' or '\'') {
-                at = SkipString(text, at);
-            } else if (c is '(' or '[') {
-                depth++;
-            } else if (c is ')' or ']') {
-                depth--;
-            } else if (depth == 0 && c == separator) {
-                parts.Add(text[start..at]);
-                start = at + 1;
-            }
-        }
-        parts.Add(text[start..]);
-        return parts;
-    }
-}
-
-// Turns selectors into chains of elements that they match.
-sealed class TreeBuilder {
-    public readonly List<Node> Nodes = [new Node { Parent = -1, Tag = "root" }];
-    readonly HashSet<string> seen = new(StringComparer.Ordinal);
-
-    static readonly Dictionary<string, int> States = new(StringComparer.Ordinal) {
-        ["hover"] = 1, ["active"] = 2, ["focus"] = 4, ["focus-visible"] = 8, ["disabled"] = 16,
-        ["checked"] = 32, ["focus-within"] = 64, ["read-only"] = 128, ["placeholder-shown"] = 256,
-        ["indeterminate"] = 512, ["required"] = 1024, ["valid"] = 2048, ["invalid"] = 4096,
-        ["out-of-range"] = 8192, ["open"] = 32768,
-        ["user-valid"] = 2048 | 16384, ["user-invalid"] = 4096 | 16384,
-    };
-
-    public void Add(string selector) {
-        if (!seen.Add(selector)) {
-            return;
-        }
-        var stated = Chain(selector, 0, withStates: true);
-        if (stated) {
-            Chain(selector, 0, withStates: false);
-        }
-    }
-
-    // Builds the chain under 'parent'; whether any compound carried a state.
-    bool Chain(string selector, int parent, bool withStates) {
-        var steps = Steps(selector);
-        var stated = false;
-        var previous = -1;
-        foreach (var (combinator, compound) in steps) {
-            int place;
-            switch (combinator) {
-                case ' ' when previous >= 0:
-                    place = Append(new Node { Parent = previous });
-                    place = Append(Parse(compound, place, withStates, ref stated));
-                    break;
-                case '>' when previous >= 0:
-                    place = Append(Parse(compound, previous, withStates, ref stated));
-                    break;
-                case '+' when previous >= 0:
-                    place = Append(Parse(compound, Nodes[previous].Parent, withStates, ref stated));
-                    break;
-                case '~' when previous >= 0:
-                    Append(new Node { Parent = Nodes[previous].Parent });
-                    place = Append(Parse(compound, Nodes[previous].Parent, withStates, ref stated));
-                    break;
-                default:
-                    place = Append(Parse(compound, parent, withStates, ref stated));
-                    break;
-            }
-            Has(compound, place, withStates);
-            previous = place;
-        }
-        return stated;
-    }
-
-    int Append(Node node) {
-        Nodes.Add(node);
-        return Nodes.Count - 1;
-    }
-
-    // `:has(rel)` built beneath the element it is on.
-    void Has(string compound, int element, bool withStates) {
-        foreach (var argument in Functional(compound, "has")) {
-            var relative = Sheet.SplitTopLevel(argument, ',')[0].Trim();
-            if (relative.StartsWith('>')) {
-                Chain(relative[1..].Trim(), element, withStates);
-            } else if (relative.StartsWith('+') || relative.StartsWith('~')) {
-                Chain(relative[1..].Trim(), Nodes[element].Parent, withStates);
-            } else {
-                var holder = Append(new Node { Parent = element });
-                Chain(relative, holder, withStates);
-            }
-        }
-    }
-
-    static List<(char Combinator, string Compound)> Steps(string selector) {
-        var steps = new List<(char, string)>();
-        var depth = 0;
-        var combinator = '\0';
-        var current = new StringBuilder();
-        void Flush() {
-            if (current.Length > 0) {
-                steps.Add((combinator, current.ToString()));
-                current.Clear();
-                combinator = ' ';
-            }
-        }
-        for (var at = 0; at < selector.Length; at++) {
-            var c = selector[at];
-            if (c == '\\' && at + 1 < selector.Length) {
-                current.Append(c).Append(selector[++at]);
-            } else if (c is '(' or '[') {
-                depth++;
-                current.Append(c);
-            } else if (c is ')' or ']') {
-                depth--;
-                current.Append(c);
-            } else if (depth == 0 && char.IsWhiteSpace(c)) {
-                Flush();
-            } else if (depth == 0 && c is '>' or '+' or '~') {
-                Flush();
-                combinator = c;
-            } else {
-                current.Append(c);
-            }
-        }
-        Flush();
-        if (steps.Count > 0) {
-            steps[0] = ('\0', steps[0].Item2);
-        }
-        return steps;
-    }
-
-    // One compound as an element: its tag, id, classes, attributes, states.
-    static Node Parse(string compound, int parent, bool withStates, ref bool stated) {
-        var node = new Node { Parent = parent };
-        Merge(node, compound, withStates, ref stated);
-        return node;
-    }
-
-    static void Merge(Node node, string compound, bool withStates, ref bool stated) {
-        var at = 0;
-        if (at < compound.Length && (char.IsLetter(compound[at]) || compound[at] == '-' || compound[at] == '_')) {
-            node.Tag = Identifier(compound, ref at);
-        } else if (at < compound.Length && compound[at] == '*') {
-            at++;
-        }
-        while (at < compound.Length) {
-            var c = compound[at];
-            if (c == '.') {
-                at++;
-                var name = Identifier(compound, ref at);
-                if (!node.ClassList.Contains(name)) {
-                    node.ClassList.Add(name);
-                }
-            } else if (c == '#') {
-                at++;
-                node.Id = Identifier(compound, ref at);
-            } else if (c == '[') {
-                var close = Close(compound, at, '[', ']');
-                Attribute(node, compound[(at + 1)..close]);
-                at = close + 1;
-            } else if (c == ':') {
-                at++;
-                if (at < compound.Length && compound[at] == ':') {
-                    at++;
-                }
-                var name = Identifier(compound, ref at).ToLowerInvariant();
-                string? argument = null;
-                if (at < compound.Length && compound[at] == '(') {
-                    var close = Close(compound, at, '(', ')');
-                    argument = compound[(at + 1)..close];
-                    at = close + 1;
-                }
-                if (argument is not null && name is "is" or "where") {
-                    var first = Sheet.SplitTopLevel(argument, ',')[0].Trim();
-                    if (Steps(first).Count == 1) {
-                        Merge(node, first, withStates, ref stated);
-                    }
-                } else if (argument is null && States.TryGetValue(name, out var bits)) {
-                    stated = true;
-                    if (withStates) {
-                        node.State |= bits;
-                    }
-                }
-            } else {
-                at++;
-            }
-        }
-    }
-
-    static void Attribute(Node node, string text) {
-        var operators = new[] { "~=", "|=", "^=", "$=", "*=", "=" };
-        foreach (var op in operators) {
-            var index = text.IndexOf(op, StringComparison.Ordinal);
-            if (index < 0) {
-                continue;
-            }
-            var name = text[..index].Trim();
-            var value = text[(index + op.Length)..].Trim();
-            if (value.EndsWith(" i") || value.EndsWith(" s")) {
-                value = value[..^2].Trim();
-            }
-            if (value.Length >= 2 && (value[0] is '"' or '\'') && value[^1] == value[0]) {
-                value = value[1..^1];
-            }
-            node.Attributes.RemoveAll(pair => pair.Item1 == name);
-            node.Attributes.Add((name, value));
-            return;
-        }
-        var bare = text.Trim();
-        if (!node.Attributes.Exists(pair => pair.Item1 == bare)) {
-            node.Attributes.Add((bare, ""));
-        }
-    }
-
-    static IEnumerable<string> Functional(string compound, string function) {
-        var marker = ":" + function + "(";
-        var at = 0;
-        while ((at = compound.IndexOf(marker, at, StringComparison.OrdinalIgnoreCase)) >= 0) {
-            var open = at + marker.Length - 1;
-            var close = Close(compound, open, '(', ')');
-            yield return compound[(open + 1)..close];
-            at = close + 1;
-        }
-    }
-
-    static int Close(string text, int open, char opening, char closing) {
-        var depth = 0;
-        for (var at = open; at < text.Length; at++) {
-            if (text[at] == '\\') {
-                at++;
-            } else if (text[at] == opening) {
-                depth++;
-            } else if (text[at] == closing && --depth == 0) {
-                return at;
-            }
-        }
-        return text.Length - 1;
-    }
-
-    static string Identifier(string text, ref int at) {
-        var builder = new StringBuilder();
-        while (at < text.Length) {
-            var c = text[at];
-            if (c == '\\' && at + 1 < text.Length) {
-                builder.Append(text[at + 1]);
-                at += 2;
-            } else if (char.IsLetterOrDigit(c) || c is '-' or '_' || c > 127) {
-                builder.Append(c);
-                at++;
-            } else {
-                break;
-            }
-        }
-        return builder.ToString();
-    }
-}

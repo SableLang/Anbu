@@ -66,18 +66,18 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Breadcrumb>` | `breadcrumb` |  |
 | `<BreadcrumbItem>` | `breadcrumb-item` | `label`, `icon`, `value` |
 | `<Button>` | `button` | `label`, `icon`, `isDefault`, `isCancel` |
-| `<Calendar>` | `calendar` | `firstWeekday`, `value`, `minimum`, `maximum`, `today`, `month`, `locale` |
+| `<Calendar>` | `calendar` | `firstWeekday`, `value`, `minimum`, `maximum`, `today`, `month`, `locale`, `isRequired`, `isReadOnly` |
 | `<Card>` | `card` |  |
-| `<CheckBox>` | `checkbox` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isIndeterminate`, `isRequired` |
-| `<ColorInput>` | `color-input` | `value`, `showsOpacity` |
-| `<ColorPicker>` | `color-picker` | `value`, `showsOpacity` |
-| `<ComboBox>` | `combo-box` | `placeholder`, `items`, `value` |
+| `<CheckBox>` | `checkbox` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `isIndeterminate` |
+| `<ColorInput>` | `color-input` | `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
+| `<ColorPicker>` | `color-picker` | `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
+| `<ComboBox>` | `combo-box` | `placeholder`, `items`, `value`, `isRequired`, `isReadOnly` |
 | `<ContextMenu>` | `context-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
-| `<DatePicker>` | `date-picker` | `placeholder`, `isRequired`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `isClearable` |
+| `<DatePicker>` | `date-picker` | `placeholder`, `isRequired`, `isReadOnly`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `isClearable` |
 | `<DiagnosticsOverlay>` | `diagnostics-overlay` |  |
 | `<DiagnosticsPanel>` | `diagnostics-panel` |  |
 | `<Dialog>` | `dialog` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `title` |
-| `<Drawer>` | `drawer` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `side` |
+| `<Drawer>` | `drawer` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `side`, `label` |
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `label`, `isExpanded` |
 | `<Form>` | `form` |  |
@@ -95,8 +95,8 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Menu>` | `menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
-| `<MultiSelect>` | `multi-select` | `items`, `placeholder`, `isRequired`, `values` |
-| `<NumericInput>` | `numeric-input` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
+| `<MultiSelect>` | `multi-select` | `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
+| `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
@@ -104,33 +104,33 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
 | `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `radius` |
-| `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `value` |
-| `<RadioGroup>` | `radio-group` | `value`, `isRequired` |
-| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high` |
+| `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
+| `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
+| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
 | `<ScrollView>` | `scroll-view` |  |
-| `<SearchBox>` | `search-box` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
+| `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
 | `<Section>` | `section` | `title` |
-| `<SecureTextBox>` | `secure-textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
-| `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `value` |
-| `<SegmentedControl>` | `segmented-control` | `value` |
-| `<Select>` | `select` | `items`, `value`, `placeholder`, `isRequired` |
+| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
+| `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
+| `<SegmentedControl>` | `segmented-control` | `value`, `isRequired`, `isReadOnly` |
+| `<Select>` | `select` | `items`, `isRequired`, `isReadOnly`, `value`, `placeholder` |
 | `<Separator>` | `separator` | `orientation` |
 | `<Skeleton>` | `skeleton` |  |
-| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
+| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate`, `isRequired`, `isReadOnly` |
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
 | `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
 | `<StatusBar>` | `status-bar` |  |
-| `<Stepper>` | `stepper` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
-| `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault` |
+| `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
+| `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<TabItem>` | `tab` | `label`, `icon` |
 | `<Tabs>` | `tabs` | `selectedIndex` |
-| `<TextArea>` | `textarea` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
+| `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
 | `<TextBlock>` | `text` |  |
-| `<TextBox>` | `textbox` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength` |
-| `<Toast>` | `toast` | `message`, `duration` |
-| `<ToastHost>` | `toast-host` |  |
-| `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault` |
+| `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
+| `<Toast>` | `toast` | `message`, `duration`, `action` |
+| `<ToastHost>` | `toast-host` | `maximum` |
+| `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
 | `<Tooltip>` | `tooltip` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
 | `<VirtualizingGrid>` | `virtualizing-grid` | `rowCount` |
@@ -150,7 +150,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<CommandPalette>` | `command-palette` |  |
 | `<DataGrid>` | `data-grid` | `itemCount`, `multiSelect`, `frozenColumns` |
 | `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isSortable`, `isResizable`, `isHidden` |
-| `<DockPanel>` | `dock-panel` | `title`, `canClose` |
+| `<DockPanel>` | `dock-panel` | `title`, `canClose`, `icon` |
 | `<DockingHost>` | `docking-host` |  |
 | `<KeyBindingsView>` | `keybindings-view` |  |
 | `<MarkdownView>` | `markdown-view` | `markdown` |

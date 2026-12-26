@@ -143,6 +143,39 @@ class CssFetchTest(unittest.TestCase):
         self.fetched(LC_ALL="en_US.UTF-8")
         self.assertIn(["selector", "valid", "ok"], self.rows("selectors.tsv"))
 
+    # ---- Where it writes ---------------------------------------------------
+
+    def test_a_path_of_any_characters_is_taken_off_every_source(self):
+        self.out = self.root / "o+5 (a|b) [c].*"
+        self.fetched()
+        self.check_sources()
+
+    def test_a_path_from_the_working_directory_may_look_like_an_assignment(self):
+        self.out = self.root / "o=5"
+        done = subprocess.run(["sh", str(SCRIPT), "--out", "o=5"], cwd=self.root, env=self.environment, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.check_sources()
+
+    def test_without_out_it_writes_beside_itself_and_not_where_it_is_run(self):
+        script = self.root / "repo" / "tools" / "conformance" / "css" / "fetch.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT, script)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        done = subprocess.run(["sh", str(script)], cwd=elsewhere, env=self.environment, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.out = self.root / "repo" / "tools" / "conformance" / "data" / "css"
+        self.check_sources()
+
+    def check_sources(self):
+        tables = sorted(self.out.glob("*.tsv"))
+        self.assertGreater(len(tables), 5)
+        for table in tables:
+            for line in table.read_text(encoding="utf-8").splitlines():
+                if not line.startswith("#"):
+                    self.assertIn(line.split("\t")[-1], FILES, table.name)
+
     # ---- The clone ---------------------------------------------------------
 
     def test_a_folder_it_did_not_make_is_left_as_it_is(self):
