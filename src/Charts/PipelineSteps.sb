@@ -1,0 +1,219 @@
+module Anbu.Charts
+
+// What a chain (`DataPipeline`) keeps and does: its steps, the result of each
+// and what it was worked out from. The chain's output holds it, so that the
+// output follows its source for as long as anyone reads it, whether or not
+// the chain itself was kept.
+final class PipelineSteps {
+    // What it reads. A source is made before its chain's output, so a chain
+    // of chains runs one way and holds no one in a ring.
+    // sable:allow reference_cycle
+    let source: ChartData
+
+    var steps: (any DataTransform)[]
+
+    // Data a step made, which is no chain's output, or the source.
+    // sable:allow reference_cycle
+    var results: (ChartData?)[] = []
+    var counts: Int[] = []
+
+    // The output, which holds this and not the other way round. It is there
+    // whenever this is asked anything: whoever asks holds the output, or the
+    // chain, which does.
+    weak var output: ChartData?
+
+    // Whether the output was ever filled: one of no columns looks as it did
+    // before.
+    var isFilled = false
+
+    // What the source was when the steps were last worked out.
+    var sourceEpoch = -1
+
+    // The chain's steps as incremental ones, where every step is one; and
+    // for each, its input's end sequence and reset count when it last
+    // folded it in, and how many times it started again.
+    var following: (any IncrementalTransform)[] = []
+    var consumed: Int[] = []
+    var consumedResets: Int[] = []
+    var consumedRewrites: Int[] = []
+    var consumedMarks: Int[] = []
+    var restarts: Int[] = []
+
+    init(_ source: ChartData, _ steps: (any DataTransform)[], into output: ChartData) {
+        self.source = source
+        self.steps = steps
+        self.output = output
+        for _ in 0..<steps.count {
+            results.append(none)
+            counts.append(0)
+            consumed.append(-1)
+            consumedResets.append(-1)
+            consumedRewrites.append(0)
+            consumedMarks.append(0)
+            restarts.append(0)
+        }
+
+        output.producer = self
+        source.listen(self)
+        follow()
+    }
+
+    fn replace(at step: Int, with transform: any DataTransform) {
+        steps[step] = transform
+        for later in step..<steps.count {
+            results[later] = none
+            consumedResets[later] = -1
+        }
+
+        let followed = !following.isEmpty
+        follow(replaced: step)
+        if !following.isEmpty && !followed {
+            // The results so far are whole ones, which no step folded in: each
+            // starts again.
+            for each in 0..<steps.count {
+                results[each] = none
+                consumedResets[each] = -1
+            }
+        }
+
+        sourceChanged()
+    }
+
+    // Steps of its own that follow as the ones given do, if every one can;
+    // those before one that was replaced go on as they are.
+    fn follow(replaced from: Int = 0) {
+        var all: (any IncrementalTransform)[] = []
+        for (at, step) in steps.enumerated() {
+            guard let incremental = step as? any IncrementalTransform else {
+                following = []
+                return
+            }
+
+            all.append(at < from && at < following.count ? following[at] : incremental.follower())
+        }
+
+        following = all
+    }
+
+    // Works out the steps whose input changed, and refills the output.
+    fn update() {
+        guard let made = output else {
+            return
+        }
+
+        // The source may be another chain's output, worked out on demand too.
+        source.refresh()
+        if !following.isEmpty {
+            updateFollowing(made)
+            sourceEpoch = source.epoch
+            return
+        }
+
+        let moved = source.epoch != sourceEpoch
+        if moved {
+            for step in 0..<steps.count {
+                results[step] = none
+            }
+
+            sourceEpoch = source.epoch
+        }
+
+        var first = 0
+        while first < steps.count && results[first] != none {
+            first += 1
+        }
+
+        if first == steps.count && isFilled && !(moved && steps.isEmpty) {
+            return
+        }
+
+        var input = first == 0 ? source : results[first - 1]!
+        // Whether the last of it is of the output alone: not where there is
+        // no step, or where a step gave back what it was given.
+        var isOwn = !steps.isEmpty
+        for step in first..<steps.count {
+            let result = steps[step].apply(input)
+            isOwn = !(result === input)
+            results[step] = result
+            counts[step] += 1
+            input = result
+        }
+
+        made.replaceContents(with: input, copying: !isOwn)
+        isFilled = true
+    }
+
+    // Each step folds in what its input appended since it last looked, or
+    // starts again where its input was rewritten or dropped rows it had not
+    // seen; the last step's output is `made` itself.
+    fn updateFollowing(_ made: ChartData) {
+        var input = source
+        let last = following.count - 1
+        for step in 0...last {
+            var output = made
+            if step < last {
+                if let kept = results[step] {
+                    output = kept
+                } else {
+                    output = ChartData()
+                    results[step] = output
+                    consumedResets[step] = -1
+                }
+            }
+
+            let transform = following[step]
+            var restart = consumedResets[step] != input.resetCount || consumed[step] < input.firstSequence || consumed[step] > input.endSequence
+            if !restart {
+                // Rows the input dropped from its front since: dropped here
+                // too, so that a row stays its input's.
+                let kept = consumed[step] - input.firstSequence
+                if output.rowCount > kept {
+                    transform.dropping(output.rowCount - kept, from: output)
+                    output.removeFirst(output.rowCount - kept)
+                }
+            }
+
+            if !restart && consumedRewrites[step] != input.rewriteCount {
+                // Rows written in place: folded in again from the first of
+                // them, where the step can go back that far.
+                let done = consumed[step] - input.firstSequence
+                if let row = input.firstRewritten(since: consumedRewrites[step]) {
+                    if row < done {
+                        restart = !transform.rewrite(input, from: row, into: output)
+                        counts[step] += restart ? 0 : 1
+                    }
+                } else if done > 0 {
+                    // More of them than are known: all of them.
+                    restart = !transform.rewrite(input, from: 0, into: output)
+                    counts[step] += restart ? 0 : 1
+                }
+            }
+
+            if restart {
+                transform.restart(input, into: output)
+                counts[step] += 1
+                restarts[step] += 1
+            } else if consumed[step] < input.endSequence {
+                transform.extend(input, from: consumed[step] - input.firstSequence, into: output)
+                counts[step] += 1
+            }
+
+            // A step's rows are its input's: they keep their names and colours.
+            if restart || consumedMarks[step] != input.markCount {
+                output.takeMarks(of: input)
+            }
+
+            consumedMarks[step] = input.markCount
+            consumed[step] = input.endSequence
+            consumedResets[step] = input.resetCount
+            consumedRewrites[step] = input.rewriteCount
+            input = output
+        }
+    }
+
+    // The source changed: the readers of the output are told, and nothing
+    // is worked out until they ask.
+    fn sourceChanged() {
+        output?.changed(reset: false)
+    }
+}
