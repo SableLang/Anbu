@@ -23,11 +23,11 @@
 #   CANDIDATES  every candidate Vixen's scanner found, ordinal order
 #   RULES       `candidate<TAB>kind<TAB>detail` per candidate: kind is
 #               `rule`, `unrecognised`, `value` or `variant` (VixenUtilities.cs)
-#   REVISION    the Vixen commit
+#   REVISION    the Vixen commit, and whether the checkout has changes to it
 #
-# Vixen is a checkout on this machine, not a download, and its generator is
-# built from that checkout's source with `dotnet build`: that is the one
-# program this runs, and it is Vixen's own code at the revision recorded.
+# Vixen is a checkout on this machine, not a download. The files are what
+# its HEAD holds; the generator is built from the checkout's source with
+# `dotnet build`: that is the one program this runs, and it is Vixen's own.
 # Nothing is committed — tools/conformance/data is left out of git.
 #
 # Usage: tools/conformance/utilities/collect.sh [--out DIR] [--vixen DIR]
@@ -36,68 +36,59 @@
 #   --vixen DIR  the Vixen checkout (default $VIXEN_ROOT, else ~/Projects/Vixen)
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../vixen.sh"
+
 out=tools/conformance/data/utilities
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
-
-while [ $# -gt 0 ]; do
-    case $1 in
-        --out) out=${2?--out needs a directory}; shift 2 ;;
-        --vixen) vixen=${2?--vixen needs a directory}; shift 2 ;;
-        -h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) echo "collect.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
-    esac
-done
-
-if [ ! -d "$vixen/.git" ]; then
-    echo "collect.sh: no Vixen checkout at $vixen — pass --vixen or set VIXEN_ROOT" >&2
-    exit 1
-fi
+read_options "$@"
+require_checkout
 
 theme=Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss
 utilities=Core/Vixen.Ui.Styling.Utilities/Vixen.Ui.Styling.Utilities.csproj
 for required in "$theme" "$utilities"; do
-    if [ ! -f "$vixen/$required" ]; then
-        echo "collect.sh: $vixen/$required is missing, so this is not the Vixen the census reads" >&2
-        exit 1
-    fi
+    git -C "$vixen" cat-file -e "HEAD:$required" 2>/dev/null ||
+        say_no "$vixen/$required is missing, so this is not the Vixen the census reads"
 done
-
-here=$(cd "$(dirname "$0")" && pwd)
-rm -rf "$out"
-mkdir -p "$out/sources" "$out/driver"
-out=$(cd "$out" && pwd)
+collect_into CANDIDATES
+list_tracked
 
 # The assemblies that take part, as git defines the tree.
-projects=$(
-    {
-        echo Editor/Vixen.Editor.Ui
-        git -C "$vixen" grep -l 'Vixen.Editor.Ui.Styling.targets' -- 'Editor/*.csproj' | xargs -n1 dirname
-    } | LC_ALL=C sort -u
-)
+{
+    echo Editor/Vixen.Editor.Ui
+    git -C "$vixen" -c core.quotePath=false grep -l 'Vixen.Editor.Ui.Styling.targets' HEAD -- 'Editor/*.csproj' |
+        sed 's/^HEAD://; s|/[^/]*$||'
+} | LC_ALL=C sort -u > "$hold/projects"
 
-: > "$out/FILES"
-: > "$out/files.list"
+mkdir "$new/sources"
+: > "$new/FILES"
+: > "$hold/files.list"
 count=0
-for project in $projects; do
-    for file in $(git -C "$vixen" ls-files -- "$project/*.cs" "$project/*.vxml" "$project/*.vcss" | LC_ALL=C sort); do
-        case $file in
-            */obj/*|*/bin/*) continue ;;
-        esac
-        local=sources/$(printf '%s' "$file" | tr '/' '%')
-        cp "$vixen/$file" "$out/$local"
-        printf '%s\t%s\n' "$file" "$local" >> "$out/FILES"
-        printf '%s\n' "$out/$local" >> "$out/files.list"
+while IFS= read -r project; do
+    # Through the environment: 'awk -v' reads a '\' as an escape.
+    project=$project/ awk \
+        'index($0, ENVIRON["project"]) == 1 && /\.(cs|vxml|vcss)$/ && !/\/(obj|bin)\//' \
+        "$hold/tracked" > "$hold/scanned"
+    while IFS= read -r file; do
+        local=sources/$(flat "$file")
+        copy "$file" "$new/$local"
+        printf '%s\t%s\n' "$file" "$local" >> "$new/FILES"
+        printf '%s\n' "$new/$local" >> "$hold/files.list"
         count=$((count + 1))
-    done
-done
+    done < "$hold/scanned"
+done < "$hold/projects"
 
-cp "$vixen/$theme" "$out/THEME.acss"
-safelist=$(git -C "$vixen" grep -h -o 'VixenStyleSafelist Include="[^"]*"' -- 'Editor/*.targets' |
+copy "$theme" "$new/THEME.acss"
+safelist=$(git -C "$vixen" grep -h -o 'VixenStyleSafelist Include="[^"]*"' HEAD -- 'Editor/*.targets' |
     sed 's/.*Include="\([^"]*\)"/\1/' | LC_ALL=C sort -u)
-printf '%s\n' $safelist > "$out/SAFELIST"
+# One 'Include' may hold several, and each is a line of its own.
+# shellcheck disable=SC2086
+printf '%s\n' $safelist > "$new/SAFELIST"
 
 # The driver: a console program over Vixen's generator, built from source.
-cat > "$out/driver/VixenUtilities.csproj" <<EOF
+driver=$hold/driver
+mkdir "$driver"
+cat > "$driver/VixenUtilities.csproj" <<PROJECT
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>Exe</OutputType>
@@ -110,15 +101,13 @@ cat > "$out/driver/VixenUtilities.csproj" <<EOF
         <ProjectReference Include="$vixen/$utilities" />
     </ItemGroup>
 </Project>
-EOF
-dotnet build "$out/driver/VixenUtilities.csproj" -c Release -nologo -v quiet -o "$out/driver/bin" >&2
-dotnet "$out/driver/bin/VixenUtilities.dll" "$out/THEME.acss" "$out/files.list" \
-    "$(printf '%s' "$safelist" | tr '\n' ',')" "$out"
+PROJECT
+dotnet build "$driver/VixenUtilities.csproj" -c Release -nologo -v quiet -o "$driver/bin" >&2
+dotnet "$driver/bin/VixenUtilities.dll" "$new/THEME.acss" "$hold/files.list" \
+    "$(printf '%s' "$safelist" | tr '\n' ',')" "$new"
+built_revision > "$new/REVISION"
+finish
 
-revision=$(git -C "$vixen" rev-parse HEAD)
-printf '%s\n' "$revision" > "$out/REVISION"
-rm -rf "$out/driver" "$out/files.list"
-
-echo "collect.sh: Vixen at $revision"
-echo "collect.sh: $(echo "$projects" | wc -l | tr -d ' ') assemblies, $count files, into $out/sources"
+echo "collect.sh: Vixen at $(cat "$out/REVISION")"
+echo "collect.sh: $(wc -l < "$hold/projects" | tr -d ' ') assemblies, $count files, into $out/sources"
 echo "collect.sh: $(wc -l < "$out/CANDIDATES" | tr -d ' ') candidates, $(grep -c '	rule	' "$out/RULES") of them a rule"

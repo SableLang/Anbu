@@ -65,6 +65,10 @@ green and says which script to run.
 `VIXEN_ROOT`) rather than downloading anything, so they run locally and CI
 does not pretend to have run them.
 
+Those three share `vixen.sh`. They collect what the checkout's `HEAD` holds, which is what `REVISION`
+names, into a new folder that takes the place of `--out` at the end; an `--out` that holds something
+they did not make is refused.
+
 ## Which revision each suite is at
 
 The script is the source of truth; this table is what it said on 2026-11-29.

@@ -26,8 +26,9 @@
 # is known to differ is enumerated in tests/Styling/VixenCascadeDifferences.txt.
 #
 # Vixen is a checkout on this machine, not a download: nothing here fetches
-# anything. The one program this runs is Vixen's own code at the revision
-# recorded, built from source with `dotnet build` and driven by the harness
+# anything. The sheets are what its HEAD holds. The one program this runs is
+# Vixen's own code as the checkout has it — REVISION says so where that is not
+# the commit's — built from source with `dotnet build` and driven by the harness
 # beside this script. The collected sheets are still data, read and never
 # executed, and nothing is committed — tools/conformance/data is left out of
 # git.
@@ -38,84 +39,67 @@
 #   --vixen DIR  the Vixen checkout (default $VIXEN_ROOT, else ~/Projects/Vixen)
 set -eu
 
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/../vixen.sh"
+
 out=tools/conformance/data/styling
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
-
-while [ $# -gt 0 ]; do
-    case $1 in
-        --out) out=${2?--out needs a directory}; shift 2 ;;
-        --vixen) vixen=${2?--vixen needs a directory}; shift 2 ;;
-        -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) echo "collect.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
-    esac
-done
-
-if [ ! -d "$vixen/.git" ]; then
-    echo "collect.sh: no Vixen checkout at $vixen — pass --vixen or set VIXEN_ROOT" >&2
-    exit 1
-fi
+read_options "$@"
+require_checkout
 
 census=Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt
 ui=Core/Vixen.Ui/Vixen.Ui.csproj
 for required in "$census" "$ui"; do
-    if [ ! -f "$vixen/$required" ]; then
-        echo "collect.sh: $vixen/$required is missing, so there is nothing to compare against" >&2
-        exit 1
-    fi
+    git -C "$vixen" cat-file -e "HEAD:$required" 2>/dev/null ||
+        say_no "$vixen/$required is missing, so there is nothing to compare against"
 done
-here=$(cd "$(dirname "$0")" && pwd)
-
-rm -rf "$out"
-mkdir -p "$out/sheets"
-cp "$vixen/$census" "$out/CombinatorPairs.txt"
+collect_into CombinatorPairs.txt
+copy "$census" "$new/CombinatorPairs.txt"
 
 # As git defines the tree, not as the disk holds it: a .claude/worktrees
 # checkout is arbitrary other work and the census never read one.
-sheets=$(git -C "$vixen" ls-files '*.vcss' | LC_ALL=C sort)
-if [ -z "$sheets" ]; then
-    echo "collect.sh: $vixen tracks no .vcss files" >&2
-    exit 1
-fi
+list_tracked
+sed -n '/\.vcss$/p' "$hold/tracked" > "$hold/sheets"
+[ -s "$hold/sheets" ] || say_no "$vixen tracks no .vcss files"
+
+# The name a sheet has among the collected ones.
+local_of() {
+    flat "${1%.vcss}.acss"
+}
 
 count=0
 lines=0
-: > "$out/MANIFEST.tmp"
-for sheet in $sheets; do
-    target=$out/sheets/$(echo "${sheet%.vcss}.acss" | tr '/' '%')
-    cp "$vixen/$sheet" "$target"
-    printf '%s\t%s\n' "$sheet" "${target#"$out"/}" >> "$out/MANIFEST.tmp"
+mkdir "$new/sheets"
+: > "$new/MANIFEST"
+while IFS= read -r sheet; do
+    target=sheets/$(local_of "$sheet")
+    copy "$sheet" "$new/$target"
+    printf '%s\t%s\n' "$sheet" "$target" >> "$new/MANIFEST"
     count=$((count + 1))
-    lines=$((lines + $(wc -l < "$target" | tr -d ' ')))
-done
-mv "$out/MANIFEST.tmp" "$out/MANIFEST"
-
-revision=$(git -C "$vixen" rev-parse HEAD)
-printf '%s\n' "$revision" > "$out/REVISION"
+    lines=$((lines + $(wc -l < "$new/$target" | tr -d ' ')))
+done < "$hold/sheets"
+built_revision > "$new/REVISION"
 
 # The cascade: every sheet alone, as a user-agent sheet (how Vixen's themes
-# install themselves), then the stacks.
-local_of() {
-    awk -F '\t' -v sheet="$1" '$1 == sheet { sub(/^sheets\//, "", $2); print $2 }' "$out/MANIFEST"
-}
-cases=""
-for sheet in $sheets; do
-    local=$(local_of "$sheet")
-    cases="$cases ${local%.acss}=$local"
-done
+# install themselves), then the stacks. The cases are this shell's arguments.
+set --
 controls=$(local_of Core/Vixen.Ui.Controls/ControlTheme.vcss)
 editor="$controls,$(local_of Core/Vixen.Ui.Controls.Advanced/AdvancedTheme.vcss),$(local_of Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss)"
-for sheet in $sheets; do
+while IFS= read -r sheet; do
+    local=$(local_of "$sheet")
+    set -- "$@" "${local%.acss}=$local"
     case $sheet in
         Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss) ;;
-        Editor/*Theme.vcss) editor="$editor,$(local_of "$sheet")" ;;
+        Editor/*Theme.vcss) editor="$editor,$local" ;;
     esac
-done
-cases="$cases stack-editor=$editor"
-cases="$cases stack-hello=$controls,$(local_of Samples/02-HelloUi/Theme/shell.vcss)@Author"
-cases="$cases stack-mmo=$controls,$(local_of Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss)@Author"
+done < "$hold/sheets"
+set -- "$@" "stack-editor=$editor"
+set -- "$@" "stack-hello=$controls,$(local_of Samples/02-HelloUi/Theme/shell.vcss)@Author"
+set -- "$@" "stack-mmo=$controls,$(local_of Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss)@Author"
 
-mkdir -p "$out/driver"
-cat > "$out/driver/VixenCascade.csproj" <<PROJECT
+driver=$hold/driver
+mkdir "$driver"
+cat > "$driver/VixenCascade.csproj" <<PROJECT
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <OutputType>Exe</OutputType>
@@ -129,13 +113,12 @@ cat > "$out/driver/VixenCascade.csproj" <<PROJECT
     </ItemGroup>
 </Project>
 PROJECT
-dotnet build "$out/driver/VixenCascade.csproj" -c Release -nologo -v quiet -o "$out/driver/bin" >&2
-# shellcheck disable=SC2086
-summary=$(dotnet "$out/driver/bin/VixenCascade.dll" "$out/sheets" "$out" $cases)
-rm -rf "$out/driver"
+dotnet build "$driver/VixenCascade.csproj" -c Release -nologo -v quiet -o "$driver/bin" >&2
+summary=$(dotnet "$driver/bin/VixenCascade.dll" "$new/sheets" "$new" "$@")
+finish
 
 rows=$(grep -vc '^#' "$out/CombinatorPairs.txt" || true)
-echo "collect.sh: Vixen at $revision"
+echo "collect.sh: Vixen at $(cat "$out/REVISION")"
 echo "collect.sh: $count stylesheets, $lines lines, into $out/sheets"
 echo "collect.sh: the ExCSS census has $rows rows, in $out/CombinatorPairs.txt"
 echo "collect.sh: wrote $out/MANIFEST"
