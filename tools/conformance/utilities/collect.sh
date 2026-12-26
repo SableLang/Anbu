@@ -36,10 +36,10 @@
 #   --vixen DIR  the Vixen checkout (default $VIXEN_ROOT, else ~/Projects/Vixen)
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../vixen.sh"
 
-out=tools/conformance/data/utilities
+out=$(CDPATH= cd -- "$here/../../.." && pwd)/tools/conformance/data/utilities
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
 read_options "$@"
 require_checkout
