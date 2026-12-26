@@ -163,3 +163,10 @@ times are shown there and not checked.
   `sable test --affected origin/master` and `sable test --doc --affected
   origin/master`.
 - Anything not run or not verified is said plainly in the description.
+
+## License
+
+Anbu is under the [Apache License 2.0](LICENSE), and so is what you contribute
+to it, by the license's section 5. What is copied from elsewhere (code, data,
+a font, test cases) goes into [NOTICE](NOTICE) with its license, in the same
+change.
