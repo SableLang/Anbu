@@ -61,7 +61,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 |---|---|---|
 | `<Accordion>` | `accordion` | `allowsMultiple` |
 | `<Alert>` | `alert` | `title`, `message` |
-| `<Avatar>` | `avatar` | `name` |
+| `<Avatar>` | `avatar` | `name`, `initials`, `source` |
 | `<Badge>` | `badge` |  |
 | `<Breadcrumb>` | `breadcrumb` |  |
 | `<BreadcrumbItem>` | `breadcrumb-item` | `label`, `icon`, `value` |
@@ -119,7 +119,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Skeleton>` | `skeleton` |  |
 | `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
-| `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio` |
+| `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
 | `<StatusBar>` | `status-bar` |  |
 | `<Stepper>` | `stepper` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault` |
