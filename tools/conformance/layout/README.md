@@ -188,9 +188,12 @@ file are in the repository.
 
 To raise one: put the new **full** commit sha in `YOGA_REVISION` or
 `TAFFY_REVISION` at the top of `fetch.py`, re-run the script, and say in the
-commit message why it was raised and how the case counts moved. If a suite
-changes shape, the parser says so by marking cases `unparsed` rather than
-dropping them quietly.
+commit message why it was raised and how the case counts moved. How many cases
+come of each revision, and how many of them `unparsed`, stands beside it in
+`SUITES`: where what was read differs, the script writes it and ends with an
+error, and so it does where two cases have one name. If a suite changes shape,
+the parser says so by marking cases `unparsed`, a test whose first line it does
+not know among them, rather than dropping them quietly.
 
 ## The JSON contract
 
@@ -315,8 +318,8 @@ script into the concrete physical edges; `YGEdgeStart` and `YGEdgeEnd` are kept
 as `start` and `end`.
 
 **Taffy-only style keys**, written only when set: `direction` (`"ltr"`/`"rtl"`,
-written only when a node's own direction differs from the case's — the case
-direction is the default), `overflowX`, `overflowY`, `scrollbarWidth`,
+written only where a node's direction differs from its parent's, the case's for
+the root: a box inherits it), `overflowX`, `overflowY`, `scrollbarWidth`,
 `justifyItems`, `justifySelf`, `float`, `clear`, `contain`, `textAlign`,
 `flexLineCount`, and the grid keys `gridTemplateRows`, `gridTemplateColumns`,
 `gridAutoRows`, `gridAutoColumns`, `gridAutoFlow` (raw CSS strings, e.g.
