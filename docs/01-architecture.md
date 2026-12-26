@@ -162,7 +162,9 @@ import `Anbu.Charts.Geo`.
   `id` (`IdentifiedElement`: a `DockingHost`'s `DockPanel`) is M348 with
   none, and M349 with that of another beside it. An attribute with
   a small letter that names no property is one a selector matches, and no
-  mistake. An `@…` an attribute is given whole is checked by the compiler against what it sets
+  mistake; but on an element that is not shown and only tells what it is in
+  of itself (`DescribingElement`: a chart's `Series`) it is M303, a warning.
+  An `@…` an attribute is given whole is checked by the compiler against what it sets
   (`MarkupCheck`, in an `if false` that costs nothing): a property (M402)
   and a component's parameter (M415) take a value of their type, a
   subclass or an optional of it, and text or `any Any`, which binding
