@@ -14,13 +14,15 @@ small letter is a plain element, and needs no declaration.
 
 ```xml
 <toolbox id="tools" class="card wide" title="Tools">
-    <Button label="Save" variant="Primary"/>
+    <Button label="Save" variant="primary"/>
     <hint>Saves the file.</hint>
 </toolbox>
 ```
 
 `class` lists classes. An attribute that names a property of the type sets it;
-the text is converted to the property's type. Any other attribute with a small
+the text is converted to the property's type, and the value of an enum is its
+case in small letters with a hyphen between its words, as ACSS writes a keyword
+(`placement="bottom-left"`). Any other attribute with a small
 letter is one that a selector can match. An attribute with no value is `true`.
 
 ## Expressions
@@ -51,7 +53,8 @@ letter is one that a selector can match. An attribute with no value is `true`.
 
 `@component` is the first header of a document and gives its tag. The program
 registers every component at once
-(`types.register(components: Views.markupComponents())`).
+(`types.register(components: Views.markupComponents())`), which is an empty
+list where there are none.
 
 ```xml
 @component Greeting
