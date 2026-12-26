@@ -16,6 +16,7 @@ and changes only when a module adds a property.
 
 import argparse
 import json
+import pathlib
 import sys
 import urllib.request
 
@@ -24,7 +25,8 @@ SOURCE = "https://www.w3.org/Style/CSS/all-properties.en.json"
 
 def main():
     arguments = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    arguments.add_argument("--out", default="tests/Styling/CssProperties.txt")
+    root = pathlib.Path(__file__).resolve().parents[3]
+    arguments.add_argument("--out", default=str(root / "tests/Styling/CssProperties.txt"), help="default: %(default)s")
     options = arguments.parse_args()
     with urllib.request.urlopen(SOURCE, timeout=60) as response:
         index = json.load(response)

@@ -235,26 +235,27 @@ sable install --path .
 It is built with the release profile. Run it again to update it, and
 `sable uninstall anbu` takes it out. Once Anbu is published it is
 `sable install anbu`, from the registry. From a checkout, `sable run --bin
-anbu -- <command>` runs it without installing.
+anbu -- <command>` runs it without installing. `anbu --version` says which
+version it is, and `anbu help <command>` what a command takes.
 
 ```bash
 anbu check [--json] [paths...]
 ```
 
-checks `.axml` and `.acss` files, those named and those under the folders
-named (`ui/` for none), as a running program does: each document bound
-against the toolkit's controls and the components among the files, each sheet
-loaded by a document that checks its sheets. The files are checked together,
-so a component in one folder is known in another, and a file named alone is
-checked with the components of those given and no others. It says each
+checks `.axml` and `.acss` files, those named and those under the folders named
+(`ui/` for none), as a running program does: each document bound against the
+toolkit's controls and the components among the files, each sheet and each
+`<style>` loaded by a document that checks its sheets. The files are checked
+together, so a component in one folder is known in another, and a file named
+alone is checked with the components of those given and no others. It says each
 mistake as `file:line:column: M301: message` (a sheet's own refusals as
 `file:line:column: error: message`, a warning with `warning:`; columns count
-UTF-16 units from 1) and ends with 1 when there is an error. With `--json`
-each is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
-`severity` and `message`, for an editor or a CI's annotations.
-What only the program knows is taken on trust: the types its `@param`s
-name, and the `@code` and expressions it compiles, which `sable check`
-checks (`CheckCommand` says exactly what).
+UTF-16 units from 1) and ends with 1 when there is an error. With `--json` each
+is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
+`severity` and `message`, for an editor or a CI's annotations. What only the
+program knows is taken on trust: the types its `@param`s name, and the `@code`
+and expressions it compiles, which `sable check` checks (`CheckCommand` says
+exactly what).
 
 ```bash
 anbu fmt [--check] [paths...]
@@ -278,24 +279,25 @@ as written).
 anbu lsp
 ```
 
-is the language service for `.axml` and `.acss` (`LanguageServer`): a
-Language Server Protocol server over the standard input and output, which
-any editor's LSP client can run. Its diagnostics are `anbu check`'s, made as
-you type, of the documents as the editor has them; it completes element
-names, attributes (properties and `@param`s), `@` names (`@param`s,
-`@inject`s, the `@code`'s members), classes in `class="…"`, and in sheets
-selectors, pseudo-classes, at-rules, property names, the keywords a property
-or a shorthand takes and the custom properties of `var(...)`; it goes from
-a component's tag to its document, from an attribute to its `@param`, from
-`@name` to its declaration, from a class to the rules that select it, and in
-a sheet from a component, a class or an id to the documents; it finds the
-references to a component, a class, an id or a `@param`, and renames all but
-an id, or says why it does not (what Sable code names is not edited, and the
-program's `.sb` files are not read); it lists a file's symbols for an
-outline; its hover says an attribute's type and an element's computed style;
-and it formats a whole document as `anbu fmt` does. Components, classes, ids
-and sheets are found under the workspace folder's `ui/`, read again when a
-file is saved or changes, which it asks the editor to watch for.
+is the language service for `.axml` and `.acss` (`LanguageServer`): a Language
+Server Protocol server over the standard input and output, which any editor's
+LSP client can run. Its diagnostics are `anbu check`'s, made as you type, of
+the documents as the editor has them; it completes element names, attributes
+(properties, `@param`s, `class`, `id`, events and what `bind:` ties) and the
+values that are words, `@` names (`@param`s, `@inject`s, the `@code`'s members,
+what a loop binds), classes in `class="…"`, and in sheets and `<style>` blocks
+selectors, pseudo-classes, at-rules, property names, the keywords a property or
+a shorthand takes and the custom properties of `var(...)`; it goes from a
+component's tag to its document, from an attribute to its `@param`, from
+`@name` to its declaration, from a class to the rules that select it, and in a
+sheet from a component, a class or an id to the documents; it finds the
+references to a component, a class, an id or a `@param`, and renames all but an
+id, or says why it does not (what Sable code names is not edited, and the
+program's `.sb` files are not read); it lists a file's symbols for an outline;
+its hover says an attribute's type and an element's computed style; and it
+formats a whole document as `anbu fmt` does. Components, classes, ids and
+sheets are found under the workspace folder's `ui/`, read again when a file is
+saved or changes, which it asks the editor to watch for.
 
 To wire it into VS Code, until Anbu has an extension of its own, give the
 two languages names and point a generic LSP client at it. With

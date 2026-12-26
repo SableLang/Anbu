@@ -38,7 +38,7 @@
 #   --vixen DIR  the Vixen checkout (default $VIXEN_ROOT, else ~/Projects/Vixen)
 set -eu
 
-out=tools/conformance/data/styling
+out=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/tools/conformance/data/styling
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
 
 while [ $# -gt 0 ]; do

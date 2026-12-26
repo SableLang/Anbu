@@ -40,8 +40,8 @@
 #
 # Usage: tools/conformance/css/fetch.sh [--out DIR] [--revision SHA] [--keep]
 #
-#   --out DIR       where to put it (default tools/conformance/data/css); the
-#                   clone goes to DIR/wpt, which must not be there already
+#   --out DIR       where to put it (default tools/conformance/data/css of the
+#                   repository this script is in); the clone goes to DIR/wpt, which must not be there already
 #                   unless this script made it
 #   --revision SHA  the WPT commit to pin (default: the tip of master)
 #   --keep          keep the clone, for later runs to bring up to date rather
@@ -57,7 +57,7 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
-out=tools/conformance/data/css
+out=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/tools/conformance/data/css
 revision=
 keep=0
 
@@ -90,8 +90,13 @@ css/css-grid/parsing
 css/css-grid/grid-definition
 "
 
-mkdir -p "$out"
+mkdir -p -- "$out"
+# A whole path: awk takes 'a=b/file' for an assignment, and no path that
+# starts at the root.
+out=$(CDPATH= cd -- "$out" && pwd)
 clone=$out/wpt
+ANBU_CLONE=$clone
+export ANBU_CLONE
 
 # The clone's own '.git' says that it was made here, and whether it is to be
 # kept: 'kept' or 'temporary'. Nothing without that file is touched.
@@ -153,6 +158,8 @@ new=$(mktemp -d "$out/.new-XXXXXX")
 #
 #   uncommented(s)  the line without the '//' comment that ends it. One in a
 #                   string is none, as in "http://…".
+#   place(file)     the file's path in the clone: what is before it is taken
+#                   off as text, whatever characters it has.
 #   ends(s)         whether what follows a literal ends the argument: a ','
 #                   or a ')'. After anything else, as the '+' of
 #                   ":is(" + x + ")", the literal is not all of the case.
@@ -169,6 +176,10 @@ shared='
             if (c == "/" && substr(s, i + 1, 1) == "/") return substr(s, 1, i - 1)
         }
         return s
+    }
+    function place(file) {
+        prefix = ENVIRON["ANBU_CLONE"] "/"
+        return index(file, prefix) == 1 ? substr(file, length(prefix) + 1) : file
     }
     function ends(s) { return s ~ /^[ \t]*[,)]/ }
 '
@@ -187,7 +198,7 @@ find "$clone/css" \( -name '*.html' -o -name '*.js' \) \
 # counted and left out rather than guessed at, and the count is printed. A
 # call in a '//' comment is no case. Nothing is run: awk reads.
 extract() {
-    tr '\n' '\0' < "$new/.files" | xargs -0 awk -v want="$1" -v second="${2:-0}" -v prefix="$clone/" "$shared"'
+    tr '\n' '\0' < "$new/.files" | xargs -0 awk -v want="$1" -v second="${2:-0}" "$shared"'
         function unescape(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -233,8 +244,7 @@ extract() {
             return body
         }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             line = uncommented($0)
             while (match(line, "test_(valid|invalid)_" want "[ \t]*\\(")) {
                 head = substr(line, RSTART, RLENGTH)
@@ -297,7 +307,7 @@ rm -f "$new/.files"
 # 'none' is a refusal; a test_valid_value with no third literal serialises
 # as written. Read by awk, never run.
 areas() {
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         function encode(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -346,8 +356,7 @@ areas() {
             return -1
         }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             line = uncommented($0)
             args[1] = ""
             if (match(line, "test_(valid|invalid)_value[ \t]*\\(")) {
@@ -386,7 +395,7 @@ areas
 #
 # Only single-literal calls are read; anything else is left out and counted.
 containers() {
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         function encode(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -399,8 +408,7 @@ containers() {
             return out
         }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             if (!match($0, "^[ \t]*test_(cq_condition_(known|unknown|invalid)|cq_rule_(valid|invalid)|container_name_(valid|invalid))[ \t]*\\(")) next
             head = substr($0, RSTART, RLENGTH)
             sub(/^[ \t]*test_/, "", head)
@@ -436,10 +444,9 @@ containers
 #   querySelector on <main>). A template whose script asserts anything else
 #   is left out and counted.                          -> scope-evaluation.tsv
 scopes() {
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             if (!match($0, "^[ \t]*test_(valid|invalid)\\(")) next
             validity = (index($0, "test_valid") > 0) ? "valid" : "invalid"
             rest = substr($0, RSTART + RLENGTH)
@@ -456,7 +463,7 @@ scopes() {
     ' "$clone/css/css-cascade/at-scope-parsing.html" > "$new/scope-rules.tsv"
     echo "fetch.sh: scope-rules.tsv — $(wc -l < "$new/scope-rules.tsv" | tr -d ' ') cases"
 
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         function encode(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -471,8 +478,7 @@ scopes() {
         }
         BEGIN { state = "" }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             line = $0
             if (state == "" && line ~ /^<template>/) { state = "template"; style = ""; markup = ""; next }
             if (state == "template" && line ~ /^[ \t]*<style>/) { state = "style"; next }
@@ -520,7 +526,7 @@ scopes
 # whose literals this cannot read exactly is left out and counted. Read by
 # awk, never run.                                    -> property-syntax.tsv
 properties() {
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         function encode(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -559,8 +565,7 @@ properties() {
             return "\001"
         }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             if (!match($0, /^[ \t]*assert_(valid|invalid)\(/)) next
             validity = (index($0, "assert_valid") > 0) ? "valid" : "invalid"
             syntax = literal(substr($0, RSTART + RLENGTH))
@@ -585,7 +590,7 @@ properties
 # are CSS.supports(property, value), kept as 'property: value'. Read by awk,
 # never run; a call with anything else in it is left out and counted.
 supports() {
-    awk -v prefix="$clone/" "$shared"'
+    awk "$shared"'
         function encode(s,   out, i, c, n) {
             out = ""
             n = length(s)
@@ -612,8 +617,7 @@ supports() {
             return text
         }
         {
-            source = FILENAME
-            sub(prefix, "", source)
+            source = place(FILENAME)
             rest = uncommented($0)
             if (!match(rest, /assert_equals\([ \t]*CSS\.supports\(/)) next
             rest = substr(rest, RSTART + RLENGTH)
