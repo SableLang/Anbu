@@ -34,10 +34,39 @@ public final class PreviewServer {
     var pending: U8[] = []
     var output: U8[] = []
 
-    // The fonts sent, by where their bytes lie, their face and where on its
-    // axes it was put.
-    var files: [Int: U64] = [:]
-    var fonts: [SentFont: U64] = [:]
+    // The fonts the editor has, by where their bytes lie, their face and
+    // where on its axes it was put: those the last picture of a view names.
+    var fonts: [SentFont: HeldFont] = [:]
+    var nextFont: U64 = 1
+
+    // The font files it has: those of the fonts, and those no font is of any
+    // more, the longest unused first (`fontReserve`).
+    var files: SentFile[] = []
+    var nextFile: U64 = 1
+
+    /// How many bytes of font files that no preview open is drawn in are
+    /// kept, here and by the editor, so that one opened again sends its fonts
+    /// no second time: 64 MB unless it is set. Past that the file longest
+    /// unused goes first.
+    ///
+    /// ```sable
+    /// let server = PreviewServer(PreviewBoard(previews: [], components: []))
+    /// assert(server.fontReserve == 67_108_864 && server.fontBytes == 0)
+    /// // Nothing is kept for later.
+    /// server.fontReserve = 0
+    /// ```
+    public var fontReserve: Int = 67_108_864 {
+        didSet {
+            precondition(fontReserve >= 0, "a number of bytes")
+            settleFiles()
+        }
+    }
+
+    /// How many fonts the previews open are drawn in.
+    public var fontCount: Int => fonts.count
+
+    /// How many bytes of font files it holds, those kept for later with them.
+    public var fontBytes: Int => files.reduce(0, { $0 + $1.font.data.count })
 
     /// What is wrong with the connection itself, or none: the editor sent
     /// what is no message of an editor's. Nothing it says after that is
@@ -80,9 +109,23 @@ public final class PreviewServer {
     // The files that cannot be watched, each as it is said.
     var unwatched: String[] = []
 
-    /// One showing the board's previews.
-    public init(_ board: PreviewBoard) {
+    // Which of the board's previews the editor is offered: every one where
+    // empty.
+    let names: String[]
+
+    /// One showing the board's previews, or those of them `names` selects
+    /// (`PreviewBoard.selected`): any other is one the program has not.
+    ///
+    /// ```sable
+    /// let previews = [MarkupPreview("A", of: "Card", path: "ui/card.axml"), MarkupPreview("A", of: "Badge", path: "ui/badge.axml")]
+    /// let server = PreviewServer(PreviewBoard(previews: previews, components: []), offering: ["Badge"])
+    /// let client = PreviewClient()
+    /// client.receive(server.greeting())
+    /// assert(client.previews.map { $0.key } == ["Badge/A"])
+    /// ```
+    public init(_ board: PreviewBoard, offering names: String[:] = []) {
         self.board = board
+        self.names = names.toArray()
     }
 
     /// Lets an editor inspect a document of the program's, by a name: its
@@ -150,7 +193,7 @@ public final class PreviewServer {
     public fn greeting() -> U8[] {
         greeted = true
         var entries: PreviewEntry[] = []
-        for preview in board.previews {
+        for preview in board.selected(names[0..<names.count]) {
             entries.append(PreviewEntry(component: preview.component, name: preview.name, path: preview.path))
         }
 
@@ -216,7 +259,8 @@ public final class PreviewServer {
             case .Scroll(let id, let given) => {
                 var event = given
                 event.timestamp = now
-                driven(id)?.dispatch(event)
+                let routed = driven(id)?.wheel(event)
+                say(.Scrolled(view: id, isUsed: routed?.handled ?? false))
             }
             case .Key(let id, let given) => {
                 var event = given
@@ -261,9 +305,7 @@ public final class PreviewServer {
                 }
             }
             case .Pick(let id, let ask, let x, let y) => {
-                if let shown = view(id) {
-                    say(.Picked(view: id, ask: ask, element: shown.inspection.pick(x, y)))
-                }
+                say(.Picked(view: id, ask: ask, element: view(id)?.inspection.pick(x, y) ?? 0))
             }
             case .Outline(let id, let element)                          => view(id)?.inspection.outline(element)
             case .Styles(let id, let element)                           => view(id)?.inspection.style(element)
@@ -278,7 +320,7 @@ public final class PreviewServer {
         close(id)
         for at in 0..<board.previews.count {
             let preview = board.previews[at]
-            if "\(preview.component)/\(preview.name)" == name {
+            if "\(preview.component)/\(preview.name)" == name && PreviewBoard.selects(names[0..<names.count], preview) {
                 let stage = PreviewStage(at, preview, board, setting)
                 board.stages.append(stage)
                 views.append(ServedView(id, stage, stage.test.document, share: InspectionShare(stage.test.document)))
@@ -297,6 +339,7 @@ public final class PreviewServer {
         view.inspection.end()
         views.removeAll { $0 === view }
         board.stages.removeAll { $0 === view.stage }
+        settleFonts()
     }
 
     // Lets every view go: the editor is gone.
@@ -502,11 +545,15 @@ public final class PreviewServer {
         let list = document.drawing
         view.stage?.settle()
         var renamed: [FontHandle: FontHandle] = [:]
+        var named: U64[] = []
         var unsent: String[] = []
         for handle in list.fontHandles {
             if let font = document.font(for: handle) {
                 if let id = send(font, document.fontVariations(for: handle)) {
                     renamed[handle] = FontHandle(id, synthesis: handle.synthesis)
+                    if !named.contains(id) {
+                        named.append(id)
+                    }
                 } else if !unsent.contains(PreviewServer.largeFont) {
                     unsent.append(PreviewServer.largeFont)
                 }
@@ -542,6 +589,13 @@ public final class PreviewServer {
             output.append(contentsOf: frame)
         } else {
             unsent.append(PreviewServer.largePicture)
+            // The editor shows the one before.
+            named.append(contentsOf: view.fonts)
+        }
+
+        if named != view.fonts {
+            view.fonts = named
+            settleFonts()
         }
 
         if unsent != view.unsent {
@@ -563,30 +617,93 @@ public final class PreviewServer {
     fn send(_ font: Font, _ variations: FontVariation[]) -> U64? {
         let address = font.data.withPointer { $0.address }
         let key = SentFont(address: address, face: font.collectionIndex, variations: variations)
-        if let id = fonts[key] {
-            return id
+        if let known = fonts[key] {
+            return known.id
         }
 
-        var file = files[address]
-        if file == none {
-            if !fits(font.data.count) {
-                return none
-            }
-
-            file = U64(files.count + 1)
-            files[address] = file
-            held.append(font)
-            say(.FontFile(id: file!, bytes: font.data.toArray()))
+        guard let file = send(fileOf: font, at: address) else {
+            return none
         }
 
-        let id = U64(fonts.count + 1)
-        fonts[key] = id
-        say(.Font(id: id, file: file!, face: font.collectionIndex, variations: variations))
+        let id = nextFont
+        nextFont += 1
+        fonts[key] = HeldFont(id: id, file: file, font: font)
+        say(.Font(id: id, file: file, face: font.collectionIndex, variations: variations))
         return id
     }
 
-    // The fonts sent, kept so that where their bytes lie stays theirs.
-    var held: Font[] = []
+    // The number a font's file is sent under, sent unless the editor has one
+    // of the same bytes: each preview opened reads the program's fonts again,
+    // to where none was before.
+    fn send(fileOf font: Font, at address: Int) -> U64? {
+        for (key, held) in fonts {
+            if key.address == address {
+                return held.file
+            }
+        }
+
+        for file in files {
+            if file.font.data.count == font.data.count && file.font.data == font.data {
+                return file.id
+            }
+        }
+
+        if !fits(font.data.count) {
+            return none
+        }
+
+        let id = nextFile
+        nextFile += 1
+        files.append(SentFile(id: id, font: font))
+        say(.FontFile(id: id, bytes: font.data.toArray()))
+        return id
+    }
+
+    // Lets go of the fonts no view's last picture names, here and at the
+    // editor's end.
+    fn settleFonts() {
+        var gone: SentFont[] = []
+        for (key, held) in fonts {
+            if !views.contains(where: { $0.fonts.contains(held.id) }) {
+                gone.append(key)
+                say(.FontGone(id: held.id))
+            }
+        }
+
+        if gone.isEmpty {
+            return
+        }
+
+        for key in gone {
+            fonts.remove(key)
+        }
+
+        settleFiles()
+    }
+
+    // Lets go of the files no font is of, the longest unused first, down to
+    // as many bytes as are kept for later.
+    fn settleFiles() {
+        var used: SentFile[] = []
+        var spare: SentFile[] = []
+        for file in files {
+            if fonts.contains(where: { $0.1.file == file.id }) {
+                used.append(file)
+            } else {
+                spare.append(file)
+            }
+        }
+
+        var bytes = spare.reduce(0, { $0 + $1.font.data.count })
+        while bytes > fontReserve {
+            let first = spare.remove(at: 0)
+            bytes -= first.font.data.count
+            say(.FontFileGone(id: first.id))
+        }
+
+        // One in use now goes after those that are not, once it is not.
+        files = spare.chained(with: used).toArray()
+    }
 }
 
 @derive(Equatable, Hashable)
@@ -594,6 +711,19 @@ struct SentFont {
     var address: Int
     var face: Int
     var variations: FontVariation[]
+}
+
+// A font sent, held so that where its bytes lie stays its own.
+struct HeldFont {
+    var id: U64
+    var file: U64
+    var font: Font
+}
+
+// A font file sent, and a font of it, which has its bytes.
+struct SentFile {
+    var id: U64
+    var font: Font
 }
 
 // A preview an editor has open, or a window of the program's.
@@ -614,6 +744,9 @@ final class ServedView {
     // The images of it the editor has, and what of its last picture could
     // not be sent.
     var images: [U64: Bool] = [:]
+
+    // The fonts the picture the editor shows of it names.
+    var fonts: U64[] = []
     var unsent: String[] = []
 
     // The passes of a window's that were told of.
