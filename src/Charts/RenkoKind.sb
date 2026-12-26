@@ -9,7 +9,10 @@ import Sable.Drawing
 /// 2…, so it is drawn against a value axis. A brick in the trend's way
 /// takes one brick's move; a brick against it, two (the classic rule).
 ///
-/// The bricks are made from the series' y values, its closes.
+/// The bricks are made from the series' y values, its closes. Their edges
+/// are at whole multiples of their size, as a point and figure chart's boxes
+/// are, so that where they are does not depend on which close is the first:
+/// in a window that slides those that stay are at the same prices.
 ///
 /// ```sable
 /// let bricks = RenkoKind.bricks([10.0, 11.2, 12.1, 11.5, 9.9], size: 1)
@@ -17,12 +20,14 @@ import Sable.Drawing
 /// assert(bricks[2].0 == 11 && bricks[2].1 == 10)
 /// ```
 public final class RenkoKind: SeriesKind {
+    /// How many times it laid a series' bricks: once while its closes and
+    /// their size stay the same, however often it is drawn or pointed at.
+    public private(set) var layCount = 0
+
     /// A renko kind.
     public init() { }
 
     public var name: String => "renko"
-
-    public var reductions: SeriesReduction[] => []
 
     // Its axes are widened to its bricks by `widen`, which the chart calls
     // for kinds that share bands.
@@ -41,31 +46,32 @@ public final class RenkoKind: SeriesKind {
             return made
         }
 
-        // Counted in whole bricks from the first close, so that no rounding
+        // Counted in whole bricks from a price of 0, so that no rounding
         // adds up along the run.
-        var origin = F64.nan
-        var top: F64 = 0
+        var top = F64.nan
         var bottom: F64 = 0
         for close in closes {
-            if !ChartSeries.counts(close) {
+            // Of more bricks than that no one is told from the next.
+            let level = close / size
+            if !ChartSeries.counts(close) || level.abs() > 1e15 {
                 continue
             }
 
-            if origin.isNaN {
-                origin = close
+            let slack = RenkoKind.slack(level)
+            if top.isNaN {
+                top = (level + slack).floor()
+                bottom = top
                 continue
             }
 
-            let moved = (close - origin) / size
-            let slack = RenkoKind.slack((close.abs() + origin.abs()) / size)
-            while moved + slack >= top + 1 && made.count < RenkoKind.most {
-                made.append((origin + top * size, origin + (top + 1) * size))
+            while level + slack >= top + 1 && made.count < RenkoKind.most {
+                made.append((top * size, (top + 1) * size))
                 bottom = top
                 top += 1
             }
 
-            while moved - slack <= bottom - 1 && made.count < RenkoKind.most {
-                made.append((origin + bottom * size, origin + (bottom - 1) * size))
+            while level - slack <= bottom - 1 && made.count < RenkoKind.most {
+                made.append((bottom * size, (bottom - 1) * size))
                 top = bottom
                 bottom -= 1
             }
@@ -88,9 +94,16 @@ public final class RenkoKind: SeriesKind {
 
     /// The box size a series' options give, or 1% of its first finite value:
     /// of the new values from the start, while they are on their way there.
+    /// In a window that slides it stays as it was, though that value is gone.
     public static fn size(of series: ChartSeries) -> F64 {
         if let given = (series.drawnOptions as? FinancialSeriesOptions)?.boxSize {
             return given
+        }
+
+        if let kept = series.memory.boxSize {
+            if kept.holds(series) {
+                return kept.size
+            }
         }
 
         var row = 0
@@ -103,14 +116,46 @@ public final class RenkoKind: SeriesKind {
         }
 
         let first = series.rawValue(at: row).abs() / 100
-        return first > 0 ? first : 1
+        let size = first > 0 ? first : 1
+        series.memory.boxSize = KeptBoxSize(size, of: series, row: row)
+        return size
+    }
+
+    // A series' bricks, kept with it while its closes and their size are the
+    // same.
+    fn bricks(of series: ChartSeries) -> (F64, F64)[] {
+        let size = RenkoKind.size(of: series)
+        if let kept = series.memory.bricks {
+            if kept.serves(series, size: size) {
+                return kept.bricks
+            }
+        }
+
+        layCount += 1
+        let made = RenkoKind.bricks(series.values, size: size)
+        series.memory.bricks = KeptBricks(made, of: series, size: size)
+        return made
+    }
+
+    // Those of `count` bricks that reach between two pixels along the base,
+    // the first and the one past the last: a brick's x is its place.
+    static fn shown(_ count: Int, _ context: SeriesContext, from first: F64, to last: F64) -> (Int, Int) {
+        let a = BarBand.value(context.x, at: first)
+        let b = BarBand.value(context.x, at: last)
+        if context.kind != .Cartesian || !a.isFinite || !b.isFinite {
+            return (0, count)
+        }
+
+        let from = ChartNumber.whole((a.minimum(b) - 0.45).ceiling(), in: 0...count)
+        let end = ChartNumber.whole((a.maximum(b) + 0.45).floor() + 1, in: 0...count)
+        return (from, end < from ? from : end)
     }
 
     /// Shows its bricks: x from the first to the last, y their extent.
     public var widensAxes: Bool => true
 
     public fn widen(_ series: ChartSeries) {
-        let made = RenkoKind.bricks(series.values, size: RenkoKind.size(of: series))
+        let made = bricks(of: series)
         RenkoKind.show(series, count: made.count)
         for (from, to) in made {
             series.widen(from < to ? from : to, from < to ? to : from)
@@ -129,8 +174,11 @@ public final class RenkoKind: SeriesKind {
 
     /// The brick that holds a point, by its place in the run.
     public fn hit(_ series: ChartSeries, in context: SeriesContext, at point: PointF) -> Int? {
-        let made = RenkoKind.bricks(series.values, size: RenkoKind.size(of: series))
-        return SeriesHit.column(0..<made.count, context, point) { index in
+        let made = bricks(of: series)
+        // One thinner than three pixels is taken as three.
+        let along = F64(context.inverted ? point.y : point.x)
+        let (first, end) = RenkoKind.shown(made.count, context, from: along - 2, to: along + 2)
+        return SeriesHit.column(first..<end, context, point) { index in
             let (from, to) = made[index]
             return (from: F64(index) - 0.45, to: F64(index) + 0.45, bottom: from, top: to)
         }
@@ -139,12 +187,12 @@ public final class RenkoKind: SeriesKind {
     /// Its items are its bricks, not its closes.
     public var pointsAreRows: Bool => false
 
-    public fn pointCount(_ series: ChartSeries) -> Int => RenkoKind.bricks(series.values, size: RenkoKind.size(of: series)).count
+    public fn pointCount(_ series: ChartSeries) -> Int => bricks(of: series).count
 
     /// The end of each brick.
     public fn pointPlaces(_ series: ChartSeries) -> (F64, F64)[]? {
         var places: (F64, F64)[] = []
-        for (index, brick) in RenkoKind.bricks(series.values, size: RenkoKind.size(of: series)).enumerated() {
+        for (index, brick) in bricks(of: series).enumerated() {
             places.append((F64(index), brick.1))
         }
 
@@ -156,21 +204,32 @@ public final class RenkoKind: SeriesKind {
 
     /// The price a brick ends at.
     public fn pointValue(_ series: ChartSeries, row: Int) -> F64? {
-        let made = RenkoKind.bricks(series.values, size: RenkoKind.size(of: series))
+        let made = bricks(of: series)
         return row >= 0 && row < made.count ? made[row].1 : none
     }
 
     public fn record(_ series: ChartSeries, in context: SeriesContext, into recorder: inout DrawRecorder) {
         let options = series.drawnOptions as? FinancialSeriesOptions ?? FinancialSeriesOptions(kind: name)
-        let made = RenkoKind.bricks(series.values, size: RenkoKind.size(of: series))
+        let made = bricks(of: series)
         let stroke = Stroke(width: options.lineWidth ?? 1)
         // Bricks under half a pixel wide run together: so many of a run the
         // same way are drawn as one, and a million are no more than the plot
         // has room for.
         let wide = BarKind.pixelsPerUnit(context, 1)
         let together = wide > 0 && wide < 0.5 ? ChartNumber.whole((0.5 / wide).ceiling(), in: 1...RenkoKind.most) : 1
+        // Where the series is cut at its plot, a brick with no part in it is
+        // not recorded. Those drawn as one start where they do in the whole
+        // run.
         var index = 0
-        while index < made.count {
+        var end = made.count
+        if series.isClipped {
+            let slack = F64(stroke.width) / 2 + 1
+            let isUp = context.x.rangeStart < context.x.rangeEnd
+            (index, end) = RenkoKind.shown(made.count, context, from: context.x.rangeStart - (isUp ? slack : -slack), to: context.x.rangeEnd + (isUp ? slack : -slack))
+            index -= index % together
+        }
+
+        while index < end {
             let (from, first) = made[index]
             var to = first
             var last = index
