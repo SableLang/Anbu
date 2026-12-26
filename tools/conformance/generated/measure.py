@@ -178,8 +178,9 @@ def main():
             snapshot = pipe.call("DOMSnapshot.captureSnapshot", {"computedStyles": []}, session)
             rects, boxes = read(snapshot)
             lines.append("\t".join(["case", name, field(sheet)]))
+            # One of `display: contents` has no box, which is one of no size here.
             for id, (parent, tag, classes, text) in enumerate(nodes):
-                lines.append("\t".join(["node", str(id), str(parent), tag, field(classes), field(text), rect(rects[id])]))
+                lines.append("\t".join(["node", str(id), str(parent), tag, field(classes), field(text), rect(rects.get(id, [0, 0, 0, 0]))]))
             for owner, kind, text, bounds in boxes:
                 lines.append("\t".join(["box", str(owner), kind, field(text), rect(bounds)]))
         server.check()
