@@ -7,7 +7,13 @@ module Anbu.Charts
 // cells are no smaller (`binsFit`). A view a little closer than that is
 // counted through bins half the size (`finer`), and in one closer still the
 // rows of each bin are looked up and placed one by one (`order`): O(points in
-// view). Built again when the data changes (by its epoch).
+// view).
+//
+// A row appended where the bins reach is added to its bin, and one dropped
+// from the front taken out of its own, with no other row read. Data that
+// outgrows its bins is binned again with room on the side it grew to, so that
+// a sliding window is binned once in many appends. Rows written in place, a
+// reset and rows hidden bin everything again.
 final class DensityIndex {
     let across: Int
     let down: Int
@@ -15,8 +21,27 @@ final class DensityIndex {
     var xHigh: F64 = 0
     var yLow: F64 = 0
     var yHigh: F64 = 0
-    var epoch = -1
     var data: ChartData? = none
+
+    // What its rows were when they were last binned, which of them were
+    // hidden, and whether they were on their way to other values.
+    var stamp = DensityStamp()
+    var hidden: Int[] = []
+    var wasMoving = false
+
+    // How many rows were read to bin them.
+    var rowsRead = 0
+
+    // The bin of each row binned, from the one with the sequence number
+    // `rowStart` on, -1 for one in none. Kept only where rows go from the
+    // front: what a ring wrote over cannot be read again.
+    var rowBins: I32[] = []
+    var rowStart = 0
+    var keepsRows = false
+
+    // The bins that `filled` lacks and that points came to since, a point
+    // each, and as `~bin` those that points went from.
+    var changes: I32[] = []
 
     // The bins that hold a point, line after line: how many it holds and the
     // column of each; and where each line's begin, one more than the lines.
@@ -30,11 +55,11 @@ final class DensityIndex {
     // of those than there are bins. Made only once asked for.
     var ordered: I32[] = []
     var starts: I32[] = []
-    var orderedAt = -1
+    var isOrdered = false
 
     // The data that was asked for closer than its bins, and when.
     var askedOf: ChartData? = none
-    var askedAt = -1
+    var askedAt = DensityStamp()
 
     // The bins of half the size, across or down or both.
     var half: DensityIndex? = none
@@ -53,18 +78,55 @@ final class DensityIndex {
 
     // A bin's width and height in pixels.
     fn binSize(_ series: ChartSeries, _ xRate: F64, _ yRate: F64) -> (F64, F64) {
+        let (left, right, bottom, top) = bounds(series)
         // Halved, as the ends may be farther apart than an F64 holds.
-        let width = (series.xMaximum / 2 - series.xMinimum / 2) * xRate.abs() / F64(across) * 2
-        let height = (series.maximum / 2 - series.minimum / 2) * yRate.abs() / F64(down) * 2
+        let width = (right / 2 - left / 2) * xRate.abs() / F64(across) * 2
+        let height = (top / 2 - bottom / 2) * yRate.abs() / F64(down) * 2
         return (width, height)
     }
 
-    // Whether a view closer than the bins was asked for before at this epoch.
+    // Whether it binned the rows a series has, or some of them, as they are
+    // now: none written in place since, and the same ones hidden.
+    fn holds(_ series: ChartSeries) -> Bool {
+        let now = series.data
+        return data != none && data! === now && stamp.resets == now.resetCount && stamp.rewrites == now.rewriteCount
+            && !wasMoving && series.tweenAmount >= 1 && hidden == series.hiddenRows
+    }
+
+    // The ends of what its bins cover once they hold a series' rows, along x
+    // and y: as they are while the data stays in them and fills half of them,
+    // with room where it outgrew them, and else the data's own.
+    fn bounds(_ series: ChartSeries) -> (F64, F64, F64, F64) {
+        if !holds(series) {
+            return (series.xMinimum, series.xMaximum, series.minimum, series.maximum)
+        }
+
+        if stamp == DensityStamp(series.data) {
+            return (xLow, xHigh, yLow, yHigh)
+        }
+
+        let (left, right) = DensityIndex.ends(series.xMinimum, series.xMaximum, in: xLow, xHigh)
+        let (bottom, top) = DensityIndex.ends(series.minimum, series.maximum, in: yLow, yHigh)
+        return (left, right, bottom, top)
+    }
+
+    static fn ends(_ low: F64, _ high: F64, in keptLow: F64, _ keptHigh: F64) -> (F64, F64) {
+        if low >= keptLow && high <= keptHigh && high - low >= keptHigh / 2 - keptLow / 2 {
+            return (keptLow, keptHigh)
+        }
+
+        let room = high / 4 - low / 4
+        let start = low < keptLow ? low - room : low
+        let end = high > keptHigh ? high + room : high
+        return start.isFinite && end.isFinite ? (start, end) : (low, high)
+    }
+
+    // Whether a view closer than the bins was asked for before of these rows.
     // The first time, the caller counts every point, and more is built only
     // if it asks again: data that changes each frame is counted once at each
     // change, which building would not pay for.
     fn isAskedAgain(_ series: ChartSeries) -> Bool {
-        let now = series.data.epoch
+        let now = DensityStamp(series.data)
         if askedOf != none && askedOf! === series.data && askedAt == now {
             return true
         }
@@ -98,9 +160,11 @@ final class DensityIndex {
     // Puts the rows in the order of their bins, unless they are.
     fn order(_ series: ChartSeries) {
         follow(series)
-        if orderedAt == epoch {
+        if isOrdered {
             return
         }
+
+        settle()
 
         let bins = across * down
         starts.removeAll(keepingCapacity: true)
@@ -135,22 +199,39 @@ final class DensityIndex {
         }
 
         starts[0] = 0
-        orderedAt = epoch
+        isOrdered = true
     }
 
-    // Bins the series' points, unless they were binned at this epoch.
+    // Brings its bins up to the series' rows.
     fn follow(_ series: ChartSeries) {
-        if data != none && data! === series.data && epoch == series.data.epoch {
+        let now = DensityStamp(series.data)
+        let isKept = holds(series)
+        if isKept && stamp == now {
             return
         }
 
+        isOrdered = false
+        if !(isKept && extend(series)) {
+            build(series)
+        }
+
         data = series.data
-        epoch = series.data.epoch
-        orderedAt = -1
-        xLow = series.xMinimum
-        xHigh = series.xMaximum
-        yLow = series.minimum
-        yHigh = series.maximum
+        stamp = now
+        hidden = series.hiddenRows
+        wasMoving = series.tweenAmount < 1
+    }
+
+    // Bins every point of a series.
+    fn build(_ series: ChartSeries) {
+        let (left, right, bottom, top) = bounds(series)
+        xLow = left
+        xHigh = right
+        yLow = bottom
+        yHigh = top
+        keepsRows = keepsRows || series.data.ringCapacity > 0
+        rowBins.removeAll(keepingCapacity: true)
+        rowStart = series.data.firstSequence
+        changes.removeAll(keepingCapacity: true)
         held.removeAll(keepingCapacity: true)
         held.append(repeating: 0, count: across * down)
         let places = DensityBins(self)
@@ -159,10 +240,133 @@ final class DensityIndex {
             if bin >= 0 {
                 held[bin] += 1
             }
+
+            if keepsRows {
+                rowBins.append(I32(bin))
+            }
         }
 
+        rowsRead += series.count
         filled.removeAll(keepingCapacity: true)
         filled.reserveCapacity(series.count < held.count ? series.count : held.count)
+        gather()
+    }
+
+    // Takes the rows dropped since out of their bins and adds those appended:
+    // false where that cannot be, or is no less than to bin all of them.
+    fn extend(_ series: ChartSeries) -> Bool {
+        if bounds(series) != (xLow, xHigh, yLow, yHigh) {
+            return false
+        }
+
+        let first = series.data.firstSequence
+        let end = series.data.endSequence
+        let dropped = first - stamp.first
+        let from = stamp.end > first ? stamp.end : first
+        if dropped > 0 && !keepsRows {
+            keepsRows = true
+            return false
+        }
+
+        if dropped + end - from > series.count / 4 {
+            return false
+        }
+
+        for sequence in stamp.first..<first {
+            let bin = rowBins[sequence - rowStart]
+            if bin >= 0 {
+                change(bin, by: -1)
+            }
+        }
+
+        let places = DensityBins(self)
+        for sequence in from..<end {
+            let row = sequence - first
+            let bin = I32(places.bin(x: series.x(at: row), y: series.value(at: row)))
+            if bin >= 0 {
+                change(bin, by: 1)
+            }
+
+            if keepsRows {
+                rowBins.append(bin)
+            }
+        }
+
+        rowsRead += end - from
+        forgetRows(before: first)
+        return true
+    }
+
+    // Lets go of the bins of rows dropped, once they are half of those kept.
+    fn forgetRows(before first: Int) {
+        let gone = first - rowStart
+        if !keepsRows || gone * 2 < rowBins.count {
+            return
+        }
+
+        for index in gone..<rowBins.count {
+            rowBins[index - gone] = rowBins[index]
+        }
+
+        rowBins.removeLast(gone)
+        rowStart = first
+    }
+
+    // How many points are kept beside the bins before they are put in them.
+    static let mostChanges = 4096
+
+    // Counts a point into a bin or out of it: in place where it is among the
+    // filled ones, and else beside them.
+    fn change(_ bin: I32, by amount: I32) {
+        let line = Int(bin) / across
+        let column = Int(bin) % across
+        let end = Int(lines[line + 1])
+        let slot = DensityIndex.first(of: filled, in: Int(lines[line])..<end, from: column)
+        if slot < end && Int(filled[slot]) == column {
+            held[slot] += amount
+            return
+        }
+
+        changes.append(amount > 0 ? bin : ~bin)
+        if changes.count >= DensityIndex.mostChanges {
+            settle()
+        }
+    }
+
+    // Puts the points kept beside the bins in them.
+    fn settle() {
+        if changes.isEmpty {
+            return
+        }
+
+        // Each count back to its bin's place, from the last on: none is
+        // before the place it is moved from.
+        var slot = Int(lines[down]) - 1
+        var line = down - 1
+        while line >= 0 {
+            let from = Int(lines[line])
+            var column = across - 1
+            while column >= 0 {
+                let isHere = slot >= from && Int(filled[slot]) == column
+                held[line * across + column] = isHere ? held[slot] : 0
+                slot -= isHere ? 1 : 0
+                column -= 1
+            }
+
+            line -= 1
+        }
+
+        for change in changes {
+            held[Int(change >= 0 ? change : ~change)] += change >= 0 ? 1 : -1
+        }
+
+        changes.removeAll(keepingCapacity: true)
+        filled.removeAll(keepingCapacity: true)
+        gather()
+    }
+
+    // Moves the bins that hold a point to the front of `held`.
+    fn gather() {
         lines.removeAll(keepingCapacity: true)
         lines.reserveCapacity(down + 1)
         var next = 0
@@ -227,6 +431,25 @@ final class DensityIndex {
     static fn place(_ value: F64, _ low: F64, _ high: F64, _ bins: Int) -> F64 {
         let span = high - low
         return span.isFinite ? (value - low) / span * F64(bins) : (value / 2 - low / 2) / (high / 2 - low / 2) * F64(bins)
+    }
+}
+
+// What tells one state of a data's rows from another: a name or a color given
+// to a row moves none of it.
+@derive(Equatable)
+struct DensityStamp {
+    var first = -1
+    var end = -1
+    var resets = -1
+    var rewrites = -1
+
+    init() { }
+
+    init(_ data: ChartData) {
+        first = data.firstSequence
+        end = data.endSequence
+        resets = data.resetCount
+        rewrites = data.rewriteCount
     }
 }
 
