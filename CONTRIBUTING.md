@@ -18,6 +18,8 @@
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
 | `tools/terminal/` | the script that records the terminal's test sessions |
+| `tools/check-*.py` | what CI asks of the tree itself: a file for each type, a reach for each golden |
+| `tools/tests/` | the tests of these scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
 | `benches/` | `@bench` programs and their C# ports, where `sable bench` finds them |
 | `docs/` | the architecture and the formats |
 | `examples/` | programs built on the toolkit |
