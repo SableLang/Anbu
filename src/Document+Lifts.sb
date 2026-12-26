@@ -1,0 +1,402 @@
+module Anbu
+
+import Anbu.Layout
+import Sable.Drawing
+
+// Positioned elements whose `z-index` is `auto` or 0, and those that form a
+// stacking context at 0 (an `opacity`, a transform), are painted after
+// everything in the flow of the context they are in, in the order of the tree
+// (CSS 2.2 Appendix E, step 8). The draw pass walks the tree, which is the
+// same wherever nothing in the flow after one of them is over it, as in almost
+// every document. So where that happens is looked for once the tree or what may
+// be such an element changed (`DocumentStacking.liftsStale`), and in what holds
+// a box that moved (`markLift`); and those alone are lifted: left out where they are in the tree, and drawn
+// after the content of the nearest element round them that is itself painted
+// as one, a context or not. What a positioned element holds is painted as in a
+// context of its own (the same step), so it is looked at apart.
+//
+// What draws past its box is told only of shadows: not of a text wider than
+// its box, nor of what a type draws outside of it.
+extension Document {
+    // Whether anything is lifted.
+    fn liftsPaint() -> Bool {
+        // The items by their `order` first, which this goes through.
+        guard let state = splitState() else {
+            return false
+        }
+
+        if state.liftsStale || !state.liftsMarked.isEmpty {
+            findLifts(state)
+        }
+
+        return !state.lifts.isEmpty
+    }
+
+    // Whether an element is painted over what is in the flow after it, for a
+    // test.
+    package fn isLifted(_ element: Element) -> Bool => liftsPaint() && element.paint.isLifted
+
+    // How many elements were gone over to find what is, for a test.
+    package var liftsLookedAt: Int => stacking?.liftScan.looked ?? 0
+
+    // Whether its style may have it lifted.
+    static fn mayLift(_ paint: PaintStyle, _ position: PositionType) -> Bool {
+        if position != .Static || paint.opacity < 1 {
+            return true
+        }
+
+        guard let extras = paint.extras else {
+            return false
+        }
+
+        return extras.stacked || extras.filter != none || extras.backdrop != none || extras.mask != none
+    }
+
+    // Counts an element whose style may have it lifted, or takes it off the
+    // count as its paint is replaced or it leaves.
+    @inline(never)
+    fn countLift(_ element: Element, _ may: Bool) {
+        let state = stackingMade()
+        element.paint.mayLift = may
+        state.liftable += may ? 1 : -1
+        state.liftsStale = true
+    }
+
+    // Whether a box that moved is to be marked: anything may be lifted, and
+    // not all is to be looked at again anyhow.
+    var marksLifts: Bool => stacking != none && stacking!.liftable > 0 && !stacking!.liftsStale
+
+    // Marks a box that moved, and those it is in: what is lifted is looked
+    // for again in them, and what the others were found to reach still holds.
+    @inline(never)
+    fn markLift(_ element: Element) {
+        let state = stacking!
+        var above: Element? = element
+        while let box = above, box.layoutId.isValid {
+            let at = box.layoutId.index
+            if at >= state.liftNotes.count {
+                state.liftsStale = true
+                return
+            }
+
+            if state.liftNotes[at].isMarked {
+                return
+            }
+
+            state.liftNotes[at].isMarked = true
+            state.liftsMarked.append(at)
+            above = box.surfaceLink == none ? box.parentLink : none
+        }
+    }
+
+    @inline(never)
+    fn findLifts(_ state: DocumentStacking) {
+        // A tree too deep to recurse over is drawn as it is.
+        let isNone = state.liftable == 0 || deepest >= Document.walkDepth
+        state.findsAllLifts = state.liftsStale
+        if state.liftsStale || isNone {
+            for (_, held) in state.lifts {
+                letDown(held)
+            }
+
+            state.lifts.removeAll(keepingCapacity: true)
+        }
+
+        if !isNone {
+            _ = findLifts(of: root, state, 0)
+            for surface in others {
+                _ = findLifts(of: surface.root, state, 0)
+            }
+        }
+
+        for at in state.liftsMarked {
+            state.liftNotes[at].isMarked = false
+        }
+
+        state.liftsMarked.removeAll(keepingCapacity: true)
+        state.liftsStale = false
+    }
+
+    private fn letDown(_ held: (Element, Element[])) {
+        held.0.paint.lifts = false
+        for each in held.1 {
+            each.paint.isLifted = false
+        }
+    }
+
+    // Finds what is lifted in an element that is painted as one, `depth`
+    // below its surface's root; and how far it and what is in it go. As it
+    // was found last, where nothing in it moved.
+    fn findLifts(of owner: Element, _ state: DocumentStacking, _ depth: Int) -> DrawReach {
+        let index = owner.layoutId.index
+        if !owner.layoutId.isValid {
+            return .nowhere
+        }
+
+        if index >= state.liftNotes.count {
+            state.liftNotes.append(repeating: LiftNote(), count: index + 1 - state.liftNotes.count)
+        } else if !state.findsAllLifts && !state.liftNotes[index].isMarked {
+            return state.liftNotes[index].reach
+        }
+
+        if owner.paint.lifts, let held = state.lifts.remove(index) {
+            letDown(held)
+        }
+
+        var all = boxReach(of: owner)
+        let scan = state.liftScan
+        scan.looked += 1
+        if owner.childCount > 0 || generated != none {
+            let outer = scan.open()
+            let clip = owner.paint.clips ? DrawReach(clipBox(of: owner)) : .everywhere
+            var inside = findLifts(in: owner, state, clip, depth + 1, takesGroups: !state.findsAllLifts)
+            if scan.endsInGroup {
+                scan.restart()
+                inside = findLifts(in: owner, state, clip, depth + 1, takesGroups: false)
+            }
+
+            all = all.joined(inside.within(clip)).joined(scan.outside)
+            if scan.isAny {
+                let lifted = scan.lifted
+                for each in lifted {
+                    each.paint.isLifted = true
+                }
+
+                owner.paint.lifts = true
+                state.lifts[index] = (owner, lifted)
+            }
+
+            scan.close(outer)
+        }
+
+        if let extras = owner.paint.extras {
+            if let filter = extras.filter {
+                all = all.grown(by: filter.reach(under: .identity))
+            }
+
+            if extras.stacked {
+                if let placed = placement(of: owner) {
+                    if placed.moves {
+                        all = all.moved(by: placed.transform!.matrix(in: owner.box))
+                    }
+                }
+            }
+        }
+
+        // Not again, where what it is in is gone over twice.
+        state.liftNotes[index].isMarked = false
+        state.liftNotes[index].reach = all
+        return all
+    }
+
+    // The same of what is in one of the elements it holds in the flow,
+    // `clip` being what those cut it to; and how far that goes, but for what
+    // is in a clip and not cut by it (`LiftScan.outside`). `takesGroups` says
+    // that what holds some that may be lifted, and was calm (`LiftNote`), is
+    // taken as one.
+    fn findLifts(in element: Element, _ state: DocumentStacking, _ clip: DrawReach, _ depth: Int, takesGroups: Bool) -> DrawReach {
+        if depth >= Document.walkDepth {
+            return .nowhere
+        }
+
+        let scan = state.liftScan
+        var pair: GeneratedPair? = none
+        if generated != none {
+            pair = generated!.pair(of: element)
+        }
+
+        var inside = DrawReach.nowhere
+        let end = placesEnd(of: element, pair)
+        var at = pair == none ? 0 : -2
+        while at < end {
+            guard let child = orderedChild(of: element, pair, at) else {
+                at += 1
+                continue
+            }
+
+            at += 1
+            if child.surfaceLink != none || child.paint.undrawn || !child.layoutId.isValid {
+                continue
+            }
+
+            if depth == 1 && !overlayStack.isEmpty && raised(child) {
+                // Over all of it, in the top layer.
+                _ = findLifts(of: child, state, depth)
+                continue
+            }
+
+            if child.paint.mayLift {
+                let isStacked = isStacked(child)
+                if isStacked || layout.flow(of: child.layoutId).position != .Static || formsContext(child) {
+                    let whole = findLifts(of: child, state, depth)
+                    let isOutside = child.paint.escapes || child.paint.letsOut
+                    if isOutside {
+                        scan.strays += 1
+                        scan.outside = scan.outside.joined(whole)
+                    } else {
+                        inside = inside.joined(whole)
+                    }
+
+                    scan.passed += 1
+                    if !isStacked {
+                        scan.add(child, isOutside ? whole : whole.within(clip))
+                    }
+
+                    continue
+                }
+            }
+
+            let index = child.layoutId.index
+            if index >= state.liftNotes.count {
+                state.liftNotes.append(repeating: LiftNote(), count: index + 1 - state.liftNotes.count)
+            } else if !state.findsAllLifts {
+                // Nothing in it moved or may be lifted, and it is over none
+                // of those before it.
+                let note = state.liftNotes[index]
+                if !note.isMarked && (note.isPlain || (takesGroups && note.isCalm && !scan.isAny)) {
+                    let shown = note.reach.within(clip)
+                    if !scan.asked.overlaps(shown) {
+                        inside = inside.joined(note.reach)
+                        if !note.isPlain {
+                            scan.passed += 1
+                            scan.add(child, shown, isGroup: true)
+                        }
+
+                        continue
+                    }
+                }
+            }
+
+            var reach = boxReach(of: child)
+            scan.looked += 1
+            scan.meet(reach.within(clip))
+            let passed = scan.passed
+            let strays = scan.strays
+            if child.childCount > 0 || generated != none {
+                if child.paint.clips {
+                    let cut = DrawReach(clipBox(of: child))
+                    reach = reach.joined(findLifts(in: child, state, clip.within(cut), depth + 1, takesGroups: takesGroups).within(cut))
+                } else {
+                    reach = reach.joined(findLifts(in: child, state, clip, depth + 1, takesGroups: takesGroups))
+                }
+            }
+
+            state.liftNotes[index].reach = reach
+            state.liftNotes[index].isPlain = scan.passed == passed
+            // Told of the whole of it, whatever the clips round it are later.
+            state.liftNotes[index].isCalm = !scan.isAny && scan.strays == strays && clip.holds(reach)
+            inside = inside.joined(reach)
+        }
+
+        return inside
+    }
+
+    // How far its box goes, and the shadows of that.
+    fn boxReach(of element: Element) -> DrawReach {
+        let box = element.box
+        if box.width <= 0 || box.height <= 0 {
+            return .nowhere
+        }
+
+        let border = DrawReach(box)
+        if !element.paint.hasShadows {
+            return border
+        }
+
+        var all = border
+        for shadow in element.paint.extras!.shadows {
+            if !shadow.inset {
+                all = all.joined(border.grown(by: shadow.offsetX.abs() + shadow.offsetY.abs() + shadow.spread.abs() + shadow.reach))
+            }
+        }
+
+        return all
+    }
+
+    // Whether an element is drawn and hit apart from where it is in the tree.
+    @inline(always)
+    fn isApart(_ element: Element) -> Bool => element.paint.isLifted || isStacked(element)
+
+    // What is lifted in an element, in the order of the tree, as `gather`
+    // finds what is stacked: with what is round each between the two.
+    // `shown` is what the element shows of `visibility`, `depth` its own.
+    @inline(never)
+    fn lifted(in owner: Element, _ shown: Visibility, _ depth: Int) -> StackedElement[] {
+        guard let held = stacking!.lifts[owner.layoutId.index] else {
+            return []
+        }
+
+        var all: StackedElement[] = []
+        for element in held.1 {
+            if let found = placeLifted(element, in: owner, shown, depth) {
+                all.append(found)
+            }
+        }
+
+        return all
+    }
+
+    // One of those; none where a box between the two shows nothing of it.
+    fn placeLifted(_ element: Element, in owner: Element, _ shown: Visibility, _ depth: Int) -> StackedElement? {
+        if !element.layoutId.isValid {
+            return none
+        }
+
+        var clips: Element[] = []
+        var between = 0
+        guard let visibility = shownBetween(element.parentLink, in: owner, shown, &clips, &between) else {
+            return none
+        }
+
+        return StackedElement(element: element, z: 0, visibility: visibility, depth: depth + between + 1, clips: clips)
+    }
+
+    // What a box in the owner, or the owner, hands on of `visibility`, with
+    // the clips of those from the owner to it and how many they are.
+    private fn shownBetween(_ box: Element?, in owner: Element, _ shown: Visibility, _ clips: inout Element[], _ between: inout Int) -> Visibility? {
+        guard let holder = box else {
+            return none
+        }
+
+        if holder === owner {
+            return shown
+        }
+
+        guard let above = shownBetween(holder.parentLink, in: owner, shown, &clips, &between) else {
+            return none
+        }
+
+        let visibility = holder.visibility(inheriting: above)
+        if visibility == .Collapsed || holder.paint.undrawn {
+            return none
+        }
+
+        if holder.paint.clips || holder.paint.endsAtClamp {
+            clips.append(holder)
+        }
+
+        between += 1
+        return visibility
+    }
+
+    // Draws what is lifted over the content of an element, each by the walk
+    // the element is drawn by (`recordOrdered`, `record`).
+    @inline(never)
+    fn recordLifted(_ owner: Element, _ shown: Visibility, _ depth: Int, isOrdered: Bool) {
+        guard let held = stacking!.lifts[owner.layoutId.index] else {
+            return
+        }
+
+        for element in held.1 {
+            if element.parentLink !== owner {
+                if let each = placeLifted(element, in: owner, shown, depth) {
+                    recordApart(each, of: owner, context: false, isOrdered: isOrdered)
+                }
+            } else if isOrdered {
+                recordOrdered(element, shown, depth + 1, context: false)
+            } else {
+                record(element, shown)
+            }
+        }
+    }
+}

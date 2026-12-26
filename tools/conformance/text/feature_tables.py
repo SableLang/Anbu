@@ -5,7 +5,7 @@ The feature test font is tests/fonts/TestMono.ttf made proportional — its
 one advance (1229 units of 2048) given to every glyph but the digits 1 and
 7 (700 and 900), the lower-case letters (1000) and O (1500) — with these
 two tables added. It is built in memory where it is used, by
-`FeatureTestFont` (src/Testing/FeatureTestFont.sb) in Sable and by
+`FeatureTestFont` (tests/FeatureTestFont.sb) in Sable and by
 tools/conformance/inline/measure.html in the browser, rather than committed
 as a font of its own, which would select every test (`package.sb`). The
 tables carry what the CSS font properties ask for and no test font has:
