@@ -159,7 +159,9 @@ import `Anbu.Charts.Geo`.
   over what is no sequence fails where its list is written. What an element
   is, is read from its class (#646): `@markupElement("Gauge", slots:
   ["header"])` names the tags that make one and the slots its `namedHost`
-  has, `needsId: true` that it needs an `id`, and its properties are its
+  has, `needsId: true` that it needs an `id`, `tag: "dial"` what a sheet
+  names it by where that is not its name in small letters with a `-` between
+  the words, and its properties are its
   statics named for them, `levelProperty`, an `ElementProperty<F32>`, and
   those of what it derives from. Anbu's classes say so, and a program's own may, which has them
   checked as Anbu's are; `elements:` is for a type registered under a name
