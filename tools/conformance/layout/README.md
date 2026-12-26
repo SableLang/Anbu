@@ -6,15 +6,15 @@ file per suite, in a shape `Anbu.Layout`'s tests can
 read as data through `@test(arguments:)`.
 
 Both projects *generate* their layout tests from HTML fixtures by driving Chrome,
-and commit the generated tests with the expected numbers in them. We cannot run
-Chrome, so the script reads the **committed generated tests**, which carry both
+and commit the generated tests with the expected numbers in them. CI has no
+Chrome to run, so the script reads the **committed generated tests**, which carry both
 the input style tree and the expected layout:
 
 | Suite | What is read | Shape |
 |---|---|---|
 | `yoga` | `tests/generated/*.cpp` | gtest C++ over the `YGNodeStyleSet*` API, with `ASSERT_FLOAT_EQ(x, YGNodeLayoutGetLeft(node))` assertions |
 | `taffy` | `tests/xml/**/*.xml` | Taffy's own XML fixtures: `<viewport>`, `<input>` and `<expectations>` |
-| `wpt` | the files `WPT_FILES` names | HTML tests that load `check-layout-th.js`, whose checked boxes carry `data-offset-x`/`-y`, `data-expected-width`/`-height` or `data-expected-margin-left` |
+| `wpt` | the files `WPT_FILES` names | HTML tests that load `check-layout-th.js`, whose checked boxes carry `data-offset-x`/`-y`, `data-expected-width`/`-height` or `data-expected-margin-left`/`-right` |
 
 Taffy used to generate Rust tests under `tests/generated/`; as of the pinned
 revision it generates these XML fixtures instead, read at run time by
@@ -44,7 +44,11 @@ offset is translated from the `offsetParent`'s padding edge, where CSSOM View
 measures it, to the parent's border edge, where a case records it, and is read
 only where the parent is that `offsetParent` (or the body). A used
 `margin-left` is read as the left edge it puts a block-level box at, in a
-horizontal writing mode.
+horizontal writing mode, and one that is `auto` on the right as
+where it leaves the box's right edge: `right` in `expected`, from the parent's
+right border edge.
+What another assertion holds that a case does not carry stands in the case's
+`notCompared`, and the script prints how many there are.
 
 Selectors are compounds of a type, ids, classes and `:nth-child(<n>)`, joined by
 descendant and child combinators. The flow-relative properties
@@ -65,16 +69,18 @@ is 0, so a line is as high as the boxes on it, no block-level box stands beside
 them, and no white space between two of them on one line. An item of a grid or a
 flex container is made block-level, as CSS Display 3 § 2.7 has it.
 
+A `<p>` of plain text above every checked box is the test's prose, and is left
+out where only sizes are checked, which its height does not reach. `display:
+table`, `table-row` and `table-cell` are read as they are.
+
 A file the converter cannot read whole — text beside elements or in a font
 other than Ahem, an element that is not a `<div>`, a `<span>` or a `<br>`,
 inline content other than the above, a selector, property or external stylesheet
 it does not know, an assertion a box does not hold
 (`data-expected-scroll-height`) — is kept as an `unparsed` case whose `note`
-says why, and `LayoutConformanceTests.wptFixture` skips it with that note. At the
-pinned revision **23 of the 30 run**, every subgrid one among them; of the 7
-that skip, 4 are because of a `<p>` (3 of them prose above a `display: table`,
-#34), and one each of an external stylesheet, `vertical-align` and
-`data-expected-scroll-height`.
+says why, and `LayoutConformanceTests.wptFixture` skips it with that note.
+`SUITES` in `fetch.py` has how many of each suite's cases there are and how many
+are `unparsed`.
 
 ### The `subgrid` suite: our own subgrids, measured in Chrome (#402)
 
@@ -98,7 +104,7 @@ same reason.
 python3 -I tools/conformance/layout/fetch.py                  # every suite
 python3 -I tools/conformance/layout/fetch.py --out /some/dir
 python3 -I tools/conformance/layout/fetch.py --suite yoga
-python3 -I tools/conformance/layout/fetch.py --no-cache        # ignore the cache
+python3 -I tools/conformance/layout/fetch.py --no-cache        # replace the cache
 ```
 
 Python 3 standard library only — no packages, nothing to install. Run it with
@@ -107,7 +113,11 @@ Python 3 standard library only — no packages, nothing to install. Run it with
 `--out DIR` defaults to `data/layout`. A **relative** `--out` is resolved against
 `tools/conformance/`, not against the working directory, so the default lands in
 `tools/conformance/data/layout`, which `.gitignore` leaves out. The tarballs are
-cached under `<out>/../cache`, keyed by revision, so a re-run is offline-fast.
+cached under `<out>/cache`, keyed by revision, so a re-run is offline-fast.
+Each file, downloaded or cached, is held to a SHA-256 in `fetch.py`: GitHub
+makes a tarball again as it likes, so it is that of the files in it. A cached
+copy that is damaged is said and downloaded again; `--no-cache` downloads all
+again, and replaces what is cached.
 
 It prints, per suite, the URL, the pinned revision, the tarball's sha256, how
 many source files were read, how many cases came out, how many of those are
@@ -163,9 +173,8 @@ leaves stale are removed, so the directory never holds a numbered file
 
 **`<out>/<suite>.json` is for reading by hand**, not for the runner: it is the
 same cases in one document (`{suite, source, revision, generator, caseCount,
-cases}`), 3.3 MB for Yoga and 22 MB for Taffy. Parsing it per test process would
-cost far more than it saves; `index.json` is 119 KB and 1.0 MB, and the largest
-single case file is 85 KB.
+cases}`), many megabytes for Taffy. Parsing it per test process would
+cost far more than it saves; `index.json` is a twentieth of it.
 
 ## The data is untrusted
 
@@ -174,9 +183,8 @@ tarballs are opened in memory over a `BytesIO`, member paths are validated
 (absolute paths, `..` and anything that is not a regular file are refused),
 nothing from them is imported or run, and no interpreter or build tool is
 pointed at them. The data is **never committed** — every output above, the
-combined files, the indexes and all 7795 case files alike, lands under
-`tools/conformance/data`, which `.gitignore` excludes. Only `fetch.py` and this
-file are in the repository.
+combined files, the indexes and the case files alike, lands under
+`tools/conformance/data`, which `.gitignore` excludes.
 
 ## The pinned revisions
 
@@ -187,7 +195,8 @@ file are in the repository.
 | `wpt` | [web-platform-tests/wpt](https://github.com/web-platform-tests/wpt) | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (the same as `text/fetch.py`'s) |
 
 To raise one: put the new **full** commit sha in `YOGA_REVISION` or
-`TAFFY_REVISION` at the top of `fetch.py`, re-run the script, and say in the
+`TAFFY_REVISION` at the top of `fetch.py`, and the SHA-256 the script then says
+beside it, re-run the script, and say in the
 commit message why it was raised and how the case counts moved. How many cases
 come of each revision, and how many of them `unparsed`, stands beside it in
 `SUITES`: where what was read differs, the script writes it and ends with an
@@ -283,7 +292,7 @@ meaningful state there; an unset one is *not* filled in with `auto` or `0`:
   "alignSelf": "<alignment>",
   "alignContent": "<alignment>",
   "position": "relative|absolute|static",
-  "display": "flex|none|contents|block|flowRoot|grid",
+  "display": "flex|none|contents|block|flowRoot|grid|inline|inlineBlock|inlineGrid|table|tableRow|tableCell",
   "overflow": "visible|hidden|scroll",
   "boxSizing": "borderBox|contentBox",
   "flex": 1.0, "flexGrow": 1.0, "flexShrink": 1.0,
@@ -317,7 +326,7 @@ Edge keys are kept only for the edges the source actually sets. Yoga's
 script into the concrete physical edges; `YGEdgeStart` and `YGEdgeEnd` are kept
 as `start` and `end`.
 
-**Taffy-only style keys**, written only when set: `direction` (`"ltr"`/`"rtl"`,
+**Style keys that Yoga does not have**, written only when set by Taffy or `wpt`: `direction` (`"ltr"`/`"rtl"`,
 written only where a node's direction differs from its parent's, the case's for
 the root: a box inherits it), `overflowX`, `overflowY`, `scrollbarWidth`,
 `justifyItems`, `justifySelf`, `float`, `clear`, `contain`, `textAlign`,
@@ -346,13 +355,14 @@ margins/padding/borders and aspect ratio are all in scope and are never marked.
 | `contain` | the `contain` property (Taffy only) |
 | `text-align` | the `text-align` property (Taffy only, block layout) |
 | `vertical-writing-mode` | `writing-mode:vertical-*`: Taffy's on a measured leaf (`measure.writingMode`), a `wpt` case's on any box (`style.writingMode`, `verticalRl` or `verticalLr`) |
+| `table` | `display:table`, `table-row` or `table-cell` (`wpt` only) |
 | `inline` | an inline-level box or a `<br>` (`wpt` only) |
 | `flex-balance` | `flex-wrap:balance` / `flex-line-count`, from CSS Flexbox Level 2 (Taffy only) |
 | `no-rounding` | the suite asserts unrounded layout for this case |
 | `unparsed` | the parser could not fully understand the case |
 
 An `unparsed` case is **kept**, never dropped, and carries a `"note"` saying
-what defeated the parser. At the pinned revisions only `wpt` has any.
+what defeated the parser.
 
 ## The measurement rules
 
