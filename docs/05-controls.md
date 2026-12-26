@@ -128,8 +128,8 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
 | `<TextBlock>` | `text` |  |
 | `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `value` |
-| `<Toast>` | `toast` | `message`, `duration` |
-| `<ToastHost>` | `toast-host` |  |
+| `<Toast>` | `toast` | `message`, `duration`, `action` |
+| `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
 | `<Tooltip>` | `tooltip` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
