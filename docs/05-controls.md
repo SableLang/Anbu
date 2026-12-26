@@ -94,7 +94,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Link>` | `link` | `label`, `icon`, `href` |
 | `<Menu>` | `menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
-| `<MenuItem>` | `menu-item` | `label`, `icon` |
+| `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `items`, `placeholder`, `isRequired`, `values` |
 | `<NumericInput>` | `numeric-input` | `value`, `placeholder`, `isReadOnly`, `isRequired`, `number`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
@@ -103,7 +103,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Popover>` | `popover` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen` |
 | `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
-| `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen` |
+| `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `radius` |
 | `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `value` |
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired` |
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high` |
@@ -149,6 +149,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<CodeMergeEditor>` | `code-merge-editor` | `baseShown`, `resultBetween` |
 | `<CommandPalette>` | `command-palette` |  |
 | `<DataGrid>` | `data-grid` | `itemCount`, `multiSelect`, `frozenColumns` |
+| `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isSortable`, `isResizable`, `isHidden` |
 | `<DockPanel>` | `dock-panel` | `title`, `canClose` |
 | `<DockingHost>` | `docking-host` |  |
 | `<KeyBindingsView>` | `keybindings-view` |  |
