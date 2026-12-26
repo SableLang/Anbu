@@ -249,7 +249,7 @@ and a program:
 
 | Message | What it says |
 |---|---|
-| Hello | its version, its previews and its windows |
+| Hello | its version, its previews, its windows and the directory it runs in |
 | FontFile, Font, Image | what a draw list names, once each, before it |
 | Drawn | a view's draw list, its size and the cursor to show |
 | Problems | what is wrong in the files: path, line, column, code and message |

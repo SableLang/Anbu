@@ -6,6 +6,7 @@ import Anbu.Layout
 import Anbu.Reactive
 import Anbu.Styling
 import Anbu.Text
+import Sable.Concurrency
 import Sable.Drawing
 import Sable.Math.Geometry
 import Sable.Syntax
@@ -126,6 +127,9 @@ public final class Document: ContainerBoxes {
     var endsFloats: Bool = false
     var resizedLast: Element[] = []
     var drawnLast: Int = 0
+
+    // What is run when the draw pass is over (`afterDraw`).
+    var drawWaits: (() -> Void)[] = []
     var laidOutLast: Bool = false
     var reapplyAll: Bool = false
 
@@ -228,6 +232,7 @@ public final class Document: ContainerBoxes {
     var deepest: Int = 0
     var glyphBuffer: PositionedGlyph[] = []
     var clusterBuffer: Int[] = []
+    var lineClusters: Int[] = []
     var textRecorded: Bool = false
     var runWords: Substring = "".asSubstring
 
@@ -281,6 +286,10 @@ public final class Document: ContainerBoxes {
     var resigning: Element? = none
     var keyboardMode: Bool = false
     var hoveredElement: Element? = none
+
+    // What the pointers that cannot hover, fingers, are down on, the last
+    // that moved last: each has a hover of its own until it is lifted.
+    var fingers: (pointer: PointerId, element: Element)[] = []
     var crossings: Element[] = []
     var pressedElement: Element? = none
     var capturedElement: Element? = none
@@ -411,6 +420,18 @@ public final class Document: ContainerBoxes {
     /// Counted up each time the fonts' handles start again: with other
     /// `fonts`, or another `fontCollection`.
     package var fontEpoch: Int = 0
+
+    // Which fonts of which document texts are shaped in now: one of its own
+    // for each document in the process, and another each time its fonts change
+    // (`forgetShaping`). Never 0, which is an element's that is not shaped.
+    var shapingNumber: U32 = Document.nextShapingNumber()
+    static let shapingNumbers: Atomic<Int> = Atomic(0)
+
+    static fn nextShapingNumber() -> U32 {
+        let made = shapingNumbers.add(1, ordering: .Relaxed)
+        return U32(made % 0xFFFF_FFFF) + 1
+    }
+
     var fontResolution: FontResolution? = none
 
     // What `ex`, `ch` and the other units of a font's glyphs come to in the
@@ -837,6 +858,7 @@ public final class Document: ContainerBoxes {
 
     // Every text is shaped and measured again, in fonts that changed.
     fn refont() {
+        shapingNumber = Document.nextShapingNumber()
         for at in 0..<bySlot.count {
             if let element = bySlot[at] {
                 if element.layoutId.isValid {
@@ -2151,6 +2173,18 @@ public final class Document: ContainerBoxes {
     /// document.systemColors.supply(.AccentColorText, Color.rgb(hex: 0x000000))
     /// assert(document.root.hasClass("system-accent"))
     /// ```
+    ///
+    /// An element with a `color-scheme` of its own has the colors of that
+    /// scheme, and so has what is in it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// document.load("panel { color-scheme: dark; color: CanvasText }")
+    /// let panel = Element("panel")
+    /// document.root.append(panel)
+    /// document.update()
+    /// assert(panel.color == Color.rgb(hex: 0xFFFFFF))
+    /// ```
     public var systemColors: SystemPalette {
         get => palette
         set {
@@ -2397,7 +2431,8 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        return stopColour(styles.parser.parse(value), colour(styles.updater.style(of: element.node), paintIds.color) ?? .black)
+        let style = styles.updater.style(of: element.node)
+        return stopColour(styles.parser.parse(value), colour(style, paintIds.color) ?? .black, style)
     }
 
     // The id of a property's value on an element, none where nothing set it.
@@ -3736,9 +3771,7 @@ public final class Document: ContainerBoxes {
             drawOthers(listed: false)
         }
 
-        releaseImages()
-        settle(.Draw)
-        return drawnLast
+        return endDraw()
     }
 
     // The same, for a tree too deep to recurse over.
@@ -3767,9 +3800,42 @@ public final class Document: ContainerBoxes {
             drawOthers(listed: true)
         }
 
+        return endDraw()
+    }
+
+    // The end of a draw pass: how many elements it drew. What waited for it
+    // (`afterDraw`) is run last, when nothing of it is held any more.
+    fn endDraw() -> Int {
         releaseImages()
         settle(.Draw)
-        return drawnLast
+        let count = drawnLast
+        if !drawWaits.isEmpty {
+            let waited = drawWaits
+            drawWaits = []
+            for action in waited {
+                action()
+            }
+        }
+
+        return count
+    }
+
+    /// Runs `action` once, when the draw pass under way is over, or the next
+    /// one where none is: what an element's `onDraw` leaves to be told to
+    /// others, as the drawing is not to be read or changed while it is made.
+    /// What it changes is drawn with the next pass.
+    ///
+    /// ```sable
+    /// let document = Document(width: 100, height: 100)
+    /// var drawings: Int[] = []
+    /// document.afterDraw { drawings.append(document.drawing.count) }
+    /// document.update()
+    /// document.root.invalidate(.Draw)
+    /// document.update()
+    /// assert(drawings.count == 1)
+    /// ```
+    public fn afterDraw(_ action: @escaping () -> Void) {
+        drawWaits.append(action)
     }
 
     // The images drawn by their pixels that no surface's list names any
@@ -4132,6 +4198,21 @@ public final class Document: ContainerBoxes {
         }
 
         return false
+    }
+
+    // What an element is drawn inside of, whose transform and clip are its
+    // too: its parent, but for a surface's root, and for an open overlay in
+    // the top layer, which is outside the root's (`recordTopLayer`).
+    fn surround(of element: Element) -> Element? {
+        guard element.surfaceLink == none, let owner = element.parentLink else {
+            return none
+        }
+
+        if !overlayStack.isEmpty && (owner.parentLink == none || owner.surfaceLink != none) && raised(element) {
+            return none
+        }
+
+        return owner
     }
 
     // An element's children in tree order, but those a context stacks.
@@ -5558,7 +5639,7 @@ public final class Document: ContainerBoxes {
 
         if let handed = handed {
             if !handed.textShadows.isEmpty {
-                made.madeExtras().textShadows = shadowsOf(handed.textShadows, ink)
+                made.madeExtras().textShadows = shadowsOf(handed.textShadows, ink, style)
                 made.textShadowed = true
             }
         }
@@ -5586,7 +5667,7 @@ public final class Document: ContainerBoxes {
     @inline(never)
     fn rarePaintOf(_ style: ComputedStyle, _ marks: U16, _ context: LengthContext, _ ink: Color, _ positioned: Bool, _ rightToLeft: Bool, into made: inout PaintStyle) {
         if (marks & PaintProperties.boxShadowMark) != 0 {
-            let shadows = shadowsOf(shadowsRead(style, paintIds.boxShadow, context), ink)
+            let shadows = shadowsOf(shadowsRead(style, paintIds.boxShadow, context), ink, style)
             if !shadows.isEmpty {
                 made.madeExtras().shadows = shadows
             }
@@ -5833,14 +5914,14 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        let tint = colour(style, paintIds.outlineColor) ?? (ring ? palette[.AccentColor] : ink)
+        let tint = colour(style, paintIds.outlineColor) ?? (ring ? palette.color(.AccentColor, in: scheme(of: style)) : ink)
         made.madeExtras().outline = StyleOutline(
             width: width,
             offset: offset,
             colour: tint,
             style: line ?? .Solid,
             ring: ring,
-            halo: palette[.Canvas]
+            halo: palette.color(.Canvas, in: scheme(of: style))
         )
         made.composited = true
     }
@@ -5863,8 +5944,8 @@ public final class Document: ContainerBoxes {
         if let value = paintValue(style, paintIds.scrollbarColor) {
             let parts = value.items
             if parts.count == 2 {
-                if let thumb = stopColour(parts[0], ink) {
-                    if let track = stopColour(parts[1], ink) {
+                if let thumb = stopColour(parts[0], ink, style) {
+                    if let track = stopColour(parts[1], ink, style) {
                         let extras = made.madeExtras()
                         extras.scrollbarThumb = thumb
                         extras.scrollbarTrack = track
@@ -6026,7 +6107,7 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        let filter = StyleFilter.read(value, keywords: styles.properties, context: context, ink: ink, colour: { part in self.stopColour(part, ink) })
+        let filter = StyleFilter.read(value, keywords: styles.properties, context: context, ink: ink, colour: { part in self.stopColour(part, ink, style) })
         if let read = filter {
             if !read.isIdentity {
                 return read
@@ -6094,7 +6175,7 @@ public final class Document: ContainerBoxes {
 
         let keywords = styles.parser.keywords
         let ink = colour(style, paintIds.color) ?? Color.black
-        let stopColour = { (value: StyleValue) in self.stopColour(value, ink) }
+        let stopColour = { (value: StyleValue) in self.stopColour(value, ink, style) }
         guard let images = BackgroundLayer.images(styles.values.components(of: id), styles.parser, context, stopColour) else {
             return []
         }
@@ -6139,7 +6220,7 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        guard let images = BackgroundLayer.images(styles.values.components(of: id), styles.parser, context, { value in self.stopColour(value, ink) }) else {
+        guard let images = BackgroundLayer.images(styles.values.components(of: id), styles.parser, context, { value in self.stopColour(value, ink, style) }) else {
             return none
         }
 
@@ -6162,14 +6243,14 @@ public final class Document: ContainerBoxes {
 
     // A gradient stop's colour: one written, `currentcolor` (the element's
     // `color`) or a system colour; none for any other value.
-    fn stopColour(_ value: StyleValue, _ ink: Color) -> Color? {
+    fn stopColour(_ value: StyleValue, _ ink: Color, _ style: ComputedStyle) -> Color? {
         if let read = value.colour {
             return read
         }
 
         return value.colour(
             styles.properties,
-            scheme: palette.colorScheme,
+            scheme: scheme(of: style),
             { word in
                 if word == self.paintIds.currentColor {
                     return ink
@@ -6179,7 +6260,7 @@ public final class Document: ContainerBoxes {
                     return none
                 }
 
-                return self.palette[system]
+                return self.palette.color(system, in: self.scheme(of: style))
             }
         )
     }
@@ -6299,21 +6380,26 @@ public final class Document: ContainerBoxes {
     // `box-shadow` or `text-shadow` (`StyleShadow`), first on top; empty
     // where it is `none` or cannot be read.
     fn shadowsRead(_ style: ComputedStyle, _ property: Int, _ context: LengthContext) -> StyleShadow[] {
-        guard let value = measured(style, property, context) else {
+        guard var value = measured(style, property, context) else {
             return []
         }
 
-        return StyleShadow.read(value, keywords: styles.properties, context: context, text: property == paintIds.textShadow, colour: { part in self.stopColour(part, .black) })
+        if property == paintIds.textShadow {
+            // What is inside inherits it as it comes to here.
+            value = value.chosen(styles.properties, scheme: scheme(of: style))
+        }
+
+        return StyleShadow.read(value, keywords: styles.properties, context: context, text: property == paintIds.textShadow, colour: { part in self.stopColour(part, .black, style) })
     }
 
-    // The same in the colours of an element whose `color` is `ink`.
-    fn shadowsOf(_ read: StyleShadow[], _ ink: Color) -> BoxShadow[] {
+    // The same in the colours of an element of a style whose `color` is `ink`.
+    fn shadowsOf(_ read: StyleShadow[], _ ink: Color, _ style: ComputedStyle) -> BoxShadow[] {
         var made: BoxShadow[] = []
         for each in read {
             var shadow = each.shape
             shadow.colour = ink
             if let tint = each.tint {
-                shadow.colour = stopColour(tint, ink) ?? ink
+                shadow.colour = stopColour(tint, ink, style) ?? ink
             }
 
             made.append(shadow)
@@ -6584,14 +6670,45 @@ public final class Document: ContainerBoxes {
         var upTo = lineEnd > high ? lineEnd : words.utf8Count
         if first > 0 || end < glyphs.count {
             // Another run of the line may start after this one.
-            for glyph in glyphs {
-                if glyph.cluster > high && glyph.cluster < upTo {
-                    upTo = glyph.cluster
+            if first == 0 {
+                sortClusters(glyphs)
+            }
+
+            var from = 0
+            var to = lineClusters.count
+            while from < to {
+                let middle = (from + to) / 2
+                if lineClusters[middle] > high {
+                    to = middle
+                } else {
+                    from = middle + 1
                 }
+            }
+
+            if from < lineClusters.count && lineClusters[from] < upTo {
+                upTo = lineClusters[from]
             }
         }
 
         runWords = words[String.Index(utf8Offset: low)..<String.Index(utf8Offset: upTo)]
+    }
+
+    // The clusters of a line of several runs from the lowest up, into
+    // `lineClusters`, once a line: they rise already where it is read from
+    // left to right.
+    fn sortClusters(_ glyphs: GlyphPlacement[]) {
+        lineClusters.removeAll(keepingCapacity: true)
+        var rises = true
+        var last = -1
+        for glyph in glyphs {
+            rises = rises && glyph.cluster >= last
+            last = glyph.cluster
+            lineClusters.append(last)
+        }
+
+        if !rises {
+            lineClusters.sortUnstable(by: (left, right) => left < right)
+        }
     }
 
     // ---- Text decorations ---------------------------------------------------
@@ -6718,7 +6835,7 @@ public final class Document: ContainerBoxes {
             }
 
             if let system = systemColour(word) {
-                return palette[system]
+                return palette.color(system, in: scheme(of: style))
             }
 
             return none
@@ -6737,7 +6854,13 @@ public final class Document: ContainerBoxes {
         }
 
         let ink = property == paintIds.color ? none : colour(style, paintIds.color)
-        return stopColour(value, ink ?? Color.black)
+        return stopColour(value, ink ?? Color.black, style)
+    }
+
+    // The scheme an element of a style is in: its `color-scheme`, or the
+    // document's.
+    fn scheme(of style: ComputedStyle) -> ColorSchemePreference {
+        return ElementColorScheme.of(style, paintIds.colorScheme, in: styles.values).used(in: palette.colorScheme)
     }
 
     // The system colour a keyword is, or none.
@@ -7418,6 +7541,26 @@ public final class Document: ContainerBoxes {
         return focus(order[next])
     }
 
+    // Lets the focus go where it is on something in an element that is to
+    // stand for something else, or be hidden, whatever it says of that; Tab
+    // goes on from `place`. Whether it was there.
+    package fn letGo(in element: Element, goingOnFrom place: Element) -> Bool {
+        guard let now = focusedElement else {
+            return false
+        }
+
+        if !element.contains(now) {
+            return false
+        }
+
+        focus(none, force: true)
+        if focusedElement == none {
+            focusStart = FocusStart(place)
+        }
+
+        return true
+    }
+
     // Which of some stops inside an element Tab goes on to, where the focus
     // or, with nothing focused, the place it goes on from is in there; none
     // where that is elsewhere, or no stop is on that side of it.
@@ -7481,7 +7624,7 @@ public final class Document: ContainerBoxes {
             var child = element.childCount - 1
             while child >= 0 {
                 // Another surface's are its own window's.
-                let next = element.child(at: child)
+                let next = element.child(inOrder: child)
                 if next.surfaceLink == none {
                     stack.append((next, next.visibility(inheriting: shown)))
                 }
@@ -7529,8 +7672,10 @@ public final class Document: ContainerBoxes {
     // ---- The pointer and the keyboard ------------------------------------------
 
     /// The element the pointer is over: as the last pointer event found it,
-    /// or as `update` did since, where a pass moved something below it.
-    public var hovered: Element? => hoveredElement
+    /// or as `update` did since, where a pass moved something below it. While
+    /// a finger is down it is what the finger is on, and once it is lifted
+    /// what the mouse rests on again, which kept its `Hover` meanwhile.
+    public var hovered: Element? => fingers.last?.element ?? hoveredElement
 
     /// The surface the last pointer event was dispatched on, whose space its
     /// position is in; the primary before any, or once that one is gone.
@@ -7726,7 +7871,10 @@ public final class Document: ContainerBoxes {
     /// the UI Events spec orders `pointerleave` and `pointerenter`: first
     /// `PointerPhase.Leave` to those it left, the one it was over first,
     /// then `.Enter` to those it entered, the outermost first. An element
-    /// in both chains hears nothing and keeps its state. A press moves
+    /// in both chains hears nothing and keeps its state. Each finger has a
+    /// `Hover` of its own, apart from the mouse's, and as it cannot hover
+    /// (`PointerDevice.hovers`) what it was on is left right after its `.Up`
+    /// or `.Cancel` (Pointer Events 3 § 4.2). A press moves
     /// `Active` the same way until the release, and moves the focus to the nearest
     /// focusable element it landed in, or takes the focus away where there
     /// is none. Focus moved by a press is not shown (`focusIsVisible`).
@@ -7756,14 +7904,19 @@ public final class Document: ContainerBoxes {
     /// ```
     @discardable
     public fn dispatch(_ event: PointerEvent, on surface: Surface? = none) -> Element? {
+        var ours = event
         if zoomed != 1 {
-            var ours = event
             ours.x = event.x / zoomed
             ours.y = event.y / zoomed
-            return route(ours, on: surface)
         }
 
-        return route(event, on: surface)
+        let target = route(ours, on: surface)
+        if !fingers.isEmpty && !ours.device.hovers && (ours.phase == .Up || ours.phase == .Cancel) {
+            // Lifted, it is over nothing.
+            hover(none, ours)
+        }
+
+        return target
     }
 
     // The same, its position in the document's pixels.
@@ -7865,7 +8018,7 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        if event.phase == .Leave || event.device == .Touch || capturedElement != none || dragging != none {
+        if event.phase == .Leave || !event.device.hovers || capturedElement != none || dragging != none {
             return
         }
 
@@ -8141,12 +8294,20 @@ public final class Document: ContainerBoxes {
     // before any is told, so a handler that changes the tree changes the
     // next pointer event's and not this one's.
     fn hover(_ next: Element?, _ event: PointerEvent) {
-        if Document.same(hoveredElement, next) {
-            return
+        var previous = hoveredElement
+        if event.device.hovers {
+            if Document.same(previous, next) {
+                return
+            }
+
+            hoveredElement = next
+        } else {
+            previous = putFinger(event.pointer, on: next)
+            if Document.same(previous, next) {
+                return
+            }
         }
 
-        let previous = hoveredElement
-        hoveredElement = next
         let shared = Document.common(previous, next)
         // Kept between crossings so that a move allocates nothing, and taken
         // while it is in use, for a handler that moves the pointer again.
@@ -8187,7 +8348,12 @@ public final class Document: ContainerBoxes {
         var index = 0
         while index < crossed.count {
             let element = crossed[index]
-            element.state = index < left ? element.state & ~ElementState.Hover : element.state | ElementState.Hover
+            if index >= left {
+                element.state = element.state | ElementState.Hover
+            } else if (fingers.isEmpty && event.device.hovers) || !isPointedAt(element) {
+                element.state = element.state & ~ElementState.Hover
+            }
+
             index += 1
         }
 
@@ -8205,6 +8371,38 @@ public final class Document: ContainerBoxes {
 
         crossed.removeAll(keepingCapacity: true)
         crossings = crossed
+    }
+
+    // Puts a finger on an element, or takes it off all of them; what it was
+    // on.
+    @inline(never)
+    fn putFinger(_ pointer: PointerId, on next: Element?) -> Element? {
+        var previous: Element? = none
+        for at in 0..<fingers.count {
+            if fingers[at].pointer == pointer {
+                previous = fingers[at].element
+                fingers.remove(at: at)
+                break
+            }
+        }
+
+        if let element = next {
+            fingers.append((pointer: pointer, element: element))
+        }
+
+        return previous
+    }
+
+    // Whether the mouse or a finger is on an element or on something in it.
+    @inline(never)
+    fn isPointedAt(_ element: Element) -> Bool {
+        if let now = hoveredElement {
+            if element.contains(now) {
+                return true
+            }
+        }
+
+        return fingers.contains(where: { element.contains($0.element) })
     }
 
     fn press(_ next: Element?) {
@@ -8448,8 +8646,46 @@ public final class Document: ContainerBoxes {
             return
         }
 
-        let (x, y) = styles.animator.displacement(of: element.node, at: styles.updater.now)
+        var (x, y) = styles.animator.displacement(of: element.node, at: styles.updater.now)
+        if !held.moving.isEmpty {
+            let (aboveX, aboveY) = displacement(above: element)
+            x += aboveX
+            y += aboveY
+        }
+
         held.noted[number] = GlideStart(element: element, x: element.box.x + x, y: element.box.y + y)
+    }
+
+    // How far the glides of the elements an element is in show it from where
+    // it is: a `translate` moves everything inside too.
+    fn displacement(above element: Element) -> (F32, F32) {
+        var x: F32 = 0
+        var y: F32 = 0
+        var above = element.parentLink
+        while let owner = above {
+            if owner.currentState.contains(.Moving) {
+                let (byX, byY) = styles.animator.displacement(of: owner.node, at: styles.updater.now)
+                x += byX
+                y += byY
+            }
+
+            above = owner.parentLink
+        }
+
+        return (x, y)
+    }
+
+    static fn isInsideMoving(_ element: Element) -> Bool {
+        var above = element.parentLink
+        while let owner = above {
+            if owner.currentState.contains(.Moving) {
+                return true
+            }
+
+            above = owner.parentLink
+        }
+
+        return false
     }
 
     // Once the arrange pass has put each element noted where it goes: how
@@ -8459,41 +8695,80 @@ public final class Document: ContainerBoxes {
     fn placeGlides(_ held: DocumentMotion) {
         let noted = held.noted
         held.noted = [:]
+        var resting: GlideStart[] = []
         for (_, start) in noted {
             let element = start.element
             if !holds(element) || !element.layoutId.isValid {
                 continue
             }
 
-            let dx = start.x - element.box.x
-            let dy = start.y - element.box.y
-            if dx.abs() < 0.5 && dy.abs() < 0.5 {
-                // Where it was: a glide running goes on as it was.
-                continue
+            let moved = GlideStart(element: element, x: start.x - element.box.x, y: start.y - element.box.y)
+            if moved.x.abs() < 0.5 && moved.y.abs() < 0.5 {
+                resting.append(moved)
+            } else {
+                place(moved, held)
             }
+        }
 
-            held.placed.append(GlideStart(element: element, x: dx, y: dy))
-            if !element.currentState.contains(.Moving) {
-                element.state = element.currentState | .Moving
-                held.moving.append(element)
+        // One that is where it was glides against what glides around it.
+        if !held.moving.isEmpty {
+            for start in resting where start.element.currentState.contains(.Moving) || Document.isInsideMoving(start.element) {
+                place(start, held)
             }
         }
 
         owedPasses = owedPasses | .Style
     }
 
+    private fn place(_ moved: GlideStart, _ held: DocumentMotion) {
+        held.placed.append(moved)
+        if !moved.element.currentState.contains(.Moving) {
+            moved.element.state = moved.element.currentState | .Moving
+            held.moving.append(moved.element)
+        }
+    }
+
     // Starts each element placed gliding from where it was to where it
     // is, as its style says (`StyleUpdater.glide`): one whose ':moving'
     // style says nothing of `translate` does not, and loses ':moving' when
-    // the pass ends (`endGlides`).
+    // the pass ends (`endGlides`). What is in another that glides is moved by
+    // that glide too, so its own is what is left, and the outer ones start
+    // first.
     fn startGlides(_ held: DocumentMotion) {
-        let placed = held.placed
+        var placed = held.placed
         held.placed = []
+        if isAnyInside(placed) {
+            var ranked = placed.map({ (depth: Document.depth(of: $0.element), start: $0) })
+            ranked.sort(by: { $0.depth < $1.depth })
+            placed = ranked.map({ $0.start })
+        }
+
+        let now = styles.updater.now
         for start in placed {
-            if holds(start.element) {
-                styles.updater.glide(start.element.node, by: start.x, start.y)
+            let element = start.element
+            if !holds(element) {
+                continue
+            }
+
+            let (aboveX, aboveY) = displacement(above: element)
+            let dx = start.x - aboveX
+            let dy = start.y - aboveY
+            // One shown there already goes on as it was, or needs none.
+            let (x, y) = styles.animator.displacement(of: element.node, at: now)
+            if (dx - x).abs() >= 0.5 || (dy - y).abs() >= 0.5 {
+                styles.updater.glide(element.node, by: dx, dy)
             }
         }
+    }
+
+    // Whether some of the elements are not of one parent, as one may be in
+    // another then.
+    private fn isAnyInside(_ placed: GlideStart[]) -> Bool {
+        guard let first = placed.first else {
+            return false
+        }
+
+        return placed.contains(where: { !Document.same($0.element.parentLink, first.element.parentLink) })
     }
 
     // Lets go of the elements gliding that nothing of is moving any more,
@@ -8564,6 +8839,16 @@ public final class Document: ContainerBoxes {
                 let staying = element.parentLink
                 Document.restate(.Hover, from: now, to: staying)
                 hoveredElement = staying
+            }
+        }
+
+        for at in 0..<fingers.count {
+            let (pointer, now) = fingers[at]
+            if element.contains(now) {
+                if let staying = element.parentLink {
+                    Document.restate(.Hover, from: now, to: staying)
+                    fingers[at] = (pointer: pointer, element: staying)
+                }
             }
         }
 
@@ -9840,7 +10125,6 @@ public final class Document: ContainerBoxes {
             }
 
             if element is GeneratedBox {
-                counters.enter(depth)
                 if reword(element, element.parentLink!, counters, depth) {
                     counting = true
                     rebuilt += 1
@@ -9884,8 +10168,8 @@ public final class Document: ContainerBoxes {
             return false
         }
 
-        let quotes = styles.updater.style(of: box.node).value(of: counterProperties[3])
-        let text = counters.text(content, owner, quotes, depth)
+        let (quotes, language) = quotes(of: box, owner)
+        let text = counters.text(content, owner, quotes, language, depth)
         box.spoken = counters.spoken
         if box.text != text {
             box.text = text
@@ -9898,6 +10182,37 @@ public final class Document: ContainerBoxes {
         }
 
         return true
+    }
+
+    // The `quotes` a box has, and the language whose marks it takes where
+    // they are `auto`: its parent's, the element's (CSS Generated Content 3
+    // § 2.4.1). `match-parent` is what the parent of the element that says it
+    // has: its quotes, or `auto` in its language for all below it.
+    fn quotes(of box: Element, _ owner: Element) -> (Int?, String) {
+        let property = counterProperties[3]
+        var value = styles.updater.style(of: box.node).value(of: property)
+        var speaking = owner
+        var at = owner
+        while let id = value {
+            if !AcssTokenizer.asciiEquals(styles.values.text(of: id).trimmed(), "match-parent") {
+                break
+            }
+
+            speaking = at
+            value = styles.updater.style(of: at.node).value(of: property)
+            guard let above = at.parentLink else {
+                if value == id {
+                    // The root says it, and has no parent: `auto`.
+                    return (none, owner.computedParagraph.language)
+                }
+
+                break
+            }
+
+            at = above
+        }
+
+        return (value, speaking.computedParagraph.language)
     }
 
     // One of an element's boxes; 1 where it applied a style to it.
@@ -10188,6 +10503,8 @@ public final class Document: ContainerBoxes {
             forgetLines(box)
         }
 
+        // The item its own text was in, where it is a grid with tracks.
+        gridTexts?.remove(box, layout)
         styles.tree.remove(box.node)
         bySlot[box.node.index] = none
         box.node = .invalid
@@ -10348,6 +10665,7 @@ public final class Document: ContainerBoxes {
                 // Not placed here yet, wherever it was before it left.
                 next.box = .zero
                 next.unannounced = true
+                forgetShaping(next)
                 if next.stringsSeen != generation {
                     // The next `update` has it read its words again.
                     stringsSeen = -1
@@ -10502,6 +10820,23 @@ public final class Document: ContainerBoxes {
                 _ = tellDetached(child, descendants(of: child), staying: true)
             }
         }
+    }
+
+    // What an element was shaped with in the document it was in before, which
+    // names fonts and sets of features by that document's own numbers. That of
+    // a row taken out of this one and put back stays, unless the fonts were
+    // changed meanwhile.
+    fn forgetShaping(_ element: Element) {
+        if element.shapedIn == shapingNumber {
+            return
+        }
+
+        element.family = -1
+        element.textTransform = .None
+        element.featureSet = 0
+        element.variantEmoji = .Normal
+        element.shaped = none
+        element.shapedFor = ""
     }
 
     // Takes the nodes of an element and everything inside it out of the
@@ -11268,6 +11603,7 @@ struct PaintProperties {
     let outlineOffset: Int
     let accentColor: Int
     let caretColor: Int
+    let colorScheme: Int
 
     // The marks of the rare ones, which the layout style builder gathers
     // as it walks a style (`LayoutStyleBuilder.markPaint`).
@@ -11362,6 +11698,7 @@ struct PaintProperties {
         outlineOffset = names.intern("outline-offset")
         accentColor = names.intern("accent-color")
         caretColor = names.intern("caret-color")
+        colorScheme = names.intern("color-scheme")
     }
 
     // What `@supports` answers for what the draw pass reads (#48), as
@@ -11453,6 +11790,7 @@ struct PaintProperties {
         // control draws without one.
         support.declare(accentColor, keywords: [currentColor, names.intern("auto")], colours: true)
         support.declare(caretColor, keywords: [currentColor, names.intern("auto")], colours: true)
+        support.declare(colorScheme, reads: { values, id in ElementColorScheme.read(values.components(of: id)) != none })
         PaintProperties.declareNamed(support, names)
     }
 
