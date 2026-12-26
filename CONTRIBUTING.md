@@ -63,8 +63,7 @@ master's CI runs every test.
 
 A failed test names the files it leaves in `target/test-attachments`: the
 images of a golden that did not match, and `trace.html`, each step of the test
-with the element tree, the accessible tree and the frame it came to. A bare
-`expect` or a crash leaves no trace: run the test again with `ANBU_TRACE=1`.
+with the element tree, the accessible tree and the frame it came to.
 
 ## Results that may be dropped
 
