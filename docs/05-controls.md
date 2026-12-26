@@ -77,7 +77,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<DiagnosticsOverlay>` | `diagnostics-overlay` |  |
 | `<DiagnosticsPanel>` | `diagnostics-panel` |  |
 | `<Dialog>` | `dialog` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `title` |
-| `<Drawer>` | `drawer` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `side` |
+| `<Drawer>` | `drawer` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `side`, `label` |
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `label`, `isExpanded` |
 | `<Form>` | `form` |  |
