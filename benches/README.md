@@ -1,8 +1,9 @@
 # Benchmarks
 
-Each benchmark is a directory holding the `@bench` program and its ports:
-`.cs` for the C# it came from, so the comparison is against Vixen itself,
-and `.rs` where Taffy or another Rust library has an equal.
+Each benchmark is a directory holding the `@bench` program and its ports,
+where it has any: `.cs` where there was C# in Vixen to compare with, and
+`.rs` where Taffy or another Rust library has an equal. What is new in Anbu
+has no port.
 
 The directory is `benches/` because that is where `sable bench` looks for a
 package's own benchmarks — a program under it is built against the library,
