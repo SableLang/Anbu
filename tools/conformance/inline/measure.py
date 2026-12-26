@@ -11,7 +11,7 @@ headless Chrome, and writes what it printed to `tests/Layout/InlineChromeCases.t
 text (#369), into `tests/Layout/VerticalChromeCases.tsv`, for `VerticalTextConformanceTests`.
 
 Nothing is downloaded: the page and its fixtures are ours, and Chrome is the
-one on the machine (`--chrome`, `CHROME`, or the usual install paths). The
+one on the machine (see ../chrome.py for where it is looked for). The
 output is small and committed, unlike the other suites' data, because no CI
 runner has the browser to make it.
 
@@ -21,85 +21,40 @@ Python 3's standard library alone.
 """
 
 import argparse
-import html
-import http.server
 import os
-import re
-import shutil
 import sys
-import threading
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "painting"))
-from shadows import run_chrome  # noqa: E402
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import chrome as browser  # noqa: E402
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 # Each page's file, and the device pixel ratio it is measured at: what the
 # file says in its header, and what its tests lay the fixtures out on.
 PAGES = {"measure": ("InlineChromeCases.tsv", 2), "vertical": ("VerticalChromeCases.tsv", 1)}
-CANDIDATES = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-]
-
-
-def find_chrome(given):
-    for candidate in [given, os.environ.get("CHROME")] + CANDIDATES:
-        if not candidate:
-            continue
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
-
-
-class Quiet(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=ROOT, **kwargs)
-
-    def log_message(self, *args):
-        pass
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
+    browser.add_argument(parser)
     parser.add_argument("--page", choices=sorted(PAGES), default="measure", help="the page of fixtures beside this script")
     parser.add_argument("--out", help="the file to write, by default the page's own under tests/")
     args = parser.parse_args()
-    args.out = args.out or os.path.join(ROOT, "tests", "Layout", PAGES[args.page][0])
+    args.out = args.out or os.path.join(browser.ROOT, "tests", "Layout", PAGES[args.page][0])
 
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/tools/conformance/inline/%s.html" % (server.server_address[1], args.page)
-    try:
+    chrome = browser.find_chrome(args.chrome)
+    with browser.Server() as server:
         # The page measures once its fonts have loaded; the budget is for
         # that, and --dump-dom prints the document once it is spent.
-        dom = run_chrome(
+        dom = browser.run_chrome(
             [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-             "--force-device-scale-factor=%d" % PAGES[args.page][1], "--virtual-time-budget=10000", "--dump-dom", url]
+             "--force-device-scale-factor=%d" % PAGES[args.page][1], "--virtual-time-budget=10000", "--dump-dom",
+             server.url("tools/conformance/inline/%s.html" % args.page)]
         )
-    finally:
-        server.shutdown()
+        server.check()
 
-    match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
-    if match is None or not match.group(1).startswith("#"):
-        sys.exit("the page printed no measurements: " + (match.group(1)[:200] if match else dom[:200]))
-
-    text = html.unescape(match.group(1))
+    text = browser.printed(dom, "#")
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     cases = sum(1 for line in text.splitlines() if line.startswith("case\t"))
-    print("wrote %d fixtures to %s with %s" % (cases, os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %d fixtures to %s with %s" % (cases, os.path.relpath(args.out, browser.ROOT), chrome))
 
 
 if __name__ == "__main__":

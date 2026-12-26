@@ -15,11 +15,16 @@ tests/Terminal/recordings):
                      marks, as text: for each,
                        == <bytes fed> <cursor row> <cursor column> <what>
                      and then 16 lines, the rows, their trailing blanks off
+    VERSIONS         for each of these files, what made it: the version the
+                     recorded program gives of itself, and of the tmux that
+                     made the screens
 
 The screens are tmux's, not Anbu's: the bytes up to each mark are written to
 a pane of the same size and read back with capture-pane, so that the tests
 compare two terminals that share no code. --screens makes only them again,
-from the recordings there are.
+from the recordings there are. A recording and its screens are put in place
+together, once both are made; a program that is not there, that ends at once or
+that ends before its last step stops the script, and what was there stays.
 
 Nothing of whoever runs it is recorded: a program has an environment of its
 own with none of the caller's variables, a home and a working directory made
@@ -40,6 +45,7 @@ import fcntl
 import os
 import pty
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -51,6 +57,9 @@ import time
 
 COLUMNS, ROWS = 60, 16
 QUIET = 0.5
+# The longest path a socket may have: 104 bytes on macOS and 108 on Linux,
+# with the zero that ends it.
+SOCKET_PATH = 103
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PATHS = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -167,6 +176,38 @@ SESSIONS = {
     ]),
 }
 
+# What each program is asked for its version, whose first line is kept.
+VERSION_OPTIONS = {"tmux": "-V"}
+
+
+class Ended(Exception):
+    """A program that ended before all was typed at it."""
+
+
+def temporary():
+    # A folder of the script's own, near enough to the root that tmux's
+    # socket in it has a path the system takes.
+    folder = os.path.realpath(tempfile.gettempdir())
+    socket = os.path.join(folder, "anbu-12345678", f"tmux-{os.getuid()}", "anbu-oracle")
+    return tempfile.mkdtemp(prefix="anbu-", dir=folder if len(os.fsencode(socket)) <= SOCKET_PATH else "/tmp")
+
+
+def found(program):
+    # Where a program is, on the path the sessions have; it ends the script
+    # where there is none.
+    place = shutil.which(program, path=PATHS)
+    if place is None:
+        sys.exit(f"{program} is not in {PATHS}: nothing was recorded")
+    return place
+
+
+def version(program):
+    # The first line of what a program says of its version.
+    done = subprocess.run([found(program), VERSION_OPTIONS.get(program, "--version")], env={"PATH": PATHS, "LC_ALL": "C"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = done.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    return lines[0].strip() if done.returncode == 0 and lines else "unknown"
+
 
 def environment(home):
     # What a program is given, and all it is given.
@@ -212,9 +253,10 @@ def drain(fd, written, quiet=QUIET, most=15.0):
 
 
 def record(name):
-    # A session's bytes, and the places marked in them.
+    # A session's bytes, and the places marked in them; `Ended` where the
+    # program did not take all of it.
     command, steps = SESSIONS[name]
-    home = tempfile.mkdtemp(prefix="anbu-", dir=os.environ.get("TMPDIR"))
+    home = temporary()
     sleeping = None
     child = None
     written = bytearray()
@@ -227,17 +269,29 @@ def record(name):
             command = [part.replace("{sleep}", str(sleeping.pid)) for part in command]
         child, fd = pty.fork()
         if child == 0:
-            os.chdir(work)
-            os.execvpe(command[0], command, env)
+            # Whatever fails here, the child never runs the parent's code.
+            try:
+                os.chdir(work)
+                os.execvpe(command[0], command, env)
+            except OSError as error:
+                os.write(2, f"{command[0]}: {error.strerror}".encode("utf-8"))
+            finally:
+                os._exit(127)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
-        drain(fd, written, quiet=1.0)
-        for step in steps:
+        if not drain(fd, written, quiet=1.0):
+            raise Ended(f"{command[0]} ended at once, having written:\n{written.decode('utf-8', errors='replace')}")
+        for index, step in enumerate(steps):
             if isinstance(step, tuple):
                 marks.append((len(written), step[1]))
                 continue
-            os.write(fd, step.encode("utf-8"))
-            if not drain(fd, written):
-                break
+            left = steps[index + 1:]
+            try:
+                os.write(fd, step.encode("utf-8"))
+            except OSError:
+                left = steps[index:]
+            if not drain(fd, written) and left:
+                raise Ended(f"{command[0]} ended after {index + 1} of {len(steps)} steps; what was left: "
+                            + ", ".join(f"the mark '{step[1]}'" if isinstance(step, tuple) else repr(step) for step in left))
         marks.append((len(written), "after it ended"))
     finally:
         if child:
@@ -255,9 +309,16 @@ def record(name):
     return bytes(written), marks
 
 
+def shown(path, at, ready, go):
+    # The line for `sh` that writes a recording's first bytes once it is
+    # told to, and says when it has.
+    path, ready, go = (shlex.quote(name) for name in (path, ready, go))
+    return f"while [ ! -e {go} ]; do sleep 0.05; done; stty raw -echo; head -c {at} {path}; touch {ready}"
+
+
 def screens(path, marks):
     # The screens tmux makes of a recording's bytes up to each mark.
-    home = tempfile.mkdtemp(prefix="anbu-", dir=os.environ.get("TMPDIR"))
+    home = temporary()
     env = environment(home)
     tmux = ["tmux", "-u", "-L", "anbu-oracle", "-f", "/dev/null"]
     made = []
@@ -265,13 +326,12 @@ def screens(path, marks):
         for at, what in marks:
             # `sleep` holds the pane, whose terminal translates and echoes
             # nothing; the size is the screen's, with no status line.
-            ready = os.path.join(home, "ready")
-            show = f"stty raw -echo; head -c {at} '{path}'; touch '{ready}'; sleep 60"
+            ready, go = os.path.join(home, "ready"), os.path.join(home, "go")
             subprocess.run([*tmux, "new-session", "-d", "-x", str(COLUMNS), "-y", str(ROWS), "sh", "-c",
-                            f"while [ ! -e '{home}/go' ]; do sleep 0.05; done; {show}"], env=env, check=True)
+                            shown(path, at, ready, go) + "; sleep 60"], env=env, check=True)
             subprocess.run([*tmux, "set", "-g", "status", "off"], env=env, check=True)
             subprocess.run([*tmux, "resize-window", "-x", str(COLUMNS), "-y", str(ROWS)], env=env, check=True)
-            open(os.path.join(home, "go"), "w").close()
+            open(go, "w").close()
             while not os.path.exists(ready):
                 time.sleep(0.05)
             time.sleep(0.3)
@@ -282,7 +342,7 @@ def screens(path, marks):
             made.append(f"== {at} {place} {what}\n" + "\n".join(rows) + "\n")
             subprocess.run([*tmux, "kill-server"], env=env)
             os.remove(ready)
-            os.remove(os.path.join(home, "go"))
+            os.remove(go)
             time.sleep(0.1)
     finally:
         subprocess.run([*tmux, "kill-server"], env=env, stderr=subprocess.DEVNULL)
@@ -301,26 +361,65 @@ def marks_in(path):
     return marks
 
 
+def versions_in(folder):
+    # What VERSIONS says of each file, by its name.
+    path = os.path.join(folder, "VERSIONS")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as file:
+        return dict(line.rstrip("\n").split("\t", 1) for line in file)
+
+
+def put(folder, files):
+    # Writes files, by their names, all beside their places before the first
+    # of them takes its own.
+    for name, data in files.items():
+        with open(os.path.join(folder, name + ".part"), "wb") as file:
+            file.write(data)
+    for name in files:
+        os.replace(os.path.join(folder, name + ".part"), os.path.join(folder, name))
+
+
 def main():
     reader = argparse.ArgumentParser(description="Record sessions of real programs for TerminalScreen's tests.")
     reader.add_argument("names", nargs="*", metavar="program", help="which to record: " + ", ".join(SESSIONS))
     reader.add_argument("--out", default=os.path.join(ROOT, "tests", "Terminal", "recordings"))
     reader.add_argument("--screens", action="store_true", help="only the screens again, of the recordings there are")
     asked = reader.parse_args()
-    for name in asked.names or SESSIONS:
+    names = asked.names or list(SESSIONS)
+    for name in names:
         if name not in SESSIONS:
             sys.exit(f"no session of '{name}'")
-        path = os.path.join(os.path.abspath(asked.out), name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+    for program in ["tmux"] + ([] if asked.screens else [SESSIONS[name][0][0] for name in names]):
+        found(program)
+    folder = os.path.abspath(asked.out)
+    os.makedirs(folder, exist_ok=True)
+    oracle = version("tmux")
+    for name in names:
+        path = os.path.join(folder, name)
+        versions = versions_in(folder)
+        files = {}
         if asked.screens:
             marks = marks_in(path + ".screens")
+            text = screens(path + ".vt", marks)
         else:
-            written, marks = record(name)
-            with open(path + ".vt", "wb") as file:
-                file.write(written)
-        text = screens(path + ".vt", marks)
-        with open(path + ".screens", "w", encoding="utf-8") as file:
-            file.write(text)
+            try:
+                written, marks = record(name)
+            except Ended as why:
+                sys.exit(f"{name}: {why}\nthe recording that was there is as it was")
+            # tmux reads them from a file, which is not in place yet.
+            home = temporary()
+            try:
+                put(home, {name + ".vt": written})
+                text = screens(os.path.join(home, name + ".vt"), marks)
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+            files[name + ".vt"] = written
+            versions[name + ".vt"] = version(SESSIONS[name][0][0])
+        files[name + ".screens"] = text.encode("utf-8")
+        versions[name + ".screens"] = oracle
+        files["VERSIONS"] = "".join(f"{file}\t{versions[file]}\n" for file in sorted(versions)).encode("utf-8")
+        put(folder, files)
         print(f"{name}: {os.path.getsize(path + '.vt')} bytes, {len(marks)} screens")
 
 
