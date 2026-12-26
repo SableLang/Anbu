@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     case $1 in
         --out) out=${2?--out needs a directory}; shift 2 ;;
         --vixen) vixen=${2?--vixen needs a directory}; shift 2 ;;
-        -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,/^set -eu$/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "collect.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
     esac
 done
