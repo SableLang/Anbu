@@ -38,10 +38,11 @@ import Sable.Time
 /// **What a change owes is kept, and a pass pays it.** A class, attribute or
 /// state written to an element is replayed to the cascade at the next style
 /// pass, so that it restyles what the change can reach and nothing else
-/// (`StyleUpdater`); a change to the tree's shape — an element added, removed
-/// or moved, or a text crossing empty — makes the next pass cold, as Vixen's
-/// did, because what a sibling combinator or `:nth-child` can reach is the
-/// whole of the parent's children. A property says which passes it makes
+/// (`StyleUpdater`). So is a change to the tree's shape — an element added,
+/// removed or moved, or a text crossing empty: what came is restyled, and of
+/// the rest what the rules in use ask of it, the siblings where one has a
+/// `~` or an `:nth-child`, what is above where one has a `:has()`. A change
+/// to the sheets makes the next pass cold. A property says which passes it makes
 /// stale (`ElementPropertyKey.invalidates`); the element owes them
 /// (`Element.owed`) and so does the document (`owed`), until a pass runs.
 ///
@@ -95,6 +96,10 @@ public final class Document: ContainerBoxes {
 
     var cold: Bool = true
 
+    // What came, went and moved in the tree since the last pass, where the
+    // next is not to resolve everything anyway.
+    let reshaped: TreeChanges = TreeChanges()
+
     // Whether a walk over the slots that tells elements things is under way
     // (`apply`, `applyResolved`), so that they stay where they are until it ends.
     var sweeping: Bool = false
@@ -103,6 +108,10 @@ public final class Document: ContainerBoxes {
     // node yet: what the layout tree grows by when they are made
     // (`placeLayout`).
     var unplacedCount: Int = 0
+
+    // The nodes of the tops of what was attached since, some of which may
+    // have gone, where the next style pass is not a cold one.
+    var unplaced: StyleNodeId[] = []
 
     // What is being removed and is still in the tree, and how many times an
     // element was put in or taken out: what tells that what a leaving
@@ -146,6 +155,10 @@ public final class Document: ContainerBoxes {
 
     // The text leaves of inline formatting contexts: what has edges.
     var textLeaves: Element[] = []
+    package var textLeafCount: Int => textLeaves.count
+
+    // Whether one of them has left the document since (`dropLeft`).
+    var leavesLeft: Bool = false
 
     // The elements with no box whose children `enlistBoxless` has to look at.
     var boxless: Element[] = []
@@ -264,6 +277,9 @@ public final class Document: ContainerBoxes {
     // applied them (`generate`). Neither is touched by a document that
     // generates nothing.
     var generated: GeneratedBoxes? = none
+
+    // How many times the document was walked for its counters and quotes.
+    package var countWalks: Int => generated?.walks ?? 0
     var probes: Element[] = []
 
     // Whether `refresh` lists what it resolves for `generate`: set once a
@@ -274,6 +290,10 @@ public final class Document: ContainerBoxes {
     var listStyleImage: Int = -1
     var listStylePosition: Int = -1
     var counterProperties: Int[] = []
+
+    // The counter styles markers are written in, while `generate` runs: a
+    // table of its own where a sheet's are conditional.
+    var markerStyles: CounterStyleTable? = none
 
     // What moves its elements off their places, made where any does
     // (`stackingMade`).
@@ -2555,10 +2575,11 @@ public final class Document: ContainerBoxes {
     /// Runs the cascade for what is owed it; how many elements it resolved.
     ///
     /// Cold — every element, parents first — the first time, and after a
-    /// change to the tree's shape or to the sheets; otherwise each class,
-    /// attribute and state change since the last pass reaches what the
-    /// invalidator says it can, and what they reach together is resolved
-    /// once. Run again with
+    /// change to the sheets; otherwise each class, attribute and state change
+    /// since the last pass, and each element added, removed or moved, reaches
+    /// what the invalidator says it can, and what they reach together is
+    /// resolved once. Once more elements have gone than there are, a pass is
+    /// cold too, and closes the store over where they were. Run again with
     /// nothing changed, it resolves nothing and changes nothing.
     @discardable
     public fn style() -> Int {
@@ -2579,6 +2600,10 @@ public final class Document: ContainerBoxes {
 
         var resolved = 0
         styles.updater.tracksResolved = true
+        if !cold && styles.tree.isSparse && !sweeping {
+            cold = true
+        }
+
         if cold {
             // Nothing waits to be replayed, and no walk over the slots is
             // under way: where a pass is, from something it told, the holes
@@ -2594,10 +2619,17 @@ public final class Document: ContainerBoxes {
             lastWasCold = true
         } else {
             lastWasCold = false
-            if !changes.isEmpty {
+            if !changes.isEmpty || !reshaped.isEmpty {
                 let updater = styles.updater
                 updater.startChanges()
-                for change in changes {
+                if !reshaped.isEmpty {
+                    selecting?.stale = true
+                    reshaped.replay(to: updater, styles.tree)
+                }
+
+                // One of an element that went since is of nothing now: what
+                // it reached is what its going reaches.
+                for change in changes where styles.tree.isAlive(change.node) {
                     match change.kind {
                         case .Class, .Attribute => updater.nameChanged(change.node, change.name)
                         case .State             => updater.stateMoved(change.node, moved: change.moved)
@@ -2610,6 +2642,7 @@ public final class Document: ContainerBoxes {
         }
 
         changes.removeAll(keepingCapacity: true)
+        reshaped.clear()
         resolvedLast = resolved
         // No element owes a restyle of its own (`Element.invalidate`), so
         // there is nothing to walk.
@@ -2771,6 +2804,8 @@ public final class Document: ContainerBoxes {
             _ = apply(force: true)
         }
 
+        // Where this pass applied a language or collapsed an element.
+        _ = recountStale()
         if floatsStale {
             settleFloats()
         }
@@ -2782,25 +2817,36 @@ public final class Document: ContainerBoxes {
         }
     }
 
-    // Lays out each surface whose tree changed, against its own size;
-    // whether any was.
+    // Lays out each surface whose tree or whose own size changed, against
+    // that size; whether any was.
     fn layOut() -> Bool {
-        var ran = false
-        if layout.isDirty(root.layoutId) {
-            layout.calculateLayout(root.layoutId, ownerWidth: surfaceWidth, ownerHeight: surfaceHeight)
-            ran = true
-        }
-
+        var ran = layOut(primary, SizeF(width: surfaceWidth, height: surfaceHeight))
         for surface in others {
-            let id = surface.root.layoutId
-            if id.isValid && layout.isDirty(id) {
+            if surface.root.layoutId.isValid {
                 let shown = styles.media(on: surface.slot)
-                layout.calculateLayout(id, ownerWidth: shown.width, ownerHeight: shown.height)
-                ran = true
+                ran = layOut(surface, SizeF(width: shown.width, height: shown.height)) || ran
             }
         }
 
         return ran
+    }
+
+    // The same of one of them.
+    fn layOut(_ surface: Surface, _ size: SizeF) -> Bool {
+        let id = surface.root.layoutId
+        if surface.laidOutIn != size {
+            // Its root's style may say percentages of it, which are the
+            // same style as before.
+            surface.laidOutIn = size
+            layout.markOwnerMoved(id)
+        }
+
+        if !layout.isDirty(id) {
+            return false
+        }
+
+        layout.calculateLayout(id, ownerWidth: size.width, ownerHeight: size.height)
+        return true
     }
 
     // Brings the collapsing edges of each text leaf in an inline formatting
@@ -2811,6 +2857,7 @@ public final class Document: ContainerBoxes {
     // moved is marked dirty here. A leaf that is a paragraph of its own is
     // never listed, so a document without inline text pays nothing.
     package fn settleEdges() {
+        dropLeft()
         var look = InlineLook()
         var kept = 0
         var at = 0
@@ -2945,9 +2992,33 @@ public final class Document: ContainerBoxes {
         boxless.removeAll()
     }
 
+    // Takes the text leaves that left the document off its list, all at once
+    // before the next is listed: one may be another document's by now, with
+    // edges and a layout node of that one's, or have come back.
+    fn dropLeft() {
+        if !leavesLeft {
+            return
+        }
+
+        leavesLeft = false
+        var kept = 0
+        for at in 0..<textLeaves.count {
+            let element = textLeaves[at]
+            if holds(element) && element.edges.listed {
+                textLeaves[kept] = element
+                kept += 1
+            }
+        }
+
+        while textLeaves.count > kept {
+            textLeaves.removeLast()
+        }
+    }
+
     // Lists a text leaf whose edges its neighbours decide.
     fn enlist(_ element: Element) {
         if element.measuring && !element.edges.listed && (InlineEdges.isFlattened(element, layout) || flowsText(element)) {
+            dropLeft()
             element.edges.bits = element.edges.bits | 8
             textLeaves.append(element)
             edgesStale = true
@@ -2985,7 +3056,9 @@ public final class Document: ContainerBoxes {
             return none
         }
 
-        let laid = layout.layout(of: id)
+        // As it was laid out: on whole pixels its size is of where it starts
+        // too, and containers of one size would answer differently.
+        let laid = layout.unroundedLayout(of: id)
         let width = laid.width - layout.resolvedPadding(of: id, .Left) - layout.resolvedPadding(of: id, .Right)
             - layout.resolvedBorder(of: id, .Left) - layout.resolvedBorder(of: id, .Right)
         let height = laid.height - layout.resolvedPadding(of: id, .Top) - layout.resolvedPadding(of: id, .Bottom)
@@ -6519,9 +6592,16 @@ public final class Document: ContainerBoxes {
     }
 
     // Whether what an element was handed is what its parent hands down now.
+    // One that is its own is right while it is made from that, and one that
+    // was its parent's only while it is that: what is above its parent's old
+    // one says nothing of its parent.
     static fn isHanded(_ element: Element) -> Bool {
         let given = element.parentLink?.handed
-        return element.handed === given || (element.handed != none && element.handed!.above === given)
+        if element.handsOwn {
+            return element.handed != none && element.handed!.above === given
+        }
+
+        return element.handed === given
     }
 
     // The element's shadows, the outer ones or the inset ones, last first,
@@ -7039,7 +7119,7 @@ public final class Document: ContainerBoxes {
         }
 
         let inside = covers(element, x, y)
-        if element.paint.clips && !Document.inside(paddingBox(of: element), x, y) {
+        if element.paint.clips && !isInPadding(element, x, y) {
             // On its border it is itself; what is in it is cut there.
             return isHit(element, x, y, shown) ? element : none
         }
@@ -7136,7 +7216,7 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        if element.paint.clips && !Document.inside(paddingBox(of: element), local.x, local.y) {
+        if element.paint.clips && !isInPadding(element, local.x, local.y) {
             // On its border it is itself; what is in it is cut there.
             return !withoutBox && isHit(element, local.x, local.y, shown) ? element : none
         }
@@ -7207,7 +7287,7 @@ public final class Document: ContainerBoxes {
     // under.
     fn hitStacked(_ stacked: StackedElement, _ point: PointF) -> Element? {
         for clip in stacked.clips {
-            if isPastClamp(clip, point.x, point.y) || (clip.paint.clips && !Document.inside(paddingBox(of: clip), point.x, point.y)) {
+            if isPastClamp(clip, point.x, point.y) || (clip.paint.clips && !isInPadding(clip, point.x, point.y)) {
                 return none
             }
         }
@@ -7228,7 +7308,7 @@ public final class Document: ContainerBoxes {
             let over = (element !== top && element.surfaceLink != none) || passesOver(element, x, y, shown)
             // On the border of one that clips, it is itself: what is in it
             // is cut there.
-            let cut = over || (element.paint.clips && !Document.inside(paddingBox(of: element), x, y))
+            let cut = over || (element.paint.clips && !isInPadding(element, x, y))
             if !cut && generated != none {
                 // Its '::after' is over its children, its '::before' under.
                 if let found = hitBox(.After, of: element, x, y, shown) {
@@ -7322,7 +7402,44 @@ public final class Document: ContainerBoxes {
     // several lines on one of its fragments, not between them.
     @inline(always)
     fn covers(_ element: Element, _ x: F32, _ y: F32) -> Bool {
-        return Document.inside(element.box, x, y) && (!element.paint.isInline || !layout.hasFragments || isOnFragment(element, x, y))
+        return Document.inside(element.box, x, y)
+            && (element.paint.radius <= 0 || isInCorners(element, x, y))
+            && (!element.paint.isInline || !layout.hasFragments || isOnFragment(element, x, y))
+    }
+
+    // Whether a point in an element's border box is inside the curve of the
+    // corner it is at (CSS Backgrounds 3 § 4.3). One on several lines has
+    // its corners at their ends, and is asked by its fragments alone.
+    @inline(never)
+    fn isInCorners(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        if element.paint.isInline && layout.hasFragments && element.layoutId.isValid && layout.fragmentCount(of: element.layoutId) > 1 {
+            return true
+        }
+
+        return element.paint.radii.fitted(to: element.box).holds(x - element.box.x, y - element.box.y, in: element.box)
+    }
+
+    // Whether a point is in the padding box an element that clips cuts what
+    // is in it to, inside the curves of its corners (`pushOverflowClip`).
+    fn isInPadding(_ element: Element, _ x: F32, _ y: F32) -> Bool {
+        let padding = paddingBox(of: element)
+        if !Document.inside(padding, x, y) {
+            return false
+        }
+
+        return element.paint.radius <= 0 || isInPaddingCorners(element, padding, x, y)
+    }
+
+    @inline(never)
+    fn isInPaddingCorners(_ element: Element, _ padding: RectF, _ x: F32, _ y: F32) -> Bool {
+        let box = element.box
+        let inner = element.paint.radii.fitted(to: box).inset(
+            left: padding.x - box.x,
+            top: padding.y - box.y,
+            right: box.x + box.width - padding.x - padding.width,
+            bottom: box.y + box.height - padding.y - padding.height
+        )
+        return inner.holds(x - padding.x, y - padding.y, in: padding)
     }
 
     @inline(never)
@@ -7433,7 +7550,10 @@ public final class Document: ContainerBoxes {
     /// Moves the focus to an element, or nowhere; whether it is there.
     ///
     /// Only a focusable element in this document can take it, and not one
-    /// that is leaving (`Element.leave()`) or disabled, or inside one. The element
+    /// that is leaving (`Element.leave()`) or disabled, or inside one, nor
+    /// one the last pass left undisplayed or hidden. One whose style is still
+    /// owed can, as what a dialog shows does while it opens; `update` takes
+    /// the focus off an element it finds hidden. The element
     /// losing it is asked first (`FocusEvent.cancel`) unless `force` says not
     /// to ask, and the one gaining it is told after. Where what heard the
     /// loss made it one that cannot take it — disabled it, took it out —
@@ -7532,13 +7652,52 @@ public final class Document: ContainerBoxes {
     }
 
     // Whether an element can have the focus now: a focusable one of this
-    // document that is not being removed, leaving or disabled.
+    // document that is not being removed, leaving, disabled or hidden. While
+    // a pass is owed, whether it is hidden is not known: the pass says it
+    // (`dropHiddenFocus`).
     private fn takesFocus(_ element: Element) -> Bool {
         if !element.focusable || !holds(element) || element.isLeaving || element.isWithinDisabled {
             return false
         }
 
+        if (owed & (Invalidation.Style | .Measure)).isEmpty && isHidden(element) {
+            return false
+        }
+
         return !removing.contains(where: { $0.contains(element) })
+    }
+
+    // Whether an element is one nobody sees, as its style was last applied:
+    // it or something it is in is not displayed, or it is not visible. One
+    // no style was applied to is not known to be.
+    fn isHidden(_ element: Element) -> Bool {
+        if element.applied != none && element.paint.hiddenByStyle {
+            return true
+        }
+
+        var at: Element? = element
+        while let current = at {
+            if current.applied != none && current.paint.skipped {
+                return true
+            }
+
+            at = current.parentLink
+        }
+
+        return Element.visibilityProperty.value(of: element) != .Visible
+    }
+
+    // Takes the focus off an element that the pass before hid, as HTML's
+    // focus fixup does: nothing has it then, and Tab goes on from where it
+    // was (`focusStart`).
+    fn dropHiddenFocus() {
+        guard let now = focusedElement else {
+            return
+        }
+
+        if holds(now) && isHidden(now) {
+            focus(none, force: true)
+        }
     }
 
     /// Moves the focus one step round the tab order, wrapping at either
@@ -7994,6 +8153,11 @@ public final class Document: ContainerBoxes {
         return target
     }
 
+    // Whether a press is moving the focus, which is before what it landed on
+    // hears of it: a data grid whose rows are filled in again as an edit
+    // loses the focus keeps what was under the pointer until then.
+    package internal(set) var isPressMovingFocus: Bool = false
+
     // The same, its position in the document's pixels.
     fn route(_ event: PointerEvent, on surface: Surface?) -> Element? {
         pointing = event
@@ -8032,6 +8196,7 @@ public final class Document: ContainerBoxes {
                 reach = current.parentLink
             }
 
+            isPressMovingFocus = true
             if let taking = nearest {
                 focus(taking)
             } else {
@@ -8046,6 +8211,7 @@ public final class Document: ContainerBoxes {
                 }
             }
 
+            isPressMovingFocus = false
             // So may what hears the focus move.
             under = stillHere(under)
             target = stillHere(target)
@@ -9045,6 +9211,7 @@ public final class Document: ContainerBoxes {
                     ran = ran | .Measure
                 }
 
+                dropHiddenFocus()
                 if wanted.contains(.Arrange) && owedPasses.contains(.Arrange) {
                     _ = arrange()
                     ran = ran | .Arrange
@@ -9138,13 +9305,7 @@ public final class Document: ContainerBoxes {
     fn applyResolved() -> Int {
         let rebuilt = applyCascade()
         if probes.isEmpty {
-            if generated != none {
-                if generated!.counting && generated!.countsStale {
-                    return rebuilt + recount()
-                }
-            }
-
-            return rebuilt
+            return rebuilt + recountStale()
         }
 
         return rebuilt + generate()
@@ -9170,7 +9331,13 @@ public final class Document: ContainerBoxes {
         var at = 0
         while at < updater.resolved.count {
             if let element = element(at: updater.resolved[at]) {
-                rebuilt += refreshThrough(element, force: false)
+                if element.applied == none {
+                    // What is in one that has just come was resolved too,
+                    // and comes after it.
+                    rebuilt += refresh(element, force: false) ? 1 : 0
+                } else {
+                    rebuilt += refreshThrough(element, force: false)
+                }
             }
 
             at += 1
@@ -9293,6 +9460,10 @@ public final class Document: ContainerBoxes {
 
         if let held = selecting {
             held.restyled(element, to: style)
+        }
+
+        if generated != none && generated!.counting && !generated!.countsStale && (restyled || language != element.computedParagraph.language) {
+            generated!.countsStale = language != element.computedParagraph.language || countsMoved(element.applied, style)
         }
 
         element.applied = style
@@ -9516,10 +9687,16 @@ public final class Document: ContainerBoxes {
         let isUndrawn = element.paint.undrawn
         let endsAtClamp = element.paint.endsAtClamp
         element.handed = handing(element, style, context, paragraph)
+        element.handsOwn = element.handed !== element.parentLink?.handed
         let painted = element.paint
         element.paint = paintOf(style, built, context, element.handed)
         if !reachStale && !Document.reachAlike(painted, element.paint) {
             reachStale = true
+        }
+
+        if generated != none && painted.skipped != element.paint.skipped {
+            // What is hidden counts nothing.
+            generated!.recountLater()
         }
 
         if element.paint.cornered {
@@ -10032,7 +10209,7 @@ public final class Document: ContainerBoxes {
     /// An element generates one where the pseudo-element's `content` is a
     /// list of strings, `attr()`s of the element, `counter()`s,
     /// `counters()` and quotes, or a `url()` alone (CSS Generated Content 3
-    /// § 1.1): `""` is a box with no text, `none` and `normal` are none, and
+    /// § 2): `""` is a box with no text, `none` and `normal` are none, and
     /// so is what no box is made of here (an image among other items, a
     /// gradient). The counters (`counter-reset`, `counter-increment`,
     /// `counter-set`) and the quotes' depth are counted over the document in
@@ -10132,25 +10309,28 @@ public final class Document: ContainerBoxes {
         }
 
         probes.removeAll(keepingCapacity: true)
-        if generated != none {
-            if generated!.counting {
-                rebuilt += recount()
-            }
-        }
-
+        markerStyles = none
+        rebuilt += recountStale()
         sweeping = outer
         // What was resolved here was applied here.
         styles.updater.forgetResolved()
         return rebuilt
     }
 
-    // Walks the document in order for the counters and quotes its boxes
-    // read (`GeneratedCounters`), and gives each such box its text: after a
-    // style pass, and only where a box's content counts. Out of line.
+    // Counts again where a box's content counts and what it counts moved;
+    // how many boxes that may have given another text.
+    fn recountStale() -> Int {
+        if generated == none || !generated!.countsStale {
+            return 0
+        }
+
+        return recount()
+    }
+
+    // The ids of the properties a count reads of an element besides its
+    // `display`, by the time it is asked whether one of them moved.
     @inline(never)
-    fn recount() -> Int {
-        let boxes = generated!
-        boxes.countsStale = false
+    fn nameCounters() {
         if counterProperties.isEmpty {
             counterProperties = [
                 styles.properties.intern("counter-reset"),
@@ -10159,11 +10339,33 @@ public final class Document: ContainerBoxes {
                 styles.properties.intern("quotes"),
             ]
         }
+    }
 
+    // Whether two styles of an element count differently: none is one that
+    // says nothing.
+    @inline(never)
+    fn countsMoved(_ before: ComputedStyle?, _ after: ComputedStyle) -> Bool {
+        for property in counterProperties {
+            if before?.value(of: property) != after.value(of: property) {
+                return true
+            }
+        }
+
+        return styles.namesListItems && before?.value(of: builder.display) != after.value(of: builder.display)
+    }
+
+    // Walks the document in order for the counters and quotes its boxes
+    // read (`GeneratedCounters`), and gives each such box its text: after a
+    // style pass, and only where a box's content counts and something the
+    // walk reads moved (`GeneratedBoxes.countsStale`). Out of line.
+    @inline(never)
+    fn recount() -> Int {
+        let boxes = generated!
+        boxes.countsStale = false
+        boxes.walks += 1
         // The predefined styles alone where no sheet defined one: a table
         // made only for a document that counts.
         let counters = GeneratedCounters(styles.rules.counterStyles(on: ConditionGroups.document) ?? CounterStyleTable(), styles.values)
-        var counting = false
         var rebuilt = 0
         var stack = [root]
         var depths = [0]
@@ -10182,7 +10384,6 @@ public final class Document: ContainerBoxes {
                     counters.enter(depth + 1)
                     count(box, counters, depth + 1)
                     if reword(box, element, counters, depth + 1) {
-                        counting = true
                         rebuilt += 1
                     }
                 }
@@ -10191,7 +10392,6 @@ public final class Document: ContainerBoxes {
                     counters.enter(depth + 1)
                     count(box, counters, depth + 1)
                     if reword(box, element, counters, depth + 1) {
-                        counting = true
                         rebuilt += 1
                     }
                 }
@@ -10212,13 +10412,14 @@ public final class Document: ContainerBoxes {
 
             if element is GeneratedBox {
                 if reword(element, element.parentLink!, counters, depth) {
-                    counting = true
                     rebuilt += 1
                 }
             }
         }
 
-        boxes.counting = counting
+        // One in something hidden counts too: it is given its text once that
+        // is shown, by a pass that may restyle none of them.
+        boxes.counting = boxes.pairs.contains(where: { _, pair in pair.counts })
         return rebuilt
     }
 
@@ -10423,7 +10624,11 @@ public final class Document: ContainerBoxes {
                     type = styles.values.components(of: value)
                 }
 
-                read = GeneratedContent.marker(type)
+                if markerStyles == none {
+                    markerStyles = styles.rules.counterStyles(on: ConditionGroups.document) ?? CounterStyleTable()
+                }
+
+                read = GeneratedContent.marker(type, in: markerStyles!)
                 if let value = own.value(of: listStyleImage) {
                     if let drawn = GeneratedContent.markerImage(styles.values.components(of: value)) {
                         if images.handle(named: drawn.image!) != none {
@@ -10464,11 +10669,21 @@ public final class Document: ContainerBoxes {
             let boxes = generated ?? GeneratedBoxes()
             generated = boxes
             boxes.counting = true
+            boxes.countsStale = boxes.countsStale || existing?.content != read || read.readsAttributes
+            nameCounters()
         }
 
         if let box = existing {
+            if !read.counts {
+                if box.content?.counts ?? false {
+                    // One quote less for those after it.
+                    generated!.recountLater()
+                }
+
+                box.spoken = read.spoken
+            }
+
             box.content = read
-            box.spoken = none
             if box.text != text {
                 box.text = text
             }
@@ -10495,6 +10710,7 @@ public final class Document: ContainerBoxes {
 
         let made = GeneratedBox(pseudo, of: element)
         made.content = read
+        made.spoken = read.spoken
         made.text = text
         made.node = styles.tree.createPseudo(pseudo, of: element.node)
         made.documentLink = self
@@ -10546,6 +10762,8 @@ public final class Document: ContainerBoxes {
     fn drop(_ box: GeneratedBox) {
         let pseudo = box.pseudo
         let element = box.parentLink!
+        // What it counted, and its own counters, are gone.
+        generated!.recountLater()
         unhouse(box)
         if element.layoutId.isValid {
             _ = layout.removeChild(element.layoutId, box.layoutId)
@@ -10790,7 +11008,12 @@ public final class Document: ContainerBoxes {
         unplacedCount += made.count
         regrafted += 1
         selecting?.reordered()
-        restructured()
+        if !cold {
+            unplaced.append(element.node)
+            reshaped.inserted(element.node, in: styles.tree)
+        }
+
+        reshape()
         for each in made {
             each.owedPasses = .None
             each.invalidate(.Measure)
@@ -10814,7 +11037,7 @@ public final class Document: ContainerBoxes {
             if awaited {
                 for each in made {
                     if each.awaitsArrival && holds(each) {
-                        each.arrived(in: self)
+                        each.arrived()
                     }
                 }
             }
@@ -10987,7 +11210,7 @@ public final class Document: ContainerBoxes {
 
             if generated != none {
                 // What follows it counts from what is left.
-                generated!.countsStale = generated!.counting
+                generated!.recountLater()
             }
 
             if let owner = element.parentLink {
@@ -11012,7 +11235,13 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        let parentNode = styles.tree.parent(of: element.node)
+        let index = parentNode.isValid ? styles.tree.indexInParent(of: element.node) : 0
         styles.tree.remove(element.node)
+        if parentNode.isValid && !cold {
+            reshaped.removed(from: parentNode, at: index, in: styles.tree)
+        }
+
         if stacking != none {
             // Each placement off the document's table, by its layout node's
             // index, which another element may have next.
@@ -11052,6 +11281,11 @@ public final class Document: ContainerBoxes {
                 each.edges.bits = each.edges.bits & ~16
             }
 
+            if leaving {
+                leavesLeft = leavesLeft || each.edges.listed
+                each.edges = InlineEdges()
+            }
+
             each.node = .invalid
             each.layoutId = .invalid
             each.measuring = false
@@ -11072,7 +11306,7 @@ public final class Document: ContainerBoxes {
         }
 
         regrafted += 1
-        restructured()
+        reshape()
     }
 
     // Takes from every element what it holds of this document, as it goes:
@@ -11143,7 +11377,12 @@ public final class Document: ContainerBoxes {
     }
 
     fn moved(_ element: Element, to index: Int) {
+        let from = styles.tree.indexInParent(of: element.node)
         styles.tree.move(element.node, to: index)
+        if !cold && from != index {
+            reshaped.moved(element.node, from: from, in: styles.tree)
+        }
+
         if let owner = element.parentLink {
             owner.invalidate(.Measure)
             if element.layoutId.isValid && element.surfaceLink == none {
@@ -11153,7 +11392,7 @@ public final class Document: ContainerBoxes {
         }
 
         selecting?.reordered()
-        restructured()
+        reshape()
     }
 
     fn descendants(of element: Element) -> Element[] {
@@ -11196,53 +11435,104 @@ public final class Document: ContainerBoxes {
     // counted as they were attached, so the tree grows once by exactly that
     // many rather than doubling its way there one attachment at a time —
     // each node is over a kilobyte — then made parents first, each where it
-    // sits among its siblings. The walk is the whole tree, which is what the
-    // cold style pass that any attachment owes walks anyway.
+    // sits among its siblings. The walk is the whole tree in a cold pass,
+    // which walks that anyway, and otherwise of the parents something was put
+    // in, and of what was.
     fn placeLayout() {
         if unplacedCount == 0 {
+            unplaced.removeAll(keepingCapacity: true)
             return
         }
 
         layout.reserve(unplacedCount)
-        placeChildren(of: root)
+        if lastWasCold {
+            placeChildren(of: root)
+        } else {
+            for node in unplaced {
+                guard let top = element(at: node), let owner = top.parentLink else {
+                    continue
+                }
+
+                if top.layoutId.isValid {
+                    continue
+                }
+
+                // One in what was put in too is placed with that.
+                if owner.layoutId.isValid {
+                    placeNew(in: owner)
+                }
+            }
+        }
+
+        unplaced.removeAll(keepingCapacity: true)
         unplacedCount = 0
+    }
+
+    // Gives the children of an element the nodes they lack, and what is in
+    // those.
+    fn placeNew(in owner: Element) {
+        var made: Element[] = []
+        for at in 0..<owner.childCount {
+            if !owner.child(at: at).layoutId.isValid {
+                made.append(owner.child(at: at))
+            }
+        }
+
+        placeOwn(owner)
+        var depth = 1
+        var above = owner.parentLink
+        while let next = above {
+            depth += 1
+            above = next.parentLink
+        }
+
+        for child in made {
+            placeChildren(of: child, at: depth)
+        }
+    }
+
+    // One element's children, in order. A surface's root is laid out on its
+    // own (`createSurface`): it has a node and no place among its parent's.
+    // A `::before` is before them all.
+    @inline(always)
+    fn placeOwn(_ element: Element) {
+        var laid = 0
+        if generated != none {
+            laid = generated!.offset(of: element)
+        }
+
+        for at in 0..<element.childCount {
+            let child = element.child(at: at)
+            let own = child.surfaceLink != none
+            if !child.layoutId.isValid {
+                child.layoutId = layout.createNode()
+                if !own {
+                    layout.insertChild(element.layoutId, child.layoutId, at: laid)
+                }
+            }
+
+            if !own {
+                laid += 1
+            }
+        }
     }
 
     // Every element's children given the nodes they lack, in order, parents
     // first: a walk in document order that climbs by each element's parent
     // and place among its siblings, so it needs no stack and so neither
     // allocates nor runs out of one on a deep tree.
-    fn placeChildren(of top: Element) {
+    // `at` is how deep the top is, the root being at 0.
+    fn placeChildren(of top: Element, at start: Int = 0) {
         var element = top
-        var depth = 0
+        var depth = start
         if top === root {
             deepest = 0
+        } else if start > deepest {
+            deepest = start
         }
 
         while true {
-            // A surface's root is laid out on its own (`createSurface`): it
-            // has a node and no place among its parent's. A `::before` is
-            // before them all.
-            var laid = 0
-            if generated != none {
-                laid = generated!.offset(of: element)
-            }
-
-            for at in 0..<element.childCount {
-                let child = element.child(at: at)
-                let own = child.surfaceLink != none
-                if !child.layoutId.isValid {
-                    child.layoutId = layout.createNode()
-                    if !own {
-                        layout.insertChild(element.layoutId, child.layoutId, at: laid)
-                    }
-                }
-
-                if !own {
-                    laid += 1
-                }
-            }
-
+            placeOwn(element)
             if element.childCount > 0 {
                 element = element.child(at: 0)
                 depth += 1
@@ -11303,13 +11593,33 @@ public final class Document: ContainerBoxes {
     // applied: a host that went to `styles` rather than to the document.
     var engineOwes: Invalidation => styles.updater.resolved.isEmpty ? .None : .Style
 
-    // A change to the shape of the tree, to the sheets or to an `@media`
-    // verdict: the next style pass resolves everything.
+    // A change to the sheets or to an `@media` verdict: the next style pass
+    // resolves everything.
     fn restructured() {
         cold = true
+        changes.removeAll(keepingCapacity: true)
+        reshaped.clear()
+        reshape()
+    }
+
+    // A change to the shape of the tree, which the next style pass is told
+    // (`reshaped`): what is settled over the whole of it is so again.
+    fn reshape() {
+        generated?.recountLater()
         edgesStale = true
         floatsStale = true
-        changes.removeAll(keepingCapacity: true)
+        owedPasses = owedPasses | .Style
+    }
+
+    // An element's text came or went, which only `:empty` asks after, and
+    // whether its lines are beside a float.
+    fn textPresenceMoved(_ element: Element) {
+        if !cold {
+            reshaped.emptied.append(element.node)
+        }
+
+        edgesStale = true
+        floatsStale = true
         owedPasses = owedPasses | .Style
     }
 
@@ -11462,6 +11772,8 @@ public final class Document: ContainerBoxes {
     /// One that asks during a frame has its first `onFrame` at the next, one
     /// whose own has just answered false among them. A
     /// press held long enough raises its `LongPressEvent` (`gestures`).
+    /// Last, each transition and animation that has run out is told of
+    /// (`TransitionEndedEvent`, `AnimationEndedEvent`).
     /// What moved is owed the passes it makes stale, which the next
     /// `update` runs; with nothing moving, nothing is done. A host drives
     /// one call per document, however many windows show it; a test steps a
@@ -11485,13 +11797,69 @@ public final class Document: ContainerBoxes {
     public fn advance(to now: Duration) {
         time = now
         let seconds = now.inSeconds
-        if styles.animator.isIdle {
+        let animator = styles.animator
+        animator.keepsEnded = EventRouter.endsHeard.load(ordering: .Relaxed)
+        if animator.isIdle {
             // Whatever a change starts in the next style pass starts now.
             styles.updater.now = seconds
         } else {
             styles.updater.advance(to: seconds)
         }
 
+        if animator.ended.isEmpty {
+            tick(now)
+            return
+        }
+
+        // The elements, before anything changes the tree.
+        var ended: (element: Element, motion: Animator.EndedMotion)[] = []
+        for motion in animator.takeEnded() {
+            if let element = element(at: StyleNodeId(motion.slot)) {
+                ended.append((element: element, motion: motion))
+            }
+        }
+
+        tick(now)
+        for each in ended {
+            tellEnded(each.element, each.motion)
+        }
+    }
+
+    // Raises the event of a transition or an animation that ran out, at the
+    // element it was of, or the one whose box it moved; not where a handler
+    // before it took that out.
+    fn tellEnded(_ element: Element, _ motion: Animator.EndedMotion) {
+        var target = element
+        var pseudo = PseudoElement.None
+        if let box = element as? GeneratedBox {
+            guard let owner = box.parentLink else {
+                return
+            }
+
+            target = owner
+            pseudo = box.pseudo
+        }
+
+        guard let home = target.documentLink else {
+            return
+        }
+
+        if home !== self {
+            return
+        }
+
+        if motion.isAnimation {
+            if EventRouter.hears(AnimationEndedEvent.self, at: target) {
+                EventRouter.raise(AnimationEndedEvent(name: motion.name, pseudo: pseudo), at: target)
+            }
+        } else if EventRouter.hears(TransitionEndedEvent.self, at: target) {
+            EventRouter.raise(TransitionEndedEvent(property: motion.name, pseudo: pseudo), at: target)
+        }
+    }
+
+    // What is on the document's time beside the styles: what leaves and
+    // glides, the selection, a press held, and who asked for frames.
+    fn tick(_ now: Duration) {
         if let held = motion {
             if !held.leaving.isEmpty {
                 endLeaves(held)

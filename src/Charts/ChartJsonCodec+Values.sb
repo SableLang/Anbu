@@ -304,7 +304,7 @@ extension ChartJsonCodec {
 
                     value = known
                 } else if written.hasPrefix("path://") {
-                    throw wrong(path(key), "a symbol's name or path://")
+                    throw wrong(path(key), "path data that can be read after path://")
                 } else {
                     try warn(at: path(key), "'\(written)' is not a name this reader knows: left out")
                 }
@@ -636,7 +636,13 @@ extension ChartJsonCodec {
         value = node
     }
 
-    // A node of a tree, in the object open at the top, and its children.
+    // How deep a value may be in the JSON: what the parser reads.
+    static var deepest: Int => ParseOptions().maxDepth
+
+    // A node of a tree, in the object open at the top, and its children. A
+    // child is two levels of JSON further in than its parent, so a tree has
+    // fewer levels than JSON may have: what is below is left out, before a
+    // call for each level of it runs out of stack.
     fn treeNode(_ given: HierarchyNode?) throws(ChartJsonError) -> HierarchyNode {
         var name = given?.name ?? ""
         var id = given?.id
@@ -654,7 +660,13 @@ extension ChartJsonCodec {
         try bool("collapsed", &collapsed)
         let node = reading ? HierarchyNode(name, value: value, id: id, color: colour) : given!
         node.collapsed = collapsed ?? false
-        let count = try enterList("children", reading || node.children.isEmpty ? none : node.children.count)
+        // The object open at the top is as deep as there are frames.
+        let cut = !reading && !node.children.isEmpty && frames.count + 2 > ChartJsonCodec.deepest
+        if cut {
+            try warn(at: path("children"), "nodes nested deeper than JSON is read, \(ChartJsonCodec.deepest) levels: left out")
+        }
+
+        let count = try enterList("children", reading || cut || node.children.isEmpty ? none : node.children.count)
         for index in 0..<count {
             try enterItem(index)
             let child = try treeNode(reading ? none : node.children[index])
@@ -676,7 +688,7 @@ extension ChartJsonCodec {
 
     // The datasets: each a `ChartData`.
     fn datasets(_ key: String, _ value: inout ChartData[]?) throws(ChartJsonError) {
-        let count = try enterList(key, value?.count)
+        let count = try enterList(key, value?.count, objects: true)
         if count < 0 {
             return
         }
@@ -705,9 +717,11 @@ extension ChartJsonCodec {
     // Data, in the object open at the top, as ECharts' dataset writes it
     // by columns: `dimensions`, each column's name and type (and a category
     // column's names, in the order of their codes), and `source`, each
-    // column's values under its name. A row's own name and colour are
-    // `[row, value]` pairs in `names` and `colors`, and where rows were
-    // dropped from its front, `firstSequence` is the first row's number.
+    // column's values under its name; a second column of a name is under
+    // another key, which its dimension gives as `source`. A row's own name
+    // and colour are `[row, value]` pairs in `names` and `colors`, a ring's
+    // rows at most are `capacity`, and where rows were dropped from its
+    // front, `firstSequence` is the first row's number.
     fn chartDataBody(_ given: ChartData?) throws(ChartJsonError) -> ChartData {
         if reading {
             return try readData()
@@ -720,16 +734,14 @@ extension ChartJsonCodec {
 
         var dimensions: JsonValue[] = []
         var source: Member[] = []
-        var seen: [String: Bool] = [:]
+        let keys = sourceKeys(of: data)
         for index in 0..<data.columnCount {
             let column = data.column(at: index)
-            if seen[column.name] != none {
-                try warn(at: path("source") + "." + column.name, "a second column of this name, which a dataset's source cannot hold: left out")
-                continue
+            var described = [member("name", text(column.name)), member("type", text(column.type.name))]
+            if keys[index] != column.name {
+                described.append(member("source", text(keys[index])))
             }
 
-            seen[column.name] = true
-            var described = [member("name", text(column.name)), member("type", text(column.type.name))]
             if column.type == .Category {
                 var names: JsonValue[] = []
                 for name in column.categories {
@@ -740,11 +752,15 @@ extension ChartJsonCodec {
             }
 
             dimensions.append(object(described))
-            source.append(member(column.name, try values(column, path("source") + "." + column.name)))
+            source.append(member(keys[index], try values(column, path("source") + "." + keys[index])))
         }
 
         put("dimensions", array(dimensions))
         put("source", object(source))
+        if data.ringCapacity > 0 {
+            put("capacity", integer(data.ringCapacity))
+        }
+
         if data.firstSequence != 0 {
             put("firstSequence", integer(data.firstSequence))
         }
@@ -786,9 +802,36 @@ extension ChartJsonCodec {
         return data
     }
 
+    // The key each column's values are under: its name, and for a second
+    // column of a name one that no column is called.
+    fn sourceKeys(of data: ChartData) -> String[] {
+        var taken: [String: Bool] = [:]
+        for index in 0..<data.columnCount {
+            taken[data.column(at: index).name] = true
+        }
+
+        var keys: String[] = []
+        var given: [String: Bool] = [:]
+        for index in 0..<data.columnCount {
+            let name = data.column(at: index).name
+            var key = name
+            var number = index
+            while given[key] != none || (key != name && taken[key] != none) {
+                key = "\(name)#\(number)"
+                number += 1
+            }
+
+            given[key] = true
+            keys.append(key)
+        }
+
+        return keys
+    }
+
     // A column's values as JSON: numbers (or the binary form's column), an
     // integer column's integers, an instant as RFC 3339 writes it, a
-    // category by its name; null for a missing one.
+    // category by its name; null for a missing one, and, with a warning, for
+    // a category's code that has no name.
     fn values(_ column: DataColumn, _ at: String) throws(ChartJsonError) -> JsonValue {
         if column.type == .Number {
             return try json(column, at)
@@ -803,8 +846,11 @@ extension ChartJsonCodec {
                 items.append(integer(Int(column.integer(at: row))))
             } else if column.type == .Time {
                 items.append(text(column.instant(at: row)!.toString()))
+            } else if let name = column.category(at: row) {
+                items.append(text(name))
             } else {
-                items.append(text(column.category(at: row)!))
+                try warn(at: at + "[\(row)]", "the code \(column.integer(at: row)), which its column has no name for: written as a missing value")
+                items.append(null())
             }
         }
 
@@ -813,6 +859,12 @@ extension ChartJsonCodec {
 
     // Reads data from the object open at the top.
     fn readData() throws(ChartJsonError) -> ChartData {
+        var ring: Int? = none
+        try int("capacity", &ring)
+        if ring != none && ring! < 1 {
+            throw wrong(path("capacity"), "how many rows it holds at most, 1 or more")
+        }
+
         let data = ChartData()
         let dimensionsAt = path("dimensions")
         guard let described = take("dimensions") else {
@@ -833,15 +885,28 @@ extension ChartJsonCodec {
         var rows = -1
         for index in 0..<listed.count {
             let at = dimensionsAt + "[\(index)]"
-            try push(listed[index], at)
             var name = ""
             var typeName: String? = none
             var categories: String[]? = none
-            try string("name", required: &name)
-            try string("type", &typeName)
-            try strings("categories", &categories)
-            try closed(frames.removeLast())
-            guard let type = DimensionType.parse(typeName ?? "number") else {
+            var key: String? = none
+            if let written = asText(listed[index]) {
+                // ECharts' short form of a dimension: its name alone.
+                name = written
+            } else {
+                try push(listed[index], at)
+                try string("name", required: &name)
+                try string("type", &typeName)
+                try strings("categories", &categories)
+                try string("source", &key)
+                try closed(frames.removeLast())
+            }
+
+            let under = key ?? name
+            guard let given = take(under) else {
+                throw .Missing(path: path(under))
+            }
+
+            guard let type = DimensionType.parse(typeName ?? ChartJsonCodec.typeOf(given)) else {
                 throw wrong(at + ".type", "number, integer, time or category")
             }
 
@@ -850,13 +915,9 @@ extension ChartJsonCodec {
                 column.declare(each)
             }
 
-            guard let given = take(name) else {
-                throw .Missing(path: path(name))
-            }
-
-            let count = try fill(column, given, path(name))
+            let count = try fill(column, given, path(under))
             if rows >= 0 && count != rows {
-                throw wrong(path(name), "\(rows) values, as the columns before it have")
+                throw wrong(path(under), "\(rows) values, as the columns before it have")
             }
 
             rows = count
@@ -870,6 +931,14 @@ extension ChartJsonCodec {
             if given < 0 || given > Int.max - held {
                 throw wrong(path("firstSequence"), "the number of its first row, from 0")
             }
+        }
+
+        if let most = ring {
+            if most < held {
+                throw wrong(path("capacity"), "room for its \(held) rows")
+            }
+
+            data.makeRing(of: most)
         }
 
         data.held = held
@@ -887,6 +956,18 @@ extension ChartJsonCodec {
         return data
     }
 
+    // The type of a column that says none: categories where its first value
+    // that is there is a text, numbers else.
+    static fn typeOf(_ values: JsonValue) -> String {
+        for each in itemsOf(values) {
+            if !isNull(each) {
+                return asText(each) == none ? "number" : "category"
+            }
+        }
+
+        return "number"
+    }
+
     // Reads `[row, value]` pairs under a key, each row less than `rows`:
     // `each` is given both, and the pair's place in the list.
     fn pairs(_ key: String, _ rows: Int, _ each: (Int, JsonValue, Int) throws(ChartJsonError) -> Void) throws(ChartJsonError) {
@@ -899,7 +980,7 @@ extension ChartJsonCodec {
 
             let row = try integerOf(pair[0], itemPath(index) + "[0]")
             if row < 0 || row >= rows {
-                throw wrong(itemPath(index) + "[0]", "a row of the data, 0 to \(rows - 1)")
+                throw wrong(itemPath(index) + "[0]", rows == 0 ? "a row of the data, which has none" : "a row of the data, 0 to \(rows - 1)")
             }
 
             try each(row, pair[1], index)
@@ -932,14 +1013,28 @@ extension ChartJsonCodec {
             if isNull(one) {
                 column.appendNumber(.nan)
             } else if column.type == .Integer {
-                column.appendInteger(I64(try integerOf(one, at + "[\(index)]")))
+                let number = I64(try integerOf(one, at + "[\(index)]"))
+                if number == .min {
+                    // What the column holds for a missing value.
+                    try warn(at: at + "[\(index)]", "\(number), which a column of whole numbers cannot hold: read as a missing value")
+                }
+
+                column.appendInteger(number)
             } else if column.type == .Time {
-                let written = try textOf(one, at + "[\(index)]")
+                guard let written = asText(one) else {
+                    throw wrong(at + "[\(index)]", "an instant, as RFC 3339 writes one")
+                }
+
                 let moment = try UtcDateTime.parse(written) catch {
                     throw wrong(at + "[\(index)]", "an instant, as RFC 3339 writes one")
                 }
 
-                column.appendInteger(DataValue.nanoseconds(moment) ?? .min)
+                let held = DataValue.nanoseconds(moment)
+                if held == none {
+                    try warn(at: at + "[\(index)]", "'\(written)', which a column of instants cannot hold (1677 to 2262): read as a missing value")
+                }
+
+                column.appendInteger(held ?? .min)
             } else {
                 column.appendCode(column.intern(try textOf(one, at + "[\(index)]")))
             }
