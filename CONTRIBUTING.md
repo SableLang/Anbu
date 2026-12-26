@@ -66,6 +66,14 @@ images of a golden that did not match, and `trace.html`, each step of the test
 with the element tree, the accessible tree and the frame it came to. A bare
 `expect` or a crash leaves no trace: run the test again with `ANBU_TRACE=1`.
 
+## Results that may be dropped
+
+A public function that does something and gives back only whether it did, or
+how much, is `@discardable`: `document.moveFocus(.Next)` is a statement. One
+whose result is the point is not: a question, a value it made, a count that
+says whether the caller has more to do. What starts a listener gives back a
+`Subscription`, and is `@discardable`, as one that is to stay needs no keeping.
+
 ## Adding a module
 
 1. Make `src/<Name>/` with an index file `src/<Name>/<Name>.sb` holding the
