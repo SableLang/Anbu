@@ -2,6 +2,10 @@
 
 Programs built on the toolkit.
 
+- [`hello`](hello): the smallest program that shows something, the first
+  program of [README.md](../README.md): a line of text and a button, written
+  to `hello.png`. CI runs it.
+
 - [`startup`](startup): a program that links every module and checks what
   must hold before its `main` — the controls' themes made, every property
   key listed — with its own statics reaching Anbu's in the orders that
@@ -31,6 +35,6 @@ Programs built on the toolkit.
   drawn to a PNG under `target/terminal` at each place marked in them. CI
   runs it.
 
-The first application to write, once there is something to mount, is the one
-#359's last "Done when" item asks for: an application on Anbu and the
-platform's window host, with no engine anywhere in it.
+The example that opens a window is in the repository of the window host:
+[`examples/ui-window`](https://github.com/SableLang/Platform/tree/master/examples/ui-window)
+of SableLang/Platform.
