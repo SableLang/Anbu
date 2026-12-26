@@ -16,95 +16,264 @@ import Sable.Text
 enum LspMarkup {
     // ---- Completion -------------------------------------------------------
 
-    // What may be written at the offset: an element's name after '<'; a
-    // member of the document's after '@' — a '@param', an '@inject', or a
-    // 'let', 'var' or 'fn' of its '@code'; an attribute inside a start tag —
-    // a property of its element's type, or a component's '@param'; and a
-    // class of the workspace's inside 'class="…"'.
-    static fn complete(_ text: LspText, _ offset: Int, _ analysis: LspAnalysis) -> JsonValue[] {
+    // What may be written at the offset: an element's name after '<', and
+    // after '</' that of the one that is open; a name of the document's after
+    // '@' — what a block round it binds, a '@param', an '@inject', or a
+    // 'let', 'var' or 'fn' of its '@code'; an attribute inside a start tag;
+    // and in an attribute's value a class, or what its type has a word for.
+    // Nothing in Sable or in a comment. In a '<style>' it is `LspSheet`'s.
+    static fn complete(_ text: LspText, _ offset: Int, path: String, _ analysis: LspAnalysis) -> JsonValue[] {
         let start = LspMarkup.wordStart(text.bytes, offset, dots: true)
-        let before = start > 0 ? text.bytes[start - 1] : 0
         let written = text.range(TextSpan(from: start, to: offset))
-        var items: JsonValue[] = []
-        if before == 0x3C {
-            for type in LspMarkup.sortedTypes(analysis) {
-                let component = analysis.path(ofComponent: type.name)
-                items.append(LanguageServer.item(type.name, kind: 7, detail: component != none ? "component" : "element", over: written))
-            }
-
-            return items
-        }
-
-        let tree = AxmlParser.parse(text.text)
-        if before == 0x40 {
-            for parameter in LspMarkup.parameters(of: tree) {
-                items.append(LanguageServer.item(parameter.name.text, kind: 6, detail: LspMarkup.declaration(parameter), over: written))
-            }
-
-            for member in LspCodeMember.members(of: tree) {
-                items.append(LanguageServer.item(member.name, kind: member.keyword == "fn" ? 3 : 5, detail: member.declaration, over: written))
-            }
-
-            return items
-        }
-
+        let tree = AxmlParser.parse(text.text, path: path)
         guard let token = LspMarkup.tokenBefore(tree, start) else {
-            return items
+            return []
+        }
+
+        let kind = AxmlKind.of(token.kind)
+        // The default of a '@param' is text to the parser.
+        let isDefault = kind == .TextToken && LspMarkup.ancestors(token).contains(where: { ParamDirectiveSyntax.cast($0) != none })
+        let isSable = isDefault || kind == .ExpressionToken || kind == .CodeToken || kind == .TypeToken
+        if isSable && start <= token.span.end && text.bytes[start - 1] > 0x20 || LspSheet.isInComment(tree, start, opening: "<!--", closing: "-->") {
+            return []
+        }
+
+        let before = text.bytes[start - 1]
+        if before == 0x40 {
+            return LspMarkup.names(at: start, in: tree).map({ LanguageServer.item($0.name, kind: $0.kind, detail: $0.detail, over: written) })
+        }
+
+        var value: QuotedAttributeValueSyntax? = none
+        for ancestor in LspMarkup.ancestors(token) {
+            if let quoted = QuotedAttributeValueSyntax.cast(ancestor) {
+                if quoted.closeQuote.isMissing || quoted.closeQuote.span.end > start {
+                    value = quoted
+                    break
+                }
+            }
+        }
+
+        if value == none && before == 0x3C {
+            return LspMarkup.sortedTypes(analysis).map({ LanguageServer.item($0.name, kind: 7, detail: analysis.path(ofComponent: $0.name) != none ? "component" : "element", over: written) })
+        }
+
+        if value == none && before == 0x2F && start > 1 && text.bytes[start - 2] == 0x3C {
+            return LspMarkup.openElement(tree, before: start - 2).map({ [LanguageServer.item($0, kind: 7, detail: "the element that is open", over: written)] }) ?? []
         }
 
         guard let tag = LspMarkup.openStartTag(token, start) else {
-            return items
+            return []
         }
 
-        // In an attribute's value: a class, in 'class'.
-        for ancestor in LspMarkup.ancestors(token) {
-            if let value = QuotedAttributeValueSyntax.cast(ancestor) {
-                let closed = !value.closeQuote.isMissing && value.closeQuote.span.end <= start
-                if closed {
-                    break
-                }
-
-                if let attribute = AttributeSyntax.cast(ancestor.parent!) {
-                    if attribute.name.text == "class" {
-                        let whole = text.range(TextSpan(from: LspMarkup.classStart(text.bytes, offset), to: offset))
-                        for name in analysis.classes {
-                            items.append(LanguageServer.item(name, kind: 7, detail: "class", over: whole))
-                        }
-                    }
-                }
-
-                return items
+        if let quoted = value {
+            guard let attribute = AttributeSyntax.cast(quoted.node.parent ?? quoted.node) else {
+                return []
             }
+
+            let whole = text.range(TextSpan(from: LspMarkup.classStart(text.bytes, offset), to: offset))
+            if attribute.name.text == "class" {
+                return analysis.classes(besides: offset, in: path).map({ LanguageServer.item($0, kind: 7, detail: "class", over: whole) })
+            }
+
+            return LspMarkup.values(of: attribute.name.text, tag.name.text, analysis.types).map({ LanguageServer.item($0, kind: 12, detail: attribute.name.text, over: whole) })
         }
 
-        let name = tag.name.text
-        guard let type = LspMarkup.type(named: name, analysis.types) else {
-            return items
-        }
+        return LspMarkup.attributes(of: tag.name.text, after: text.slice(start, offset), analysis.types).map({ LanguageServer.item($0.name, kind: $0.kind, detail: $0.detail, over: written) })
+    }
 
-        var taken: String[] = []
-        for parameter in type.parameters {
-            taken.append(parameter.name)
-            items.append(LanguageServer.item(parameter.name, kind: 10, detail: parameter.typeName.isEmpty ? "parameter" : parameter.typeName, over: written))
-        }
-
-        for property in type.properties {
-            if taken.contains(property.name) {
+    // The text of the '<style>' an offset is in, and where it starts.
+    static fn style(at offset: Int, in text: LspText) -> (text: LspText, base: Int)? {
+        for node in AxmlParser.parse(text.text).root.descendantNodes() {
+            guard let block = StyleBlockSyntax.cast(node) else {
                 continue
             }
 
-            taken.append(property.name)
-            items.append(LanguageServer.item(property.name, kind: 10, detail: type.valueType(of: property).name, over: written))
+            let opened = block.startTag.closing
+            if opened.isMissing || AxmlKind.of(opened.kind) != .GreaterThanToken {
+                continue
+            }
+
+            let end = block.endTag.map({ $0.lessThanSlash.span.start }) ?? text.bytes.count
+            if opened.span.end <= offset && offset <= end {
+                return (text: LspText(text.slice(opened.span.end, end)), base: opened.span.end)
+            }
         }
 
-        return items
+        return none
+    }
+
+    // What '@' may name at an offset, each with the protocol's number for
+    // what it is; a name an inner one hides is there once.
+    static fn names(at offset: Int, in tree: SyntaxTree) -> (name: String, kind: Int, detail: String)[] {
+        var found: (name: String, kind: Int, detail: String)[] = []
+        for local in LspMarkup.locals(at: offset, in: tree) {
+            if !found.contains(where: { $0.name == local.name }) {
+                found.append((name: local.name, kind: 6, detail: local.binder))
+            }
+        }
+
+        let hiding = found
+        for parameter in LspMarkup.parameters(of: tree) {
+            if !hiding.contains(where: { $0.name == parameter.name.text }) {
+                found.append((name: parameter.name.text, kind: 6, detail: LspMarkup.declaration(parameter)))
+            }
+        }
+
+        for member in LspCodeMember.members(of: tree) {
+            if !hiding.contains(where: { $0.name == member.name }) {
+                found.append((name: member.name, kind: member.keyword == "fn" ? 3 : 5, detail: member.declaration))
+            }
+        }
+
+        return found
+    }
+
+    // The names the blocks round an offset bind there, the innermost first:
+    // the item and the index of an '@for', the item of an '@rows', each in its
+    // body, and a 'let:' in what its element holds.
+    static fn locals(at offset: Int, in tree: SyntaxTree) -> (name: String, span: TextSpan, binder: String)[] {
+        var found: (name: String, span: TextSpan, binder: String)[] = []
+        guard let token = LspMarkup.tokenBefore(tree, offset) else {
+            return found
+        }
+
+        for node in LspMarkup.ancestors(token) {
+            if let loop = ForSyntax.cast(node) {
+                if LspMarkup.isInside(loop.body, offset) {
+                    for name in [loop.index, loop.identifier] {
+                        if let each = name, !each.isMissing {
+                            found.append((name: each.text, span: each.span, binder: "@for"))
+                        }
+                    }
+                }
+            } else if let rows = RowsSyntax.cast(node) {
+                if LspMarkup.isInside(rows.body, offset) && !rows.identifier.isMissing {
+                    found.append((name: rows.identifier.text, span: rows.identifier.span, binder: "@rows"))
+                }
+            } else if let element = ElementSyntax.cast(node) {
+                let closing = element.startTag.closing
+                if closing.isMissing || closing.span.end > offset || (element.endTag.map({ $0.lessThanSlash.span.start < offset }) ?? false) {
+                    continue
+                }
+
+                for item in element.startTag.items {
+                    guard let name = item.asAttribute?.name else {
+                        continue
+                    }
+
+                    if name.text.hasPrefix("let:") && name.text.utf8Count > 4 {
+                        found.append((name: name.text.trimmingPrefix("let:"), span: TextSpan(start: name.span.start + 4, length: name.span.length - 4), binder: "let:"))
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    static fn isInside(_ block: MarkupBlockSyntax, _ offset: Int) -> Bool {
+        return !block.openBrace.isMissing && block.openBrace.span.end <= offset && (block.closeBrace.isMissing || offset <= block.closeBrace.span.start)
+    }
+
+    // The tag of the element open before an offset, the innermost.
+    static fn openElement(_ tree: SyntaxTree, before offset: Int) -> String? {
+        var open: String[] = []
+        for node in tree.root.descendantNodes() {
+            if let tag = StartTagSyntax.cast(node) {
+                if !tag.name.isMissing && !tag.closing.isMissing && tag.closing.span.end <= offset && AxmlKind.of(tag.closing.kind) == .GreaterThanToken {
+                    open.append(tag.name.text)
+                }
+            } else if let tag = EndTagSyntax.cast(node) {
+                if !tag.name.isMissing && tag.name.span.end <= offset, let at = open.lastIndex(of: tag.name.text) {
+                    open.removeLast(open.count - at)
+                }
+            }
+        }
+
+        return open.last
+    }
+
+    // The attributes an element may be given: its component's parameters, its
+    // type's properties, 'class' and 'id', 'on:' with each event and 'bind:'
+    // with each of the first two. After 'on:', 'bind:' or 'change:' those
+    // alone.
+    static fn attributes(of tag: String, after word: String, _ types: ElementTypes) -> (name: String, kind: Int, detail: String)[] {
+        let type = LspMarkup.type(named: tag, types)
+        var set: (name: String, kind: Int, detail: String)[] = []
+        for parameter in type?.parameters ?? [] {
+            set.append((name: parameter.name, kind: 10, detail: parameter.typeName.isEmpty ? "parameter" : parameter.typeName))
+        }
+
+        // A tag with no type is a plain element's.
+        let plain = type ?? ElementType("Element") { Element("element") }
+        for property in plain.properties {
+            if !set.contains(where: { $0.name == property.name }) {
+                set.append((name: property.name, kind: 10, detail: MarkupRegistry.shortName(plain.valueType(of: property))))
+            }
+        }
+
+        for prefix in ["bind:", "change:"] {
+            if word.hasPrefix(prefix) {
+                return set.map({ (name: prefix + $0.name, kind: $0.kind, detail: $0.detail) })
+            }
+        }
+
+        var events: (name: String, kind: Int, detail: String)[] = []
+        for event in type?.events ?? [] {
+            events.append((name: "on:" + event.name, kind: 23, detail: event.typeName.isEmpty ? "event" : event.typeName))
+        }
+
+        for name in types.eventNames {
+            if !events.contains(where: { $0.name == "on:" + name }) {
+                events.append((name: "on:" + name, kind: 23, detail: "event"))
+            }
+        }
+
+        if word.hasPrefix("on:") {
+            return events
+        }
+
+        var all = set
+        for name in ["class", "id"] {
+            if !all.contains(where: { $0.name == name }) {
+                all.append((name: name, kind: 10, detail: LspMarkup.everyElements[name]!))
+            }
+        }
+
+        all.append(contentsOf: events)
+        all.append(contentsOf: set.map({ (name: "bind:" + $0.name, kind: $0.kind, detail: $0.detail) }))
+        return all
+    }
+
+    // What every element takes besides its type's own.
+    static let everyElements: [String: String] = ["class": "its classes, which a sheet's '.name' selects", "id": "its id, which a sheet's '#name' selects"]
+
+    // The words an attribute's type has for its values: a Bool's two, an
+    // enum's cases.
+    static fn values(of name: String, _ tag: String, _ types: ElementTypes) -> String[] {
+        guard let type = LspMarkup.valueType(of: name, tag, types) else {
+            return []
+        }
+
+        let taken = type.kind == .Optional ? type.argument(at: 0) : type
+        return taken == Bool.self ? ["true", "false"] : types.registry.cases(of: type)
+    }
+
+    static fn valueType(of name: String, _ tag: String, _ types: ElementTypes) -> Type? {
+        let type = LspMarkup.type(named: tag, types)
+        if let parameter = type?.parameter(named: name) {
+            return parameter.valueType
+        }
+
+        return types.property(named: name, of: type, tag: tag).map({ types.valueType(of: $0, in: type, tag: tag) })
     }
 
     // ---- Definition -------------------------------------------------------
 
     // Where what is at the offset is declared: a component's tag, its
-    // document; '@name', its '@param', '@inject' or '@code' member; a class
-    // in 'class="…"', each rule of the workspace's sheets that selects it.
+    // document; '@name', what the innermost block round it that binds the
+    // name says, else its '@param', '@inject' or '@code' member; a class in
+    // 'class="…"', each rule of the workspace's that selects it.
     // Each a path and the span there. Where an attribute goes is
     // `LspReferences.define`'s.
     static fn define(_ text: LspText, _ offset: Int, path: String, _ analysis: LspAnalysis) -> (path: String, span: TextSpan)[] {
@@ -130,6 +299,10 @@ enum LspMarkup {
             let word = LspSableToken.name(in: token.text, at: offset - token.span.start)
             if word.isEmpty {
                 return []
+            }
+
+            if let local = LspMarkup.locals(at: token.span.start, in: tree).first(where: { $0.name == word }) {
+                return [(path: tree.path, span: local.span)]
             }
 
             for parameter in LspMarkup.parameters(of: tree) {
@@ -163,21 +336,23 @@ enum LspMarkup {
         return []
     }
 
-    // The rules of the workspace's sheets with a selector naming the class,
-    // each at its selector.
+    // The rules of the workspace's sheets and of its documents' '<style>'
+    // blocks with a selector naming the class, each at its selector.
     static fn rules(selecting name: String, _ analysis: LspAnalysis) -> (path: String, span: TextSpan)[] {
         var found: (path: String, span: TextSpan)[] = []
-        for sheet in analysis.sheets {
-            for node in sheet.tree.root.descendantNodes() {
-                guard let rule = StyleRuleSyntax.cast(node) else {
-                    continue
-                }
+        for file in analysis.files {
+            for (sheet, base, _) in file.styles {
+                for node in sheet.root.descendantNodes() {
+                    guard let rule = StyleRuleSyntax.cast(node) else {
+                        continue
+                    }
 
-                for selector in rule.selectors.node.descendantNodes() {
-                    if let named = ClassSelectorSyntax.cast(selector) {
-                        if AcssText.unescape(named.name.text) == name {
-                            found.append((path: sheet.path, span: rule.selectors.node.span))
-                            break
+                    for selector in rule.selectors.node.descendantNodes() {
+                        if let named = ClassSelectorSyntax.cast(selector) {
+                            if AcssText.unescape(named.name.text) == name {
+                                found.append((path: file.path, span: LspFile.moved(rule.selectors.node.span, by: base)))
+                                break
+                            }
                         }
                     }
                 }
@@ -192,8 +367,8 @@ enum LspMarkup {
     // What to say of what is at the offset, and its span: an attribute's
     // type, a property's or a '@param''s; an element's style, as its
     // document built with the workspace's sheets resolves it.
-    static fn hover(_ text: LspText, _ offset: Int, _ analysis: LspAnalysis) -> (text: String, span: TextSpan)? {
-        let tree = AxmlParser.parse(text.text)
+    static fn hover(_ text: LspText, _ offset: Int, path: String, _ analysis: LspAnalysis) -> (text: String, span: TextSpan)? {
+        let tree = AxmlParser.parse(text.text, path: path)
         guard let token = LspMarkup.tokenAt(tree, offset) else {
             return none
         }
@@ -237,26 +412,43 @@ enum LspMarkup {
         return none
     }
 
-    // What an attribute of an element is: `name: Type`, and whose it is.
-    static fn attributeType(_ name: String, of element: String, _ types: ElementTypes) -> String? {
-        guard let type = LspMarkup.type(named: element, types) else {
-            return none
+    // What an attribute of an element is: `name: Type`, and whose it is; for
+    // 'on:', what is heard, and for 'bind:' and 'change:' the property.
+    static fn attributeType(_ written: String, of element: String, _ types: ElementTypes) -> String? {
+        let type = LspMarkup.type(named: element, types)
+        // Without what a modifier adds: 'on:click.stop'.
+        let name = written.splitOnce(".").map({ "\($0.0)" }) ?? written
+        if name.hasPrefix("on:") {
+            let event = name.trimmingPrefix("on:")
+            if let declared = type?.event(named: event) {
+                return "```sable\n@event \(event)\(declared.typeName.isEmpty ? "" : ": " + declared.typeName)\n```\nan event of `\(type!.name)`: what is given is called when it is raised"
+            }
+
+            return types.event(named: event).map({ "```sable\n\(event): \(MarkupRegistry.shortName($0.payload))\n```\nan event: what is given is called when the element, or one in it, hears it" })
         }
 
-        if let parameter = type.parameter(named: name) {
+        for (prefix, does) in [("bind:", "ties it to a signal, both ways"), ("change:", "calls what it is given when it changes")] {
+            if name.hasPrefix(prefix) {
+                return LspMarkup.settable(name.trimmingPrefix(prefix), of: element, type, types).map({ $0 + ": `\(prefix)` \(does)" })
+            }
+        }
+
+        return LspMarkup.settable(written, of: element, type, types) ?? LspMarkup.everyElements[written].map({ "```axml\n\(written)\n```\n\($0.replacing("'", with: "`"))" })
+    }
+
+    // A parameter or a property of an element.
+    static fn settable(_ name: String, of element: String, _ type: ElementType?, _ types: ElementTypes) -> String? {
+        if let parameter = type?.parameter(named: name) {
             let written = parameter.typeName.isEmpty ? "any" : parameter.typeName
-            return "```sable\n@param \(name): \(written)\n```\na parameter of `\(type.name)`"
+            return "```sable\n@param \(name): \(written)\n```\na parameter of `\(type!.name)`"
         }
 
-        if let property = type.property(named: name) {
-            return "```sable\n\(name): \(type.valueType(of: property).name)\n```\na property of `\(type.name)`"
-        }
-
-        return none
+        return types.property(named: name, of: type, tag: element).map({ "```sable\n\(name): \(MarkupRegistry.shortName(types.valueType(of: $0, in: type, tag: element)))\n```\na property of `\(type?.name ?? element)`" })
     }
 
     // The style an element resolves to, as its document built with the
-    // workspace's sheets: each property and value. An element an '@if',
+    // workspace's sheets and its own '<style>' blocks, a component's inside
+    // an element of its tag: each property and value. An element an '@if',
     // '@for', '@rows' or '@switch' draws, or a template's, may be drawn any
     // number of times or none, so has no one style, and is said to.
     static fn computedStyle(of element: ElementSyntax, in tree: SyntaxTree, _ analysis: LspAnalysis) -> String {
@@ -281,15 +473,36 @@ enum LspMarkup {
             placed.append((node: node, tag: tag))
         }
 
-        let template = MarkupTemplate.bind(tree, types: analysis.types)
+        // A component's own type has its document bound already, and the
+        // number its '<style>' is scoped by.
+        let component = analysis.file(tree.path)?.component?.text
+        var type: ElementType? = none
+        if let name = component, analysis.path(ofComponent: name) == tree.path {
+            type = analysis.types.type(named: name)
+        }
+
+        let template = type?.template ?? MarkupTemplate.bind(tree, types: analysis.types)
         let built = template.build(recording: true)
-        let document = Document()
+        let document = Document(width: 1280, height: 800)
+        document.media.colorScheme = .Light
         for sheet in analysis.sheets {
             document.load(sheet.tree)
         }
 
+        var place = document.root
+        if let name = component {
+            place = LspHost(type?.tag ?? name, type?.styles)
+            document.root.append(place)
+        }
+
+        if type == none {
+            for (sheet, _, _) in analysis.file(tree.path)?.styles ?? [] {
+                document.load(sheet)
+            }
+        }
+
         for root in built.roots {
-            document.root.append(root)
+            place.append(root)
         }
 
         document.style()
@@ -312,12 +525,13 @@ enum LspMarkup {
             at += 1
         }
 
+        let shownIn = "in a window of 1280 by 800 with the light scheme"
         var said = "Its style could not be found: the document did not build it as written."
         if let made = found {
             if made.document === document {
                 let style = document.computedStyle(of: made)
                 if style.count == 0 {
-                    said = "No rule of the workspace's sheets styles it."
+                    said = "No rule of the workspace's styles it, \(shownIn)."
                 } else {
                     var lines = "```acss\n"
                     var shown = 0
@@ -330,7 +544,7 @@ enum LspMarkup {
                         lines += "/* and \(style.count - shown) more */\n"
                     }
 
-                    said = "Computed style, with the workspace's sheets:\n\n" + lines + "```"
+                    said = "Computed style, \(shownIn):\n\n" + lines + "```"
                 }
             }
         }

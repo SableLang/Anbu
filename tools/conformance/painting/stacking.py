@@ -10,7 +10,7 @@ of them after each '/', '.' being none.
 
 The pages are drawn side by side on one page, each in a stacking context of
 its own that cuts it, in headless Chrome at one device pixel to a CSS pixel.
-Nothing is downloaded (see shadows.py for where Chrome is looked for).
+Nothing is downloaded (see chrome.py for where Chrome is looked for).
 
     python3 -I tools/conformance/painting/stacking.py [--chrome PATH] [--out FILE] [--count N]
 
@@ -18,17 +18,15 @@ Python 3's standard library alone.
 """
 
 import argparse
-import http.server
 import os
 import random
 import struct
 import sys
 import tempfile
-import threading
 import zlib
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shadows import ROOT, find_chrome, shoot  # noqa: E402
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import chrome as browser  # noqa: E402
 
 NAMES = "abcdefghi"
 COLOURS = dict(zip(NAMES, ["e00000", "00c000", "0000e0", "e0c000", "00c0c0", "c000c0", "808080", "ff8040", "204020"]))
@@ -166,14 +164,12 @@ def letters(rows, each, left, top):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "PaintOrderCases.tsv"))
+    browser.add_argument(parser)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "PaintOrderCases.tsv"))
     parser.add_argument("--count", type=int, default=60)
     args = parser.parse_args()
 
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
+    chrome = browser.find_chrome(args.chrome)
 
     pages = [page(seed) for seed in range(args.count)]
     text = "<!DOCTYPE html><style>body { margin: 0 } div { display: block }"
@@ -185,32 +181,21 @@ def main():
     for seed, (_, kids) in enumerate(pages):
         text += '\n<section id="p%d" style="left: %dpx; top: %dpx">%s</section>' % (seed, seed % ACROSS * WIDTH, seed // ACROSS * HEIGHT, html(kids))
 
-    class Page(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(text.encode())
-
-        def log_message(self, *args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as folder:
-        try:
-            path = os.path.join(folder, "pages.png")
-            down = (args.count + ACROSS - 1) // ACROSS
-            shoot(chrome, "http://127.0.0.1:%d/" % server.server_address[1], path, ACROSS * WIDTH, down * HEIGHT)
-            rows, each = pixels(path)
-        finally:
-            server.shutdown()
+        with open(os.path.join(folder, "pages.html"), "w", encoding="utf-8") as out:
+            out.write(text)
+        path = os.path.join(folder, "pages.png")
+        down = (args.count + ACROSS - 1) // ACROSS
+        with browser.Server(folder) as server:
+            browser.shoot(chrome, server.url("pages.html"), path, ACROSS * WIDTH, down * HEIGHT)
+            server.check()
+        rows, each = pixels(path)
 
     with open(args.out, "w") as out:
         for seed, (rules, kids) in enumerate(pages):
             seen = letters(rows, each, seed % ACROSS * WIDTH, seed // ACROSS * HEIGHT)
             out.write("\t".join((str(seed), " ".join(rules), spec(kids), seen)) + "\n")
-    print("wrote %d pages to %s with %s" % (args.count, args.out, chrome))
+    print("wrote %d pages to %s with %s" % (args.count, os.path.relpath(args.out, browser.ROOT), browser.version(chrome)))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ both to `tests/Layout/SubgridChromeCases.json` (or `--out`), which
 `LayoutConformanceTests` lays out.
 
 Nothing is downloaded: the page is ours, and Chrome is the one on the
-machine (`--chrome`, `CHROME`, or where `painting/shadows.py` looks). The output is
+machine (`--chrome`, `CHROME`, or where `../chrome.py` looks). The output is
 committed, unlike the other suites' data, because no CI runner has the
 browser to make it.
 
@@ -23,19 +23,16 @@ Python 3's standard library alone.
 """
 
 import argparse
-import html
 import importlib.util
 import json
 import os
 import pathlib
-import re
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "painting"))
-from shadows import find_chrome, run_chrome  # noqa: E402
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import chrome as browser  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 PAGE = os.path.join(HERE, "subgrid.html")
 CASE_WIDTH = 600.0
 
@@ -74,22 +71,16 @@ def rounded(box):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "Layout", "SubgridChromeCases.json"))
+    browser.add_argument(parser)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Layout", "SubgridChromeCases.json"))
     args = parser.parse_args()
 
-    chrome = find_chrome(args.chrome)
-    if chrome is None:
-        sys.exit("no Chrome found: pass --chrome PATH or set CHROME")
-
-    dom = run_chrome(
+    chrome = browser.find_chrome(args.chrome)
+    dom = browser.run_chrome(
         [chrome, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
          "--window-size=800,600", "--dump-dom", pathlib.Path(PAGE).as_uri()]
     )
-    match = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
-    if match is None:
-        sys.exit("the page printed no measurements: " + dom[:200])
-    measured = json.loads(html.unescape(match.group(1)))
+    measured = json.loads(browser.printed(dom, "{"))
 
     fetch = load_converter()
     with open(PAGE, encoding="utf-8") as f:
@@ -127,7 +118,7 @@ def main():
                 % (json.dumps(measured["agent"]), json.dumps(fetch.WPT_DEFAULTS, separators=(",", ":"))))
         f.write(",\n".join(lines))
         f.write("\n]}\n")
-    print("wrote %d fixtures to %s with %s" % (len(lines), os.path.relpath(args.out, ROOT), chrome))
+    print("wrote %d fixtures to %s with %s" % (len(lines), os.path.relpath(args.out, browser.ROOT), chrome))
 
 
 if __name__ == "__main__":

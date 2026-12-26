@@ -33,14 +33,14 @@
 #   --vixen DIR  the Vixen checkout (default $VIXEN_ROOT, else ~/Projects/Vixen)
 set -eu
 
-out=tools/conformance/data/markup
+out=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)/tools/conformance/data/markup
 vixen=${VIXEN_ROOT:-$HOME/Projects/Vixen}
 
 while [ $# -gt 0 ]; do
     case $1 in
         --out) out=${2?--out needs a directory}; shift 2 ;;
         --vixen) vixen=${2?--vixen needs a directory}; shift 2 ;;
-        -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,/^set -eu$/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "collect.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
     esac
 done

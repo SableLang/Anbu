@@ -7,14 +7,13 @@ engine nor a GPU. It depends on nothing but the Sable toolchain.
 ANBU wear a mask apiece and are faceless themselves. The toolkit is the
 wearer; an application is the mask it puts on.
 
-It is being ported from the C# UI framework of
-[Vixen](https://github.com/Rikarin/Vixen) — about 244,000 lines across
-thirteen projects — whose `Ui.Desktop` pulled Vulkan and the whole renderer
-in through `Ui.Renderer`. Here the GPU back end lives in vixen-engine and the
-window host in vixen-platform, and neither appears in this repository.
-Tracked upstream as Sable
-[#359](https://github.com/Rikarin/Sable/issues/359), part of the port plan in
-[#328](https://github.com/Rikarin/Sable/issues/328).
+It comes from the C# UI framework of
+[Vixen](https://github.com/Rikarin/Vixen), whose `Ui.Desktop` pulled Vulkan
+and the whole renderer in. Here neither a window nor a GPU is needed. The
+window host and the GPU back end are packages of
+[SableLang/Platform](https://github.com/SableLang/Platform):
+`platform-ui` draws a document with Metal, Vulkan or the CPU, and
+`platform-ui-desktop` opens its window.
 
 ## Status
 
@@ -23,11 +22,135 @@ formatted; none is published yet (`publish: false` in `package.sb`).
 `Anbu.Layout` passes Yoga's and Taffy's own fixtures
 ([#4](https://github.com/SableLang/Anbu/issues/4)), and the conformance
 suites under `tools/conformance/` hold the CSS parser, the text and the
-chart scales to theirs. What each module still lacks is an open issue,
-labelled by module.
+chart scales to theirs. What a module still lacks is an
+[open issue](https://github.com/SableLang/Anbu/issues), whose title begins
+with the type or the module it is about.
 
-[#1](https://github.com/SableLang/Anbu/issues/1) tracks the work module by
-module, in the order it has to happen, and lists what is waiting on Sable.
+## A first program
+
+This writes a line of text and a button to `hello.png`. It is
+[`examples/hello`](examples/hello), which CI runs.
+
+`package.sb`, with the commit of Anbu to build against in place of `<commit>`:
+
+```sable ignore
+import Sable.Build
+
+let manifest = Package {
+    name: "hello",
+    version: "0.1.0",
+    edition: 2027,
+    targets: [
+        .executable("hello", path: "src/main.sb"),
+    ],
+    dependencies: [
+        .git("anbu", "https://github.com/SableLang/Anbu", rev: "<commit>"),
+    ],
+}
+```
+
+A checkout beside the program is `.path("anbu", "../Anbu")` instead.
+
+`src/main.sb`:
+
+```sable ignore
+module Hello
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Text
+import Sable.Drawing
+import Sable.IO
+
+let sheet = """
+root { padding: 24px; row-gap: 12px; flex-direction: column; align-items: flex-start;
+    font-family: Helvetica, Arial, "Segoe UI", "Liberation Sans", "DejaVu Sans"; }
+"""
+
+// What the window shows, or here the picture.
+fn build(_ document: Document) {
+    let fonts = FontCollection()
+    fonts.searchSystemFonts()
+    document.fontCollection = fonts
+    ControlTheme.install(in: document)
+    document.load(sheet)
+    document.root.append(TextBlock("Hello from Anbu"))
+    document.root.append(Button(label: "Press me"))
+}
+
+fn main() throws -> Int {
+    let document = Document(width: 320, height: 120)
+    build(document)
+    document.update()
+    if document.root.child(at: 0).bounds.width == 0 {
+        print("none of the sheet's font families is installed, so no text shows")
+        return 1
+    }
+
+    var back = SoftwareBackEnd()
+    back.fonts = document.drawnFonts
+    back.images = document.images
+    let image = back.render(document.drawing, width: 320, height: 120, background: .white)
+    try File.writeBytes("hello.png", Png.encode(image))
+    print("hello.png")
+    return 0
+}
+```
+
+`sable run` builds it and runs it.
+
+### Fonts
+
+A document has no fonts of its own. With none, every text is measured as
+empty: the button is there, and its label is not. Give it one of these:
+
+- `Document.fontCollection`, a `FontCollection`, finds the families that the
+  stylesheets name. `searchSystemFonts()` adds the system's. A sheet has to
+  name an installed family in `font-family`.
+- `Document.fonts`, a `FontChain`, is the program's own fonts, loaded from
+  files or bytes. They are used where no family is named.
+
+### In a window
+
+The same document is shown in a window by `platform-ui-desktop`:
+
+```sable ignore
+fn main() -> Int {
+    var options = UiApplicationOptions()
+    options.title = "Hello"
+    options.size = Int2(320, 120)
+    options.content = { document in build(document) }
+    return DesktopUiApplication.run(options)
+}
+```
+
+Its example is
+[`examples/ui-window`](https://github.com/SableLang/Platform/tree/master/examples/ui-window),
+whose `package.sb` has the dependencies to list and whose `main.sb` the
+imports.
+
+### In markup
+
+A view can be written in an `.axml` file instead of in code. The package lists
+the files, an enum with `@markupCode` has them compiled, and
+`ControlTypes.registry()` knows the controls. [Markup](docs/04-markup.md)
+has the syntax and the three lines, and
+[`examples/markup-code`](examples/markup-code) is a whole program.
+
+## The pages
+
+- [Stylesheets](docs/03-styles.md): what is read, and what differs from a
+  browser
+- [Markup](docs/04-markup.md): each construct with an example
+- [The controls](docs/05-controls.md): their tags and properties
+- [Charts](docs/06-charts.md): the kinds of series
+- [Architecture](docs/01-architecture.md), and
+  [how a type declares a property](docs/02-properties.md)
+
+What has no page yet is told in the comment of its module's index file, such
+as [`Anbu.Testing`](src/Testing/Testing.sb) and
+[`Anbu.HotReload`](src/HotReload/HotReload.sb).
 
 ## The modules
 
@@ -39,15 +162,15 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu` | core | the element tree, properties, the passes, focus, event routing | `Vixen.Ui` (53.8k lines) |
 | `Anbu.Reactive` | core | signals, computed values, effects | `Vixen.Ui.Reactive` (2.7k) |
 | `Anbu.Input` | core | the input event types, as data; no devices | out of `Vixen.Input` |
-| `Anbu.Layout` | core | the flexbox, block, inline, grid and float passes, as Yoga and Taffy compute them | `Vixen.Ui.Layout` (24.5k) |
+| `Anbu.Layout` | core | the flexbox, block, inline, grid, float and table passes, as Yoga and Taffy compute them | `Vixen.Ui.Layout` (24.5k) |
 | `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
 | `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
 | `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
 | `Anbu.Markup.Core` | core | AXML documents, bindings, events and `@code` compiled with the program, built into any target (`MarkupTarget`): what a web page's markup needs without Anbu's element tree | `Vixen.Ui.Markup` (+ generators, 26.1k) |
 | `Anbu.Markup` | core | Anbu's element tree as a target of markup: the element-type registry, components, and the source generator that compiles a document's `@code` with the program | |
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
-| `Anbu.Controls` | core | buttons, text boxes, lists, menus, scroll views | `Vixen.Ui.Controls` (49.9k) |
-| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
+| `Anbu.Controls` | core | buttons, text boxes, selects, menus, dialogs, scroll views, virtualized rows and tiles | `Vixen.Ui.Controls` (49.9k) |
+| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, diff and merge editors, Markdown view, key bindings' view, problems view, command palette, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([licence](src/Symbols/MaterialDesignIcons.LICENSE)) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison, a trace of a failed test | `Vixen.Ui.Testing` (4.9k) |
@@ -62,8 +185,8 @@ Two things replace a dependency Vixen had rather than being ported:
 - **The ACSS parser** replaces ExCSS 4.3.2, by hand, over `Sable.Syntax`'s
   trees. It targets the **current level of each CSS module** (the CSS
   Snapshot 2026) rather than what ExCSS supported — so nesting, `@scope`,
-  container queries, `@property` and modern colour are in scope, and
-  Selectors 4 in full. It is to be right where Vixen worked around ExCSS:
+  container queries, `@property` and modern colour are in scope, and of
+  Selectors 4 what [Stylesheets](docs/03-styles.md) lists. It is to be right where Vixen worked around ExCSS:
   `@layer`, system colour keywords kept as written, and relative selectors
   in `:has()`. There is no CSS Syntax Level 4; Level 3 is the current level
   for tokenizing and parsing.
@@ -81,20 +204,19 @@ sable check --deny-warnings
 ```
 
 ```bash
-sable test
+sable test --affected origin/master
 ```
 
 ```bash
-sable test --doc
+sable test --doc --affected origin/master
 ```
 
 ```bash
 sable fmt --check
 ```
 
-A library module is run in three modes, which CI does: the default,
-`SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1` for anything that
-stores a reference.
+`--affected origin/master` runs what a change since master can reach.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
 ## The `anbu` command
 
@@ -113,26 +235,27 @@ sable install --path .
 It is built with the release profile. Run it again to update it, and
 `sable uninstall anbu` takes it out. Once Anbu is published it is
 `sable install anbu`, from the registry. From a checkout, `sable run --bin
-anbu -- <command>` runs it without installing.
+anbu -- <command>` runs it without installing. `anbu --version` says which
+version it is, and `anbu help <command>` what a command takes.
 
 ```bash
 anbu check [--json] [paths...]
 ```
 
-checks `.axml` and `.acss` files, those named and those under the folders
-named (`ui/` for none), as a running program does: each document bound
-against the toolkit's controls and the components among the files, each sheet
-loaded by a document that checks its sheets. The files are checked together,
-so a component in one folder is known in another, and a file named alone is
-checked with the components of those given and no others. It says each
+checks `.axml` and `.acss` files, those named and those under the folders named
+(`ui/` for none), as a running program does: each document bound against the
+toolkit's controls and the components among the files, each sheet and each
+`<style>` loaded by a document that checks its sheets. The files are checked
+together, so a component in one folder is known in another, and a file named
+alone is checked with the components of those given and no others. It says each
 mistake as `file:line:column: M301: message` (a sheet's own refusals as
 `file:line:column: error: message`, a warning with `warning:`; columns count
-UTF-16 units from 1) and ends with 1 when there is an error. With `--json`
-each is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
-`severity` and `message`, for an editor or a CI's annotations.
-What only the program knows is taken on trust: the types its `@param`s
-name, and the `@code` and expressions it compiles, which `sable check`
-checks (`CheckCommand` says exactly what).
+UTF-16 units from 1) and ends with 1 when there is an error. With `--json` each
+is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
+`severity` and `message`, for an editor or a CI's annotations. What only the
+program knows is taken on trust: the types its `@param`s name, and the `@code`
+and expressions it compiles, which `sable check` checks (`CheckCommand` says
+exactly what).
 
 ```bash
 anbu fmt [--check] [paths...]
@@ -156,24 +279,25 @@ as written).
 anbu lsp
 ```
 
-is the language service for `.axml` and `.acss` (`LanguageServer`): a
-Language Server Protocol server over the standard input and output, which
-any editor's LSP client can run. Its diagnostics are `anbu check`'s, made as
-you type, of the documents as the editor has them; it completes element
-names, attributes (properties and `@param`s), `@` names (`@param`s,
-`@inject`s, the `@code`'s members), classes in `class="…"`, and in sheets
-selectors, pseudo-classes, at-rules, property names, the keywords a property
-or a shorthand takes and the custom properties of `var(...)`; it goes from
-a component's tag to its document, from an attribute to its `@param`, from
-`@name` to its declaration, from a class to the rules that select it, and in
-a sheet from a component, a class or an id to the documents; it finds the
-references to a component, a class, an id or a `@param`, and renames all but
-an id, or says why it does not (what Sable code names is not edited, and the
-program's `.sb` files are not read); it lists a file's symbols for an
-outline; its hover says an attribute's type and an element's computed style;
-and it formats a whole document as `anbu fmt` does. Components, classes, ids
-and sheets are found under the workspace folder's `ui/`, read again when a
-file is saved or changes, which it asks the editor to watch for.
+is the language service for `.axml` and `.acss` (`LanguageServer`): a Language
+Server Protocol server over the standard input and output, which any editor's
+LSP client can run. Its diagnostics are `anbu check`'s, made as you type, of
+the documents as the editor has them; it completes element names, attributes
+(properties, `@param`s, `class`, `id`, events and what `bind:` ties) and the
+values that are words, `@` names (`@param`s, `@inject`s, the `@code`'s members,
+what a loop binds), classes in `class="…"`, and in sheets and `<style>` blocks
+selectors, pseudo-classes, at-rules, property names, the keywords a property or
+a shorthand takes and the custom properties of `var(...)`; it goes from a
+component's tag to its document, from an attribute to its `@param`, from
+`@name` to its declaration, from a class to the rules that select it, and in a
+sheet from a component, a class or an id to the documents; it finds the
+references to a component, a class, an id or a `@param`, and renames all but an
+id, or says why it does not (what Sable code names is not edited, and the
+program's `.sb` files are not read); it lists a file's symbols for an outline;
+its hover says an attribute's type and an element's computed style; and it
+formats a whole document as `anbu fmt` does. Components, classes, ids and
+sheets are found under the workspace folder's `ui/`, read again when a file is
+saved or changes, which it asks the editor to watch for.
 
 To wire it into VS Code, until Anbu has an extension of its own, give the
 two languages names and point a generic LSP client at it. With
@@ -204,7 +328,8 @@ components the program has, and with `utilities: true` its utility classes
 over the sheets' `@theme`, one added in a saved file as well. `--scheme dark`,
 `--size 400x300` and `--text-scale 1.3`, each as often as wanted, draw every
 preview in each setting they make together, to files such as
-`Card-wide@dark-400x300-text1.3.png`.
+`Card-wide@dark-400x300-text1.3.png`. So do `--motion`, `--contrast`,
+`--direction` and `--forced-colors`; `anbu preview --help` has their values.
 
 An editor that shows the PNGs adds `--json`: each line of standard output that
 starts with `{` is one drawing, with its file, its message, its problems
@@ -218,8 +343,9 @@ An editor shows previews live instead (#656): it listens with
 `ANBU_PREVIEW` (`anbu preview --connect <name>` says the same), and places a
 `PreviewView`, which draws what the program's component draws and sends it
 the pointer, the wheel, the keys and the text. `PreviewClient.edited` gives a
-file's text as it is typed, and `PreviewSession.show(in:)` another size,
-scheme or text scale. The same session tells of the elements with their boxes
+file's text as it is typed, and `PreviewSession.show(in:)` another
+setting: a size, a scheme, a text scale, a direction and the user's
+preferences. The same session tells of the elements with their boxes
 and markup (`followsTree`, `pick`, `outline`), of one element's styles with
 the rules that won and lost (`styled`, `hold`, `attempt`), and of the layers
 (`followsLayers`).
@@ -246,7 +372,7 @@ editor has open, by the number the editor gave it. An editor says:
 
 | Message | What it says |
 |---|---|
-| Open | show a preview, by `Component/Preview`, at a size, a scheme, a text scale and a scale |
+| Open | show a preview, by `Component/Preview`, in a setting (its size, scheme, text scale, scale, motion, contrast, forced colors and direction) |
 | Show | another setting for an open view, which keeps its state |
 | Attach | look at a window of the program's, by name |
 | Close | let a view go, and leave its document as it was |
@@ -265,7 +391,9 @@ and a program:
 |---|---|
 | Hello | its version, its previews, its windows and the directory it runs in |
 | FontFile, Font, Image | what a draw list names, once each, before it |
+| FontGone, FontFileGone | a font, or a font's file, that is named no more |
 | Drawn | a view's draw list, its size and the cursor to show |
+| Scrolled | whether the view used a turn of the wheel |
 | Problems | what is wrong in the files: path, line, column, code and message |
 | NeedsBuild | only a build shows the change, and why |
 | Tree | the elements that changed, each with its boxes and markup, and those gone |

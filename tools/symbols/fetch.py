@@ -18,8 +18,9 @@ What it writes, under src/Symbols:
                                  comma-separated; its path on a 24-square grid
     MaterialDesignIcons.LICENSE  the release's licence
 
-Icons the release marks as deprecated are left out: every brand's logo, and
-those that have been renamed. With --check it writes nothing, and fails when
+Icons the release marks as deprecated are left out: those that have been
+renamed, and most brands' logos. Some marks of other companies are not marked
+so and remain (`bluetooth`, `cast-variant`). With --check it writes nothing, and fails when
 the files are not what it would write.
 
 Python 3's standard library only.
@@ -97,7 +98,8 @@ def main() -> None:
                 sys.exit(f"{path}: not what the release gives")
         else:
             path.write_bytes(data)
-        print(f"{name}: {len(data):,} bytes, {data.count(b'\n'):,} lines")
+        lines = data.count(b"\n")
+        print(f"{name}: {len(data):,} bytes, {lines:,} lines")
 
 
 if __name__ == "__main__":

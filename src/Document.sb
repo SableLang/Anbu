@@ -159,6 +159,9 @@ public final class Document: ContainerBoxes {
     var edgesNoted: EdgeNote[] = []
     var keepsEdges: Bool = false
 
+    // Whether an element was ever given a `justify-items` with `legacy` in it.
+    var holdsLegacyItems: Bool = false
+
     // Whether a float may be beside other blocks than when that was last
     // settled (`settleFloats`).
     var floatsStale: Bool = true
@@ -183,6 +186,12 @@ public final class Document: ContainerBoxes {
     // use, and forgotten where the text is shaped again, its paragraph
     // style moves or it stops sharing.
     var lineBreakers: [Int: InlineParagraph] = [:]
+
+    // The long text laid out last, the one that is typed in, and its lines at
+    // the widths it was asked for: a pass asks for its least and its most as
+    // well as for what it has in the end (`keepLines(_:of:)`).
+    weak var longText: Element? = none
+    var longLines: TextLayout[] = []
 
     // Whether anything has declared `text-transform` or a font feature
     // property (`ParagraphStyleBuilder.shaping`), as it was at the start of
@@ -405,6 +414,10 @@ public final class Document: ContainerBoxes {
     weak var selectionPart: Element? = none
     var overlayStack: Element[] = []
 
+    // Whether what gets the focus now is left where it is, rather than
+    // scrolled into view: HTML's `preventScroll`.
+    package var keepsScroll: Bool = false
+
     // What is being told of its leaving now (`tellLeaving`), or none.
     weak var departing: Element? = none
     var currentTheme: Theme? = none
@@ -469,6 +482,15 @@ public final class Document: ContainerBoxes {
     var familyBases: Int[] = []
     var familyOf: [Int: Int] = [:]
 
+    // How far the glyphs of the font of each handle go, from handle 1's;
+    // none for one nothing was drawn in yet. A font's is worked out from its
+    // header, which is too much for each run of every frame.
+    var fontExtents: FontExtent?[] = []
+
+    /// How many times the extent of a font was worked out, for tests: once a
+    /// font, however many frames draw in it.
+    package private(set) var fontExtentsRead: Int = 0
+
     // The chains made of another by moving its fonts along their axes
     // (`font-variation-settings`, `font-optical-sizing`); which of the
     // chains have a font with an optical size, by their numbers; and whether
@@ -484,6 +506,14 @@ public final class Document: ContainerBoxes {
     // (`emojiFamily(_:for:)`), as finding the font reads the system's.
     var emojiFamilyOf: [Int: Int] = [:]
     var plainFamilyOf: [Int: Int] = [:]
+
+    // The chains `handle(of:variations:)` made, and the places of those let
+    // go of since (`release(font:variations:)`), which the next ones take.
+    var lentFamilies: Int[] = []
+    var freeFamilies: Int[] = []
+
+    // As `fontEpoch`, and counted up as well where one was let go of.
+    var fontNumbering: Int = 0
 
     /// Counted up each time the fonts' handles start again: with other
     /// `fonts`, or another `fontCollection`.
@@ -953,13 +983,17 @@ public final class Document: ContainerBoxes {
     fn forgetFamilies() {
         familyChains = []
         familyBases = []
+        fontExtents.removeAll()
         familyOf = [:]
         placedOf = [:]
         opticalFamilies = [:]
         emojiFamilyOf = [:]
         plainFamilyOf = [:]
         familyUnits = []
+        lentFamilies = []
+        freeFamilies = []
         fontEpoch += 1
+        fontNumbering += 1
         reapplyAll = true
         root.invalidate(.Measure)
     }
@@ -1159,6 +1193,31 @@ public final class Document: ContainerBoxes {
         return familyBases[family]
     }
 
+    // How far the glyphs of a text's font go, whose handle is the one after
+    // `place`.
+    @inline(always)
+    fn fontExtent(_ place: Int, _ laid: TextLayout, _ font: Int) -> FontExtent {
+        if place < fontExtents.count {
+            if let known = fontExtents[place] {
+                return known
+            }
+        }
+
+        return readExtent(place, laid, font)
+    }
+
+    @inline(never)
+    private fn readExtent(_ place: Int, _ laid: TextLayout, _ font: Int) -> FontExtent {
+        let made = FontExtent(of: laid.shaped.fonts[font])
+        while fontExtents.count <= place {
+            fontExtents.append(none)
+        }
+
+        fontExtents[place] = made
+        fontExtentsRead += 1
+        return made
+    }
+
     // The chain an element with this style is shaped in at the size: -1 for
     // the default one.
     fn family(of style: ComputedStyle, _ size: F32) -> Int {
@@ -1269,7 +1328,8 @@ public final class Document: ContainerBoxes {
     /// bytes lie, its place in its file and where on its axes it was put
     /// (`variations`, which it does not say itself), so keep it loaded. Ask
     /// for it each time it is drawn: another `fonts` or `fontCollection`
-    /// starts the handles again.
+    /// starts the handles again. The document keeps a font it had not until
+    /// then, or until `release(font:variations:)`.
     ///
     /// ```sable
     /// let document = Document()
@@ -1287,13 +1347,74 @@ public final class Document: ContainerBoxes {
         }
 
         for at in 0..<familyChains.count {
+            if !freeFamilies.isEmpty && freeFamilies.contains(at) {
+                continue
+            }
+
             if let index = Document.place(of: address, font.collectionIndex, moving, in: familyChains[at]) {
                 return FontHandle(U64(familyBases[at] + index + 1))
             }
         }
 
-        let made = addChain(FontChain([font], variations: [moving]))
+        let chain = FontChain([font], variations: [moving])
+        var made = 0
+        if let free = freeFamilies.popLast() {
+            made = free
+            familyChains[made] = chain
+            fontNumbering += 1
+        } else {
+            made = addChain(chain)
+        }
+
+        lentFamilies.append(made)
         return FontHandle(U64(familyBases[made] + 1))
+    }
+
+    /// Lets go of a font the document has only since `handle(of:variations:)`
+    /// was asked for its handle: that handle may name another font next, so
+    /// nothing may draw with it any more. A font of `fonts` or of a family
+    /// stays, and one the document has not is no trouble.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let font = try! Font.load("tests/fonts/SableTestSans.ttf")
+    /// _ = document.handle(of: font)
+    /// assert(document.drawnFonts.count == 1)
+    /// document.release(font: font)
+    /// assert(document.drawnFonts.isEmpty)
+    /// ```
+    public fn release(font: Font, variations: FontVariation[] = []) {
+        let moving = FontVariation.moving(variations, font)
+        let address = font.data.withPointer { $0.address }
+        guard let gone = lentFamilies.first(where: { Document.place(of: address, font.collectionIndex, moving, in: familyChains[$0]) != none }) else {
+            return
+        }
+
+        lentFamilies.removeAll { $0 == gone }
+        freeFamilies.append(gone)
+        fontNumbering += 1
+        while freeFamilies.contains(familyChains.count - 1) {
+            let last = familyChains.count - 1
+            freeFamilies.removeAll { $0 == last }
+            familyChains.removeLast()
+            familyBases.removeLast()
+        }
+
+        while familyUnits.count > familyChains.count + 1 {
+            familyUnits.removeLast()
+        }
+
+        // One with others after it keeps its place, as theirs are counted
+        // from it. Until the next takes it, it has the first font of all in
+        // it, which is found where it was before this one, where that is one
+        // that stays; else its own.
+        if freeFamilies.contains(gone) {
+            if let first = fontChain {
+                familyChains[gone] = FontChain(first[0])
+            } else if gone > 0 && !freeFamilies.contains(0) && !lentFamilies.contains(0) {
+                familyChains[gone] = FontChain(familyChains[0][0])
+            }
+        }
     }
 
     static fn place(of address: Int, _ face: Int, _ variations: FontVariation[], in chain: FontChain) -> Int? {
@@ -3141,6 +3262,43 @@ public final class Document: ContainerBoxes {
         return made
     }
 
+    // Keeps the lines of a long text for those of the text that an edit puts
+    // in its place: of one element, and at four widths.
+    @inline(never)
+    fn keepLines(_ laid: TextLayout, of element: Element) {
+        if longText !== element {
+            longText = element
+            longLines.removeAll()
+        }
+
+        if let at = longLines.firstIndex(where: { $0.width == laid.width }) {
+            longLines[at] = laid
+            return
+        }
+
+        if longLines.count == 4 {
+            longLines.remove(at: 0)
+        }
+
+        longLines.append(laid)
+    }
+
+    // The same of the lines an element has as its text is edited, where none
+    // of it are kept: another was laid out since.
+    @inline(never)
+    fn keepLines(of element: Element) {
+        if let laid = element.paragraph {
+            if longText !== element && Element.isLong(laid.shaped) && element.orientation == none {
+                keepLines(laid, of: element)
+            }
+        }
+    }
+
+    // The lines the element's text had at a width, where they are kept.
+    fn linesKept(of element: Element, at width: F32) -> TextLayout? {
+        return longText === element ? longLines.first(where: { $0.width == width }) : none
+    }
+
     // Forgets a text leaf's prepared text.
     @inline(never)
     fn forgetLines(_ element: Element) {
@@ -3329,6 +3487,7 @@ public final class Document: ContainerBoxes {
     /// An element that moved owes a draw. Run again with nothing laid out
     /// since, it moves nothing.
     public fn arrange() -> Int {
+        arrangesRun += 1
         var placed = 0
         let cuts = layout.cutsBoxes
         // Once it did, floats are asked until none ends at a clamp.
@@ -3472,6 +3631,17 @@ public final class Document: ContainerBoxes {
             }
         }
 
+        if !longLines.isEmpty && longText == none {
+            longLines.removeAll()
+        }
+
+        // What is open goes with what it is shown beside.
+        if !overlayStack.isEmpty {
+            for open in overlayStack where holds(open) {
+                open.onArranged()
+            }
+        }
+
         return placed
     }
 
@@ -3595,8 +3765,7 @@ public final class Document: ContainerBoxes {
 
     /// Tells an element (`Element.onResized`) once the next arrange pass is
     /// over, whether or not its own size changes: what one placed by where
-    /// something else then is asks for, as `Overlay.repositionOnceArranged`
-    /// does.
+    /// something else then is asks for, as a menu whose items changed does.
     ///
     /// ```sable
     /// final class Follower: Element {
@@ -3665,7 +3834,7 @@ public final class Document: ContainerBoxes {
         }
 
         element.paragraphPens = []
-        element.paragraph = TextLayout(shaped, width: width, style: element.paragraphStyle, grid: fontGrid)
+        element.paragraph = element.laid(shaped, width, element.paragraphStyle)
     }
 
     // A text layout never asked the size of, as its box's was known without
@@ -3695,7 +3864,7 @@ public final class Document: ContainerBoxes {
         }
 
         element.paragraphPens = []
-        element.paragraph = TextLayout(shaped, width: contentBox(element).width, style: element.paragraphStyle, grid: fontGrid)
+        element.paragraph = element.laid(shaped, contentBox(element).width, element.paragraphStyle)
     }
 
     // Whether its text is where its box puts it already, as most are: read
@@ -3739,7 +3908,7 @@ public final class Document: ContainerBoxes {
     }
 
     // Whether neither the element nor one it is in is `display: none`.
-    private fn isDisplayed(_ element: Element) -> Bool {
+    package fn isDisplayed(_ element: Element) -> Bool {
         var at: Element? = element
         while let each = at {
             if each.paint.skipped {
@@ -4086,6 +4255,10 @@ public final class Document: ContainerBoxes {
     /// How many draw passes have run: moved where `drawing` was recorded
     /// again, whoever ran the pass.
     public var drawVersion: Int => drawsRun
+
+    // The arrange passes run: what tells a control whether the `bounds` it reads
+    // are from before or after what it moved since.
+    package var arrangesRun: Int = 0
 
     // The draw passes run, and what a tool asked for (`outlined`,
     // `marksLayers`).
@@ -5230,7 +5403,7 @@ public final class Document: ContainerBoxes {
                 }
 
                 let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
-                let extent = FontExtent(of: laid.shaped.fonts[font])
+                let extent = fontExtent(base + font, laid, font)
                 if withText {
                     runText(glyphs, runStart, at, line.range.upperBound.utf8Offset, laid.shaped.text)
                     recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer, extent: extent)
@@ -5526,9 +5699,9 @@ public final class Document: ContainerBoxes {
     /// is drawn with itself (`DrawRecorder.fonts`). `adoptFonts` after it
     /// gives handles to those the document had not.
     package fn nameFonts(_ recorder: inout DrawRecorder) {
-        if recorder.fontEpoch != fontEpoch || recorder.fontCount != handleCount {
+        if recorder.fontEpoch != fontNumbering || recorder.fontCount != handleCount {
             recorder.fonts = drawnFonts
-            recorder.fontEpoch = fontEpoch
+            recorder.fontEpoch = fontNumbering
         }
     }
 
@@ -5979,6 +6152,49 @@ public final class Document: ContainerBoxes {
     static fn placed(_ fragment: LayoutFragment, in box: RectF) -> RectF =>
         RectF(x: box.x + fragment.left, y: box.y + fragment.top, width: fragment.width, height: fragment.height)
 
+    // `justify-items: legacy center` is of the element it is written on and of
+    // those in it that say nothing of their own (CSS Box Alignment 3 § 6.4):
+    // taken from what the element is in as it is styled, which comes first,
+    // and handed on where that is another now. Not a property the cascade
+    // inherits, which every element would pay for.
+    @inline(never)
+    fn takeLegacyItems(_ element: Element, _ style: ComputedStyle, _ built: inout LayoutStyle) {
+        holdsLegacyItems = true
+        var items = builder.builtLegacyItems ? built.justifyItems : .Normal
+        if !builder.builtLegacyItems && builder.takesLegacyItems(style) {
+            items = element.parentLink?.legacyItems ?? .Normal
+            built.justifyItems = items
+        }
+
+        handLegacyItems(element, items)
+    }
+
+    private fn handLegacyItems(_ element: Element, _ items: Align) {
+        if element.legacyItems == items {
+            return
+        }
+
+        element.legacyItems = items
+        for child in element.children {
+            guard let style = child.applied else {
+                // Styled later, and then it takes them itself.
+                continue
+            }
+
+            if child.layoutStale || !builder.takesLegacyItems(style) {
+                continue
+            }
+
+            var built = layout.style(of: child.layoutId)
+            built.justifyItems = items
+            layout.setStyle(child.layoutId, built)
+            child.placesText = child.placesText || TextPlacement.moves(built, layout.verticalAlign(of: child.layoutId))
+            child.paragraph = none
+            child.invalidate(.Measure)
+            handLegacyItems(child, items)
+        }
+    }
+
     // Its `writing-mode`, beside its layout style, and how its characters
     // are turned in it and by which baseline its lines are aligned; whether
     // any of them moved, so that it is laid out again.
@@ -5996,6 +6212,7 @@ public final class Document: ContainerBoxes {
         let stacks = layout.writingMode(of: id) != mode
         floatsStale = floatsStale || (layout.holdsFloats && stacks)
         layout.setWritingMode(id, mode)
+        layout.setSideways(id, mode == .VerticalRl && builder.isSidewaysRl(style))
         let orientation = paragraphs.textOrientation(style)
         if orientation == .Upright {
             // Every character is left to right there, and so the used
@@ -6399,7 +6616,7 @@ public final class Document: ContainerBoxes {
     // and `scrollbar-width`; out of line, as a style that holds any is rare.
     @inline(never)
     fn controlPaintOf(_ style: ComputedStyle, _ ink: Color, into made: inout PaintStyle) {
-        // None for `auto`, which is no colour (CSS UI 4 § 6.1, § 6.2).
+        // None for `auto`, which is no color (CSS UI 4 § 7.1, § 5.2.1).
         if let tint = colour(style, paintIds.accentColor) {
             made.madeExtras().accent = tint
         }
@@ -7102,7 +7319,7 @@ public final class Document: ContainerBoxes {
                 }
 
                 let handle = FontHandle(U64(base + font + 1), synthesis: laid.shaped.fonts.synthesis(at: font))
-                let extent = FontExtent(of: laid.shaped.fonts[font])
+                let extent = fontExtent(base + font, laid, font)
                 if withText {
                     runText(glyphs, runStart, at, laid.lines[line].range.upperBound.utf8Offset, laid.shaped.text)
                     recorder.drawGlyphs(glyphBuffer, font: handle, size: size, with: .Solid(ink), text: runWords, clusters: clusterBuffer, extent: extent)
@@ -8007,7 +8224,8 @@ public final class Document: ContainerBoxes {
 
     /// Moves the focus to an element, or nowhere; whether it is there.
     ///
-    /// Only a focusable element in this document can take it, and not one
+    /// Only a focusable element in this document can take it, or one with a
+    /// part that has it in its place (`Element.focusPart`), and not one
     /// that is leaving (`Element.leave()`) or disabled, or inside one, nor
     /// one the last pass left undisplayed or hidden. One whose style is still
     /// owed can, as what a dialog shows does while it opens; `update` takes
@@ -8037,6 +8255,12 @@ public final class Document: ContainerBoxes {
     @discardable
     public fn focus(_ element: Element?, force: Bool = false) -> Bool {
         if let target = element {
+            if !target.focusable {
+                if let part = target.focusPart {
+                    return part !== target && focus(part, force: force)
+                }
+            }
+
             if focusHeld || !takesFocus(target) {
                 return false
             }
@@ -8570,7 +8794,7 @@ public final class Document: ContainerBoxes {
 
         let known = gestures
         known.process(event, at: landed)
-        gesturing = !known.isIdle
+        gesturing = known.awaitsEvents
     }
 
     /// Routes a pointer event: to the element under it, or to the one that
@@ -8836,7 +9060,10 @@ public final class Document: ContainerBoxes {
     /// assert(document.dispatch(ScrollEvent(x: 500, y: 10, deltaX: 0, deltaY: 30)) == none)
     /// ```
     @discardable
-    public fn dispatch(_ event: ScrollEvent, on surface: Surface? = none) -> Element? {
+    public fn dispatch(_ event: ScrollEvent, on surface: Surface? = none) -> Element? => wheel(event, on: surface)?.source
+
+    // The same, and the event as its handlers left it: whether one took it.
+    package fn wheel(_ event: ScrollEvent, on surface: Surface? = none) -> RoutedEvent<ScrollEvent>? {
         var ours = event
         if zoomed != 1 {
             ours.x = event.x / zoomed
@@ -8848,12 +9075,11 @@ public final class Document: ContainerBoxes {
             }
         }
 
-        let target = hitTest(x: ours.x, y: ours.y, on: surface ?? primary)
-        if let receiving = target {
-            EventRouter.raise(ours, at: receiving)
+        guard let receiving = hitTest(x: ours.x, y: ours.y, on: surface ?? primary) else {
+            return none
         }
 
-        return target
+        return EventRouter.raise(ours, at: receiving)
     }
 
     /// Routes typed text to the focused element, or to the root where
@@ -8893,7 +9119,7 @@ public final class Document: ContainerBoxes {
     ///     opened += event.args.files.count
     /// }
     /// var drop = DropEvent(x: 10, y: 10)
-    /// drop.files = ["/tmp/a.png", "/tmp/b.png"]
+    /// drop.files = [Sable.IO.FilePath("/tmp/a.png"), Sable.IO.FilePath("/tmp/b.png")]
     /// assert(document.dispatch(drop)! === well && opened == 2)
     /// assert(document.dispatch(DropEvent(x: 500, y: 10)) == none)
     /// ```
@@ -10247,6 +10473,10 @@ public final class Document: ContainerBoxes {
             layoutMoved = applyWritingMode(element, id, style, &built)
         }
 
+        if holdsLegacyItems || builder.builtLegacyItems {
+            takeLegacyItems(element, style, &built)
+        }
+
         if built != layout.style(of: id) {
             if built.order != 0 || layout.style(of: id).order != 0 {
                 noteOrder(element, built.order)
@@ -10677,6 +10907,7 @@ public final class Document: ContainerBoxes {
         if wants && (element.shapedFor != element.text || element.shapedAt != element.computedFontSize) {
             // Of the text it had: a box layout does not measure for its size
             // is fitted again where it has none.
+            keepLines(of: element)
             element.paragraph = none
             layout.markDirty(textNode(of: element))
             return true
@@ -11716,7 +11947,7 @@ public final class Document: ContainerBoxes {
 
             if gesturing && holds(child) && child.isChild(of: owner) {
                 gestures.forget(child)
-                gesturing = !gestures.isIdle
+                gesturing = gestures.awaitsEvents
             }
 
             if holds(child) && child.isChild(of: owner) {
@@ -11770,7 +12001,7 @@ public final class Document: ContainerBoxes {
         if leaving && gesturing {
             // A pinch that ends by it is told, and may move things too.
             gestures.forget(element)
-            gesturing = !gestures.isIdle
+            gesturing = gestures.awaitsEvents
             if !holds(element) || !Document.same(element.parentLink, owner) {
                 return
             }
