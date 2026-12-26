@@ -50,32 +50,18 @@ def html(kids, of=None):
 
 
 def page(seed):
-    """The rules of one page, and what is in each box.
-
-    No absolute box is put in a transformed one, which is its containing
-    block in CSS: that is another question than what is over what.
-    """
+    """The rules of one page, and what is in each box."""
     flex = seed % 2 == 1
     r = random.Random(seed)
     count = r.randint(5, 8)
     parents, kids = tree(r, count)
-    rules = ["root { display: flex; flex-direction: column }"] if flex else []
-    moved = set()
-    # The boxes whose children are flex items; a `display: contents` one
-    # passes on what is round it. The root of such a page is one too: what is
-    # over what among flex items and blocks is another question.
-    rows = {None: flex}
+    rules = []
     for i in range(count):
         said = ["width: %dpx" % (r.randint(3, 9) * 8), "height: %dpx" % (r.randint(2, 5) * 8)]
-        inside = parents[i] in moved
         if flex and kids[i] and r.random() < .35:
             rules.append(".%s { display: contents }" % NAMES[i])
-            rows[i] = rows[parents[i]]
-            if inside:
-                moved.add(i)
             continue
-        rows[i] = flex and bool(kids[i])
-        if rows[i]:
+        if flex and kids[i]:
             said.append("display: flex")
         if r.random() < .6:
             said.append("margin-top: %dpx" % (-8 * r.randint(0, 2)))
@@ -84,27 +70,24 @@ def page(seed):
         kind = r.random()
         if kind < .3:
             said += ["position: relative", "left: %dpx" % (8 * r.randint(-1, 2)), "top: %dpx" % (8 * r.randint(-1, 2))]
-        elif kind < .45 and not inside:
+        elif kind < .45:
             said += ["position: absolute", "left: %dpx" % (8 * r.randint(0, 4)), "top: %dpx" % (8 * r.randint(0, 4))]
         elif kind < .55:
             said.append("opacity: 0.99")
         elif kind < .65:
             said.append("transform: translate(%dpx, %dpx)" % (8 * r.randint(-1, 2), 8 * r.randint(-1, 2)))
-            moved.add(i)
-        if inside and kind >= .45:
-            moved.add(i)
         if kind < .45 and r.random() < .3:
             said.append("z-index: %d" % r.choice([0, 1, -1]))
         if r.random() < .2:
             said.append("overflow: hidden")
         if flex and r.random() < .6:
-            # Read of a flex item alone. Chrome keeps it apart from what is
+            # It does nothing in a block (CSS Flexbox 1 § 5.4). Chrome keeps it apart from what is
             # stacked in an item that is no layer itself, where CSS Flexbox 1
             # § 4.3 has the item's hold for all in it: none has such a one.
             # Of 160 pages Anbu differs in one, 159, where Chrome leaves an
             # item by its place in the tree for a layer in another item.
             order = r.randint(-2, 2)
-            if rows[parents[i]] and (not kids[i] or kind < .65):
+            if not kids[i] or kind < .65:
                 said.append("order: %d" % order)
         if flex:
             said.append("flex-shrink: 0")
