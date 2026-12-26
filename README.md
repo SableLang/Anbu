@@ -410,3 +410,9 @@ each example.
 Some of the port cannot be finished until the standard library catches up.
 Each is an issue here, noting the workaround and where it is used, so it can
 be taken out when the gap closes. See the `blocked: sable` label.
+
+## License
+
+Anbu is under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE) names what
+is in it from elsewhere, and under what terms: an application that ships Anbu
+passes both on.
