@@ -1,107 +1,282 @@
 module Anbu.CommandLine
 
+import Anbu
+import Anbu.Charts
+import Anbu.Controls.Advanced
 import Anbu.Markup
 import Anbu.Markup.Core
 import Anbu.Styling
 import Sable.Syntax
 import Sable.Text
 
-// What the language server knows of a workspace at one moment: what `anbu
-// check` says of its files (open documents as the editor has them, the rest
-// as saved), the element types its documents are bound against, where each
-// component is, the classes and ids its documents give, and its sheets.
-// Made again whenever a file changes (`LspWorkspace`).
-struct LspAnalysis {
-    var findings: CheckFinding[]
-    var types: ElementTypes
+// What `anbu check` and the language server know of a set of files: each one
+// parsed, what checking it found, the element types its documents are bound
+// against, and the names they write. It is kept as the files change
+// (`update`), and only what a change reaches is made again:
+//
+//   - a file is parsed when its text changes;
+//   - a page, which has no '@component', is bound when its own text changes;
+//   - every document is bound again, against new types, when a component's
+//     text changes, or there is one more or one fewer;
+//   - a sheet is loaded when its text changes, and its selectors asked for
+//     again when the components' names do.
+final class LspAnalysis {
+    // The files, by path.
+    var files: LspFile[] = []
 
-    // Each component's name, the path of its document, and where its
-    // '@component' names it there.
-    var components: (name: String, path: String, span: TextSpan)[]
+    // The toolkit's element types, the charts, the components among the
+    // files, and the types taken on trust (`trusted`).
+    var types: ElementTypes = ElementTypes()
+    var isRegistered: Bool = false
 
-    // The classes and ids the documents give, each once, sorted.
-    var classes: String[]
-    var ids: String[]
+    // The types documents name that the registry does not have, which are
+    // the program's: registered as ones holding anything.
+    var trusted: String[] = []
 
-    // Each sheet, parsed.
-    var sheets: (path: String, tree: SyntaxTree)[]
+    // The names a selector may give a component, and how many times they
+    // have changed.
+    var vocabulary: SelectorVocabulary = SelectorVocabulary()
+    var asked: Int = 0
 
-    init(_ files: (path: String, text: String, kind: UiFileKind)[:]) {
-        let analysed = CheckCommand.analysed(files)
-        findings = CheckCommand.sorted(analysed.findings)
-        types = analysed.types
-        components = []
-        sheets = []
-        var classes: String[] = []
-        var ids: String[] = []
+    // How many files it has parsed, documents it has bound and sheets it has
+    // loaded.
+    var parsed: Int = 0
+    var bound: Int = 0
+    var loaded: Int = 0
+
+    init() { }
+
+    // The files as they are now, by path.
+    fn update(_ all: (path: String, text: String, kind: UiFileKind)[:]) {
+        var held: [String: LspFile] = [:]
         for file in files {
-            if file.kind == .Sheet {
-                sheets.append((path: file.path, tree: AcssParser.parse(file.text, path: file.path)))
-                continue
-            }
+            held[file.path] = file
+        }
 
-            let tree = AxmlParser.parse(file.text, path: file.path)
-            if let named = CheckCommand.componentName(tree) {
-                components.append((name: named.text, path: file.path, span: named.span))
-            }
-
-            for word in MarkupDocument.bind(tree, types: MarkupTree()).classes {
-                if !classes.contains(word) {
-                    classes.append(word)
+        // The components as they were and as they are.
+        let before = components.map({ $0.path })
+        var isSame = isRegistered
+        var now: LspFile[] = []
+        for each in all {
+            if let file = held[each.path] {
+                if file.kind == each.kind && file.text == each.text {
+                    now.append(file)
+                    continue
                 }
             }
 
-            for id in LspAnalysis.ids(of: tree) {
-                if !ids.contains(id) {
-                    ids.append(id)
+            let made = LspFile(each.path, each.text, each.kind)
+            parsed += 1
+            isSame = isSame && made.component == none
+            now.append(made)
+        }
+
+        files = now
+        if !isSame || components.map({ $0.path }) != before {
+            register()
+        }
+
+        for file in files {
+            if file.kind == .Sheet {
+                check(file)
+            } else if !file.isChecked {
+                bind(file)
+            }
+        }
+    }
+
+    // The documents that are components.
+    var components: LspFile[] => files.filter({ $0.component != none })
+
+    // The components registered together, against new types, which leaves the
+    // pages to be bound again. A type one names that the registry does not
+    // have is registered as one holding anything, and it is all done again.
+    fn register() {
+        let parts = components
+        var round = 0
+        while true {
+            types.takeApart()
+            var made = AdvancedTypes.registry()
+            ChartTypes.register(into: &made)
+            for name in trusted {
+                made.registry.register(MarkupParameterType((any Any).self, named: name))
+            }
+
+            let found = made.register(parsed: parts.map({ $0.tree }))
+            types = made
+            bound += parts.count
+            if trust(found) && round < 2 {
+                round += 1
+                continue
+            }
+
+            var own: [String: CheckFinding[]] = [:]
+            for file in parts {
+                own[file.path] = []
+            }
+
+            for diagnostic in found {
+                if !isTheBuilds(diagnostic), let file = parts.first(where: { $0.path == diagnostic.location.path }) {
+                    own[file.path]!.append(file.finding(diagnostic))
+                }
+            }
+
+            for file in files {
+                file.isChecked = file.isChecked && file.kind == .Sheet
+            }
+
+            for file in parts {
+                file.own = own[file.path]!
+                file.isChecked = true
+            }
+
+            break
+        }
+
+        isRegistered = true
+
+        // A component's own '@tag' is what its selectors name.
+        var tags: [String: String] = [:]
+        for type in types.types {
+            tags[type.name] = type.tag
+        }
+
+        let named = SelectorVocabulary(components: parts.map({ tags[$0.component!.text] ?? $0.component!.text }), tags: tags)
+        if asked == 0 || named.components != vocabulary.components || named.tags != vocabulary.tags {
+            vocabulary = named
+            asked += 1
+        }
+    }
+
+    // A page bound against the types there are.
+    fn bind(_ file: LspFile) {
+        var round = 0
+        while true {
+            let found = MarkupTemplate.bind(file.tree, types: types).diagnostics
+            bound += 1
+            if trust(found) && round < 2 {
+                round += 1
+                continue
+            }
+
+            file.own = found.filter({ !isTheBuilds($0) }).map({ file.finding($0) })
+            file.isChecked = true
+            return
+        }
+    }
+
+    // Takes the types that were not known on trust; whether there were any.
+    fn trust(_ found: Diagnostic[:]) -> Bool {
+        var isNew = false
+        for diagnostic in found {
+            if diagnostic.descriptor == AxmlDiagnostics.unknownParameterType && !diagnostic.arguments.isEmpty {
+                let name = diagnostic.arguments[0]
+                if !trusted.contains(name) {
+                    trusted.append(name)
+                    types.registry.register(MarkupParameterType((any Any).self, named: name))
+                    isNew = true
                 }
             }
         }
 
-        classes.sort()
-        ids.sort()
-        self.classes = classes
-        self.ids = ids
+        return isNew
     }
+
+    // Whether only the build can say it: a document's code and
+    // expressions not compiled, and text a type taken on trust does not
+    // convert from, which the program's type may (an enum that is
+    // 'CaseIterable').
+    fn isTheBuilds(_ diagnostic: Diagnostic) -> Bool {
+        let descriptor = diagnostic.descriptor
+        if descriptor == AxmlDiagnostics.codeNotCompiled || descriptor == AxmlDiagnostics.expressionNotCompiled {
+            return true
+        }
+
+        let taking = descriptor == AxmlDiagnostics.parameterNotText || descriptor == AxmlDiagnostics.badValue
+        return taking && diagnostic.arguments.count > 1 && trusted.contains(diagnostic.arguments[1])
+    }
+
+    // What is wrong with a sheet: what the parser says, then what a document
+    // that checks its sheets refuses of it, then what its selectors name that
+    // there is not.
+    fn check(_ file: LspFile) {
+        if !file.isChecked {
+            var own = file.tree.diagnostics.map({ file.finding($0) })
+            let document = Document()
+            document.checksStyleSheets = true
+            let before = document.styles.diagnostics.count
+            document.load(file.tree)
+            let refused = document.styles.diagnostics
+            for at in before..<refused.count {
+                // One with a code is the parser's, said already.
+                if refused[at].code == none {
+                    own.append(file.finding(refused[at], isError: refused[at].isError))
+                }
+            }
+
+            file.own = own
+            file.isChecked = true
+            loaded += 1
+        }
+
+        if file.askedAgainst != asked {
+            file.unmatched = vocabulary.unmatched(in: file.tree).map({ file.finding($0, isError: false) })
+            file.askedAgainst = asked
+        }
+    }
+
+    // ---- What it knows ----------------------------------------------------
+
+    // What checking a file found, by line.
+    fn findings(of file: LspFile) -> CheckFinding[] {
+        var all = file.own
+        all.append(contentsOf: file.unmatched)
+        return CheckCommand.sorted(all)
+    }
+
+    // What checking them all found, by file and line.
+    var findings: CheckFinding[] {
+        get {
+            var all: CheckFinding[] = []
+            for file in files {
+                all.append(contentsOf: file.own)
+                all.append(contentsOf: file.unmatched)
+            }
+
+            return CheckCommand.sorted(all)
+        }
+    }
+
+    fn file(_ path: String) -> LspFile? => files.first(where: { $0.path == path })
+
+    // The document that is the component of a name: the first of two.
+    fn component(named name: String) -> LspFile? => files.first(where: { $0.component?.text == name })
 
     // The path of a component's document, none for a name that is no
     // component of the workspace.
-    fn path(ofComponent name: String) -> String? {
-        for component in components {
-            if component.name == name {
-                return component.path
-            }
-        }
+    fn path(ofComponent name: String) -> String? => component(named: name)?.path
 
-        return none
-    }
+    // The classes and ids the documents give, and the custom properties the
+    // sheets declare, each once, sorted.
+    var classes: String[] => written(.Class, bySelectors: false)
+    var ids: String[] => written(.Id, bySelectors: false)
+    var customProperties: String[] => written(.CustomProperty, bySelectors: true)
 
-    // The ids a document's 'id' attributes give as text.
-    static fn ids(of tree: SyntaxTree) -> String[] {
-        var found: String[] = []
-        for node in tree.root.descendantNodes() {
-            guard let attribute = AttributeSyntax.cast(node) else {
-                continue
-            }
-
-            if attribute.name.text != "id" {
-                continue
-            }
-
-            guard let value = attribute.value?.asQuotedAttributeValue else {
-                continue
-            }
-
-            if value.content.count == 1 {
-                if let text = value.content[0].asText {
-                    let id = text.token.text.trimmed()
-                    if !id.isEmpty && !id.contains(character: ' ') {
-                        found.append(id)
-                    }
+    fn written(_ kind: LspNameKind, bySelectors: Bool) -> String[] {
+        var seen: [String: Bool] = [:]
+        for file in files {
+            for each in file.names {
+                if each.kind == kind && each.isSelector == bySelectors {
+                    seen[each.name] = true
                 }
             }
         }
 
-        return found
+        var all = seen.map { name, _ in name }
+        all.sort()
+        return all
     }
+
+    // Each sheet.
+    var sheets: LspFile[] => files.filter({ $0.kind == .Sheet })
 }
