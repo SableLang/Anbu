@@ -12,10 +12,11 @@ import Sable.Serialize.Yaml
 /// Ported from Vixen's `DockingHost`. Two things, kept apart: the
 /// arrangement (`layout`, a `DockLayout`) is what is saved, restored and
 /// compared, and the host is the elements that show it. Every change of
-/// shape edits the arrangement and builds the views from it again
-/// (`rebuild()`); the panels are not built again but moved — parked in
-/// `detached` (hidden) and then into their groups — so a panel keeps its
-/// state wherever it goes. A split is a `SplitView`, whose bar is dragged
+/// shape edits the arrangement and has the views follow it (`rebuild()`):
+/// a group that stays keeps its view, and a panel that goes to another is not
+/// built again but moved, so it keeps its state wherever it goes, and the
+/// focus where that is in it. Several changes are shown at once in a
+/// `batch(_:)`. A split is a `SplitView`, whose bar is dragged
 /// or moved by the keys without building anything. Choosing a tab does not
 /// build anything either, so the focus stays on it.
 ///
@@ -34,8 +35,9 @@ import Sable.Serialize.Yaml
 /// room (`DockLayout.largestGroup()`), so loading a layout and then adding
 /// the panels — the order an application does it in — puts each where the
 /// layout said. A group whose chosen panel has not been added shows the one
-/// beside it meanwhile. The group holding the panel last pressed in or
-/// focused has the class `active`.
+/// beside it meanwhile, and one with none of its panels is not there: the
+/// arrangement keeps its place. The group holding the panel last pressed in
+/// or focused, or whose tab was, has the class `active`.
 ///
 /// **A floating group is in a window of its own** where the document's host
 /// opens one (`Document.canOpenWindows`; `floatingWindows`), and a frame
@@ -136,6 +138,9 @@ public final class DockingHost: Control {
 
     var registry: DockPanel[] = []
 
+    // Those of the registry by their ids.
+    var known: [String: DockPanel] = [:]
+
     // The panels put in as children whose id is none, or another panel's:
     // none of the host's until it is one they can be known by.
     var waiting: DockPanel[] = []
@@ -152,6 +157,23 @@ public final class DockingHost: Control {
     var lostWindows: Bool = false
     var splits: SplitView[] = []
     var splitNodes: DockSplitNode[] = []
+
+    // The splits and groups the surface was built for, in tree order.
+    var outlined: DockNode[] = []
+
+    // What it was built as: the split or the group at its top.
+    @sideways
+    var shape: Element? = none
+
+    // The batches open, whether the views are being built, and what is to be
+    // done when that is over.
+    var batching: Int = 0
+    var isBuilding: Bool = false
+    var owesRebuild: Bool = false
+    var owesChange: Bool = false
+
+    // Where the focus was before something that had it went.
+    var heldFocus: DockFocus? = none
 
     // The tab pressed, where, and the one being dragged.
     @sideways
@@ -242,15 +264,7 @@ public final class DockingHost: Control {
     public var groups: DockGroupView[] => views
 
     /// The panel with an id; none where it has none.
-    public fn panel(_ id: String) -> DockPanel? {
-        for each in registry {
-            if each.id == id {
-                return each
-            }
-        }
-
-        return none
-    }
+    public fn panel(_ id: String) -> DockPanel? => known[id]
 
     /// Adds a panel, where the arrangement places it or else in the group
     /// with the most room; one with that id already there is given back.
@@ -273,7 +287,7 @@ public final class DockingHost: Control {
         panel.host = self
         detached.append(panel)
         admit(panel)
-        rebuild()
+        arrived(panel)
     }
 
     /// Takes a panel out of the arrangement and out of the host; whether
@@ -291,17 +305,30 @@ public final class DockingHost: Control {
     /// Moves a panel next to a group, or into it as a tab at a place
     /// (`DockLayout.dock(_:to:_:at:)`). As an arrangement is mirrored where
     /// the host runs from right to left, `.Left` is then to its right: it is
-    /// the side the group's line starts on.
-    public fn dock(_ id: String, to target: DockGroupNode, _ zone: DockZone, at index: Int = -1) {
-        layout.dock(id, to: target, zone, at: index)
+    /// the side the group's line starts on. Whether it moved: not where it is
+    /// there already, nor where there is no panel with that id.
+    @discardable
+    public fn dock(_ id: String, to target: DockGroupNode, _ zone: DockZone, at index: Int = -1) -> Bool {
+        if panel(id) == none || !layout.dock(id, to: target, zone, at: index) {
+            return false
+        }
+
         rebuild()
+        return true
     }
 
     /// Floats a panel in a group of its own, at a place on the desktop where
     /// it gets a window (`Document.canOpenWindows`), else in the host.
-    public fn float(_ id: String, x: F32, y: F32, width: F32 = 320, height: F32 = 240) {
+    /// Whether there is a panel with that id.
+    @discardable
+    public fn float(_ id: String, x: F32, y: F32, width: F32 = 320, height: F32 = 240) -> Bool {
+        if panel(id) == none {
+            return false
+        }
+
         layout.float(id, x: x, y: y, width: width, height: height)
         rebuild()
+        return true
     }
 
     /// Floats a panel over where it is now, so that only its frame changes;
@@ -449,20 +476,30 @@ public final class DockingHost: Control {
         return none
     }
 
-    // The panel being worked in: where the focus is, or the one last
-    // pressed in. None before anything has been touched, so that no group
-    // is marked active before then.
+    // The panel being worked in: where the focus is, in it or on its tab, or
+    // the one last pressed in or chosen; and where that shows no longer, the
+    // one its group shows. None before anything has been touched, so that no
+    // group is marked active before then.
     var working: DockPanel? {
         get {
-            if let document = self.document {
-                if let found = panelUnder(document.focused) {
-                    return found
+            var walk = document?.focused
+            while let at = walk {
+                if let tab = at as? DockTab {
+                    if let found = shownBeside(tab.panelId) {
+                        return found
+                    }
                 }
+
+                walk = at.parent
+            }
+
+            if let found = panelUnder(document?.focused) {
+                return shownBeside(found.id)
             }
 
             if let last = pressedPanel {
                 if DockingHost.isSame(panel(last.id), last) {
-                    return last
+                    return shownBeside(last.id)
                 }
             }
 
@@ -470,105 +507,20 @@ public final class DockingHost: Control {
         }
     }
 
-    /// Builds the views the arrangement describes: the panels parked, the
-    /// old views taken away, the new ones built and the panels moved in. A
-    /// window is kept for as long as its group floats, one is opened for each
-    /// floating group without one, where one can be, and the others are
-    /// closed.
-    public fn rebuild() {
-        lostWindows = false
-        for each in registry {
-            if !DockingHost.isSame(each.parent, detached) {
-                detached.append(each)
-            }
+    // The panel shown in the group a panel is in: itself, while it is chosen.
+    fn shownBeside(_ id: String) -> DockPanel? {
+        guard let group = layout.find(id), let shown = shownIn(group) else {
+            return none
         }
 
-        surface.removeAll()
-
-        for window in windows {
-            window.removeFromParent()
-        }
-
-        windows.removeAll()
-        framed.removeAll()
-        views.removeAll()
-        retireWindows()
-        splits.removeAll()
-        splitNodes.removeAll()
-        if let top = layout.root {
-            build(top, into: surface)
-        }
-
-        for floated in layout.floating {
-            if let entry = windowFor(floated) {
-                buildWindow(entry)
-            } else {
-                buildFloating(floated)
-            }
-        }
-
-        markActive()
-        changed()
+        return panel(shown)
     }
 
-    fn build(_ node: DockNode, into parent: Element) {
-        if let split = node as? DockSplitNode {
-            let view = SplitView()
-            view.orientation = split.orientation
-            view.minimumRatio = DockSplitNode.minimumRatio
-            view.ratio = split.ratio
-            parent.append(view)
-            splits.append(view)
-            splitNodes.append(split)
-            build(split.first, into: view.first)
-            build(split.second, into: view.second)
-        } else if let group = node as? DockGroupNode {
-            buildGroup(group, into: parent)
-        }
-    }
-
-    fn buildGroup(_ node: DockGroupNode, into parent: Element) {
-        let view = DockGroupView()
-        view.node = node
-        parent.append(view)
-        views.append(view)
-        let front = shownIn(node)
-        var chosen: DockTab? = none
-        for id in node.panels {
-            // A panel the arrangement names and nothing has added yet: a
-            // saved layout outlives the code that made its panels, and the
-            // tab comes when the panel does.
-            if let shown = panel(id) {
-                let tab = DockTab(panel: id, label: shown.title)
-                if shown.canClose {
-                    tab.allowClosing()
-                }
-
-                view.tabs.append(tab)
-                view.body.append(shown)
-                if id == front {
-                    chosen = tab
-                }
-            }
-        }
-
-        if let id = front {
-            view.show(id)
-        }
-
-        if let tab = chosen {
-            view.revealAfterLayout(tab)
-        }
-    }
-
-    fn buildFloating(_ window: DockFloat) {
-        let frame = Element("dock-float")
-        place(frame, window)
-        // Under the preview and the guides, which are drawn over it.
-        insert(frame, at: preview.indexInParent)
-        windows.append(frame)
-        framed.append(window.group)
-        buildGroup(window.group, into: frame)
+    // Shows a panel whose tab a person chose, which is then the one they work
+    // in.
+    fn choose(_ id: String) {
+        pressedPanel = panel(id)
+        select(id)
     }
 
     // Where a floating group is drawn over the host, and how big: where the
@@ -627,6 +579,11 @@ public final class DockingHost: Control {
     }
 
     fn changed() {
+        if batching > 0 {
+            owesChange = true
+            return
+        }
+
         EventRouter.raise(DockLayoutChangedEvent(), at: self)
     }
 
@@ -688,7 +645,7 @@ public final class DockingHost: Control {
 
         if let tab = event.source as? DockTab {
             event.handled = true
-            select(tab.panelId)
+            choose(tab.panelId)
         }
     }
 
@@ -705,6 +662,11 @@ public final class DockingHost: Control {
     }
 
     fn splitMoved(_ event: RoutedEvent<ValueChangedEvent<F32>>) {
+        if isBuilding {
+            // Told of what the arrangement says already.
+            return
+        }
+
         var at = 0
         while at < splits.count {
             if event.source === splits[at] {
@@ -761,7 +723,7 @@ public final class DockingHost: Control {
                     letGo()
                     let at = tab.localPoint(PointF(x: args.x, y: args.y))
                     if DockingHost.inside(tab.bounds, at.x, at.y) {
-                        select(tab.panelId)
+                        choose(tab.panelId)
                     }
 
                     event.handled = true
@@ -923,15 +885,32 @@ public final class DockingHost: Control {
             // Over the strip is among the tabs, whatever the edge it is
             // near: the strip is along the top, where the nearest edge
             // would always say above.
-            // A floating group is nothing but tabs, and takes no split.
-            let floats = layout.index(ofFloating: node) >= 0
-            zone = floats || DockingHost.inside(view.strip.bounds, at.x, at.y) ? .Center : DockingHost.zoneAt(box, at.x, at.y)
-            place = zone == .Center ? insertion(view, at.x, at.y) : -1
-            show(box, zone, on: shown, sides: !floats)
+            // A floating group is nothing but tabs, and takes no split; nor
+            // does one from which the only panel it shows is dragged.
+            let isAlone = showsOnlyDragged(node)
+            let whole = isAlone || layout.index(ofFloating: node) >= 0
+            zone = whole || DockingHost.inside(view.strip.bounds, at.x, at.y) ? .Center : DockingHost.zoneAt(box, at.x, at.y)
+            place = isAlone ? node.index(of: dragged!.panelId) : (zone == .Center ? insertion(view, at.x, at.y) : -1)
+            show(box, zone, on: shown, sides: !whole)
             return true
         }
 
         return false
+    }
+
+    // Whether the panel dragged is the only one of a group that shows.
+    fn showsOnlyDragged(_ group: DockGroupNode) -> Bool {
+        guard let tab = dragged else {
+            return false
+        }
+
+        for id in group.panels {
+            if id != tab.panelId && panel(id) != none {
+                return false
+            }
+        }
+
+        return group.index(of: tab.panelId) >= 0
     }
 
     // Where in a group's tab order a drop at a point belongs: before the
