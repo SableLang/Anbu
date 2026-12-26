@@ -611,7 +611,8 @@ def digest(name, text, themes, cases, skipped):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="tools/conformance/data/tailwind")
+    root = pathlib.Path(__file__).resolve().parents[3]
+    parser.add_argument("--out", default=str(root / "tools/conformance/data/tailwind"), help="default: %(default)s")
     out = pathlib.Path(parser.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
     themes = {"@tailwind utilities;": 0}
