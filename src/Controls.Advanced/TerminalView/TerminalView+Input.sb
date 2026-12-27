@@ -8,7 +8,7 @@ import Anbu.Terminal
 import Sable.Drawing
 
 // What a terminal does with keys, typed and composed text, the pointer,
-// the wheel and the focus, and its selection.
+// the wheel and the focus.
 extension TerminalView {
     fn listen() {
         EventRouter.addHandler(KeyEvent.self, on: self) { element, event in
@@ -34,13 +34,14 @@ extension TerminalView {
             }
         }
 
-        EventRouter.addHandler(ScrollEvent.self, on: self) { element, event in
+        // Before the rows' own view scrolls by it.
+        EventRouter.addHandler(ScrollEvent.self, on: self, strategy: .Tunnel) { element, event in
             element.wheeled(event)
         }
 
         EventRouter.addHandler(ScrollChangedEvent.self, on: self) { shown, event in
             if event.source === shown.panel.scroller {
-                shown.following = shown.atEnd
+                shown.scrolled()
                 shown.selectionLayer.invalidate(.Draw)
                 shown.cursorLayer.invalidate(.Draw)
                 shown.placeComposition()
@@ -62,8 +63,9 @@ extension TerminalView {
     /// input method puts its window.
     public var caretArea: RectF {
         get {
+            catchUp()
             let at = origin(of: cursorItem)
-            let area = RectF(x: at.x + F32(screen.cursorColumn) * cellWidth, y: at.y, width: 1, height: rowHeight)
+            let area = RectF(x: at.x + F32(cursorCell.0) * cellWidth, y: at.y, width: 1, height: rowHeight)
             return document?.toWindow(area) ?? area
         }
     }
@@ -89,6 +91,7 @@ extension TerminalView {
             return
         }
 
+        catchUp()
         settleChord()
         sentKey = none
         // The key by its letter, but for the two that are asked for as it is
@@ -226,6 +229,7 @@ extension TerminalView {
     }
 
     fn composed(_ event: RoutedEvent<TextCompositionEvent>) {
+        catchUp()
         composing = event.args.text
         placeComposition()
         cursorLayer.invalidate(.Draw)
@@ -299,6 +303,7 @@ extension TerminalView {
     /// column, both kept in range; the first row where the rows have no
     /// height.
     public fn cell(atX x: F32, y: F32) -> (Int, Int) {
+        catchUp()
         let area = panel.scroller.bounds
         let at = localPoint(PointF(x: x, y: y))
         let height = rowHeight
@@ -306,10 +311,23 @@ extension TerminalView {
         return (item, TerminalView.index((at.x - area.x) / cellWidth, last: screen.columns - 1))
     }
 
+    // The boundary between two characters of a row that is nearest to a
+    // place across the document, as a column from 0 to one past the last.
+    fn edge(atX x: F32, _ item: Int) -> Int {
+        let place = (localPoint(PointF(x: x, y: 0)).x - panel.scroller.bounds.x) / cellWidth
+        let column = TerminalView.index(place, last: screen.columns - 1)
+        let line = screen.line(at: item)
+        let first = column > 0 && line.cell(at: column).width == 0 ? column - 1 : column
+        let cells = line.cell(at: first).width == 2 ? 2 : 1
+        let near = place >= F32(first) + F32(cells) / 2 ? first + cells : first
+        return near > screen.columns ? screen.columns : near
+    }
+
     // Whether something is in the scroll bars, whose pointer is their own.
     fn inBars(_ source: Element) -> Bool => panel.scroller.verticalBar.contains(source) || panel.scroller.horizontalBar.contains(source)
 
     fn pointed(_ event: RoutedEvent<PointerEvent>) {
+        catchUp()
         let args = event.args
         if document?.isHeld(self, byAnotherThan: args.pointer) ?? false {
             // A second finger, on what the first drags.
@@ -364,20 +382,19 @@ extension TerminalView {
             hideLink()
             unit = .of(presses: presses)
             boxed = args.modifiers.contains(.Alt)
-            let row = absolute(item)
-            if args.modifiers.contains(.Shift) && anchorRow >= 0 && selectedAlternate == screen.isAlternate {
-                headRow = row
-                headColumn = column
-            } else {
-                anchorRow = row
-                anchorColumn = column
-                headRow = row
-                headColumn = column
+            headRow = absolute(item)
+            headColumn = column
+            headEdge = edge(atX: args.x, item)
+            if !args.modifiers.contains(.Shift) || anchorRow < 0 || selectedAlternate != screen.isAlternate {
+                anchorRow = headRow
+                anchorColumn = headColumn
+                anchorEdge = headEdge
             }
 
             selecting = true
             selectedAlternate = screen.isAlternate
-            picked = false
+            dragPlace = PointF(x: args.x, y: args.y)
+            pulledAt = none
             if let document = self.document {
                 document.capturePointer(self)
             }
@@ -385,10 +402,10 @@ extension TerminalView {
             selectionChanged()
             event.handled = true
         } else if args.phase == .Move && selecting {
-            if anchorRow >= 0 && selectedAlternate == screen.isAlternate {
-                headRow = absolute(item)
-                headColumn = column
-                selectionChanged()
+            dragPlace = PointF(x: args.x, y: args.y)
+            extendSelection()
+            if pull != 0 {
+                document?.requestFrames(for: self)
             }
 
             event.handled = true
@@ -497,44 +514,53 @@ extension TerminalView {
     }
 
     fn wheeled(_ event: RoutedEvent<ScrollEvent>) {
+        catchUp()
         let args = event.args
         let height = rowHeight
-        if !screen.isAlternate || !args.deltaY.isFinite || args.deltaY == 0 || height <= 0 || inFinder(event.source) {
+        let isSane = args.deltaY.isFinite && args.deltaX.isFinite && !isWithinDisabled
+        if !isSane || height <= 0 || inFinder(event.source) || !(screen.isAlternate || wheelsForProgram(args)) {
             wheelRest = 0
+            wheelRestAcross = 0
             return
         }
 
-        if screen.mouseTracking == .None && !screen.modes.contains(.AlternateScroll) {
+        let tells = screen.mouseTracking != .None
+        if args.deltaY == 0 && (!tells || args.deltaX == 0) || !tells && !screen.modes.contains(.AlternateScroll) {
             return
         }
 
-        // Over the alternate screen the wheel is the program's: a row for
-        // each it turned by, what is left of one kept for the next event,
-        // unless that turns the other way.
-        let turned = match args.unit {
+        // The wheel is the program's: a row for each it turned by, what is
+        // left of one kept for the next event, unless that turns the other
+        // way. And, for one that is told of the mouse, a column for each it
+        // turned by sideways.
+        let down = match args.unit {
             case .Pixel => args.deltaY / height
             case .Line  => args.deltaY
             case .Page  => args.deltaY * F32(screen.rows)
         }
 
-        if (turned < 0) != (wheelRest < 0) {
-            wheelRest = 0
+        let across = match args.unit {
+            case .Pixel => args.deltaX / cellWidth
+            case .Line  => args.deltaX
+            case .Page  => args.deltaX * F32(screen.columns)
         }
 
         event.handled = true
-        let total = wheelRest + turned
-        // A row turned by in parts is one, whatever the rounding.
-        let count = TerminalView.index(total.abs() + 0.001, last: TerminalView.cellLimit)
-        let up = total < 0
-        wheelRest = total.abs() >= F32(TerminalView.cellLimit) ? 0 : total - (up ? -F32(count) : F32(count))
         let (item, column) = cell(atX: args.x, y: args.y)
+        let row = item - (screen.lineCount - screen.rows)
         var bytes: U8[] = []
-        for _ in 0..<count {
-            if screen.mouseTracking != .None {
-                bytes.append(contentsOf: TerminalInput.wheel(up: up, column: column, row: item, modifiers: args.modifiers, tracking: screen.mouseTracking, modes: screen.modes))
+        let rows = TerminalView.turned(down, &wheelRest)
+        for _ in 0..<rows.abs() {
+            if tells {
+                bytes.append(contentsOf: TerminalInput.wheel(rows < 0 ? .Up : .Down, column: column, row: row, modifiers: args.modifiers, tracking: screen.mouseTracking, modes: screen.modes))
             } else {
-                bytes.append(contentsOf: TerminalInput.key(KeyEvent(key: up ? .Up : .Down, phase: .Down), modes: screen.modes))
+                bytes.append(contentsOf: TerminalInput.key(KeyEvent(key: rows < 0 ? .Up : .Down, phase: .Down), modes: screen.modes))
             }
+        }
+
+        let columns = tells ? TerminalView.turned(across, &wheelRestAcross) : 0
+        for _ in 0..<columns.abs() {
+            bytes.append(contentsOf: TerminalInput.wheel(columns < 0 ? .Left : .Right, column: column, row: row, modifiers: args.modifiers, tracking: screen.mouseTracking, modes: screen.modes))
         }
 
         if !bytes.isEmpty {
@@ -542,244 +568,34 @@ extension TerminalView {
         }
     }
 
-    // ---- The selection ---------------------------------------------------------------------------
+    // Whether the wheel over the primary screen is the program's: it asked
+    // for the mouse, Shift is not held, and the screen's own rows are what is
+    // shown and what the pointer is over. Else it scrolls the scrollback. What
+    // is told of presses alone (`?9`) is not told of the wheel.
+    fn wheelsForProgram(_ args: ScrollEvent) -> Bool {
+        if screen.mouseTracking == .None || screen.mouseTracking == .Presses || args.modifiers.contains(.Shift) || !following {
+            return false
+        }
 
-    // A row of the panel counted from the first line the screen ever had,
-    // and back.
-    fn absolute(_ item: Int) -> Int => screen.droppedLines + (screen.isAlternate ? screen.scrollbackCount : 0) + item
-
-    fn item(_ row: Int) -> Int => row - screen.droppedLines - (screen.isAlternate ? screen.scrollbackCount : 0)
-
-    /// Whether anything is selected on the screen shown: what is selected on
-    /// the primary one is so again once a program puts the alternate one
-    /// away.
-    public var hasSelection: Bool => anchorRow >= 0 && selectedAlternate == screen.isAlternate && (picked || anchorRow != headRow || anchorColumn != headColumn || unit != .Character)
-
-    /// Selects the scrollback and the screen.
-    public fn selectAll() {
-        document?.takeSelection(for: self)
-        anchorRow = absolute(0)
-        anchorColumn = 0
-        headRow = absolute(screen.lineCount - 1)
-        headColumn = screen.columns
-        unit = .Character
-        boxed = false
-        picked = false
-        selectedAlternate = screen.isAlternate
-        selectionChanged()
+        return cell(atX: args.x, y: args.y).0 >= screen.lineCount - screen.rows
     }
 
-    /// Selects nothing.
-    public fn clearSelection() {
-        anchorRow = -1
-        headRow = -1
-        picked = false
-        selectionChanged()
-    }
-
-    // The selection drawn again, and which match it is said again.
-    fn selectionChanged() {
-        selectionLayer.invalidate(.Draw)
-        finder?.selectionMoved()
-        if isAccessibilityObserved {
-            // Said by the next frame, once for a drag's many moves.
-            speaks = true
-            document?.requestFrames(for: self)
-        }
-    }
-
-    // The selection's ends in panel rows, first to last, the last column
-    // past the end, widened to its unit; none for nothing.
-    fn span() -> (Int, Int, Int, Int)? {
-        if !hasSelection {
-            return none
-        }
-
-        var first = item(anchorRow)
-        var start = anchorColumn
-        var last = item(headRow)
-        var end = headColumn
-        if last < first || (last == first && end < start) {
-            first = item(headRow)
-            start = headColumn
-            last = item(anchorRow)
-            end = anchorColumn
-        }
-
-        let count = screen.lineCount
-        if last < 0 || first >= count {
-            return none
-        }
-
-        // Of a selection by lines the rows gone are whole ones; a box has
-        // the same columns in those that are left.
-        if first < 0 {
-            first = 0
-            start = boxed ? start : 0
-        }
-
-        if last >= count {
-            last = count - 1
-            end = boxed ? end : screen.columns
-        }
-
-        if boxed {
-            let low = start < end ? start : end
-            let high = start < end ? end : start
-            return (first, low, last, high + 1)
-        }
-
-        if unit == .Word {
-            start = wordStart(first, start)
-            end = wordEnd(last, end)
-        } else if unit == .Paragraph {
-            while first > 0 && screen.line(at: first - 1).isWrapped {
-                first -= 1
-            }
-
-            while last < count - 1 && screen.line(at: last).isWrapped {
-                last += 1
-            }
-
-            start = 0
-            end = screen.columns
-        } else {
-            start = whole(first, start, screen.columns).0
-            end = whole(last, 0, end < screen.columns ? end + 1 : end).1
-        }
-
-        return (first, start, last, end)
-    }
-
-    // The columns of a row from one to before another, widened to the whole
-    // of a wide character either cuts.
-    fn whole(_ item: Int, _ from: Int, _ to: Int) -> (Int, Int) {
-        let cells = screen.line(at: item).cells
-        let cutsFirst = from > 0 && from < cells.count && cells[from].width == 0
-        let cutsLast = to > 0 && to < cells.count && cells[to].width == 0
-        return (cutsFirst ? from - 1 : from, cutsLast ? to + 1 : to)
-    }
-
-    // Where the run of one kind of character a column is in starts and
-    // ends: letters, digits and the characters of paths and addresses; white
-    // space; anything else.
-    fn wordStart(_ item: Int, _ column: Int) -> Int {
-        let line = screen.line(at: item)
-        var at = column >= line.count ? line.count - 1 : column
-        let kind = TerminalView.kind(line, at)
-        while at > 0 && TerminalView.kind(line, at - 1) == kind {
-            at -= 1
-        }
-
-        return at
-    }
-
-    fn wordEnd(_ item: Int, _ column: Int) -> Int {
-        let line = screen.line(at: item)
-        let at0 = column >= line.count ? line.count - 1 : column
-        let kind = TerminalView.kind(line, at0)
-        var at = at0 + 1
-        while at < line.count && TerminalView.kind(line, at) == kind {
-            at += 1
-        }
-
-        return at
-    }
-
-    // The second cell of a wide character is of the kind of its first.
-    static fn kind(_ line: TerminalLine, _ at: Int) -> Int {
-        let text = line.cell(at: line.cell(at: at).width == 0 && at > 0 ? at - 1 : at).text
-        if text == " " {
+    // The whole rows or columns turned by, less than nothing up or left, with
+    // what was left of one before; what is left now kept.
+    static fn turned(_ by: F32, _ rest: inout F32) -> Int {
+        if by == 0 {
             return 0
         }
 
-        for character in text {
-            if character.isAlphanumeric || "-_./~:@%+#?=&".contains(character) {
-                return 1
-            }
-
-            break
+        if (by < 0) != (rest < 0) {
+            rest = 0
         }
 
-        return 2
-    }
-
-    /// The text selected: each line's from its first column to its last,
-    /// its blanks at the end left off, a line the text wrapped in joined to
-    /// the next; empty for nothing.
-    ///
-    /// ```sable
-    /// let terminal = TerminalView(screen: TerminalScreen(columns: 10, rows: 2))
-    /// terminal.feed("one two\r\nthree")
-    /// terminal.selectAll()
-    /// assert(terminal.selectedText == "one two\nthree")
-    /// ```
-    public var selectedText: String {
-        get {
-            guard let (first, start, last, end) = span() else {
-                return ""
-            }
-
-            // Joined once: a selection may be the whole scrollback.
-            var pieces: String[] = []
-            var at = first
-            while at <= last {
-                let line = screen.line(at: at)
-                var from = at == first || boxed ? start : 0
-                var to = at == last || boxed ? end : line.count
-                if boxed {
-                    (from, to) = whole(at, from, to)
-                }
-
-                let joins = line.isWrapped && !boxed && at != last && to >= line.count
-                var piece = line.text(from: from, to: joins ? line.written : (to > line.count ? line.count : to))
-                if !joins {
-                    piece = piece.trimmedEnd()
-                }
-
-                pieces.append(piece)
-                if at != last && !joins {
-                    pieces.append("\n")
-                }
-
-                at += 1
-            }
-
-            // The empty rows under the last that has text are not copied.
-            return pieces.joined(separator: "").trimmedEnd()
-        }
-    }
-
-    /// Whether something is selected to copy, and the document has a
-    /// clipboard.
-    public var canCopy: Bool => document?.clipboard != none && !selectedText.isEmpty
-
-    /// Puts the selected text on the document's clipboard; whether there
-    /// was any.
-    @discardable
-    public fn copy() -> Bool {
-        let text = selectedText
-        guard let board = document?.clipboard else {
-            return false
-        }
-
-        if text.isEmpty {
-            return false
-        }
-
-        board.write(text)
-        return true
-    }
-
-    fn drawSelection(_ recorder: inout DrawRecorder, _ color: Color) {
-        // What find matched, under the selection.
-        finder?.drawMatches(&recorder)
-        guard let (first, start, last, end) = span() else {
-            return
-        }
-
-        recorder.pushLayer(opacity: 0.5)
-        drawCells(first, start, last, end, &recorder, color, boxed: boxed)
-        recorder.popLayer()
+        let total = rest + by
+        // A row turned by in parts is one, whatever the rounding.
+        let count = TerminalView.index(total.abs() + 0.001, last: TerminalView.cellLimit)
+        let back = total < 0
+        rest = total.abs() >= F32(TerminalView.cellLimit) ? 0 : total - (back ? -F32(count) : F32(count))
+        return back ? -count : count
     }
 }

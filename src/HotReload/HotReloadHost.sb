@@ -150,6 +150,9 @@ import Sable.Syntax
 /// inside every element of its type: its own content is matched and kept,
 /// and the element, with its parameters and what its tag put in its slots,
 /// stays where it is.
+/// Where a version takes other parameters, events or slots, each document
+/// that names it is bound again, so that the order in which a page and its
+/// component are saved makes no difference.
 ///
 /// **Code** is reloaded as Sable reloads it (`sable run --hot`, Sable's
 /// `HotReload`): each save of a `.sb` file is built into a patch that gives
@@ -242,8 +245,7 @@ public final class HotReloadHost {
     /// expressions that read signals (`MarkupScope.set(_:signal:)`).
     public let scheduler: EffectScheduler
 
-    /// Called with every report, applied or not, after the reload.
-    public var reloaded: ((ReloadReport) -> Void)? = none
+    let listeners: Listeners<ReloadReport> = Listeners()
 
     /// Whether it writes out the utilities its documents' classes name, and
     /// reads `@theme` and expands `@apply` in the sheets it loads.
@@ -429,13 +431,24 @@ public final class HotReloadHost {
     /// assert(document.styles.sheetCount == 1)
     /// ```
     ///
+    /// A file is one sheet: where the path has another already, loaded or
+    /// bound, that one is taken out of the document.
+    ///
     /// Where the host makes utilities, the sheet is replaced at once by the
     /// text with its `@theme` read and its `@apply` written out, if that is
     /// not what it holds.
     public fn bindStyleSheet(_ path: FilePath, sheet: Int, text: String) {
+        var was = ""
+        if let known = boundSheet(path) {
+            was = known.text
+            if known.sheet != sheet && !sheets.contains(where: { $0 !== known && $0.sheet == known.sheet }) {
+                document.remove(sheet: known.sheet)
+            }
+        }
+
         bind(path, sheet, text).origin = none
         if utilities {
-            if AcssText.mentionsAtRule(text, "theme") {
+            if AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme") {
                 rebuildTheme()
             }
 
@@ -452,6 +465,7 @@ public final class HotReloadHost {
                 bound.text = text
                 bound.loaded = text
                 bound.shown = path
+                bound.isFirst = true
                 return bound
             }
         }
@@ -533,6 +547,9 @@ public final class HotReloadHost {
     /// bindings end (`MarkupBuild.dispose`), and no reload of its document
     /// changes it again. Whether the build was one of a mount here.
     ///
+    /// With the last mount of a document its `<style>` blocks go too, and
+    /// come back with the next; a component's stay, as they are its type's.
+    ///
     /// A program that throws a page away unmounts it; one that only takes
     /// the page out may put it back, and its mount is kept and reloaded —
     /// but while none of its elements at the top is in the parent, a reload
@@ -550,6 +567,7 @@ public final class HotReloadHost {
     /// let report = host.reload(page, "<page/><footer/>")!
     /// assert(report.applied && report.made == 0 && document.root.childCount == 0)
     /// ```
+    @discardable
     public fn unmount(_ build: MarkupBuild) -> Bool {
         for bound in documents {
             var at = 0
@@ -559,6 +577,7 @@ public final class HotReloadHost {
                     bound.mounts.remove(at: at)
                     takeOut(mount.records.roots, of: mount.parent)
                     mount.built.dispose()
+                    unstyle(bound)
                     refreshUtilities()
                     return true
                 }
@@ -676,6 +695,24 @@ public final class HotReloadHost {
 
         refreshUtilities()
         return found
+    }
+
+    // Takes the sheet of a document's '<style>' blocks out where it is
+    // mounted nowhere.
+    fn unstyle(_ bound: BoundDocument) {
+        if bound.component != none || !bound.mounts.isEmpty || bound.styleSheet < 0 {
+            return
+        }
+
+        document.remove(sheet: bound.styleSheet)
+        bound.styleSheet = -1
+        let was = bound.styleText
+        bound.styleText = ""
+        bound.styleLoaded = ""
+        bound.styleApplied = []
+        if utilities && AcssText.mentionsAtRule(was, "theme") {
+            rebuildTheme()
+        }
     }
 
     // Goes over from the document a file was mounted from to the one its
@@ -843,12 +880,33 @@ public final class HotReloadHost {
         return none
     }
 
-    // Hands a report to 'reloaded', and back.
-    fn tell(_ report: ReloadReport) -> ReloadReport {
-        if let told = reloaded {
-            told(report)
-        }
+    /// Hears every report, applied or not, after the reload; the token to stop
+    /// it with (`stopObserving(_:)`).
+    ///
+    /// ```sable
+    /// import Anbu
+    ///
+    /// let host = HotReloadHost(Document(width: 100, height: 100))
+    /// var told = 0
+    /// let one = host.observe { _ in told += 1 }
+    /// host.observe { _ in told += 10 }
+    /// _ = host.reload("app.acss", "a { color: red }")
+    /// host.stopObserving(one)
+    /// _ = host.reload("app.acss", "a { color: blue }")
+    /// assert(told == 21)
+    /// ```
+    @discardable
+    public fn observe(_ listener: @escaping (ReloadReport) -> Void) -> Int => listeners.add(listener)
 
+    /// Stops one hearing the reports.
+    public fn stopObserving(_ token: Int) {
+        listeners.remove(token)
+    }
+
+    // Tells a report to those who observe, and hands it back.
+    @discardable
+    fn tell(_ report: ReloadReport) -> ReloadReport {
+        listeners.tell(report)
         return report
     }
 
@@ -1026,6 +1084,10 @@ public final class HotReloadHost {
     fn reloadSheet(_ bound: BoundSheet, _ text: String, _ path: FilePath) -> ReloadReport {
         let name = HotReloadHost.display(path)
         if text == bound.text {
+            if let unread = unread(path, .Stylesheet, bound.isFirst) {
+                return unread
+            }
+
             return ReloadReport(path: path, kind: .Stylesheet, applied: true, message: "'\(name)' is unchanged", isUnchanged: true)
         }
 
@@ -1042,7 +1104,7 @@ public final class HotReloadHost {
                 path: path,
                 kind: .Stylesheet,
                 applied: false,
-                message: "'\(name)' has \(HotReloadHost.count(errors, "error")): the last version that read is kept",
+                message: "'\(name)' has \(HotReloadHost.count(errors, "error")): \(kept(path, bound.isFirst))",
                 diagnostics: tree.diagnostics.toArray()
             )
         }
@@ -1063,6 +1125,7 @@ public final class HotReloadHost {
             )
         }
 
+        bound.isFirst = false
         let mistakes = utilityDiagnostics
         regenerate()
         return ReloadReport(
@@ -1129,12 +1192,63 @@ public final class HotReloadHost {
         return StyleDiagnostic(message: diagnostic.message, source: diagnostic.source, isError: diagnostic.isError)
     }
 
-    fn reloadDocument(_ bound: BoundDocument, _ text: String, _ path: FilePath) -> ReloadReport {
+    // Where the text that is up has errors as it had when it was first used,
+    // which no version since has mended: the report of a save of it.
+    fn unread(_ path: FilePath, _ kind: ReloadKind, _ isFirst: Bool) -> ReloadReport? {
+        if !isFirst {
+            return none
+        }
+
+        let (diagnostics, refusals) = wrong(in: path)
+        let errors = diagnostics.filter { $0.isError }.count + refusals.filter { $0.isError }.count
+        if errors == 0 {
+            return none
+        }
+
+        return ReloadReport(
+            path: path,
+            kind: kind,
+            applied: false,
+            message: "'\(HotReloadHost.display(path))' has \(HotReloadHost.count(errors, "error")), as it had when it was loaded: no version of it has read yet",
+            diagnostics: diagnostics,
+            refusals: refusals
+        )
+    }
+
+    // What a message says is up in place of a version that did not read.
+    fn kept(_ path: FilePath, _ isFirst: Bool) -> String {
+        return unread(path, .Stylesheet, isFirst) == none ? "the last version that read is kept" : "no version of it has read yet, and what it was loaded with is kept"
+    }
+
+    // What is wrong in the version of a file that is up: in a document's
+    // markup, and in its styles or a sheet's (`mistakes(in:)`).
+    fn wrong(in path: FilePath) -> (diagnostics: Diagnostic[], refusals: StyleDiagnostic[]) {
+        var (diagnostics, refusals) = mistakes(in: path)
+        if let bound = boundDocument(path) {
+            var all = bound.template.diagnostics.toArray()
+            all.append(contentsOf: diagnostics)
+            diagnostics = all
+        }
+
+        return (diagnostics, refusals)
+    }
+
+    // Reads the newest text of a document into the live tree. `again` reads
+    // one that is up already too, since a type it names is another now.
+    fn reloadDocument(_ bound: BoundDocument, _ text: String, _ path: FilePath, again: Bool = false) -> ReloadReport {
         let name = HotReloadHost.display(path)
-        if text == bound.applied {
+        if text == bound.applied && !again {
             // What is up already: back to it after a version that did not
             // read, or the same save told twice.
-            bound.text = text
+            if text != bound.text {
+                bound.tree = bound.template.tree
+                bound.text = text
+            }
+
+            if let unread = unread(path, .Markup, bound.isFirst) {
+                return unread
+            }
+
             return ReloadReport(path: path, kind: .Markup, applied: true, message: "'\(name)' is unchanged", isUnchanged: true)
         }
 
@@ -1148,7 +1262,7 @@ public final class HotReloadHost {
             bound.text = text
         }
 
-        let template = MarkupTemplate.bind(bound.tree, types: types)
+        var template = MarkupTemplate.bind(bound.tree, types: types)
         if !template.succeeded {
             var errors = 0
             var codeChanged = false
@@ -1170,7 +1284,7 @@ public final class HotReloadHost {
             // '@code' is compiled with the program, and so is an
             // expression that is code: only a build of it runs a change,
             // and the markup is not reloaded without it.
-            var message = "'\(name)' has \(HotReloadHost.count(errors, "error")): the last version that read is kept"
+            var message = "'\(name)' has \(HotReloadHost.count(errors, "error")): \(kept(path, bound.isFirst))"
             if codeChanged {
                 message = "'\(name)' changed its '@code', which is compiled with the program: build the program again and restart it to run the change; the last version is kept"
             } else if expressionChanged {
@@ -1195,7 +1309,7 @@ public final class HotReloadHost {
                 path: path,
                 kind: .Markup,
                 applied: false,
-                message: "'\(name)' has \(HotReloadHost.count(unread.count, "error")) in its '<style>': the last version that read is kept",
+                message: "'\(name)' has \(HotReloadHost.count(unread.count, "error")) in its '<style>': \(kept(path, bound.isFirst))",
                 diagnostics: diagnostics
             )
         }
@@ -1214,13 +1328,27 @@ public final class HotReloadHost {
 
         noteSlots(of: bound.template)
         let gone = HotReloadHost.refsGone(bound.template, template)
-        bound.template = template
-        bound.applied = text
+        let before = bound.template
         // First, as it gives the version the scope of the type's styles,
         // which its builds mark what they make with.
+        var takesOther = false
         if let type = bound.component {
             type.replace(template: template)
+            takesOther = !HotReloadHost.takesTheSame(before, template)
+            if takesOther && HotReloadHost.names(type.name, in: template) {
+                // It names itself, and was bound against what it was.
+                let whole = MarkupTemplate.bind(bound.tree, types: types)
+                if whole.succeeded {
+                    whole.keepsExpressionClasses = utilities
+                    template = whole
+                    type.replace(template: whole)
+                }
+            }
         }
+
+        bound.template = template
+        bound.applied = text
+        bound.isFirst = false
 
         var diagnostics = template.diagnostics.toArray()
         var tally = ReloadTally()
@@ -1230,6 +1358,10 @@ public final class HotReloadHost {
 
         if bound.component != none {
             rebuildComponents(bound, template, &diagnostics, &tally, gone: gone)
+        }
+
+        if takesOther, let type = bound.component {
+            rebind(naming: type.name, but: bound, &diagnostics)
         }
 
         let mistakes = utilityDiagnostics
@@ -1247,6 +1379,69 @@ public final class HotReloadHost {
             removed: tally.removed,
             focusKept: tally.focusKept
         )
+    }
+
+    // Binds each other document that names a type again, now that the type
+    // takes other parameters, events or slots: what its tags say that meant
+    // nothing before is given, and a version that did not read for want of it
+    // is applied. Adds what is wrong in one that was not wrong before.
+    fn rebind(naming name: String, but changed: BoundDocument, _ diagnostics: inout Diagnostic[]) {
+        for bound in documents {
+            if bound === changed || !HotReloadHost.names(name, in: bound.tree) && !HotReloadHost.names(name, in: bound.template) {
+                continue
+            }
+
+            let was = bound.template.diagnostics.toArray()
+            let isNew = bound.text != bound.applied
+            let report = reloadDocument(bound, bound.text, FilePath(bound.template.tree.path), again: true)
+            if isNew && report.applied {
+                _ = tell(report)
+                continue
+            }
+
+            if isNew {
+                // Refused still, as its own save said.
+                continue
+            }
+
+            for diagnostic in report.diagnostics {
+                if !was.contains(where: { $0.descriptor == diagnostic.descriptor && $0.location.span == diagnostic.location.span && $0.arguments == diagnostic.arguments }) {
+                    diagnostics.append(diagnostic)
+                }
+            }
+        }
+    }
+
+    // Whether a document has a tag of a name.
+    static fn names(_ name: String, in template: MarkupTemplate) -> Bool => names(name, in: template.tree)
+
+    static fn names(_ name: String, in tree: SyntaxTree) -> Bool {
+        for node in tree.root.descendantNodes() {
+            if let element = ElementSyntax.cast(node) {
+                if element.startTag.name.text == name {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Whether two versions of a component take the same from their tags:
+    // parameters, events and slots.
+    static fn takesTheSame(_ old: MarkupTemplate, _ new: MarkupTemplate) -> Bool {
+        return taken(by: old) == taken(by: new)
+    }
+
+    static fn taken(by template: MarkupTemplate) -> String[] {
+        var all = template.parameters.map { "param \($0.name): \($0.typeName) \($0.isRequired)" }
+        all.append(contentsOf: template.events.map { "event \($0.name): \($0.typeName)" })
+        for slot in template.templateSlots {
+            all.append("slot \(slot.name)")
+            all.append(contentsOf: slot.context.map { "\(slot.name).\($0.name): \($0.typeName)" })
+        }
+
+        return all
     }
 
     // The errors in the '<style>' blocks of a version, each where it is in
@@ -1325,7 +1520,7 @@ public final class HotReloadHost {
                 continue
             }
 
-            if element.content.isDisposed {
+            if element.content.isDisposed || HotReloadHost.isLetGo(element) {
                 continue
             }
 
@@ -1362,6 +1557,20 @@ public final class HotReloadHost {
 
         live.append(contentsOf: bound.components)
         bound.components = live
+    }
+
+    // Whether an element is one a reload made and let go, or in one.
+    static fn isLetGo(_ element: MarkupComponent) -> Bool {
+        var at: Element? = element
+        while let current = at {
+            if let component = current as? MarkupComponent, component.isLetGo {
+                return true
+            }
+
+            at = current.parent
+        }
+
+        return false
     }
 
     // Adds the elements a component's document put in its slots itself.
@@ -1445,7 +1654,8 @@ public final class HotReloadHost {
             return
         }
 
-        if text == bound.styleText {
+        // One mounted nowhere styles nothing (`unstyle`).
+        if text == bound.styleText || bound.mounts.isEmpty {
             return
         }
 
@@ -1747,6 +1957,15 @@ public final class HotReloadHost {
         // The new build's bindings, handlers and pieces move to the elements
         // kept in place of the ones it made, and the old build's end: a
         // kept element follows the new document, not the one it came from.
+        var hearing: (element: Element, before: EventHandler[])[] = []
+        var known: [ObjectIdentity: Bool] = [:]
+        for element in mount.built.hearing {
+            if known[ObjectIdentity(element)] == none {
+                known[ObjectIdentity(element)] = true
+                hearing.append((element: element, before: EventRouter.handlers(of: element)))
+            }
+        }
+
         built.redirect(replaced.map { (made: $0.made!, kept: $0.element) })
         for record in replaced {
             // A type whose document had no styles before has a scope now.
@@ -1758,8 +1977,16 @@ public final class HotReloadHost {
 
         mount.built.dispose()
         mount.built = built
+        for (element, before) in hearing {
+            EventRouter.takePlaces(of: before, on: element)
+        }
+
         // The elements the build made in place of kept ones are let go.
         for record in replaced {
+            if let component = record.made as? MarkupComponent {
+                component.isLetGo = true
+            }
+
             record.made = none
         }
 
@@ -2264,6 +2491,10 @@ final class BoundSheet {
     // The origin it was loaded with here, none for one the document held.
     var origin: StyleOrigin? = none
 
+    // Whether the text is the one it was loaded with, which nothing has
+    // said yet whether it reads.
+    var isFirst: Bool = true
+
     // What the document was given for it — the text with its '@theme' and
     // '@apply' worked out, where the host makes utilities — and what of its
     // '@apply' could not be.
@@ -2304,6 +2535,10 @@ final class BoundDocument {
     var component: ElementType? = none
     var components: BoundComponent[] = []
     var pruneAt: Int = 8
+
+    // Whether what is up is the text it was mounted or registered with, in
+    // use whether or not it reads.
+    var isFirst: Bool = true
 
     init(path: FilePath, text: String, tree: SyntaxTree, template: MarkupTemplate) {
         self.path = path

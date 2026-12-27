@@ -2,7 +2,7 @@
 """Write Anbu.Symbols' data from the Material Design Icons release (#661).
 
     python3 -I tools/symbols/fetch.py
-    python3 -I tools/symbols/fetch.py --archive /some/svg-7.4.47.tgz
+    python3 -I tools/symbols/fetch.py --archive /some/svg-7.4.47.tgz --license /some/LICENSE-2.0.txt
     python3 -I tools/symbols/fetch.py --check
 
 It downloads @mdi/svg 7.4.47 from the npm registry, pinned by its SHA-256,
@@ -17,6 +17,8 @@ What it writes, under src/Symbols:
                                  its name; its aliases and tags, lower case,
                                  comma-separated; its path on a 24-square grid
     MaterialDesignIcons.LICENSE  the release's licence
+    Apache-2.0.LICENSE           the text of the license that one names, from
+                                 the Apache Software Foundation, pinned too
 
 Icons the release marks as deprecated are left out: those that have been
 renamed, and most brands' logos. Some marks of other companies are not marked
@@ -38,6 +40,8 @@ import urllib.request
 
 URL = "https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz"
 SHA256 = "de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef"
+LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0.txt"
+LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 OUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "Symbols"
 
 # Every file of the release is this and nothing else; one that is not stops
@@ -76,22 +80,29 @@ def digest(archive: bytes) -> dict[str, bytes]:
     }
 
 
+def pinned(given: pathlib.Path | None, url: str, sha256: str, what: str) -> bytes:
+    if given:
+        data = given.read_bytes()
+    else:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+
+    if hashlib.sha256(data).hexdigest() != sha256:
+        sys.exit(f"{what} is not the one pinned here")
+
+    return data
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--archive", type=pathlib.Path, help="the release, already downloaded")
+    parser.add_argument("--license", type=pathlib.Path, help="the Apache License 2.0, already downloaded")
     parser.add_argument("--check", action="store_true", help="write nothing; fail when the files differ")
     options = parser.parse_args()
 
-    if options.archive:
-        archive = options.archive.read_bytes()
-    else:
-        with urllib.request.urlopen(URL, timeout=60) as response:
-            archive = response.read()
-
-    if hashlib.sha256(archive).hexdigest() != SHA256:
-        sys.exit("the release is not the one pinned here")
-
-    for name, data in digest(archive).items():
+    files = digest(pinned(options.archive, URL, SHA256, "the release"))
+    files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256, "the license")
+    for name, data in files.items():
         path = OUT / name
         if options.check:
             if not path.is_file() or path.read_bytes() != data:
