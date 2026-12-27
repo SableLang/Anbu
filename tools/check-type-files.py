@@ -59,9 +59,7 @@ SEARCHED = ["src", "tests", "benches", "examples", "fuzz", "cli", "generators"]
 # What still breaks the last two rules. One that no longer does is reported, so
 # that it is taken out of here.
 KNOWN_UNTESTED = {"CodeLineChange", "CodeMergeRegion", "CodeReply"}
-KNOWN_WITHOUT_EXAMPLE = {
-    "BarKind", "BulletKind", "CustomKind", "DumbbellKind", "ErrorBarKind", "GanttKind", "HeatmapKind", "ScatterKind", "TimelineKind",
-}
+KNOWN_WITHOUT_EXAMPLE = set()
 
 # The folders whose files see what is internal to a module they import.
 TESTING = ["tests", "benches", "fuzz"]
