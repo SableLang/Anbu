@@ -89,3 +89,32 @@ The options that a kind reads are in the comment of its type, which is in
 `src/Charts/` under the name after it. A kind of one's own is a type that
 conforms to `SeriesKind`, registered in the `SeriesKinds` that the chart is
 given.
+
+## Where things are, and how long they take
+
+What is a rectangle — a grid, a calendar, a matrix, parallel axes, a single
+axis, a funnel — is placed by its `box`, and what is round — a polar plane, a
+radar, a pie, a gauge, a sunburst, a radial tree — by its `circle`:
+
+```sable
+let grid = GridOptions(box: ChartBox(left: .Pixels(40), right: .Percent(5)))
+let funnel = FunnelSeriesOptions(data: [3, 2, 1], box: ChartBox(right: .Pixels(10), width: .Percent(40)))
+let pie = PieSeriesOptions(data: [3, 2], circle: ChartCircle(centerX: .Percent(25), innerRadius: .Percent(40)))
+assert(grid.box!.left == .Pixels(40) && funnel.box!.right == .Pixels(10) && pie.circle!.outerRadius == none)
+```
+
+A length of time is a `Duration`. A point in time, such as a value on a time
+axis or a `GanttTask`'s start, is a number: milliseconds since 1970.
+
+```sable
+let options = ChartOptions(tooltip: [TooltipOptions(showDelay: .milliseconds(100))], animation: AnimationOptions(duration: .seconds(0.3)))
+assert(options.tooltip![0].delay == .milliseconds(100))
+```
+
+## Options as JSON
+
+`ChartJson` writes a chart's options down and reads them, close to ECharts'
+own `option`. Lengths of time are milliseconds there, so `"showDelay": 100` is
+`Duration.milliseconds(100)`. A box's sides and a circle's center and radii are
+among the fields of what they place: `"grid": [{"left": 40}]`. The format is
+version 2. Version 1 had its times in seconds, and is not converted.
