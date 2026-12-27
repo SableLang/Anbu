@@ -256,7 +256,9 @@ is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
 `severity` and `message`, for an editor or a CI's annotations. What only the
 program knows is taken on trust: the types its `@param`s name, and the `@code`
 and expressions it compiles, which `sable check` checks (`CheckCommand` says
-exactly what).
+exactly what). The events, directives, element types and icons it registers are
+read from its Sable, where they are registered by a name written there, and
+`@theme` and `@apply` as the utilities read them.
 
 ```bash
 anbu fmt [--check] [paths...]
@@ -293,8 +295,7 @@ component's tag to its document, from an attribute to its `@param`, from
 `@name` to its declaration, from a class to the rules that select it, and in a
 sheet from a component, a class or an id to the documents; it finds the
 references to a component, a class, an id or a `@param`, and renames all but an
-id, or says why it does not (what Sable code names is not edited, and the
-program's `.sb` files are not read); it lists a file's symbols for an outline;
+id, or says why it does not (what Sable code names is not edited); it lists a file's symbols for an outline;
 its hover says an attribute's type and an element's computed style; and it
 formats a whole document as `anbu fmt` does. Components, classes, ids and
 sheets are found under the workspace folder's `ui/`, read again when a file is
