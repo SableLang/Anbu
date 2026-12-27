@@ -258,7 +258,11 @@ program knows is taken on trust: the types its `@param`s name, and the `@code`
 and expressions it compiles, which `sable check` checks (`CheckCommand` says
 exactly what). The events, directives, element types and icons it registers are
 read from its Sable, where they are registered by a name written there, and
-`@theme` and `@apply` as the utilities read them.
+`@theme` and `@apply` as the utilities read them. Where all of the program's
+Sable was read, and it imports no package's modules but Sable's, Anbu's and
+Platform's, a `var()` with no fallback of a custom property that no sheet, no
+theme and no string of the program names is a warning, as is a custom property
+given for the dark or the light look alone.
 
 ```bash
 anbu fmt [--check] [paths...]
@@ -294,8 +298,11 @@ a shorthand takes and the custom properties of `var(...)`; it goes from a
 component's tag to its document, from an attribute to its `@param`, from
 `@name` to its declaration, from a class to the rules that select it, and in a
 sheet from a component, a class or an id to the documents; it finds the
-references to a component, a class, an id or a `@param`, and renames all but an
-id, or says why it does not (what Sable code names is not edited); it lists a file's symbols for an outline;
+references to a component, a class, an id, a custom property or a `@param`, and
+renames all but an id, or says why it does not (what Sable code names is not
+edited); of a custom property, in a sheet or a utility such as `bg-(--accent)`,
+it finds where it is given a value and says each on hover, and it shows the
+colors a sheet writes or names; it lists a file's symbols for an outline;
 its hover says an attribute's type and an element's computed style; and it
 formats a whole document as `anbu fmt` does. Components, classes, ids and
 sheets are found under the workspace folder's `ui/`, read again when a file is
