@@ -262,7 +262,13 @@ read from its Sable, where they are registered by a name written there, and
 Sable was read, and it imports no package's modules but Sable's, Anbu's and
 Platform's, a `var()` with no fallback of a custom property that no sheet, no
 theme and no string of the program names is a warning, as is a custom property
-given for the dark or the light look alone.
+given for the dark or the light look alone. There too it says a handler
+(`on:click="@save"`) that neither the document nor the program has, as an error;
+and as warnings an attribute that is no property of a control, a class that no
+sheet has a rule for and that is no utility, and a rule for a class, an id or a
+tag that nothing gives. Classes the program's code makes in a way that cannot be
+read are listed in `@markupCode(classes: ["kind-*"])`, and `["*"]` turns the
+last two off.
 
 ```bash
 anbu fmt [--check] [paths...]
