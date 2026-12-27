@@ -15,7 +15,7 @@
 #   test_valid_value(p, v) / test_invalid_value(p, v)  -> values.tsv
 #
 # and, for grid-template-areas alone, those two and grid-definition's
-# testGridTemplateAreas with the serialisation each asserts
+# testGridTemplateAreas with the serialization each asserts
 #                                                    -> grid-areas.tsv
 # and the '@container' prelude cases of container-queries' own helpers
 #                                                    -> container-queries.tsv
@@ -32,7 +32,7 @@
 #
 # ⚠ These three helpers are every generic parsing case WPT has for the
 # modules in #6's table. '@media' is tested there through CSSOM
-# ('matchMedia(…)'), which is behaviour and not parse data, and its parsing
+# ('matchMedia(…)'), which is behavior and not parse data, and its parsing
 # is covered by AcssParserTests instead. '@container' and '@supports' are
 # the exceptions: a container case is one string handed to a helper whose
 # assertion its name says, and a 'CSS.supports(…)' case is one or two string
@@ -301,10 +301,10 @@ rm -f "$new/.files"
 # grid-template-areas, for Anbu.Layout's GridAreaTemplate (#63): every
 # case of the two parsing files' test_valid_value / test_invalid_value and
 # of grid-support-grid-template-areas-001.html's
-# TestingUtils.testGridTemplateAreas(id, written, serialised), as
-# 'valid|invalid<TAB>written<TAB>serialised<TAB>source', escaped as above.
-# A testGridTemplateAreas case serialised as 'none' that was not written
-# 'none' is a refusal; a test_valid_value with no third literal serialises
+# TestingUtils.testGridTemplateAreas(id, written, serialized), as
+# 'valid|invalid<TAB>written<TAB>serialized<TAB>source', escaped as above.
+# A testGridTemplateAreas case serialized as 'none' that was not written
+# 'none' is a refusal; a test_valid_value with no third literal serializes
 # as written. Read by awk, never run.
 areas() {
     awk "$shared"'

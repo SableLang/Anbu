@@ -6,7 +6,7 @@ more than Vixen's generator.
 
 | | |
 |---|---|
-| The document | 153 distinct classes: spacing, sizing, the type scale, colours with and without an opacity, borders, rings, shadows, transforms, gradients, scoped families, under states, breakpoints, a container query, `dark:`, `group-*`, `peer-*`, an attribute, an arbitrary variant and an arbitrary property |
+| The document | 153 distinct classes: spacing, sizing, the type scale, colors with and without an opacity, borders, rings, shadows, transforms, gradients, scoped families, under states, breakpoints, a container query, `dark:`, `group-*`, `peer-*`, an attribute, an arbitrary variant and an arbitrary property |
 | The measurement | one `generate` of all of them, the families already built (the steady state of both); the same with a generator of its own each time; and generating then loading the sheet |
 
 ```bash

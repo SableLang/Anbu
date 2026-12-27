@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The C# this benchmark is ported from: the same C# file of ten thousand
-// lines, coloured by the C# tokenizer, in the same 800 by 600 view of
+// lines, colored by the C# tokenizer, in the same 800 by 600 view of
 // 18-pixel rows of TestMono at 13 pixels, the same sheet and the same
 // measurements — those of the large files (#431) among them, which take
 // fewer samples of the longer — against Vixen.Ui.Controls.Advanced's own

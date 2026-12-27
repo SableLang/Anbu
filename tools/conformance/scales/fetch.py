@@ -7,12 +7,12 @@ ScaleConformanceTests to ask of Anbu.Charts' scales.
 
 It downloads six test files, each pinned by its SHA-256: d3-array 3.2.4's
 ticks, tickIncrement and tickStep tests, and d3-scale 4.0.2's linear, log and
-utcTime tests (ISC licence). They are JavaScript, and none of it is run or
+utcTime tests (ISC license). They are JavaScript, and none of it is run or
 evaluated: each assertion of a shape this script knows is read with a
 regular expression, and its numbers are parsed as numbers (NaN, Infinity and
 -Infinity included). An assertion of another shape is not a case, but a row of
 skipped.tsv, as one of a known shape that is left out is: cases.tsv and
-skipped.tsv together have every assertion of the six files. What is recognised:
+skipped.tsv together have every assertion of the six files. What is recognized:
 
     ticks        assert.deepStrictEqual(ticks(a, b, n), [ ... ])
     increment    assert.strictEqual(tickIncrement(a, b, n), x)

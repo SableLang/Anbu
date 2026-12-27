@@ -85,7 +85,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<GroupBox>` | `group-box` | `title` |
 | `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `mirrors`, `art` |
 | `<IconButton>` | `icon-button` | `label`, `icon` |
-| `<Image>` | `image` | `source`, `description`, `slice`, `hollowCentre`, `sourceRect`, `pixels` |
+| `<Image>` | `image` | `source`, `description`, `slice`, `hollowCenter`, `sourceRect`, `pixels` |
 | `<KeyValueList>` | `key-value-list` |  |
 | `<KeyValueRow>` | `key-value-row` | `label`, `value`, `isHeading` |
 | `<KeyboardShortcut>` | `kbd` | `chord` |

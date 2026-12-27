@@ -38,7 +38,7 @@ SCALE = 10
 
 
 def read_png(path):
-    """The rows of an 8-bit RGB or RGBA PNG, each a list of grey levels."""
+    """The rows of an 8-bit RGB or RGBA PNG, each a list of gray levels."""
     data = open(path, "rb").read()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
     at, idat, width, height, kind = 8, b"", 0, 0, 0

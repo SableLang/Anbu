@@ -19,7 +19,7 @@
 // carriage return are written `\\`, `\t`, `\n` and `\r`, in both files.
 // RULES is `candidate<TAB>kind<TAB>detail` for each of them, where kind is
 // `rule` (detail: what the generator emitted for that one class, lines
-// joined by `\n`, indentation removed), `unrecognised`, `value` or `variant`
+// joined by `\n`, indentation removed), `unrecognized`, `value` or `variant`
 // (detail: the family and what it could not answer).
 //
 // SURFACE is the same, under the shipped default theme rather than the
@@ -133,7 +133,7 @@ foreach (var candidate in candidates) {
             .Append(' ')
             .Append(Escape(refusal.Detail));
     } else {
-        rules.Append("unrecognised\t");
+        rules.Append("unrecognized\t");
     }
     rules.Append('\n');
 }

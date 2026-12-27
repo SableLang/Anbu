@@ -4,7 +4,7 @@
 The other test fonts have no `vhea`, `vmtx`, `VORG` or `vert`. This keeps the
 glyphs of TEXT, and their `vert` alternates, of Source Han Sans JP Regular,
 release 2.005R (Adobe, SIL Open Font License 1.1) with HarfBuzz's
-`hb-subset`, and gives the font a name of its own, since the licence reserves
+`hb-subset`, and gives the font a name of its own, since the license reserves
 the name Source:
 
     python3 -I tools/conformance/text/vertical_font.py [--cache DIR] [--out PATH]
@@ -33,7 +33,7 @@ SHA256 = "40d1b760d1135539f6b6e0ee2b9f415de6d97576f7676840b06306c7c190c074"
 # upright without (「」ー…（）), and turned (Latin, digits, space, hyphens).
 TEXT = "日本語縦書きっ、。「」ー…（）ABCHabcghx 123-‐"
 FAMILY = "Sable Test Vert"
-LICENCE = "SIL Open Font License 1.1, https://openfontlicense.org"
+LICENSE = "SIL Open Font License 1.1, https://openfontlicense.org"
 
 
 def fetch(cache):
@@ -43,8 +43,8 @@ def fetch(cache):
 
 
 def name_table():
-    """A `name` table of the family, its style and the licence, for Windows."""
-    names = [(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, FAMILY.replace(" ", "")), (13, LICENCE)]
+    """A `name` table of the family, its style and the license, for Windows."""
+    names = [(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, FAMILY.replace(" ", "")), (13, LICENSE)]
     records, strings = b"", b""
     for which, text in names:
         encoded = text.encode("utf-16-be")

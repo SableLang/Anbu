@@ -105,7 +105,7 @@ def pages(cache):
     found = {}
     for path in sorted(filter(is_test, files)):
         data, _ = download.cached(f"{WPT_RAW}/{path}", cache / "white-space" / path, download.git_blob(files[path]))
-        # HTML's own newline normalisation, before anything reads the text.
+        # HTML's own newline normalization, before anything reads the text.
         found[path] = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     return found
 
