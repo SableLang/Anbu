@@ -20,7 +20,7 @@
 | `tools/bench/` | the benchmarks workflow's report |
 | `tools/terminal/` | the script that records the terminal's test sessions |
 | `tools/symbols/` | the script that writes the icons of `Anbu.Symbols` |
-| `tools/check-*.py` | what CI asks of the tree itself: a file for each type (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
+| `tools/check-*.py` | what CI asks of the tree itself: a file for each type, and its tests and example (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
 | `tools/tests/` | the tests of these scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
 | `benches/` | `@bench` programs, with a C# port where there was C# to compare with, where `sable bench` finds them |
 | `fuzz/` | the fuzz targets' seeds |
@@ -63,8 +63,7 @@ master's CI runs every test.
 
 A failed test names the files it leaves in `target/test-attachments`: the
 images of a golden that did not match, and `trace.html`, each step of the test
-with the element tree, the accessible tree and the frame it came to. A bare
-`expect` or a crash leaves no trace: run the test again with `ANBU_TRACE=1`.
+with the element tree, the accessible tree and the frame it came to.
 
 ## Results that may be dropped
 
@@ -73,6 +72,26 @@ how much, is `@discardable`: `document.moveFocus(.Next)` is a statement. One
 whose result is the point is not: a question, a value it made, a count that
 says whether the caller has more to do. What starts a listener gives back a
 `Subscription`, and is `@discardable`, as one that is to stay needs no keeping.
+
+## Names of properties
+
+The same thing has the same name on every control, in code and in markup:
+
+| What it says | Name | As in |
+|---|---|---|
+| More than one may be chosen or open | `allowsMultiple` | `Accordion`, `DataGrid`, `TreeView` |
+| What it holds may be dragged | `allowsDrag` | `TreeView` |
+| A part of it is shown | `shows` and the part | `ColorPicker.showsOpacity`, `CodeDiffEditor.showsReverts`, `CodeMergeEditor.showsBase` |
+| What closes it | `closesOn` and what does | `Overlay.closesOnPressOutside`, `Overlay.closesOnEscape` |
+| Someone may do something to it | `is` and `-able` | `DockPanel.isClosable`, `DataGridColumn.isSortable`, `SplitView.isCollapsible` |
+| How many items it is given | `itemCount` | `DataGrid`, `VirtualizingPanel`, `VirtualizingGrid` |
+| What is none | an optional, never -1 or a NaN | `CodeEditor.rowOf(_:)` |
+| Items or lines from one to another | a `Range<Int>` | `CodeFold.lines`, `CodeLineChange.original` |
+| A point of the document | a `PointF`, at `at:` | `Document.hitTest(at:)` |
+
+The code editors keep Monaco's name for a switch Monaco has (`minimap`,
+`glyphMargin`, `stickyScroll`, `dragAndDrop`, `hideUnchangedRegions`), so that
+its documentation serves; the type's comment says so.
 
 ## Adding a module
 

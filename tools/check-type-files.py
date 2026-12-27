@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Fails when a type declared in another type's file is used from elsewhere.
+"""Fails when a type declared in another type's file is used from elsewhere,
+or a public type has no test file or no example.
 
     python3 -I tools/check-type-files.py [ROOT]
 
-AGENTS.md: one public type per file, named after it. A private type that
+AGENTS.md has three rules of a type's files, and this checks each.
+
+**One public type per file, named after it.** A private type that
 serves only the type of its file may stay in that file; the moment it is
-used elsewhere it gets its own file. This checks the second half: for every
+used elsewhere it gets its own file. Checked is the second half: for every
 top-level type in src/ that is not the one its file is named after, it looks
 for the type's name in every other .sb file that can name it, comments and
 strings left out (but not what a string interpolates), and lists each file
-that does, with the line. Exit status 1 when there is any, 0 when there is
-none, 2 for a ROOT with no src/ to check.
+that does, with the line.
 
 Which files can name it: none for a private type; for one that is not
 public or package, those of its module and the tests, benches and fuzzers
@@ -22,6 +24,16 @@ What it cannot see is a use that never names the type: another file passing
 `.Class` where a function of the type's file takes the enum, or matching on
 a property whose type it is. Those are found by reading, as #332 found
 `StyleChangeKind`'s; the check keeps the named ones from coming back.
+
+**One test file per type.** A public struct, class, actor, enum or union has a
+`<Type>Tests.sb` with a test in it, in the folder of tests/ that mirrors the
+type's of src/. A protocol is tested through the types that conform to it.
+
+**An example on each type.** The doc comment of every public type, a
+protocol's too, has a ```sable block.
+
+Exit status 1 when anything breaks a rule, 0 when nothing does, 2 for a ROOT
+with no src/ to check.
 """
 
 import pathlib
@@ -31,7 +43,7 @@ import sys
 # At the start of a line, after what may be written before it on that line.
 DECLARATION = re.compile(
     r"^(?:@[\w.]+(?:\((?:[^()\n]|\([^()\n]*\))*\))?[ \t]+)*"
-    r"(?P<modifiers>(?:[a-z]+ )*)(?:struct|class|enum|protocol|alias|union|actor) (?P<name>[A-Z]\w*)",
+    r"(?P<modifiers>(?:[a-z]+ )*)(?P<kind>struct|class|enum|protocol|alias|union|actor) (?P<name>[A-Z]\w*)",
     re.M,
 )
 MODULE = re.compile(r"^module ([\w.]+)", re.M)
@@ -43,6 +55,11 @@ STARTS = re.compile(r"//|/\*|#*\"|'(?:\\[^'\n]+|[^'\\\n])'")
 COMMENT_MARKS = re.compile(r"/\*|\*/")
 
 SEARCHED = ["src", "tests", "benches", "examples", "fuzz", "cli", "generators"]
+
+# What still breaks the last two rules. One that no longer does is reported, so
+# that it is taken out of here.
+KNOWN_UNTESTED: set[str] = set()
+KNOWN_WITHOUT_EXAMPLE: set[str] = set()
 
 # The folders whose files see what is internal to a module they import.
 TESTING = ["tests", "benches", "fuzz"]
@@ -158,6 +175,45 @@ class Source:
         return home.module in self.imports and (is_public or self.folder in TESTING)
 
 
+def comment_before(text, at):
+    """The lines right above a declaration, to the first blank one."""
+    lines = []
+    for line in reversed(text[:at].split("\n")[:-1]):
+        if not line.strip():
+            break
+        lines.append(line)
+    return "\n".join(reversed(lines))
+
+
+def incomplete(files):
+    """A line for each public type that has no test file or no example."""
+    tests = {file.name for file in files if file.folder == "tests" and re.search(r"^@test\b", file.code, re.M)}
+    found = []
+    known = {name: False for name in KNOWN_UNTESTED | KNOWN_WITHOUT_EXAMPLE}
+    for home in files:
+        if home.folder != "src":
+            continue
+        for declared in DECLARATION.finditer(home.code):
+            name = declared["name"]
+            if declared["kind"] == "alias" or not {"public", "open"} & set(declared["modifiers"].split()):
+                continue
+            place = f"{home.name}:{home.line(declared.start('name'))}: '{name}'"
+            wanted = "/".join(["tests", *home.name.split("/")[1:-1], f"{name}Tests.sb"])
+            if declared["kind"] != "protocol" and wanted not in tests:
+                if name in KNOWN_UNTESTED:
+                    known[name] = True
+                else:
+                    found.append(f"{place} has no tests: they go in {wanted}")
+            if not re.search(r"^/// ?```sable\b", comment_before(home.text, declared.start()), re.M):
+                if name in KNOWN_WITHOUT_EXAMPLE:
+                    known[name] = True
+                else:
+                    found.append(f"{place} has no ```sable example in its doc comment")
+            if known.get(name) is False:
+                found.append(f"{place} has what it lacked: take it out of the known ones in tools/check-type-files.py")
+    return found
+
+
 def main():
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     if not (root / "src").is_dir():
@@ -201,8 +257,11 @@ def main():
 
     if failures:
         print(f"{failures} type(s) declared in another type's file are used elsewhere")
-        return 1
-    return 0
+    lacking = incomplete(files)
+    if lacking:
+        print("\n".join(lacking))
+        print(f"{len(lacking)} finding(s) on the tests and examples of public types")
+    return 1 if failures or lacking else 0
 
 
 if __name__ == "__main__":

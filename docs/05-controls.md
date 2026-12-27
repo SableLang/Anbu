@@ -72,18 +72,18 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<ColorInput>` | `color-input` | `isOpen`, `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
 | `<ColorPicker>` | `color-picker` | `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
 | `<ComboBox>` | `combo-box` | `isOpen`, `placeholder`, `items`, `value`, `isRequired`, `isReadOnly` |
-| `<ContextMenu>` | `context-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
+| `<ContextMenu>` | `context-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<DatePicker>` | `date-picker` | `isOpen`, `placeholder`, `isRequired`, `isReadOnly`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `isClearable` |
 | `<DiagnosticsOverlay>` | `diagnostics-overlay` | `showsRegions` |
 | `<DiagnosticsPanel>` | `diagnostics-panel` |  |
-| `<Dialog>` | `dialog` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `title` |
-| `<Drawer>` | `drawer` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `side`, `label` |
+| `<Dialog>` | `dialog` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `title` |
+| `<Drawer>` | `drawer` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `side`, `label` |
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `title`, `isExpanded` |
 | `<Form>` | `form` |  |
 | `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `value`, `orientation`, `warning`, `critical`, `direction`, `sweep` |
 | `<GroupBox>` | `group-box` | `title` |
-| `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `art`, `mirrors` |
+| `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `mirrors`, `art` |
 | `<IconButton>` | `icon-button` | `label`, `icon` |
 | `<Image>` | `image` | `source`, `description`, `slice`, `hollowCentre`, `sourceRect`, `pixels` |
 | `<KeyValueList>` | `key-value-list` |  |
@@ -92,7 +92,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<LabeledContent>` | `labeled-content` | `label`, `description` |
 | `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `value`, `orientation`, `warning`, `critical`, `direction`, `segments` |
 | `<Link>` | `link` | `label`, `icon`, `href` |
-| `<Menu>` | `menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label` |
+| `<Menu>` | `menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
@@ -100,10 +100,10 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
-| `<Popover>` | `popover` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen` |
+| `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
 | `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
-| `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `radius`, `deadZone` |
+| `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `radius`, `deadZone` |
 | `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
@@ -132,9 +132,9 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
-| `<Tooltip>` | `tooltip` | `placement`, `gap`, `lightDismiss`, `closeOnEscape`, `isOpen`, `label`, `delay` |
-| `<VirtualizingGrid>` | `virtualizing-grid` | `rowCount` |
-| `<VirtualizingPanel>` | `virtualizing-panel` | `rowCount` |
+| `<Tooltip>` | `tooltip` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
+| `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount` |
+| `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount` |
 
 <!-- end: controls -->
 
@@ -144,20 +144,20 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 
 | Markup | Tag | Properties |
 |---|---|---|
-| `<CodeDiffEditor>` | `code-diff-editor` | `sideBySide`, `hideUnchangedRegions`, `ignoreTrimWhitespace`, `revertsShown`, `contextLines`, `originalSource`, `modifiedSource`, `wordWrap`, `delay`, `budget`, `frameBudget`, `offFrameLines` |
+| `<CodeDiffEditor>` | `code-diff-editor` | `sideBySide`, `hideUnchangedRegions`, `ignoreTrimWhitespace`, `showsReverts`, `contextLines`, `originalSource`, `modifiedSource`, `wordWrap`, `delay`, `budget`, `frameBudget`, `offFrameLines` |
 | `<CodeEditor>` | `code-editor` | `tabSize`, `autoIndent`, `autoFold`, `isReadOnly`, `source`, `buffer`, `tokenizer`, `language`, `accessibilitySupport`, `wordWrap`, `wordWrapColumn`, `wrappingIndent`, `dragAndDrop`, `bracketPairColors`, `insertSpaces`, `renderControlCharacters`, `tabMovesFocus`, `minimap`, `quickSuggestions`, `minimapSide`, `minimapScale`, `minimapCharacters`, `bracketPairGuides`, `smoothScrolling`, `cursorAnimation`, `lineNumbersMinChars`, `rulers`, `renderWhitespace`, `indentGuides`, `stickyScroll`, `stickyScrollLines`, `cursorStyle`, `cursorWidth`, `cursorBlinking`, `lineNumbers`, `glyphMargin`, `keepsPlaceholders`, `fitsRows`, `glyphHint`, `placeholder`, `completionReplaces`, `caretBlink` |
-| `<CodeMergeEditor>` | `code-merge-editor` | `baseShown`, `resultBetween` |
+| `<CodeMergeEditor>` | `code-merge-editor` | `showsBase`, `resultBetween` |
 | `<CommandPalette>` | `command-palette` |  |
-| `<DataGrid>` | `data-grid` | `itemCount`, `multiSelect`, `frozenColumns` |
+| `<DataGrid>` | `data-grid` | `itemCount`, `allowsMultiple`, `frozenColumns` |
 | `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isSortable`, `isResizable`, `isHidden` |
-| `<DockPanel>` | `dock-panel` | `title`, `canClose`, `icon` |
+| `<DockPanel>` | `dock-panel` | `title`, `isClosable`, `icon` |
 | `<DockingHost>` | `docking-host` |  |
 | `<KeyBindingsView>` | `keybindings-view` |  |
 | `<MarkdownView>` | `markdown-view` | `markdown` |
 | `<ProblemsView>` | `problems-view` |  |
 | `<PropertyGrid>` | `property-grid` |  |
 | `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
-| `<TreeView>` | `tree-view` | `multiSelect`, `allowDrag`, `renameOnActivate`, `typeAhead` |
+| `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `renameOnActivate`, `typeAhead` |
 
 <!-- end: advanced controls -->
 

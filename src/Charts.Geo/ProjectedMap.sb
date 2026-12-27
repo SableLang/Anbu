@@ -1,22 +1,36 @@
 module Anbu.Charts.Geo
 
+import Anbu.Charts
 import Anbu.Draw
 import Sable.Drawing
 import Sable.Math
 
 /// A map projected once: every ring and line of every feature cut where
 /// its projection tears the globe (`GeoClip`), projected to the plane, and
-/// each vertex weighted by its Visvalingam–Whyatt area (`Visvalingam`). One
-/// in several parts of a composite (`GeoProjection.part`) is cut between them.
+/// each vertex weighted by its Visvalingam–Whyatt area (`Visvalingam`), the
+/// same in each region whose border it is on. One in several parts of a
+/// composite (`GeoProjection.part`) is cut between them.
 /// What a `GeoSystem` draws regions from, and what makes a world map pan
 /// and zoom inside a frame.
 ///
 /// **Simplified per zoom, cached.** A zoom level is a power of two of the
-/// scale (pixels to a unit of the plane); at a level, a vertex is kept
-/// where its area is at least half a pixel's. The vertices a level keeps
-/// are worked out the first time it is drawn (`simplifyCount` counts it)
-/// and kept with the last few levels, so a pan — the same level, moved —
-/// only places what is kept, and only for the features on screen.
+/// scale (pixels to a unit of the plane). At a level a vertex is kept where
+/// its area is at least half a square pixel at the scale the level begins at.
+/// That is up to two square pixels just under the scale the next begins at:
+/// what is left out there may be seen, and a frame has about a third of the
+/// vertices to place on a ragged map. A feature's vertices at a level are
+/// worked out the first time it is drawn there and kept with those of the
+/// levels last drawn, so a pan — the same level, moved — only places what is
+/// kept, and a zoom works out only the features on screen.
+///
+/// **Memory:** ten levels are kept, one more than a map's usual roam goes
+/// through (`GeoRoam`), each 16 bytes to a vertex kept and 8 to a path. The
+/// finer ones keep more vertices of fewer features: those that were on screen.
+///
+/// **What is small is still there.** Two regions keep the same vertices of
+/// the border they share, and the places where three meet are always kept. A
+/// feature's largest ring is a few vertices at every zoom, and any other
+/// wherever it is a pixel wide or high, from half a one where a level begins.
 ///
 /// ```sable
 /// let square = GeoPath([GeoPosition(longitude: 0, latitude: 0), GeoPosition(longitude: 10, latitude: 0),
@@ -27,7 +41,6 @@ import Sable.Math
 /// assert(shapes.feature(atX: 0.1, y: 0.1) == 0 && shapes.feature(atX: 0.3, y: 0.1) == none)
 /// var recorder = DrawRecorder()
 /// assert(shapes.trace(feature: 0, scale: 100, translateX: 0, translateY: 100, visible: RectF(x: 0, y: 0, width: 100, height: 100), into: &recorder) != none)
-/// assert(shapes.simplifyCount == 1)
 /// ```
 public final class ProjectedMap {
     /// The map it projected.
@@ -53,15 +66,21 @@ public final class ProjectedMap {
     var featureBounds: GeoBounds[] = []
     var levels: ProjectedLevel[] = []
     var latest: ProjectedLevel? = none
-    var nextSlot = 0
+
+    // Counts the levels asked for, to know the one longest not drawn.
+    var uses = 0
     var hitIndex: ProjectedIndex? = none
 
     // Where names go, by the first of their features: one, or none where
     // nothing of them is a ring.
     var labelPlaces: [Int: (GeoBounds, F64, F64)[]] = [:]
 
-    /// How many times a zoom level's vertices were worked out.
-    public private(set) var simplifyCount = 0
+    // The places halfway along the lines of names, by the first of their
+    // features: one, or none where nothing of them is drawn.
+    var middles: [Int: (F64, F64)[]] = [:]
+
+    // How many times a feature's vertices were worked out for a zoom level.
+    package private(set) var simplifyCount = 0
 
     /// A map projected.
     public init(_ map: GeoMap, projection: any GeoProjection) {
@@ -107,6 +126,94 @@ public final class ProjectedMap {
         }
 
         bounds = covered
+        weigh()
+    }
+
+    // Weighs every vertex, by what it covers with all that share it.
+    fn weigh() {
+        var box = GeoBounds.empty
+        for each in pathBounds {
+            box.include(each)
+        }
+
+        var borders = ProjectedBorders(xs: xs, ys: ys, within: box)
+        for path in 0..<pathClosed.count {
+            borders.meet(pathStart[path], pathStart[path + 1], closed: pathClosed[path])
+        }
+
+        for path in 0..<pathClosed.count {
+            borders.weigh(pathStart[path], pathStart[path + 1], closed: pathClosed[path])
+        }
+
+        for feature in 0..<featureCount {
+            // One alone is the largest: its area is not asked.
+            let isOne = featureStart[feature + 1] - featureStart[feature] == 1
+            let largest = isOne ? featureStart[feature] : largestRing(of: feature)
+            for path in featureStart[feature]..<featureStart[feature + 1] {
+                if pathClosed[path] {
+                    // A level is drawn at up to twice the scale it begins at,
+                    // so a ring a pixel wide there is half a one where it
+                    // begins. Half a square pixel is then half the square of
+                    // twice its side.
+                    let side = pathBounds[path].width.maximum(pathBounds[path].height)
+                    borders.hold(pathStart[path], pathStart[path + 1], least: path == largest ? .infinity : 2 * side * side)
+                }
+            }
+        }
+
+        weights = borders.finished()
+    }
+
+    // The place halfway along the longest line of some features, or their
+    // longest ring where they have none: where a map line's name goes. Kept,
+    // as `label(of:)` is.
+    fn middle(of features: Int[]) -> (F64, F64)? {
+        guard let first = features.first else {
+            return none
+        }
+
+        if let known = middles[first] {
+            return known.first
+        }
+
+        var longest: Int? = none
+        var most: F64 = 0
+        for feature in features {
+            for path in featureStart[feature]..<featureStart[feature + 1] {
+                let isLine = !pathClosed[path]
+                let length = ProjectedLines.length(xs, ys, pathStart[path], pathStart[path + 1])
+                let isBetter = longest == none || (isLine && pathClosed[longest!])
+                if isBetter || (length > most && isLine != pathClosed[longest!]) {
+                    most = length
+                    longest = path
+                }
+            }
+        }
+
+        var made: (F64, F64)[] = []
+        if let path = longest {
+            made.append(ProjectedLines.along(xs, ys, pathStart[path], pathStart[path + 1], most / 2))
+        }
+
+        middles[first] = made
+        return made.first
+    }
+
+    // A feature's ring of the most area; -1 where it has none that holds any.
+    fn largestRing(of feature: Int) -> Int {
+        var largest = -1
+        var most: F64 = 0
+        for path in featureStart[feature]..<featureStart[feature + 1] {
+            if pathClosed[path] {
+                let area = area(of: path).abs()
+                if area > most {
+                    most = area
+                    largest = path
+                }
+            }
+        }
+
+        return largest
     }
 
     /// What the whole of its projection covers on the plane, to about two
@@ -146,7 +253,7 @@ public final class ProjectedMap {
         return at.0.isFinite && at.1.isFinite ? at : none
     }
 
-    // Projects a line and weighs its vertices; what it covers. It is broken
+    // Projects a line; what it covers. It is broken
     // where its projection does not draw a position, and where it goes from
     // one part of the projection to another.
     fn add(line: GeoPath) -> GeoBounds {
@@ -175,9 +282,10 @@ public final class ProjectedMap {
         return covered
     }
 
-    // Projects a ring and weighs its vertices; what it covers. It goes on
-    // from the position before one that is not drawn to the one after, and is
-    // a ring in each part of the projection it has positions in, of those.
+    // Projects a ring; what it covers. It goes on from the position before one
+    // that is not drawn to the one after, and is a ring in each part of the
+    // projection it has positions in, of those. A position at the place of the
+    // one before it, or at its end of its first, is no vertex of its own.
     fn add(ring: GeoPath) -> GeoBounds {
         var covered = GeoBounds.empty
         var done: Int[] = []
@@ -202,9 +310,18 @@ public final class ProjectedMap {
                 }
 
                 current = part
+                if xs.count > first && xs[xs.count - 1] == x && ys[ys.count - 1] == y {
+                    continue
+                }
+
                 xs.append(x)
                 ys.append(y)
                 box.include(longitude: x, latitude: y)
+            }
+
+            while xs.count > first + 1 && xs[xs.count - 1] == xs[first] && ys[ys.count - 1] == ys[first] {
+                xs.removeLast()
+                ys.removeLast()
             }
 
             covered.include(finish(from: first, box, closed: true))
@@ -227,10 +344,6 @@ public final class ProjectedMap {
             }
 
             return .empty
-        }
-
-        for area in Visvalingam.areas(xs: xs[first..<end], ys: ys[first..<end]) {
-            weights.append(area)
         }
 
         pathStart.append(end)
@@ -273,13 +386,12 @@ public final class ProjectedMap {
         var largest: (Int, Int)? = none
         var most: F64 = 0
         for feature in features {
-            for path in featureStart[feature]..<featureStart[feature + 1] {
-                if pathClosed[path] {
-                    let area = area(of: path).abs()
-                    if area > most {
-                        most = area
-                        largest = (path, feature)
-                    }
+            let path = largestRing(of: feature)
+            if path >= 0 {
+                let area = area(of: path).abs()
+                if area > most {
+                    most = area
+                    largest = (path, feature)
                 }
             }
         }
@@ -289,7 +401,13 @@ public final class ProjectedMap {
             return none
         }
 
-        let (x, y) = inside(path, of: feature)
+        var (x, y) = inside(path, of: feature)
+        if !x.isFinite || !y.isFinite {
+            // It is too small for its middle to be a number.
+            let middle = pathBounds[path].center
+            (x, y) = (middle.longitude, middle.latitude)
+        }
+
         labelPlaces[first] = [(pathBounds[path], x, y)]
         return (pathBounds[path], x, y)
     }
@@ -403,59 +521,75 @@ public final class ProjectedMap {
         return raw < -20 ? -20 : (raw > 60 ? 60 : raw)
     }
 
-    /// How many vertices are kept at a scale.
-    public fn keptCount(scale: F64) -> Int {
+    // How many vertices are kept at a scale.
+    package fn keptCount(scale: F64) -> Int {
         let at = simplified(ProjectedMap.level(of: scale))
+        for feature in 0..<featureCount {
+            simplify(feature, at)
+        }
+
         return at.xs.count
     }
 
-    // How many levels are kept: five, so that a zoom across sixteen times
-    // (five levels, the roam #146 holds a map to) is worked out once and
-    // not again each way in and out (#236).
-    static let keptLevels = 5
+    // How many levels are kept. A map's roam goes from 0.25 to 64 where its
+    // options do not say, 256 times: that is nine levels at most, and one more
+    // for a limit a little farther out.
+    static let keptLevels = 10
 
-    // The vertices kept at a level, worked out once and kept with the last
-    // few levels drawn, in slots used in turn.
+    // What is kept at a level, in place of that of the level longest not
+    // drawn where there are as many as are kept.
     fn simplified(_ level: Int) -> ProjectedLevel {
-        if let last = latest {
-            if last.level == level {
-                return last
-            }
+        if let last = latest, last.level == level {
+            return last
         }
 
-        for cached in levels {
+        uses += 1
+        var oldest = 0
+        for (index, cached) in levels.enumerated() {
             if cached.level == level {
+                cached.used = uses
                 latest = cached
                 return cached
             }
+
+            oldest = cached.used < levels[oldest].used ? index : oldest
         }
 
-        simplifyCount += 1
-        let unit = F64.exp2(F64(level))
-        let tolerance = 0.5 / (unit * unit)
-        let made = ProjectedLevel(level: level)
-        for path in 0..<pathClosed.count {
-            let first = pathStart[path]
-            let end = pathStart[path + 1]
-            for index in first..<end {
-                if weights[index] >= tolerance {
-                    made.xs.append(xs[index])
-                    made.ys.append(ys[index])
-                }
-            }
-
-            made.start.append(made.xs.count)
-        }
-
+        let made = ProjectedLevel(level: level, features: featureCount, paths: pathClosed.count)
+        made.used = uses
         if levels.count < ProjectedMap.keptLevels {
             levels.append(made)
         } else {
-            levels[nextSlot] = made
-            nextSlot = (nextSlot + 1) % ProjectedMap.keptLevels
+            levels[oldest] = made
         }
 
         latest = made
         return made
+    }
+
+    // Works out which of a feature's vertices are kept at a level, the first
+    // time it is drawn there.
+    fn simplify(_ feature: Int, _ at: ProjectedLevel) {
+        if at.isMade[feature] {
+            return
+        }
+
+        at.isMade[feature] = true
+        simplifyCount += 1
+        // Half a square pixel at the scale the level begins at.
+        let unit = F64.exp2(F64(at.level))
+        let tolerance = 0.5 / (unit * unit)
+        for path in featureStart[feature]..<featureStart[feature + 1] {
+            at.start[path] = I32(at.xs.count)
+            for index in pathStart[path]..<pathStart[path + 1] {
+                if weights[index] >= tolerance {
+                    at.xs.append(xs[index])
+                    at.ys.append(ys[index])
+                }
+            }
+
+            at.end[path] = I32(at.xs.count)
+        }
     }
 
     /// Adds a feature's shape to `recorder` as the plane is placed — a
@@ -468,7 +602,8 @@ public final class ProjectedMap {
             return none
         }
 
-        let kept = simplified(ProjectedMap.level(of: scale))
+        let level = simplified(ProjectedMap.level(of: scale))
+        simplify(feature, level)
         var drawn = false
         recorder.beginShape()
         for path in featureStart[feature]..<featureStart[feature + 1] {
@@ -477,8 +612,8 @@ public final class ProjectedMap {
                 continue
             }
 
-            let a = path == 0 ? 0 : kept.start[path - 1]
-            let b = kept.start[path]
+            let a = Int(level.start[path])
+            let b = Int(level.end[path])
             if b - a < (closed ? 3 : 2) {
                 continue
             }
@@ -487,9 +622,9 @@ public final class ProjectedMap {
                 continue
             }
 
-            recorder.moveTo(PointF(x: F32(kept.xs[a] * scale + translateX), y: F32(translateY - kept.ys[a] * scale)))
+            recorder.moveTo(PointF(x: F32(level.xs[a] * scale + translateX), y: F32(translateY - level.ys[a] * scale)))
             for index in (a + 1)..<b {
-                recorder.lineTo(PointF(x: F32(kept.xs[index] * scale + translateX), y: F32(translateY - kept.ys[index] * scale)))
+                recorder.lineTo(PointF(x: F32(level.xs[index] * scale + translateX), y: F32(translateY - level.ys[index] * scale)))
             }
 
             if closed {
@@ -579,10 +714,10 @@ public final class ProjectedMap {
         return found
     }
 
-    /// How many entries the index that finds a region under a point has, 0
-    /// before it is made: at most a small multiple of the map's vertices,
-    /// whatever its rings' shapes.
-    public var indexEntryCount: Int => hitIndex == none ? 0 : hitIndex!.cellPaths.count + hitIndex!.bandEdges.count
+    // How many entries the index that finds a region under a point has, 0
+    // before it is made: at most a small multiple of the map's vertices,
+    // whatever its rings' shapes.
+    package var indexEntryCount: Int => hitIndex == none ? 0 : hitIndex!.cellPaths.count + hitIndex!.bandEdges.count
 
     /// Whether a feature's lines or rings pass within `distance` of a point
     /// of the plane, at full detail: what finds a map's line under the
@@ -629,10 +764,7 @@ public final class ProjectedMap {
 // once, the first time a map is hit-tested, in arrays of offsets rather
 // than arrays of arrays.
 final class ProjectedIndex {
-    let west: F64
-    let south: F64
-    let cellWidth: F64
-    let cellHeight: F64
+    let box: GeoBounds
     let columns: Int
     let rows: Int
     var cellStart: I32[] = []
@@ -670,10 +802,7 @@ final class ProjectedIndex {
 
         columns = side
         rows = side
-        west = box.isEmpty ? 0 : box.west
-        south = box.isEmpty ? 0 : box.south
-        cellWidth = box.isEmpty || box.width <= 0 ? 1 : box.width / F64(side)
-        cellHeight = box.isEmpty || box.height <= 0 ? 1 : box.height / F64(side)
+        self.box = box
         for feature in 0..<map.featureCount {
             for _ in map.featureStart[feature]..<map.featureStart[feature + 1] {
                 pathFeature.append(I32(feature))
@@ -783,13 +912,13 @@ final class ProjectedIndex {
     // How many cells the boxes of a map's rings reach in all, in a grid of so
     // many a side.
     static fn reached(_ map: ProjectedMap, _ box: GeoBounds, _ side: Int) -> Int {
-        let across = box.width > 0 ? F64(side) / box.width : 0
-        let up = box.height > 0 ? F64(side) / box.height : 0
         var count = 0
         for path in 0..<map.pathClosed.count {
             if map.pathClosed[path] {
                 let b = map.pathBounds[path]
-                count += (Int(b.width * across) + 1) * (Int(b.height * up) + 1)
+                let across = ProjectedIndex.place(b.east, box.west, box.east, side) - ProjectedIndex.place(b.west, box.west, box.east, side)
+                let up = ProjectedIndex.place(b.north, box.south, box.north, side) - ProjectedIndex.place(b.south, box.south, box.north, side)
+                count += (across + 1) * (up + 1)
             }
         }
 
@@ -800,60 +929,59 @@ final class ProjectedIndex {
     static fn heights(_ map: ProjectedMap, _ path: Int) -> F64 {
         let first = map.pathStart[path]
         let end = map.pathStart[path + 1]
+        let box = map.pathBounds[path]
         var sum: F64 = 0
+        var last = ChartNumber.fraction(map.ys[end - 1], from: box.south, to: box.north)
         for i in first..<end {
-            sum += (map.ys[i] - map.ys[i == first ? end - 1 : i - 1]).abs()
+            let at = ChartNumber.fraction(map.ys[i], from: box.south, to: box.north)
+            sum += (at - last).abs()
+            last = at
         }
 
-        let height = map.pathBounds[path].height
-        return height > 0 ? sum / height : 0
+        return sum
     }
 
-    // The column and the row of the grid a coordinate is in, kept to it.
-    fn column(_ x: F64) -> Int {
-        let at = Int(((x - west) / cellWidth).floor())
-        return at < 0 ? 0 : (at >= columns ? columns - 1 : at)
+    // Which of `count` equal parts from `low` to `high` a number is in, kept
+    // to them: also where they are so near one another, or so far apart, that
+    // a part's size is no number to divide by.
+    static fn place(_ value: F64, _ low: F64, _ high: F64, _ count: Int) -> Int {
+        let at = Int(ChartNumber.fraction(value, from: low, to: high) * F64(count))
+        return at < count ? at : count - 1
     }
 
-    fn row(_ y: F64) -> Int {
-        let at = Int(((y - south) / cellHeight).floor())
-        return at < 0 ? 0 : (at >= rows ? rows - 1 : at)
-    }
+    // The column and the row of the grid a coordinate is in.
+    fn column(_ x: F64) -> Int => ProjectedIndex.place(x, box.west, box.east, columns)
+
+    fn row(_ y: F64) -> Int => ProjectedIndex.place(y, box.south, box.north, rows)
 
     // The cell a point is in, or none off the grid.
-    fn cell(_ x: F64, _ y: F64) -> Int? {
-        let c = (x - west) / cellWidth
-        let r = (y - south) / cellHeight
-        if !(c >= 0 && c <= F64(columns) && r >= 0 && r <= F64(rows)) {
-            return none
-        }
-
-        return row(y) * columns + column(x)
-    }
+    fn cell(_ x: F64, _ y: F64) -> Int? => box.contains(longitude: x, latitude: y) ? row(y) * columns + column(x) : none
 
     // Which of a closed path's own bands a height is in, kept to them; its
     // index in `bandStart` is `pathBand[path]` on.
     fn band(of path: Int, _ y: F64, in map: ProjectedMap) -> Int {
         let count = Int(pathBands[path])
         let box = map.pathBounds[path]
-        let height = box.north - box.south
-        if count <= 1 || height <= 0 {
-            return 0
-        }
-
-        let at = Int(((y - box.south) / height * F64(count)).floor())
-        return at < 0 ? 0 : (at >= count ? count - 1 : at)
+        return count <= 1 ? 0 : ProjectedIndex.place(y, box.south, box.north, count)
     }
 }
 
-// The vertices a zoom level keeps: each path's run ends at `start[path]`.
+// The vertices a zoom level keeps: those of each path from `start` up to
+// `end`, where its feature was drawn at the level. Copies, not their places
+// in the map, as a frame reads each of them.
 final class ProjectedLevel {
     let level: Int
+    var used = 0
+    var isMade: Bool[] = []
+    var start: I32[] = []
+    var end: I32[] = []
     var xs: F64[] = []
     var ys: F64[] = []
-    var start: Int[] = []
 
-    init(level: Int) {
+    init(level: Int, features: Int, paths: Int) {
         self.level = level
+        isMade.append(repeating: false, count: features)
+        start.append(repeating: 0, count: paths)
+        end.append(repeating: 0, count: paths)
     }
 }
