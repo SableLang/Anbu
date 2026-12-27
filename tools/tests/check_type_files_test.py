@@ -1,5 +1,6 @@
 """tools/check-type-files.py, run over small trees: some with a type that is
-used from another file, some with only the look of one."""
+used from another file, some with only the look of one, and some with a public
+type that lacks its test file or its example."""
 
 import pathlib
 import subprocess
@@ -39,11 +40,11 @@ class CheckTypeFilesTest(unittest.TestCase):
                 "src/M/Home.sb": """\
 module M
 
-public struct Home { }
+struct Home { }
 @derive(Equatable) struct OnLine { }
 struct InUrl { }
 alias Pair = (Int, Int)
-public struct Command { }
+package struct Command { }
 """,
                 "src/M/Other.sb": """\
 module M
@@ -85,7 +86,7 @@ module M
 struct Home { }
 private struct Entry { }
 struct Row { }
-public struct Shown { }
+package struct Shown { }
 struct Quoted { }
 struct Noted { }
 struct Letter { }
@@ -119,6 +120,46 @@ let commented = Commented()
     def test_a_type_that_is_not_public_is_not_another_module_s_though_it_imports_it(self):
         home = "module M\nstruct Home { }\nstruct Row { }\n"
         self.assert_passes({"src/M/Home.sb": home, "src/N/Kind.sb": "module N\nimport M\nstruct Kind { let row: Row }\nstruct Row { }\n"})
+
+    # ---- What a public type is to have ----------------------------------------
+
+    EXAMPLE = "/// One.\n///\n/// ```sable\n/// assert(true)\n/// ```\n"
+    TEST = "module ATests\n\n@test\nfn itIs() { }\n"
+
+    def assert_lacks(self, files, *expected):
+        done = self.check(files)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.splitlines()[:-1], list(expected))
+
+    def test_a_type_with_its_test_file_and_an_example_passes(self):
+        # A line of attributes and a plain comment may come between.
+        declared = "@derive(Equatable,\n    Debug)\n// Why it is one.\npublic struct Row { }\n"
+        self.assert_passes({"src/M/In/Row.sb": f"module M\n\n{self.EXAMPLE}{declared}", "tests/M/In/RowTests.sb": self.TEST})
+
+    def test_a_type_with_neither_is_reported_for_each(self):
+        self.assert_lacks(
+            {"src/Row.sb": "module M\n\n/// One.\npublic final class Row { }\n"},
+            "src/Row.sb:4: 'Row' has no tests: they go in tests/RowTests.sb",
+            "src/Row.sb:4: 'Row' has no ```sable example in its doc comment",
+        )
+
+    def test_a_test_file_in_another_folder_or_with_no_test_is_none(self):
+        lacks = "src/M/Row.sb:8: 'Row' has no tests: they go in tests/M/RowTests.sb"
+        home = f"module M\n\n{self.EXAMPLE}public enum Row {{ }}\n"
+        self.assert_lacks({"src/M/Row.sb": home, "tests/N/RowTests.sb": self.TEST}, lacks)
+        self.assert_lacks({"src/M/Row.sb": home, "tests/M/RowTests.sb": "module RowTests\n// @test\nlet row = 1\n"}, lacks)
+
+    def test_the_example_of_the_type_before_or_of_a_member_is_not_its_own(self):
+        text = f"module M\n\n{self.EXAMPLE}struct Before {{ }}\n\npublic union Row {{\n    /// ```sable\n    /// ```\n    A\n}}\n"
+        self.assert_lacks(
+            {"src/Row.sb": text, "tests/RowTests.sb": self.TEST},
+            "src/Row.sb:10: 'Row' has no ```sable example in its doc comment",
+        )
+
+    def test_a_protocol_needs_an_example_alone_and_what_is_not_public_or_an_alias_nothing(self):
+        files = {"src/Row.sb": f"module M\n\n{self.EXAMPLE}public protocol Row {{ }}\n", "src/B.sb": "module M\npackage struct B { }\n", "src/C.sb": "module M\npublic alias C = Int\n"}
+        self.assert_passes(files)
+        self.assert_lacks({"src/Row.sb": "module M\npublic protocol Row { }\n"}, "src/Row.sb:2: 'Row' has no ```sable example in its doc comment")
 
     # ---- A root that is none -----------------------------------------------
 

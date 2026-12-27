@@ -20,7 +20,7 @@
 | `tools/bench/` | the benchmarks workflow's report |
 | `tools/terminal/` | the script that records the terminal's test sessions |
 | `tools/symbols/` | the script that writes the icons of `Anbu.Symbols` |
-| `tools/check-*.py` | what CI asks of the tree itself: a file for each type (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
+| `tools/check-*.py` | what CI asks of the tree itself: a file for each type, and its tests and example (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
 | `tools/tests/` | the tests of these scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
 | `benches/` | `@bench` programs, with a C# port where there was C# to compare with, where `sable bench` finds them |
 | `fuzz/` | the fuzz targets' seeds |
