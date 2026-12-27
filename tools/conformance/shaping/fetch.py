@@ -18,9 +18,9 @@ the glyphs HarfBuzz shapes them to. This script reads each as data (the
 options split as a shell would, never run) and decides what to skip by the
 rules of Sable's tools/conformance/drawing/shape.py, which the code below is
 ported from, so that the cases run here are the cases Sable runs against
-OpenTypeShaper. The two were last compared at Sable v0.26.0; compare them
+OpenTypeShaper. The two were last compared at Sable v0.27.0; compare them
 again when sable-toolchain is raised. Skipped, with the reason, are: a script
-no tier shapes yet (Hangul jamo...), variations, AAT tables, a cluster level
+no tier shapes yet (Ethiopic...), variations, AAT tables, a cluster level
 other than 0, context before or after the text, the beginning of the text
 before a mark, features over a range, a glyph name of CFF's standard strings,
 font collections and the files a suite's DISABLED list names (which HarfBuzz
@@ -45,7 +45,7 @@ What it writes, under <out> (default tools/conformance/data/shaping):
                     name      suite/file.tests:line
                     font      the font's path under <out>/fonts
                     codes     the code points, hex, comma-separated
-                    features  tag=0 or tag=1, comma-separated
+                    features  tag=value, comma-separated
                     script    an OpenType script tag, or '-'
                     language  hb-shape's --language, or '-'
                     size      --font-size, or '-' for the font's units
@@ -86,7 +86,7 @@ URL = f"https://github.com/harfbuzz/harfbuzz/archive/refs/tags/{RELEASE}.tar.gz"
 SHA256 = "c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88"
 SUITES = ("in-house", "aots", "text-rendering-tests")
 
-# ---- From Sable v0.26.0's tools/conformance/drawing/shape.py ---------------
+# ---- From Sable v0.27.0's tools/conformance/drawing/shape.py ---------------
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
@@ -366,6 +366,8 @@ def tiers_one_to_three(code):
         return True
     if 0x2E80 <= code <= 0x30FF or 0x3190 <= code <= 0x9FFF or 0xA640 <= code <= 0xA69F or 0xA700 <= code <= 0xA7FF:
         return True
+    if 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F or 0xA960 <= code <= 0xA97F or 0xAC00 <= code <= 0xD7FF:
+        return True
     if 0xAB30 <= code <= 0xAB6F or 0xF900 <= code <= 0xFB06 or 0xFE00 <= code <= 0xFE0F or 0xFE20 <= code <= 0xFE6F:
         return True
     if 0xFF00 <= code <= 0xFFEF or 0xFFF0 <= code <= 0xFFFF:
@@ -376,8 +378,8 @@ def tiers_one_to_three(code):
 
 
 def features_of(text):
-    """hb-shape's --features as tag=0/1 words; Skip for ranges and values
-    other than on and off."""
+    """hb-shape's --features as tag=value words; Skip for ranges, which are
+    of clusters it counts as it is told."""
     words = []
     for item in text.split(","):
         item = item.strip()
@@ -391,9 +393,11 @@ def features_of(text):
             item = item[1:]
         if "=" in item:
             item, v = item.split("=", 1)
-            if v not in ("0", "1", "on", "off", "true", "false"):
-                raise Skip("a feature value other than on or off")
-            value = 1 if v in ("1", "on", "true") else 0
+            value = {"on": 1, "true": 1, "off": 0, "false": 0}.get(v)
+            if value is None:
+                if not v.isdigit():
+                    raise Skip("a feature value that is no number")
+                value = int(v)
         words.append(f"{item[:4]}={value}")
     return ",".join(words)
 
@@ -458,8 +462,6 @@ def read_case(options, codes):
     for c in codes:
         if not tiers_one_to_three(c):
             raise Skip("a script of a later tier")
-        if 0x1100 <= c <= 0x11FF or 0x3130 <= c <= 0x318F or 0xA960 <= c <= 0xA97F or 0xD7B0 <= c <= 0xD7FF:
-            raise Skip("Hangul jamo (the Hangul shaper)")
     return want, features, script, language, direction
 
 # ---- End of what is ported from shape.py ----------------------------------
