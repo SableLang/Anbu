@@ -1,0 +1,266 @@
+module Anbu.CommandLine
+
+import Anbu.Styling
+import Sable.Drawing
+import Sable.Serialize.Json
+import Sable.Syntax
+import Sable.Text
+
+// What the language server says of a custom property: its values, the colors
+// a file writes and names, and the 'var()'s that name none.
+enum LspTokens {
+    // ---- Its values ---------------------------------------------------------
+
+    // Each value it is given, by the theme that gives it.
+    static fn hover(_ name: String, _ analysis: LspAnalysis) -> String {
+        var said = "```acss\n\(name)\n```\na custom property"
+        var lines: String[] = []
+        for each in analysis.index.properties[name] ?? [] {
+            let look = match each.scheme {
+                case .Any   => ""
+                case .Light => "light: "
+                case .Dark  => "dark: "
+            }
+
+            let value = each.value.isEmpty ? "no value" : LspTokens.code(each.value)
+            let place = "`\(each.path.split(where: { $0 == '/' || $0 == '\\' }).last.map({ "\($0)" }) ?? each.path)`, line \((analysis.file(each.path)?.lines.line(of: each.span.start) ?? 0) + 1)"
+            var places = each.selector.isEmpty ? [] : [each.selector]
+            places.append(contentsOf: each.conditions)
+            let round = places.map({ LspTokens.code($0) }).joined(separator: " in ")
+            lines.append("- \(look)\(value) in \(round.isEmpty ? place : round + ", \(place)")")
+        }
+
+        for (isDark, theme) in [(false, "light"), (true, "dark")] {
+            if let value = LspToolkit.value(of: name, isDark: isDark) {
+                lines.append("- \(LspTokens.code(value)) in Anbu's \(theme) theme")
+            }
+        }
+
+        if let value = LspToolkit.shared.theme[name], !(analysis.index.properties[name] ?? []).contains(where: { $0.isTheme }) {
+            lines.append("- \(LspTokens.code(value)) in the utilities' own theme")
+        }
+
+        if lines.isEmpty {
+            return said + (LspToolkit.shared.knows(name) ? ", which the controls set or read" : ", which no sheet of the workspace gives a value")
+        }
+
+        said += "\n\n" + lines.joined(separator: "\n")
+        return said
+    }
+
+    static fn code(_ text: String) -> String {
+        return "`" + text.split(where: { $0 == '\n' || $0 == '\r' }).map({ $0.trimmed() }).joined(separator: " ").replacing("`", with: "'") + "`"
+    }
+
+    // ---- Its colors ---------------------------------------------------------
+
+    // The colors a file shows, by where they are: each written out, and each
+    // custom property that comes to one.
+    static fn colors(of file: LspFile, _ sheets: LspSheet, _ analysis: LspAnalysis) -> (span: TextSpan, color: Color)[] {
+        var found: (span: TextSpan, color: Color)[] = []
+        for (sheet, base, _) in file.styles {
+            for node in sheet.root.descendantNodes() {
+                if let declared = DeclarationSyntax.cast(node) {
+                    let words = sheets.takesColor(LspSheet.property(declared.name.text))
+                    for value in declared.value {
+                        LspTokens.gather(value, base, words: words, into: &found)
+                    }
+                }
+            }
+        }
+
+        for each in file.names {
+            if each.kind == .CustomProperty && !each.isDeclaration, let color = LspTokens.color(of: each.name, analysis) {
+                found.append((span: each.span, color: color))
+            }
+        }
+
+        found.sort(by: { $0.span.start < $1.span.start })
+        return found
+    }
+
+    // The functions that are a color, where what is in them is known.
+    static let functions: String[] = ["rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(", "color-mix("]
+
+    static fn gather(_ value: ComponentValueSyntax, _ base: Int, words: Bool, into found: inout (span: TextSpan, color: Color)[]) {
+        let span = LspFile.moved(value.node.span, by: base)
+        if let token = value.asPreservedToken?.token {
+            let kind = AcssKind.of(token.kind)
+            if kind == .HashToken || (kind == .IdentToken && words) {
+                if let color = Color.parse(token.text) {
+                    found.append((span: span, color: color))
+                }
+            }
+
+            return
+        }
+
+        if let called = FunctionValueSyntax.cast(value.node) {
+            if LspTokens.functions.contains(AcssText.fold(called.name.text)), let color = LspTokens.color(written: called.node.text) {
+                found.append((span: span, color: color))
+                return
+            }
+
+            let isText = AcssText.fold(called.name.text) == "url("
+            for each in called.values {
+                LspTokens.gather(each, base, words: words && !isText, into: &found)
+            }
+        } else if let block = SimpleBlockSyntax.cast(value.node) {
+            for each in block.values {
+                LspTokens.gather(each, base, words: words, into: &found)
+            }
+        }
+    }
+
+    // The color a value written out is; none for one that is none, or is only
+    // known on an element ('currentcolor').
+    static fn color(written text: String) -> Color? {
+        return StyleValueParser(values: ValueTable(), keywords: NameTable()).resolve(text: text, pixels: { _ in none }).color
+    }
+
+    // The color a custom property comes to in the light look, or in any:
+    // what ':root' or an '@theme' gives it, else the one value it has, else
+    // the toolkit's.
+    static fn color(of name: String, _ analysis: LspAnalysis, depth: Int = 0) -> Color? {
+        guard depth < 8, let value = LspTokens.value(of: name, analysis) else {
+            return none
+        }
+
+        if let color = LspTokens.color(written: value) {
+            return color
+        }
+
+        if !value.contains("var(") {
+            return none
+        }
+
+        // With the colors its own 'var()'s come to in their places.
+        let tree = AcssParser.parse("a{b:" + value + "}")
+        var written = ""
+        var at = 4
+        let whole = tree.text.text.utf8Bytes()
+        for node in tree.root.descendantNodes() {
+            guard let called = FunctionValueSyntax.cast(node), AcssText.fold(called.name.text) == "var(", node.span.start >= at else {
+                continue
+            }
+
+            guard let token = called.values.first(where: { _ in true })?.asPreservedToken?.token, let color = LspTokens.color(of: AcssText.unescape(token.text), analysis, depth: depth + 1) else {
+                return none
+            }
+
+            written += whole[at..<node.span.start].toString() + color.hex
+            at = node.span.end
+        }
+
+        return LspTokens.color(written: written + whole[at..<whole.count - 1].toString())
+    }
+
+    static fn value(of name: String, _ analysis: LspAnalysis) -> String? {
+        let given = (analysis.index.properties[name] ?? []).filter({ $0.scheme != .Dark && !$0.value.isEmpty })
+        if let root = given.first(where: { $0.isRoot && $0.conditions.isEmpty }) {
+            return root.value
+        }
+
+        if let first = given.first {
+            return given.allSatisfy({ $0.value == first.value }) ? first.value : none
+        }
+
+        return LspToolkit.value(of: name, isDark: false) ?? LspToolkit.shared.theme[name]
+    }
+
+    // The ways to write a color, for the client to put in place of one that is
+    // written out.
+    static fn presentations(of color: Color) -> String[] {
+        let hue = color.hsl
+        let polar = color.oklch
+        let alpha = color.a < 1 ? " / " + LspTokens.number(color.a * 100, places: 0) + "%" : ""
+        return [
+            color.hex,
+            "rgb(\(color.rgba8.r) \(color.rgba8.g) \(color.rgba8.b)\(alpha))",
+            "hsl(\(LspTokens.number(hue.0, places: 0)) \(LspTokens.number(hue.1 * 100, places: 0))% \(LspTokens.number(hue.2 * 100, places: 0))%\(alpha))",
+            "oklch(\(LspTokens.number(polar.0 * 100, places: 1))% \(LspTokens.number(polar.1, places: 3)) \(LspTokens.number(polar.2, places: 1))\(alpha))",
+        ]
+    }
+
+    // A number to so many places, with no zeros at its end.
+    static fn number(_ value: F32, places: Int) -> String {
+        var scale = 1
+        for _ in 0..<places {
+            scale *= 10
+        }
+
+        let whole = (value * (scale as F32)).rounded() as Int
+        let part = "\(whole.magnitude % (scale as UInt))"
+        var digits = "0".repeated(places > 0 ? places - part.utf8Count : 0) + part
+        while digits.hasSuffix("0") {
+            digits = digits.trimmingSuffix("0")
+        }
+
+        return (whole < 0 ? "-" : "") + "\(whole.magnitude / (scale as UInt))" + (places == 0 || digits.isEmpty ? "" : "." + digits)
+    }
+
+    static fn json(_ color: Color) -> JsonValue {
+        let parts = [("red", color.r), ("green", color.g), ("blue", color.b), ("alpha", color.a)]
+        return .Object(members: parts.map({ Member($0.0, .Number(value: (($0.1 as F64) * 10_000).rounded() / 10_000)) }))
+    }
+
+    static fn color(_ json: JsonValue?) -> Color? {
+        guard let red = LspTokens.part(json?["red"]), let green = LspTokens.part(json?["green"]), let blue = LspTokens.part(json?["blue"]) else {
+            return none
+        }
+
+        return Color(r: red, g: green, b: blue, a: LspTokens.part(json?["alpha"]) ?? 1)
+    }
+
+    static fn part(_ json: JsonValue?) -> F32? {
+        guard let part = json else {
+            return none
+        }
+
+        return match part {
+            case .Number(let number) => number as F32
+            default                  => none
+        }
+    }
+
+    // ---- What is wrong ------------------------------------------------------
+
+    // A 'var()' that names what nothing declares, with nothing to fall back
+    // on; and a custom property that one look alone gives a value. Said only
+    // where all that could declare one is known: every file of the 'ui/' read,
+    // and the whole program's Sable, which names none of it (`LspProgram.
+    // cover`) and has no other package's sheets.
+    static fn findings(of file: LspFile, _ analysis: LspAnalysis) -> CheckFinding[] {
+        var found: CheckFinding[] = []
+        if !analysis.program.isKnown || analysis.isPartial {
+            return found
+        }
+
+        let index = analysis.index
+        for each in file.names {
+            if each.kind == .CustomProperty && each.isBare && index.properties[each.name] == none && LspTokens.isUnknown(each.name, in: file.path, analysis) {
+                found.append(file.warning(at: each.span, "'\(each.name)' is declared by no sheet and no theme, and this 'var()' has nothing to fall back on"))
+            }
+        }
+
+        var said: [String: Bool] = [:]
+        for each in file.properties {
+            let given = index.properties[each.name] ?? []
+            let isAlone = each.scheme != .Any && given.allSatisfy({ $0.scheme == each.scheme })
+            if !isAlone || said[each.name] != none || (index.bare[each.name] == none && index.covered[each.name] != none) || !LspTokens.isUnknown(each.name, in: file.path, analysis) {
+                continue
+            }
+
+            said[each.name] = true
+            let (one, other) = each.scheme == .Dark ? ("dark", "light") : ("light", "dark")
+            found.append(file.warning(at: each.span, "'\(each.name)' is given for the \(one) look alone, and nothing gives it for the \(other) one"))
+        }
+
+        return found
+    }
+
+    // Whether nobody but the workspace's sheets could give it a value.
+    static fn isUnknown(_ name: String, in path: String, _ analysis: LspAnalysis) -> Bool {
+        return !LspToolkit.shared.knows(name) && LspToolkit.shared.theme[name] == none && !analysis.program.cover(name) && !analysis.index.mayName(name, besides: path)
+    }
+}
