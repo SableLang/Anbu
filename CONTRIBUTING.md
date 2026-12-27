@@ -21,7 +21,8 @@
 | `tools/terminal/` | the script that records the terminal's test sessions |
 | `tools/symbols/` | the script that writes the icons of `Anbu.Symbols` |
 | `tools/check-*.py` | what CI asks of the tree itself: a file for each type, and its tests and example (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
-| `tools/tests/` | the tests of these scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
+| `tools/spelling/` | US spelling: `us.py` lists and respells what is not (see [Spelling](#spelling)); its tests are run with `python3 -I tools/spelling/us_tests.py` |
+| `tools/tests/` | the tests of the other scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |
 | `benches/` | `@bench` programs, with a C# port where there was C# to compare with, where `sable bench` finds them |
 | `fuzz/` | the fuzz targets' seeds |
 | `docs/` | the architecture and the formats |
@@ -64,6 +65,25 @@ master's CI runs every test.
 A failed test names the files it leaves in `target/test-attachments`: the
 images of a golden that did not match, and `trace.html`, each step of the test
 with the element tree, the accessible tree and the frame it came to.
+
+## Spelling
+
+US spelling, in code and in text: `initializer`, `color`, `canceled`,
+`optimize`, `behavior`, `center`, `license`; one `l` in `labeled` and
+`signaled`, two in `cancellation`. It holds for names, messages, comments,
+documents, tests and the names of files.
+
+```bash
+python3 -I -X utf8 tools/spelling/us.py --check
+```
+
+lists what is not, as CI does, and `--write` in its place respells and
+renames. Names from outside (CSS's colors, ARIA's attributes, GitHub Actions'
+functions), misspellings an example makes on purpose and data from elsewhere
+stay as they are: `EXCEPTIONS` in
+[tools/spelling/us.py](tools/spelling/us.py) is the one list of them, each
+with its reason. The words it knows come from Sable's repository, which has
+the same tool.
 
 ## Results that may be dropped
 
