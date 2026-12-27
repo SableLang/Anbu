@@ -117,4 +117,5 @@ assert(options.tooltip![0].delay == .milliseconds(100))
 own `option`. Lengths of time are milliseconds there, so `"showDelay": 100` is
 `Duration.milliseconds(100)`. A box's sides and a circle's center and radii are
 among the fields of what they place: `"grid": [{"left": 40}]`. The format is
-version 2. Version 1 had its times in seconds, and is not converted.
+version 2. Version 1 had its times in seconds: it is read with a warning, and not
+converted.
