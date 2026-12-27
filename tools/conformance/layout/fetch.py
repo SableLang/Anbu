@@ -263,7 +263,7 @@ YOGA_DIR = "tests/generated/"
 
 # Yoga's own style defaults, which the generated tests get because they build
 # their config with YGConfigNew() and so do NOT enable web defaults.
-#   yoga/style/Style.h:930-948   (the member initialisers)
+#   yoga/style/Style.h:930-948   (the member initializers)
 #   yoga/style/Style.h:47-49     (DefaultFlexGrow 0, DefaultFlexShrink 0,
 #                                 WebDefaultFlexShrink 1 -- unused here)
 YOGA_DEFAULTS = {
@@ -1436,7 +1436,7 @@ WPT_BORDER_STYLES = {
     "groove", "ridge", "inset", "outset",
 }
 
-WPT_COLOUR_RE = re.compile(r"^(?:#[0-9A-Fa-f]+|[A-Za-z]+|(?:rgb|hsl)a?\([^()]*\))$")
+WPT_COLOR_RE = re.compile(r"^(?:#[0-9A-Fa-f]+|[A-Za-z]+|(?:rgb|hsl)a?\([^()]*\))$")
 
 # One compound selector: a type, then ids, classes and `:nth-child(<n>)`.
 WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*|\*)?((?:[.#][A-Za-z_][\w-]*|:nth-child\(\d+\))*)$")
@@ -1825,7 +1825,7 @@ def wpt_border(value):
             style = token
         elif token in WPT_BORDER_WIDTHS or re.match(r"[-+.\d]", token):
             width = token
-        elif not WPT_COLOUR_RE.match(token):
+        elif not WPT_COLOR_RE.match(token):
             raise Unparsed("border: %s" % value)
     return width, style
 
@@ -2319,7 +2319,7 @@ def write_split(suite, spec, cases, out_dir):
     `index.json` is the machine entry point: a test runner reads it once, filters
     on `features` at listing time, and then reads only the cases it will run.
     Case files are numbered by position in the sorted order, so no name ever has
-    to be sanitised into a path.
+    to be sanitized into a path.
     """
     suite_dir = os.path.join(out_dir, suite)
     cases_dir = os.path.join(suite_dir, "cases")

@@ -2,7 +2,7 @@
 // Vixen's own text stack, which Anbu.Text is ported from: the paragraph cut
 // between the fonts by grapheme cluster as Vixen's FontRegistry.Cover cuts
 // it (copied below, since it lives in Vixen.Ui), then each span shaped by
-// Vixen.Ui.Text's TextShaper.Shape, which itemises it by bidi level and
+// Vixen.Ui.Text's TextShaper.Shape, which itemizes it by bidi level and
 // script and shapes each item with HarfBuzz.
 //
 //     dotnet run -c Release text-shape.cs
@@ -71,9 +71,9 @@ Console.WriteLine($"shaping a paragraph   {clock.Elapsed.TotalMicroseconds / Ite
 Console.WriteLine($"check: {result.Glyphs} glyphs, {(int)MathF.Round(result.Advance)} px");
 
 // Vixen.Ui's FontRegistry.Cover, its three rules kept: by grapheme cluster,
-// a cluster nothing covers to the head of the chain, neighbours of one face
+// a cluster nothing covers to the head of the chain, neighbors of one face
 // merged. (Anbu's FontChain.cover adds a fourth: a cluster no font draws
-// visibly goes with its neighbour. The paragraph has none.)
+// visibly goes with its neighbor. The paragraph has none.)
 static void Cover(string text, FontFace[] chain, List<(FontFace, int, int)> into, List<int> boundaries) {
     into.Clear();
     if (Covers(chain[0], text, 0, text.Length)) {

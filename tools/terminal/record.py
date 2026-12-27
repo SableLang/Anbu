@@ -123,7 +123,7 @@ SESSIONS = {
     "vim": (["vim", "-u", "NONE", "-i", "NONE", "-N", "-n", "--cmd", "set ruler showcmd ttimeout ttimeoutlen=10", "hello.c"], [
         ("mark", "the file opened"),
         ":syntax on\r", ":set number hlsearch\r",
-        ("mark", "coloured and numbered"),
+        ("mark", "colored and numbered"),
         "/printf\r",
         "o\tputs(\"new\");\x1b",
         ("mark", "a line put in"),

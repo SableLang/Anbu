@@ -153,9 +153,9 @@ import `Anbu.Charts.Geo`.
   A compiled document is checked as it is compiled, where its file imports
   Anbu or a module of Anbu's elements (#637): `sable check` and `sable
   build` fail at the `.axml` line with the code binding would give, rather
-  than the program when it binds. A capitalised tag that is no component
+  than the program when it binds. A capitalized tag that is no component
   of the package, no element class and none `@markupCode(elements:
-  ["Gauge"])` names is M301; a capitalised attribute that is no parameter
+  ["Gauge"])` names is M301; a capitalized attribute that is no parameter
   or property of a known tag is M302, as is a `change:` of what is no
   property, and a `bind:` of what is none is M324; a child placed in a slot
   its parent has not is M403; an element that what it is in knows by its
@@ -195,7 +195,7 @@ import `Anbu.Charts.Geo`.
   reads no file of its own, and the same program run with a
   `HotReloadWatcher` over its `ui/` takes a save of each. `@component` is the first of a document's
   headers, and one anywhere else is an error (M203). A component's name is
-  capitalised, as a type's is (M327), is declared by one document of a package, and is not one a
+  capitalized, as a type's is (M327), is declared by one document of a package, and is not one a
   control has (M332); components use one another, and themselves, in any
   order. `HotReloadHost.register(components:)` registers the same list,
   and reloads a component's file when it changes.
@@ -228,7 +228,7 @@ import `Anbu.Charts.Geo`.
   component's text compiled in has each preview blanked out to its line
   breaks.
   `Anbu.Previews` draws them: `PreviewBoard` makes each a document of its
-  size and colour scheme, set up as the program sets up its own (its fonts,
+  size and color scheme, set up as the program sets up its own (its fonts,
   its theme, its sheets), registers the program's components in it and
   mounts the component's tag with the preview's values, draws it as a test
   does (`TestDocument.capture`), and, watching, draws again what a save of
@@ -334,7 +334,7 @@ import `Anbu.Charts.Geo`.
   select's, a date picker's), has the control as its ambient parent from
   the start, so the options a template makes for it read what is provided
   above the control, open or not.
-  A behaviour any element can be given is a **directive**, `use:name` or
+  A behavior any element can be given is a **directive**, `use:name` or
   `use:name="@expr"` (#449): Svelte's actions, Angular's attribute
   directives. A target holds them by name (`MarkupTarget.directive(named:)`;
   `ElementTypes.register(directive:)`, `MarkupTree`'s the same), and a
@@ -382,7 +382,7 @@ import `Anbu.Charts.Geo`.
   crosses as Sendable data and is applied on the owning thread as a flush
   begins (`PostBox`, `EffectScheduler.onPosted`), so the bindings that
   read it run in that flush; and when the view goes (`onDisappear`) the
-  run in flight is cancelled and nothing it answers is applied. A reload
+  run in flight is canceled and nothing it answers is applied. A reload
   into the same scope keeps the code's instance, and with it the run.
   The markup reads a resource's state, an `AsyncValue`, by the members
   Sable reads it by — `@if (users.isLoading)`, `@for (var user in
@@ -500,7 +500,7 @@ import `Anbu.Charts.Geo`.
   | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
   | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
-  | css-color | 4 | CRD | `oklch()`, `oklab()`; Level 5 (WD) for `color-mix()`; relative colours are not read yet |
+  | css-color | 4 | CRD | `oklch()`, `oklab()`; Level 5 (WD) for `color-mix()`; relative colors are not read yet |
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
   | css-lists | 3 | WD | `list-style-*`, `::marker` and the counters, without an image for a marker |
@@ -509,7 +509,7 @@ import `Anbu.Charts.Geo`.
   A declaration of a value its property surely does not take
   (`PropertySupport.refuses`) is left out of the cascade, so a valid one
   before it stands. A sheet's mistakes are reported where that is asked for
-  (#638), such a value, and a property nothing in Anbu reads, as a misspelt
+  (#638), such a value, and a property nothing in Anbu reads, as a misspelled
   one is (`PropertySupport.knows`): by a build, by `anbu check`, and in a
   program whose document has `checksStyleSheets` set, which it has not by
   default. A sheet a program loads without it is said nothing of.

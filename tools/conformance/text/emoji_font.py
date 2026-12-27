@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Make tests/fonts/AnbuTestEmoji.ttf and AnbuTestSymbols.ttf, the test fonts of emoji.
 
-The first is a colour font of flat shapes, drawn here and nobody else's, that has
-one glyph of each kind of colour table Sable.Drawing reads, so that a test needs
+The first is a color font of flat shapes, drawn here and nobody else's, that has
+one glyph of each kind of color table Sable.Drawing reads, so that a test needs
 no emoji font of the system:
 
-    U+1F600  sbix, strikes of 16 and 32 pixels to the em: four squares of a colour each
+    U+1F600  sbix, strikes of 16 and 32 pixels to the em: four squares of a color each
     U+1F602  CBDT, a strike of 32, a quarter wider than its em as Noto's are: four others
-    U+1F601  COLR version 0: a red square, and one in it in the text's own colour
+    U+1F601  COLR version 0: a red square, and one in it in the text's own color
     U+1F308  COLR version 1: a square of a gradient from red to blue
     U+2764, U+231A, U+1F469, U+1F4BB, U+1F44D, U+1F3FB, U+1F1E8, U+1F1ED, `1` and
-             U+20E3, COLR version 0: a square of one colour each
-    U+1F34E  SVG: a green square, and one in it in the text's own colour
+             U+20E3, COLR version 0: a square of one color each
+    U+1F34E  SVG: a green square, and one in it in the text's own color
 
 and `ccmp` ligatures, which are what make a sequence one glyph: U+1F469 U+200D
 U+1F4BB, U+1F44D U+1F3FB, U+1F1E8 U+1F1ED and `1` U+FE0F U+20E3, each a square of
-its own colour.
+its own color.
 
 The second draws U+1F600, U+2764, U+231A and `1` as outlines alone, as a symbol
 font does: what decides between emoji and text presentation is tested with both.
@@ -36,16 +36,16 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 UNITS, ASCENT, DESCENT = 1000, 900, -200
 
 RED, GREEN, BLUE, YELLOW = (0xE0, 0x20, 0x20), (0x20, 0xA0, 0x20), (0x20, 0x20, 0xE0), (0xF0, 0xC0, 0x20)
-VIOLET, TEAL, ORANGE, GREY = (0x80, 0x20, 0xE0), (0x20, 0xB0, 0xB0), (0xF0, 0x80, 0x20), (0x60, 0x60, 0x60)
-PALETTE = [RED, GREEN, BLUE, YELLOW, VIOLET, TEAL, ORANGE, GREY]
+VIOLET, TEAL, ORANGE, GRAY = (0x80, 0x20, 0xE0), (0x20, 0xB0, 0xB0), (0xF0, 0x80, 0x20), (0x60, 0x60, 0x60)
+PALETTE = [RED, GREEN, BLUE, YELLOW, VIOLET, TEAL, ORANGE, GRAY]
 FOREGROUND = 0xFFFF
 
 FULL = (50, -150, 950, 750)
 INNER = (300, 100, 700, 500)
 
 
-def png(width, height, colours):
-    """Four rectangles of a colour each: top left, top right, bottom left, bottom right."""
+def png(width, height, colors):
+    """Four rectangles of a color each: top left, top right, bottom left, bottom right."""
 
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -60,7 +60,7 @@ def png(width, height, colours):
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0))
-        + chunk(b"PLTE", b"".join(bytes(c) for c in colours))
+        + chunk(b"PLTE", b"".join(bytes(c) for c in colors))
         + chunk(b"IDAT", packed)
         + chunk(b"IEND", b"")
     )
@@ -258,7 +258,7 @@ def emoji():
 
     def square(character, *entries):
         # Its own outline is the square too, as Segoe UI Emoji's are: what an
-        # application that reads no colour draws.
+        # application that reads no color draws.
         glyph = add(character, boxes(FULL))
         layered[glyph] = [(shape, entry) for shape, entry in zip((full, inner), entries)]
         return glyph
@@ -282,7 +282,7 @@ def emoji():
     ]
     apple_red = add(0x1F34E, boxes(FULL))
     quarters = (RED, GREEN, BLUE, YELLOW)
-    cblc, cbdt = cbdt_tables(noto, 32, 40, 32, png(40, 32, (VIOLET, TEAL, ORANGE, GREY)))
+    cblc, cbdt = cbdt_tables(noto, 32, 40, 32, png(40, 32, (VIOLET, TEAL, ORANGE, GRAY)))
     return font("Anbu Test Emoji", glyphs, characters, {
         b"CBDT": cbdt,
         b"CBLC": cblc,

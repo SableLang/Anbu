@@ -13,7 +13,7 @@
 //     # reference every DLL in Core/Vixen.Ui.Controls/bin/Release/net10.0 and ExCSS 4.3.2
 //     cp .../virtualizing-list.cs Program.cs && dotnet run -c Release
 //
-// A frame is Vixen's own: Update() styles, lays out and realises the rows
+// A frame is Vixen's own: Update() styles, lays out and realizes the rows
 // (on LayoutFinished), Draw() records. What it prints is the mean, the
 // median and the floor of the samples, the bytes an iteration allocates,
 // and the check — which must be what the Sable benchmark checks.

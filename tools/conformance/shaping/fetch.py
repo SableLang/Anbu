@@ -33,7 +33,7 @@ What it writes, under <out> (default tools/conformance/data/shaping):
 
     REVISION      the release and the archive's SHA-256
     fonts/        the fonts the kept cases name and nothing else, as they
-                  are, and a TrueType-flavoured copy of each CFF one (its
+                  are, and a TrueType-flavored copy of each CFF one (its
                   outlines left out, an empty glyf and loca added: shaping
                   along a line reads no outline, and a case down the page
                   has the font itself), as Sable's runner shapes them; and
@@ -305,7 +305,7 @@ class Sfnt:
         return struct.pack(">HHHHI", 0, 1, 3, 10, 12) + struct.pack(">HHIII", 12, 0, 16 + len(body), 0, len(mapped)) + body
 
     def truetype(self, cmap=None):
-        """The font as a TrueType-flavoured sfnt: its tables, an empty
+        """The font as a TrueType-flavored sfnt: its tables, an empty
         glyf, a short loca of zeros, and head saying so; with another cmap
         where one is given."""
         tables = {tag: self.table(tag) for tag in self.tables if tag not in ("glyf", "loca", "CFF ", "CFF2", "VORG")}

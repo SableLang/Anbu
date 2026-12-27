@@ -38,8 +38,8 @@ an instance of, its bases' first.
 
 ## Why a list built at start-up is sound here and was not in Vixen
 
-Vixen's generator registered each key from a static initialiser, and .NET
-runs a type's static initialiser when the type is first touched. So whether
+Vixen's generator registered each key from a static initializer, and .NET
+runs a type's static initializer when the type is first touched. So whether
 a property existed depended on what the program had touched first, and
 Vixen spent years on those cases; that is why the first port here had each
 type list its keys by hand.
@@ -54,7 +54,7 @@ only while it lives.
 The list each key adds itself to is a `static let` too, and is made before
 the keys although no key's initial value names it: Sable orders a static
 after what the functions its initial value calls read, so a key, whose
-initialiser reads the list, comes after it. Before Sable 0.8.0 the order did
+initializer reads the list, comes after it. Before Sable 0.8.0 the order did
 not follow a call into another module (Rikarin/Sable#522): the list, then a
 `static var` with an initial value, was made after some of the keys and
 emptied them out, and markup's attributes found no property (#242).

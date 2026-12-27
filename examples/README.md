@@ -24,7 +24,7 @@ Programs built on the toolkit.
   `@markupCode` imports them (#493). CI runs it.
 
 - [`previews`](previews): a component that declares previews
-  (`@preview`, #639) — sample parameters, a size, a colour scheme — whose
+  (`@preview`, #639) — sample parameters, a size, a color scheme — whose
   values Anbu's generator compiles with the program. Run as itself it draws
   each to a PNG under `target/previews` and checks them; run by `anbu
   preview` (or with `ANBU_PREVIEW="--out previews"` set) it draws what it is

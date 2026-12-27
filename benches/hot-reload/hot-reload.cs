@@ -5,7 +5,7 @@
 // same tree — the quest tracker of 'markup-build', 662 elements — and the
 // same sheet of 24 rules.
 //
-//   - reloadingAChangedSheet: HotReloadHost.ReloadStyles with one colour
+//   - reloadingAChangedSheet: HotReloadHost.ReloadStyles with one color
 //     changed, then the frame (Update, Draw). ReloadStyles itself drives a
 //     frame before and after the load to tell what the save introduced.
 //   - reloadingAChangedDocument: Vixen reads no markup at run time, so a changed

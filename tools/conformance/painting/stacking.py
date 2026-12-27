@@ -29,7 +29,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import chrome as browser  # noqa: E402
 
 NAMES = "abcdefghi"
-COLOURS = dict(zip(NAMES, ["e00000", "00c000", "0000e0", "e0c000", "00c0c0", "c000c0", "808080", "ff8040", "204020"]))
+COLORS = dict(zip(NAMES, ["e00000", "00c000", "0000e0", "e0c000", "00c0c0", "c000c0", "808080", "ff8040", "204020"]))
 WIDTH, HEIGHT, ACROSS = 96, 80, 10
 
 
@@ -103,9 +103,9 @@ def pixels(path):
         length, kind = struct.unpack(">I4s", data[at:at + 8])
         body = data[at + 8:at + 8 + length]
         if kind == b"IHDR":
-            width, height, depth, colour = struct.unpack(">IIBB", body[:10])
-            assert depth == 8 and colour in (2, 6), "an RGB or RGBA image"
-            each = 3 if colour == 2 else 4
+            width, height, depth, color = struct.unpack(">IIBB", body[:10])
+            assert depth == 8 and color in (2, 6), "an RGB or RGBA image"
+            each = 3 if color == 2 else 4
         elif kind == b"IDAT":
             packed += body
         at += 12 + length
@@ -134,7 +134,7 @@ def pixels(path):
 
 
 def letters(rows, each, left, top):
-    known = {name: tuple(bytes.fromhex(value)) for name, value in COLOURS.items()}
+    known = {name: tuple(bytes.fromhex(value)) for name, value in COLORS.items()}
     lines = []
     for y in range(top + 4, top + HEIGHT, 8):
         line = ""
@@ -156,7 +156,7 @@ def main():
 
     pages = [page(seed) for seed in range(args.count)]
     text = "<!DOCTYPE html><style>body { margin: 0 } div { display: block }"
-    text += "".join(" .%s { background-color: #%s }" % each for each in COLOURS.items())
+    text += "".join(" .%s { background-color: #%s }" % each for each in COLORS.items())
     text += " section { position: absolute; display: flow-root; width: %dpx; height: %dpx; isolation: isolate; overflow: clip; background: white }" % (WIDTH, HEIGHT)
     for seed, (rules, _) in enumerate(pages):
         text += "".join("\n" + (rule.replace("root", "#p%d" % seed) if rule.startswith("root") else "#p%d %s" % (seed, rule)) for rule in rules)
