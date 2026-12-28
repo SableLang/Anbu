@@ -16,15 +16,15 @@
 // string, which must be the one the Sable benchmark prints.
 //
 // ⚠ The two stores keep a track list in different places, and that is the
-// one difference between these programs that is not a spelling. Both keep
-// it off the style and write it through the TREE. Vixen's `LayoutStyle`
-// carries an (offset, count) handle into a `TrackArena` the tree owns
-// (`SetGridTemplateColumns(node, …)`). Anbu keeps a per-node `GridStyle`
-// value in a table beside the styles (`setGridStyle(node, …)`), because
-// `LayoutTree.setStyle` hands a style around BY VALUE, so an arena offset
-// in one would be shared by two nodes. So the allocation this benchmark
-// compares is not like for like on that axis by construction: the arena is
-// two allocations for the whole tree and the table is one buffer per
+// one difference between these programs that is not a spelling. Vixen's
+// `LayoutStyle` carries an (offset, count) handle into a `TrackArena` the
+// tree owns, written through the TREE (`SetGridTemplateColumns(node, …)`).
+// Anbu's has the lists themselves, in a box of the style's own
+// (`gridTemplateColumns`), because `LayoutTree.setStyle` hands a style
+// around BY VALUE, so an arena offset in one would be shared by two nodes.
+// So the allocation this benchmark compares is not like for like on that
+// axis by construction: the arena is two allocations for the whole tree,
+// and Anbu's is one for each style with a grid property and one for each
 // distinct list. The comparison that matters is the PASS (neither store
 // allocates while laying out), and the build is outside the loop in both.
 
