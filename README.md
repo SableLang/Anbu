@@ -256,7 +256,19 @@ is a line of JSON instead, with `path`, `line`, `column`, `end`, `code`,
 `severity` and `message`, for an editor or a CI's annotations. What only the
 program knows is taken on trust: the types its `@param`s name, and the `@code`
 and expressions it compiles, which `sable check` checks (`CheckCommand` says
-exactly what).
+exactly what). The events, directives, element types and icons it registers are
+read from its Sable, where they are registered by a name written there, and
+`@theme` and `@apply` as the utilities read them. Where all of the program's
+Sable was read, and it imports no package's modules but Sable's, Anbu's and
+Platform's, a `var()` with no fallback of a custom property that no sheet, no
+theme and no string of the program names is a warning, as is a custom property
+given for the dark or the light look alone. There too it says a handler
+(`on:click="@save"`) that neither the document nor the program has, as an error;
+and as warnings an attribute that is no property of a control, a class that no
+sheet has a rule for and that is no utility, and a rule for a class, an id or a
+tag that nothing gives. Classes the program's code makes in a way that cannot be
+read are listed in `@markupCode(classes: ["kind-*"])`, and `["*"]` turns the
+last two off.
 
 ```bash
 anbu fmt [--check] [paths...]
@@ -292,9 +304,11 @@ a shorthand takes and the custom properties of `var(...)`; it goes from a
 component's tag to its document, from an attribute to its `@param`, from
 `@name` to its declaration, from a class to the rules that select it, and in a
 sheet from a component, a class or an id to the documents; it finds the
-references to a component, a class, an id or a `@param`, and renames all but an
-id, or says why it does not (what Sable code names is not edited, and the
-program's `.sb` files are not read); it lists a file's symbols for an outline;
+references to a component, a class, an id, a custom property or a `@param`, and
+renames all but an id, or says why it does not (what Sable code names is not
+edited); of a custom property, in a sheet or a utility such as `bg-(--accent)`,
+it finds where it is given a value and says each on hover, and it shows the
+colors a sheet writes or names; it lists a file's symbols for an outline;
 its hover says an attribute's type and an element's computed style; and it
 formats a whole document as `anbu fmt` does. Components, classes, ids and
 sheets are found under the workspace folder's `ui/`, read again when a file is
