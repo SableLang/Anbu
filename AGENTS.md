@@ -25,6 +25,12 @@ commands; this file is what to hold to while changing things.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
 - **One spelling for each thing.** Before adding API, look for what exists
   (and in the other modules); extend it rather than add a rival.
+- **US spelling,** in code and in text: names, messages, comments, documents,
+  tests and file names (`initializer`, `color`, `canceled`, `behavior`,
+  `center`). `python3 -I -X utf8 tools/spelling/us.py --check`, run by CI,
+  lists what is not, and `--write` respells it. What stays (names and data
+  from outside) is in its `EXCEPTIONS`, each with the reason; a new one is
+  added there and nowhere else.
 - **One public type per file, named after it.** `Specificity` is in
   `src/Styling/Specificity.sb` and nothing else is. Not two enums because
   they are short, not a struct and its error, not a type and its helpers —
@@ -88,7 +94,7 @@ sable fmt --check
   that one file, in sections (`// ---- ... ----`) where it has many, never
   split across `<Type><Topic>Tests.sb` files beside it.
 - Three kinds of suite are allowed beside that rule, each named for what
-  it tests rather than for a type: a **feature** suite, for behaviour no
+  it tests rather than for a type: a **feature** suite, for behavior no
   one type owns, `<Feature>Tests.sb` (`AccessibilityTests`,
   `KeyboardNavigationTests`, `OrderTests`, and inline layout's
   `Inline<Topic>Tests`); a **conformance** suite, reading an outside
@@ -96,7 +102,7 @@ sable fmt --check
   `ShapingConformanceTests`); and a **protocol**'s, which is tested through
   the types that conform to it, in their files (`Window` and `WindowHost`
   in `SurfaceTests`), and has a `<Protocol>Tests.sb` only where it has
-  behaviour of its own. A concrete type still has its own file. A suite
+  behavior of its own. A concrete type still has its own file. A suite
   goes in the folder of its main subject's module (`InlineConformanceTests`
   in `tests/Layout/`), and the data it reads beside it.
 - A module name is the file's own `module` line, not its folder, so a test
@@ -116,12 +122,12 @@ sable fmt --check
 ## Porting from Vixen
 
 - Read the C# before writing the Sable: the projects are in
-  `~/Projects/Vixen/Core/Vixen.Ui*`, and their tests say what the behaviour
+  `~/Projects/Vixen/Core/Vixen.Ui*`, and their tests say what the behavior
   is meant to be.
 - Keep the names where they still fit, so a file can be read beside its
   original. Drop the `Vixen.Ui` prefix: `Vixen.Ui.Layout` is `Anbu.Layout`.
 - Vixen's workarounds are not to be ported. The three ExCSS ones (`@layer`,
-  system colour keywords, relative selectors in `:has()`) are to be right
+  system color keywords, relative selectors in `:has()`) are to be right
   here.
 - Port bottom-up: `Anbu.Reactive`, `Anbu.Input` and `Anbu.Layout` first,
   since they depend on nothing, then `Anbu.Text` and `Anbu.Styling`, then

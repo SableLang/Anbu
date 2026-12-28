@@ -164,7 +164,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Reactive` | core | signals, computed values, effects | `Vixen.Ui.Reactive` (2.7k) |
 | `Anbu.Input` | core | the input event types, as data; no devices | out of `Vixen.Input` |
 | `Anbu.Layout` | core | the flexbox, block, inline, grid, float and table passes, as Yoga and Taffy compute them | `Vixen.Ui.Layout` (24.5k) |
-| `Anbu.Text` | core | itemisation, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
+| `Anbu.Text` | core | itemization, shaping, line breaking, measured lines | `Vixen.Ui.Text` (15.0k) |
 | `Anbu.Styling` | core | ACSS stylesheets, selectors, the cascade | `Vixen.Ui.Styling` (18.4k) |
 | `Anbu.Styling.Utilities` | core | the generated utility families | `Vixen.Ui.Styling.Utilities` (11.1k) |
 | `Anbu.Markup.Core` | core | AXML documents, bindings, events and `@code` compiled with the program, built into any target (`MarkupTarget`): what a web page's markup needs without Anbu's element tree | `Vixen.Ui.Markup` (+ generators, 26.1k) |
@@ -186,9 +186,9 @@ Two things replace a dependency Vixen had rather than being ported:
 - **The ACSS parser** replaces ExCSS 4.3.2, by hand, over `Sable.Syntax`'s
   trees. It targets the **current level of each CSS module** (the CSS
   Snapshot 2026) rather than what ExCSS supported — so nesting, `@scope`,
-  container queries, `@property` and modern colour are in scope, and of
+  container queries, `@property` and modern color are in scope, and of
   Selectors 4 what [Stylesheets](docs/03-styles.md) lists. It is to be right where Vixen worked around ExCSS:
-  `@layer`, system colour keywords kept as written, and relative selectors
+  `@layer`, system color keywords kept as written, and relative selectors
   in `:has()`. There is no CSS Syntax Level 4; Level 3 is the current level
   for tokenizing and parsing.
 - **Text shaping** uses `Sable.Drawing`'s OpenType shaper, written in Sable,

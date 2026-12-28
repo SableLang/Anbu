@@ -2,7 +2,7 @@
 // text — 48 lines of "The quick brown fox jumps over the lazy dog. " four
 // times, 180 glyphs a line, in SableTestSans at 13 px to the em, on a 1280
 // by 800 white surface, line `row` on the baseline row * 16 + 13 from x = 8,
-// colour #1B1B1F, one run a line — drawn by Vixen's software text path, the
+// color #1B1B1F, one run a line — drawn by Vixen's software text path, the
 // one its UI tests draw with (UiTest.Capture): the runs recorded into a
 // Vixen.Ui DrawList as DrawnLayerTextTests records one, shaped by
 // Vixen.Ui.Text's TextShaper (HarfBuzz) and placed by TextRun.Place, then
@@ -35,13 +35,13 @@
 //    and the byte picture (4 MB) on every call: that is its API, and those
 //    allocations are in the bytes below.
 //  - Anbu's SoftwareBackEnd puts each glyph's outline in place and fills it
-//    with a coverage rasteriser into an 8-bit canvas that is reused.
+//    with a coverage rasterizer into an 8-bit canvas that is reused.
 //
 // So the time compares two ways of getting the same text onto a CPU
 // surface, not one algorithm in two languages. The glyph count must match
 // the Sable benchmark's (8640). The ink will not match exactly: a field
 // sampled at 13 px rounds edges differently from exact coverage, and Vixen
-// blends in its own (linear, premultiplied float) arithmetic. The colour is
+// blends in its own (linear, premultiplied float) arithmetic. The color is
 // handed to Vixen as the bytes #1B1B1F say, with no sRGB decode, which is
 // what makes its byte store give #1B1B1F back where a glyph is solid.
 #:project ../../../../Vixen/Core/Vixen.Ui.Testing/Vixen.Ui.Testing.csproj
@@ -72,12 +72,12 @@ var text = string.Concat(Enumerable.Repeat(Sentence, 4));
 var run = new TextRun(font, TextShaper.Shape(font, text, ParagraphDirection.LeftToRight), Size);
 var placed = new List<PositionedGlyph>();
 run.Place(placed);
-var colour = new Color4(0x1B / 255f, 0x1B / 255f, 0x1F / 255f, 1f);
+var color = new Color4(0x1B / 255f, 0x1B / 255f, 0x1F / 255f, 1f);
 var list = new DrawList();
 list.BeginFrame();
 var face = list.AddFont(font);
 for (var row = 0; row < Lines; row++) {
-    list.Add(new DrawCommand(DrawCommandKind.Text, 8f, row * 16f + 13f, run.Width, run.Height, colour, 0f, 0f) {
+    list.Add(new DrawCommand(DrawCommandKind.Text, 8f, row * 16f + 13f, run.Width, run.Height, color, 0f, 0f) {
         Offset = list.AddGlyphs(placed),
         Length = placed.Count,
         Font = face,

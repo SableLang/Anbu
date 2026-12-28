@@ -63,9 +63,17 @@ class Digest(unittest.TestCase):
         self.assertEqual([row[8] for row in cases.values()], ["ltr", "ltr", "rtl", "ttb", "ttb", "btt", "btt"])
         self.assertEqual(skipped, {8: "the direction up"})
 
-    def test_ogham_is_shaped(self):
-        _, cases, skipped = rows(["../fonts/a.ttf;;U+1680;[gid1=0]", "../fonts/a.ttf;;U+1100;[gid1=0]"], a=font("glyf"))
-        self.assertEqual((list(cases), list(skipped)), ([1], [2]))
+    def test_a_script_no_tier_shapes_is_skipped(self):
+        # Ogham, a Korean letter by its parts, and Ethiopic.
+        lines = [f"../fonts/a.ttf;;U+{code};[gid1=0]" for code in ("1680", "1100", "1200")]
+        _, cases, skipped = rows(lines, a=font("glyf"))
+        self.assertEqual((list(cases), skipped), ([1, 2], {3: "a script of a later tier"}))
+
+    def test_a_feature_has_a_number(self):
+        lines = [f"../fonts/a.ttf;--features={written};U+0041;[gid1=0]" for written in ("salt=2", "-liga", "kern=on", "salt=x", "salt[1:2]=1")]
+        _, cases, skipped = rows(lines, a=font("glyf"))
+        self.assertEqual([row[2] for row in cases.values()], ["salt=2", "liga=0", "kern=1"])
+        self.assertEqual(skipped, {4: "a feature value that is no number", 5: "a feature over a range"})
 
     def test_a_line_that_is_no_case_is_a_row(self):
         _, cases, skipped = rows(["# a comment", "", "../fonts/a.ttf;;U+0041", "../fonts/a.ttf;;U+0041;[gid1=0]"], a=font("glyf"))

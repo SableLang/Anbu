@@ -8,7 +8,7 @@ cases for TailwindConformanceTests to ask of Anbu.Styling.Utilities.
 It downloads two test files of tailwindlabs/tailwindcss at the tag v4.3.3
 (the release DefaultTheme.sb's theme is), each pinned by its SHA-256:
 packages/tailwindcss/src/utilities.test.ts and variants.test.ts (MIT
-licence). They are TypeScript, and none of it is run, evaluated or
+license). They are TypeScript, and none of it is run, evaluated or
 type-checked: the files are read as text by a small lexer that knows
 TypeScript's strings, template literals and comments, and nothing else.
 The other test files beside them (index.test.ts, prefix.test.ts,
@@ -16,7 +16,7 @@ important.test.ts, css-functions.test.ts, ...) test the compiler's
 features -- '@utility', '@plugin', prefixes, '--theme()' -- rather than a
 family or a variant, and are not read.
 
-What is recognised is the one shape both files are written in:
+What is recognized is the one shape both files are written in:
 
     expect(await run([<string literals>], css`<input sheet>`?))
       .toMatchInlineSnapshot(`<the CSS it makes>`)
@@ -24,7 +24,7 @@ What is recognised is the one shape both files are written in:
 
 run() compiles the input sheet (by default '@tailwind utilities;' alone,
 so no theme at all) and builds the candidates; the snapshot is what came
-out, optimised by Lightning CSS. Each candidate of a snapshot's call is a
+out, optimized by Lightning CSS. Each candidate of a snapshot's call is a
 case: its expected CSS is every rule whose selector names its class (a
 selector list cut down to the selectors that name it), with the at-rules
 around it and the rules nested in it; a candidate no rule names is refused,

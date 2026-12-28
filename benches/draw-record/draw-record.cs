@@ -131,10 +131,10 @@ readonly record struct DrawPath(DrawSlice Verbs, DrawSlice Points);
 
 readonly record struct PositionedGlyph(uint Id, Vector2 Position);
 
-// A paint: the colour inline, a gradient or a pattern by its index in a pool
+// A paint: the color inline, a gradient or a pattern by its index in a pool
 // of its own, as a toolkit that cannot put one in a struct must.
-readonly record struct Paint(byte Kind, uint Colour, int Index) {
-    public static Paint Solid(uint colour) => new(0, colour, 0);
+readonly record struct Paint(byte Kind, uint Color, int Index) {
+    public static Paint Solid(uint color) => new(0, color, 0);
 }
 
 readonly record struct Stroke(float Width, float MiterLimit = 4, byte Cap = 0, byte Join = 0);

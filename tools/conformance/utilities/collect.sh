@@ -23,7 +23,7 @@
 #   SAFELIST    the safelist items, one a line
 #   CANDIDATES  every candidate Vixen's scanner found, ordinal order
 #   RULES       `candidate<TAB>kind<TAB>detail` per candidate: kind is
-#               `rule`, `unrecognised`, `value` or `variant` (VixenUtilities.cs)
+#               `rule`, `unrecognized`, `value` or `variant` (VixenUtilities.cs)
 #   SURFACE     what Vixen's generator makes of a probe of every family and
 #               variant under the default theme, as rows of RULES
 #   REVISION    the Vixen commit, and whether the checkout has changes to it

@@ -7,8 +7,8 @@
 
 It downloads @mdi/svg 7.4.47 from the npm registry, pinned by its SHA-256,
 and reads it in memory, as data: nothing in it is unpacked or run. The
-icons' licence is the release's own ("Pictogrammers Free License": Apache
-2.0, but for those redistributed under licences of their own, which it does
+icons' license is the release's own ("Pictogrammers Free License": Apache
+2.0, but for those redistributed under licenses of their own, which it does
 not name); its text is written beside the data.
 
 What it writes, under src/Symbols:
@@ -16,7 +16,7 @@ What it writes, under src/Symbols:
     MaterialDesignIcons.tsv      one icon a line, by name, tab-separated:
                                  its name; its aliases and tags, lower case,
                                  comma-separated; its path on a 24-square grid
-    MaterialDesignIcons.LICENSE  the release's licence
+    MaterialDesignIcons.LICENSE  the release's license
     Apache-2.0.LICENSE           the text of the license that one names, from
                                  the Apache Software Foundation, pinned too
 
