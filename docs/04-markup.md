@@ -174,6 +174,15 @@ it. The tag that uses the component hears it with `on:picked`.
 }
 ```
 
+In the component's own markup an event's name is a handler that raises it. So a
+component hands on an event of one inside it, with no function between:
+
+```xml
+@component Answer
+@event picked: String
+<Choice title="First" on:picked="@picked"/>
+```
+
 ## Binding both ways
 
 `bind:property` sets the property from a value and writes the value back when
