@@ -151,7 +151,8 @@ import `Anbu.Charts.Geo`.
   document whose code was, is M346, which says to build again: hot reload
   shows it, and reloads the rest.
   A compiled document is checked as it is compiled, where its file imports
-  Anbu or a module of Anbu's elements (#637): `sable check` and `sable
+  Anbu or a module of Anbu's elements (#637), or a module of another
+  package's that may hand Anbu on (#4102): `sable check` and `sable
   build` fail at the `.axml` line with the code binding would give, rather
   than the program when it binds. A capitalized tag that is no component
   of the package, no element class and none `@markupCode(elements:
