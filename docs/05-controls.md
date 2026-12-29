@@ -149,7 +149,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<CodeMergeEditor>` | `code-merge-editor` | `showsBase`, `resultBetween` |
 | `<CommandPalette>` | `command-palette` |  |
 | `<DataGrid>` | `data-grid` | `itemCount`, `allowsMultiple`, `frozenColumns` |
-| `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isSortable`, `isResizable`, `isHidden` |
+| `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isFilling`, `isSortable`, `isResizable`, `isHidden` |
 | `<DockPanel>` | `dock-panel` | `title`, `isClosable`, `icon` |
 | `<DockingHost>` | `docking-host` |  |
 | `<KeyBindingsView>` | `keybindings-view` |  |
