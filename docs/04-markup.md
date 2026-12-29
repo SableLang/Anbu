@@ -224,6 +224,10 @@ tooltip, and `context-menu`. A program registers its own
 <TextBox use:autofocus use:help="The name of the file"/>
 ```
 
+`on:`, `bind:`, `change:`, `use:` and `provide:` are the prefixes an attribute
+can have, and `let:` that of a `<template>`. Any other (`style:width`) is an
+error.
+
 ## Slots and templates
 
 A component shows what its tag holds where its `<slot/>` is. An element with a

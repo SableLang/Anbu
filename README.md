@@ -171,7 +171,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Markup` | core | Anbu's element tree as a target of markup: the element-type registry, components, and the source generator that compiles a document's `@code` with the program | |
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, selects, menus, dialogs, scroll views, virtualized rows and tiles | `Vixen.Ui.Controls` (49.9k) |
-| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, diff and merge editors, Markdown view, key bindings' view, problems view, command palette, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
+| `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, diff and merge editors, rich text editor, Markdown view, key bindings' view, problems view, command palette, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([license](src/Symbols/MaterialDesignIcons.LICENSE), the [Apache License 2.0](src/Symbols/Apache-2.0.LICENSE); `SymbolLibrary.license` is both, for an application to show) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison, a trace of a failed test | `Vixen.Ui.Testing` (4.9k) |

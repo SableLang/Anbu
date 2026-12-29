@@ -1,0 +1,815 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Reactive
+import Anbu.Text
+import Sable.Drawing
+import Sable.Time
+
+/// An editor of formatted text: fonts, sizes, weights and colors by the
+/// character, and alignment, indent and lists by the paragraph. Tag
+/// `rich-text-editor`, holding a `ScrollView` (`scroller`) with an element to
+/// each paragraph in view (`rich-text-paragraph`): only those are built and
+/// laid out, however long the text is.
+///
+/// What it shows is a `RichTextBuffer` (`buffer`). Its caret, its selection
+/// and its undo are those of a `TextField`: the same keys, typing in a run is
+/// one step, an edit is recorded into the undo manager nearest it, and an
+/// input method composes at the caret. On top of them:
+///
+/// - Control or Command with B, I and U make what is selected bold, italic
+///   and underlined, or what is typed next where nothing is.
+/// - Enter splits the paragraph, and in an empty item ends the list.
+///   Backspace at the start of an item makes it none, and of a paragraph
+///   that is moved in moves it out.
+/// - Tab and Shift with Tab in a list move its items in and out. Elsewhere
+///   Tab is the document's.
+/// - Copy puts the text on the clipboard with its styles
+///   (`RichTextEditor.clipboardType`), as HTML and as plain text; Paste takes
+///   the styles where they are there, and otherwise the plain text in the
+///   style of the caret.
+///
+/// Its own font and color are what a `RichTextStyle` leaves out, and each step
+/// a paragraph is moved in is its `--rich-text-indent`.
+///
+/// It raises `RichTextChangedEvent` and `CaretMovedEvent`.
+///
+/// ```sable
+/// let editor = RichTextEditor(RichText("Report\nIt rained."))
+/// editor.select(from: TextPosition(line: 0, column: 0), to: TextPosition(line: 0, column: 6))
+/// editor.restyle { $0.size = 24 }
+/// editor.toggleBold()
+/// editor.restyleParagraphs { $0.alignment = .Center }
+/// let title = editor.buffer.paragraph(0)
+/// assert(title.runs[0].style == RichTextStyle(size: 24, weight: 700) && title.style.alignment == .Center)
+/// assert(editor.undo() && editor.buffer.paragraph(0).style.alignment == .Start)
+/// ```
+@markupElement("RichTextEditor", tag: "rich-text-editor")
+public final class RichTextEditor: Control, TextInputTarget {
+    /// Its look (`RichTextEditor.acss`): the rules a document loads with the
+    /// first one in it (`TypeStyles`).
+    public static let styles: TypeStyles = TypeStyles("rich-text-editor", #embed("RichTextEditor.acss"))
+
+    public override var typeStyles: TypeStyles? => RichTextEditor.styles
+
+    /// What the clipboard calls a `RichText` copied here, as JSON.
+    public static let clipboardType: String = "application/x-anbu-rich-text"
+
+    /// How many paragraphs are built beyond either edge of the view.
+    public static let overscan: Int = 2
+
+    /// Whether it can be read and selected and not changed.
+    public static let isReadOnlyProperty = ElementProperty<Bool>(
+        "isReadOnly",
+        on: RichTextEditor.self,
+        defaultValue: false,
+        changed: (editor: RichTextEditor, before: Bool, after: Bool) => {
+            editor.setState(.ReadOnly, after)
+            if after {
+                editor.endComposition()
+            }
+        }
+    )
+
+    /// How long its caret is lit and then dark; none or less leaves it lit.
+    public static let caretBlinkProperty = ElementProperty<Duration>("caretBlink", on: RichTextEditor.self, defaultValue: Duration.milliseconds(530))
+
+    /// What it shows (`buffer`), for a binding.
+    public static var bufferProperty: ElementProperty<RichTextBuffer?> => unsafe { madeBufferProperty }
+
+    // `unsafe` for the sake of its type: a buffer can change, and the key
+    // would hold one as its default. This one's is none, so it never changes.
+    unsafe private static let madeBufferProperty = ElementProperty<RichTextBuffer?>(
+        "buffer",
+        on: RichTextEditor.self,
+        defaultValue: none,
+        changed: (editor: RichTextEditor, before: RichTextBuffer?, after: RichTextBuffer?) => {
+            if let given = after {
+                editor.buffer = given
+            }
+        },
+        read: (editor: RichTextEditor) => editor.store
+    )
+
+    /// The view its paragraphs scroll in.
+    @sideways
+    public let scroller: ScrollView
+
+    /// Carries the selection's color from the theme.
+    @sideways
+    public let selectionPart: Element
+
+    // ---- The text and the rows of it that are built ----
+
+    var store: RichTextBuffer
+    var hears: Subscription? = none
+    var rows: RichTextRow[] = []
+
+    // How tall each paragraph is, as last laid out; none known below zero. All
+    // of them together, with the guess for those, and what the guess is of.
+    var heights: F32[]
+    var measuredCount: Int = 0
+    var measuredSum: F64 = 0
+    var realizing: Bool = false
+    var owesRows: Bool = false
+
+    // ---- The caret and the selection ----
+
+    // In the buffer it follows an edit that is not made here; which of its
+    // ends the caret is; and the two as they are shown.
+    var held: TrackedRange
+    var caret: TextPosition = .start
+    var anchor: TextPosition = .start
+    var leaning: CaretAffinity = .Downstream
+
+    // Where across a run of Up and Down began; none outside one.
+    var aim: F32? = none
+
+    // The style of what is typed next, where it was chosen with nothing
+    // selected; none for that of the character before the caret.
+    var typing: RichTextStyle? = none
+
+    // Whether the caret is to be brought into view once it is laid out.
+    var following: Bool = false
+
+    // ---- What an input method composes ----
+
+    var composing: String = ""
+
+    // How far into it its caret is, and how much from there is its clause.
+    var composingAt: Int = 0
+    var composingSelected: Int = 0
+    var composedOver: Bool = false
+
+    // ---- Undo ----
+
+    var editing: Bool = false
+    var ownStack: UndoManager? = none
+    var run: RichTextStep? = none
+    weak var runOn: UndoManager? = none
+    var runStamp: Int = 0
+    let era: UndoEra = UndoEra()
+
+    // ---- The pointer and the blink ----
+
+    var dragging: Bool = false
+    var unit: SelectionUnit = .Character
+    var pressed: TextRange = TextRange(at: .start)
+    var pointer: PointF = .zero
+    var scrolledAt: Duration? = none
+    var presses: Int = 0
+    var blinkFrom: Duration? = none
+    var lit: Bool = true
+    var listened: Bool = false
+
+    /// An editor of some text, in a buffer of its own.
+    public init(_ content: RichText = RichText(), id: String = "", classes: String[:] = []) {
+        scroller = ScrollView()
+        selectionPart = Element("rich-text-selection")
+        store = RichTextBuffer(content)
+        heights = F32[](repeating: -1, count: content.paragraphs.count)
+        held = store.track(TextRange(at: .start))
+        super.init("rich-text-editor", id: id, classes: classes)
+        append(scroller)
+        append(selectionPart)
+        observe()
+        CommandRoute.addResponder(RichTextResponder(self), on: self)
+        EventRouter.addHandler(ScrollChangedEvent.self, on: self) { editor, event in
+            if event.source === editor.scroller {
+                editor.realize()
+            }
+        }
+
+        EventRouter.addHandler(KeyEvent.self, on: self) { editor, event in
+            editor.keyed(event)
+        }
+
+        EventRouter.addHandler(PointerEvent.self, on: self) { editor, event in
+            editor.pointed(event)
+        }
+
+        EventRouter.addHandler(TextInputEvent.self, on: self) { editor, event in
+            if editor.canEdit {
+                let over = editor.composedOver
+                editor.composedOver = false
+                editor.endComposition()
+                editor.composedOver = over
+                editor.type(event.args.text)
+                editor.composedOverDone()
+                event.handled = true
+            }
+        }
+
+        EventRouter.addHandler(TextCompositionEvent.self, on: self) { editor, event in
+            if editor.canEdit {
+                editor.compose(event.args)
+                event.handled = true
+            }
+        }
+
+        EventRouter.addHandler(FocusEvent.self, on: self) { editor, event in
+            if event.source === editor {
+                editor.focusMoved(event.args.gained)
+            }
+        }
+    }
+
+    deinit {
+        era.advance()
+        store.untrack(held)
+    }
+
+    /// The text it shows and edits. Another put in its place starts at its
+    /// start, and nothing recorded before is undone in it.
+    ///
+    /// ```sable
+    /// let editor = RichTextEditor()
+    /// let letter = RichTextBuffer(RichText("Dear Ada,"))
+    /// editor.buffer = letter
+    /// editor.insert("Hello. ")
+    /// assert(letter.text == "Hello. Dear Ada," && editor.caretPosition.column == 7)
+    /// ```
+    public var buffer: RichTextBuffer {
+        get => store
+        set {
+            if newValue === store {
+                return
+            }
+
+            let was = store.paragraphCount
+            endComposition()
+            store.untrack(held)
+            outdate()
+            store = newValue
+            held = store.track(TextRange(at: .start))
+            observe()
+            caret = .start
+            anchor = .start
+            typing = none
+            heights = F32[](repeating: -1, count: store.paragraphCount)
+            measuredCount = 0
+            measuredSum = 0
+            for row in rows {
+                scroller.content.remove(row)
+            }
+
+            rows = []
+            realize()
+            scroller.scrollTop = 0
+            told(RichTextChange(paragraphs: 0..<was, count: store.paragraphCount, version: store.version))
+            moved()
+        }
+    }
+
+    fn observe() {
+        hears = store.observe([weak self] (change) => {
+            self?.changed(change)
+        })
+    }
+
+    /// Whether it can be read and not changed (`isReadOnlyProperty`).
+    public var isReadOnly: Bool {
+        get => RichTextEditor.isReadOnlyProperty.value(of: self)
+        set => RichTextEditor.isReadOnlyProperty.set(newValue, on: self)
+    }
+
+    /// How long its caret is lit and then dark (`caretBlinkProperty`).
+    public var caretBlink: Duration {
+        get => RichTextEditor.caretBlinkProperty.value(of: self)
+        set => RichTextEditor.caretBlinkProperty.set(newValue, on: self)
+    }
+
+    var canEdit: Bool => !isReadOnly && !isDisabled
+
+    // ---- The text changed ----------------------------------------------------------
+
+    // The buffer was edited, here or by the program.
+    fn changed(_ change: RichTextChange) {
+        let lines = change.paragraphs
+        let shift = change.count - lines.count
+
+        // The rows of what was replaced show what took its place, and those
+        // after it are of paragraphs that moved.
+        var kept: RichTextRow[] = []
+        for row in rows {
+            if row.index >= lines.upperBound {
+                row.index += shift
+                kept.append(row)
+            } else if row.index < lines.lowerBound || row.index < lines.lowerBound + change.count {
+                row.isStale = row.isStale || row.index >= lines.lowerBound
+                kept.append(row)
+            } else {
+                scroller.content.remove(row)
+            }
+        }
+
+        rows = kept
+        if shift != 0 {
+            // What of it is still there is as tall as it was, until it is laid
+            // out again.
+            for at in lines {
+                forget(at)
+            }
+
+            var made = F32[](repeating: -1, count: change.count)
+            for at in 0..<(lines.count < change.count ? lines.count : change.count) {
+                made[at] = heights[lines.lowerBound + at]
+            }
+
+            heights.replaceSubrange(lines, with: made)
+            for at in lines.lowerBound..<lines.lowerBound + change.count {
+                if heights[at] >= 0 {
+                    measuredCount += 1
+                    measuredSum += F64(heights[at])
+                }
+            }
+        }
+
+        if !editing {
+            // Not made here: what was recorded is of a text that is gone, and
+            // the caret follows its place.
+            outdate()
+            endComposition()
+            let forward = anchor <= caret
+            let now = held.range
+            anchor = forward ? now.start : now.end
+            caret = forward ? now.end : now.start
+            typing = none
+        }
+
+        realize()
+        if !editing {
+            told(change)
+            moved()
+        }
+    }
+
+    fn told(_ change: RichTextChange) {
+        if listened {
+            post(.TextChanged)
+        }
+
+        EventRouter.raise(RichTextChangedEvent(change: change), at: self)
+    }
+
+    // A height is known no more.
+    fn forget(_ paragraph: Int) {
+        if heights[paragraph] >= 0 {
+            measuredCount -= 1
+            measuredSum -= F64(heights[paragraph])
+        }
+    }
+
+    // ---- Which paragraphs are built ---------------------------------------------------
+
+    // What a paragraph that was never laid out is taken for: as tall as the
+    // others are.
+    var guess: F64 => measuredCount > 0 ? measuredSum / F64(measuredCount) : F64(fontSize) * 1.2
+
+    fn height(of paragraph: Int) -> F64 => heights[paragraph] >= 0 ? F64(heights[paragraph]) : guess
+
+    var total: F64 => measuredSum + guess * F64(heights.count - measuredCount)
+
+    // How tall those before a paragraph are.
+    fn top(of paragraph: Int) -> F64 {
+        var sum: F64 = 0
+        for at in 0..<paragraph {
+            sum += height(of: at)
+        }
+
+        return sum
+    }
+
+    // The paragraph at a place down the text, and its top.
+    fn paragraph(at down: F64) -> (Int, F64) {
+        var at = 0
+        var sum: F64 = 0
+        while at + 1 < heights.count {
+            let next = sum + height(of: at)
+            if next > down {
+                break
+            }
+
+            sum = next
+            at += 1
+        }
+
+        return (at, sum)
+    }
+
+    /// How many paragraphs it needs is a fact about its size.
+    public override var observesSize: Bool => true
+
+    public override fn onResized() {
+        realize()
+    }
+
+    // Builds the paragraphs in view and lets go of the rest.
+    fn realize() {
+        if realizing {
+            owesRows = true
+            return
+        }
+
+        let room = F64(scroller.viewport.height)
+        if room <= 0 {
+            return
+        }
+
+        realizing = true
+        repeat {
+            owesRows = false
+            fill(room)
+        } while owesRows
+
+        realizing = false
+    }
+
+    private fn fill(_ room: F64) {
+        let count = store.paragraphCount
+        let down = F64(scroller.scrollTop)
+        let (seen, start) = paragraph(at: down)
+        var end = seen
+        var sum = start
+        while end < count && sum < down + room {
+            sum += height(of: end)
+            end += 1
+        }
+
+        let from = seen - RichTextEditor.overscan > 0 ? seen - RichTextEditor.overscan : 0
+        let to = end + RichTextEditor.overscan < count ? end + RichTextEditor.overscan : count
+        var kept: RichTextRow[] = []
+        for row in rows {
+            if row.index >= from && row.index < to {
+                kept.append(row)
+            } else {
+                scroller.content.remove(row)
+            }
+        }
+
+        rows = kept
+        for index in from..<to {
+            let at = index - from
+            if at == rows.count || rows[at].index != index {
+                let made = RichTextRow(index, of: self)
+                scroller.content.insert(made, at: at)
+                rows.insert(made, at: at)
+            }
+
+            if rows[at].isStale {
+                show(rows[at])
+            }
+
+            rows[at].show(mark: mark(of: index))
+        }
+
+        place()
+    }
+
+    fn show(_ row: RichTextRow) {
+        let isHere = row.index == caret.line && !composing.isEmpty
+        row.show(
+            store.paragraph(row.index),
+            composing: isHere ? RichTextRun(composing, styleAtCaret) : none,
+            clause: composingAt..<composingAt + composingSelected,
+            at: caret.column
+        )
+    }
+
+    // Puts the rows where they are of all there would be.
+    private fn place() {
+        if let first = rows.first {
+            let above = F32(top(of: first.index))
+            for row in rows {
+                row.offset = PointF(x: 0, y: above)
+            }
+        }
+
+        scroller.extent = SizeF(width: scroller.viewport.width, height: F32(total))
+    }
+
+    // What is before an item of a list: a number one more than that of the
+    // item before it at its indent, across those that are deeper.
+    fn mark(of paragraph: Int) -> String? {
+        let style = store.paragraph(paragraph).style
+        if style.list == .None {
+            return none
+        }
+
+        if style.list == .Bulleted {
+            return ["\u{2022}", "\u{25E6}", "\u{25AA}"][style.indent % 3]
+        }
+
+        var number = 1
+        var at = paragraph - 1
+        while at >= 0 {
+            let before = store.paragraph(at).style
+            if before.list == .None || before.indent < style.indent || (before.indent == style.indent && before.list != .Numbered) {
+                break
+            }
+
+            if before.indent == style.indent {
+                number += 1
+            }
+
+            at -= 1
+        }
+
+        return "\(number)."
+    }
+
+    // A row was laid out at another height: what is after it moves, and what
+    // is in view stays where it is.
+    fn measured(_ row: RichTextRow) {
+        if row.index >= heights.count || row.parent == none {
+            return
+        }
+
+        let tall = row.bounds.height
+        if heights[row.index] != tall {
+            let (seen, start) = paragraph(at: F64(scroller.scrollTop))
+            forget(row.index)
+            heights[row.index] = tall
+            measuredCount += 1
+            measuredSum += F64(tall)
+            // The view takes what it is scrolled by down to an extent that
+            // shrank, so what it was before is what is moved. No paragraph is
+            // built or let go of between the two.
+            let before = scroller.scrollTop
+            let wasRealizing = realizing
+            realizing = true
+            place()
+            scroller.scrollTop = before + F32(top(of: seen) - start)
+            realizing = wasRealizing
+            realize()
+        }
+    }
+
+    fn row(of paragraph: Int) -> RichTextRow? {
+        for row in rows {
+            if row.index == paragraph {
+                return row
+            }
+        }
+
+        return none
+    }
+
+    // ---- The caret and the selection ------------------------------------------------------
+
+    /// Where the caret is.
+    public var caretPosition: TextPosition => caret
+
+    /// What is selected: from where it began to the caret.
+    public var selection: CodeSelection => CodeSelection(anchor: anchor, caret: caret)
+
+    /// What is selected, with its styles; no text for nothing.
+    public var selectedContent: RichText => store.slice(selection.range)
+
+    /// Which side of a break the caret belongs to.
+    public var affinity: CaretAffinity => leaning
+
+    /// Selects from one place to another, the caret at the second. Each is
+    /// kept within the text.
+    public fn select(from start: TextPosition, to end: TextPosition) {
+        go(to: end, from: start)
+        reveal()
+    }
+
+    /// Selects all of it.
+    public fn selectAll() {
+        go(to: store.end, from: .start)
+    }
+
+    /// Something else holds the selection: nothing is selected here, the
+    /// caret where it was.
+    public override fn onSelectionTaken() {
+        super.onSelectionTaken()
+        if anchor != caret {
+            anchor = caret
+            moved()
+        }
+    }
+
+    // Whether the caret is drawn where it is: it has the focus and nothing is
+    // selected.
+    var showsCaret: Bool => state.contains(.Focus) && anchor == caret
+
+    // The columns selected of what a row shows, and whether the break after it
+    // is too.
+    fn selected(in row: RichTextRow) -> (Int, Int, Bool) {
+        let range = selection.range
+        if range.isEmpty || row.index < range.start.line || row.index > range.end.line {
+            return (0, 0, false)
+        }
+
+        let from = row.index == range.start.line ? range.start.column : 0
+        let isLast = row.index == range.end.line
+        return (from, isLast ? range.end.column : row.count, !isLast)
+    }
+
+    // The caret as a row draws it, or none.
+    fn caretDrawn(in row: RichTextRow) -> RectF? {
+        if row.index != caret.line {
+            return none
+        }
+
+        return showsCaret && lit ? caretRect : none
+    }
+
+    /// Where the caret is drawn, in the document's pixels: as tall as the
+    /// character before it. None while its paragraph is not laid out, as one
+    /// out of view is not.
+    public var caretRect: RectF? => row(of: caret.line)?.caret(at: caret.column + composingAt, leaning)
+
+    // The selection, or the caret alone, at another place; what is typed next
+    // has the style of what is there.
+    fn go(to place: TextPosition, from start: TextPosition? = none, leaning side: CaretAffinity = .Downstream) {
+        caret = store.clamp(place)
+        anchor = store.clamp(start ?? caret)
+        leaning = side
+        typing = none
+        run = none
+        aim = none
+        moved()
+    }
+
+    fn moved() {
+        held.range = selection.range
+        if anchor != caret {
+            // One thing in a document holds a selection at a time.
+            document?.takeSelection(for: self)
+        }
+
+        restartBlink()
+        redraw()
+        if listened {
+            post(.SelectionChanged)
+        }
+
+        EventRouter.raise(CaretMovedEvent(caret: caret, anchor: anchor), at: self)
+    }
+
+    fn redraw() {
+        for row in rows {
+            row.invalidate(.Draw)
+        }
+    }
+
+    /// Scrolls the least that shows the caret; where its paragraph is not laid
+    /// out yet, once it is.
+    public fn reveal() {
+        follow()
+        following = true
+    }
+
+    /// Once all is laid out: what `reveal()` asked for.
+    public override fn onPrepareDraw() {
+        if following {
+            let from = scroller.scrollTop
+            following = !follow() || scroller.scrollTop != from
+        }
+    }
+
+    // Scrolls to the caret by the heights there are, and not by where the rows
+    // were last put: some may have been laid out since. Whether its paragraph
+    // is laid out, so that this is where it is.
+    @discardable
+    private fn follow() -> Bool {
+        let room = F64(scroller.viewport.height)
+        if room <= 0 {
+            return false
+        }
+
+        var start = top(of: caret.line)
+        var tall = height(of: caret.line)
+        let row = row(of: caret.line)
+        if let shown = row {
+            guard shown.isSettled, let mark = caretRect else {
+                return false
+            }
+
+            start += F64(mark.y - shown.bounds.y)
+            tall = F64(mark.height)
+        }
+
+        let from = F64(scroller.scrollTop)
+        if start < from || tall > room {
+            scroller.scrollTop = F32(start)
+        } else if start + tall > from + room {
+            scroller.scrollTop = F32(start + tall - room)
+        }
+
+        return row != none
+    }
+
+    // ---- The blink -------------------------------------------------------------------------
+
+    /// Whether the caret is lit now, where it blinks.
+    public var caretLit: Bool => lit
+
+    public override fn onFrame(_ now: Duration) -> Bool {
+        if !state.contains(.Focus) {
+            restartBlink()
+            return false
+        }
+
+        pull(now)
+        guard let from = blinkFrom else {
+            blinkFrom = now
+            return true
+        }
+
+        let period = caretBlink.totalNanoseconds
+        let since = (now - from).totalNanoseconds
+        light(period <= 0 || since < 0 || (since / period) % 2 == 0)
+        return true
+    }
+
+    fn restartBlink() {
+        blinkFrom = none
+        light(true)
+    }
+
+    fn light(_ on: Bool) {
+        if lit != on {
+            lit = on
+            row(of: caret.line)?.invalidate(.Draw)
+        }
+    }
+
+    fn focusMoved(_ gained: Bool) {
+        restartBlink()
+        redraw()
+        run = none
+        aim = none
+        following = false
+        if !gained {
+            endComposition()
+            return
+        }
+
+        if let document = self.document {
+            document.takeSelection(for: self)
+            document.requestFrames(for: self)
+            if !document.isPressMovingFocus {
+                reveal()
+            }
+        }
+    }
+
+    // ---- What the input method asks ------------------------------------------------------------
+
+    /// Whether it takes text now: not while it is read-only or disabled.
+    public var acceptsTextInput: Bool => canEdit
+
+    /// Where the caret is, in the window's pixels.
+    public var caretArea: RectF {
+        get {
+            let box = scroller.viewport
+            let mark = caretRect ?? RectF(x: box.x, y: box.y, width: 1, height: fontSize * 1.2)
+            return document?.toWindow(mark) ?? mark
+        }
+    }
+
+    // ---- What it is ------------------------------------------------------------------------------
+
+    /// A text box.
+    public override var accessibleRole: AccessibleRole => .TextBox
+
+    /// A screen reader reads what it holds as its value, not its name.
+    public override var nativeAccessibleName: String? => none
+
+    /// Its text, without its styles.
+    public override var accessibleValue: String? => store.text
+
+    /// Its text by range, its caret and its selection.
+    public override var accessibleText: (any AccessibleText)? => self
+
+    /// Editable unless it is read-only, and of many lines.
+    public override var accessibleStates: AccessibleStates {
+        get {
+            let states = super.accessibleStates | .MultiLine
+            return isReadOnly ? states : states | .Editable
+        }
+    }
+
+    public override fn onAccessibilityChanged() {
+        super.onAccessibilityChanged()
+        listened = isAccessibilityObserved
+    }
+
+    public override fn onAttached() {
+        super.onAttached()
+        document!.prepareDraws(for: self)
+        listened = isAccessibilityObserved
+    }
+
+    public override fn onDetached() {
+        super.onDetached()
+        listened = false
+    }
+}

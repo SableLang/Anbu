@@ -1,0 +1,251 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Reactive
+
+/// Formatted text that is edited: paragraphs (`RichTextParagraph`) of styled
+/// runs, what a `RichTextEditor` shows. A place in it is a `TextPosition`,
+/// whose line is the paragraph.
+///
+/// Characters put in take the style of the one before them, unless they are
+/// given with one. A paragraph split in two gives both its style, and where
+/// two become one it is the first's. Ranges `track`ed follow every edit as
+/// those of a `CodeBuffer` do, which holds its characters.
+///
+/// ```sable
+/// let buffer = RichTextBuffer(RichText("Total: 12"))
+/// let sum = TextRange(start: TextPosition(line: 0, column: 7), end: TextPosition(line: 0, column: 9))
+/// buffer.restyle(sum) { $0.isBold = true }
+/// buffer.insert("0", at: sum.end)
+/// assert(buffer.text == "Total: 120" && buffer.paragraph(0).runs[1] == RichTextRun("120", RichTextStyle(weight: 700)))
+/// buffer.restyleParagraphs(0..<1) { $0.alignment = .End }
+/// assert(buffer.paragraph(0).style.alignment == .End && buffer.version == 3)
+/// ```
+public final class RichTextBuffer: Equatable {
+    /// Whether they are the same one, whatever their texts are.
+    public operator == (lhs: RichTextBuffer, rhs: RichTextBuffer) -> Bool => lhs === rhs
+
+    // Its characters, a line to each paragraph.
+    let letters: CodeBuffer
+    var held: RichTextParagraph[]
+    let listeners: Listeners<RichTextChange> = Listeners()
+
+    /// How many edits it has had: one more with each change its observers
+    /// hear.
+    public private(set) var version: Int = 0
+
+    /// A buffer holding some text.
+    public init(_ content: RichText = RichText()) {
+        letters = CodeBuffer(content.text)
+        held = content.paragraphs
+    }
+
+    /// All of it; set, it is a new text and every observer hears it.
+    public var content: RichText {
+        get => RichText(held)
+        set {
+            let was = held.count
+            letters.text = newValue.text
+            held = newValue.paragraphs
+            tell(0..<was, held.count)
+        }
+    }
+
+    /// Its characters, a `\n` between two paragraphs.
+    public var text: String => letters.text
+
+    /// How many paragraphs it has: one at least.
+    public var paragraphCount: Int => held.count
+
+    /// One paragraph.
+    public fn paragraph(_ index: Int) -> RichTextParagraph => held[index]
+
+    /// Its end: the end of its last paragraph.
+    public var end: TextPosition => letters.end
+
+    /// The nearest place to one that is in the text.
+    public fn clamp(_ position: TextPosition) -> TextPosition => letters.clamp(position)
+
+    /// What of it is in a range, with its styles.
+    ///
+    /// ```sable
+    /// let buffer = RichTextBuffer(RichText("one\ntwo", RichTextStyle(size: 20)))
+    /// let part = buffer.slice(TextRange(start: TextPosition(line: 0, column: 2), end: TextPosition(line: 1, column: 1)))
+    /// assert(part == RichText("e\nt", RichTextStyle(size: 20)))
+    /// ```
+    public fn slice(_ range: TextRange) -> RichText {
+        let from = clamp(range.start)
+        let to = clamp(range.end)
+        if from.line == to.line {
+            return RichText([held[from.line].slice(from: from.column, to: to.column)])
+        }
+
+        var made = [held[from.line].slice(from: from.column, to: letters.length(of: from.line))]
+        for line in from.line + 1..<to.line {
+            made.append(held[line])
+        }
+
+        made.append(held[to.line].slice(from: 0, to: to.column))
+        return RichText(made)
+    }
+
+    /// Puts text in at a place, in a style, or in that of the character
+    /// before it; a line break in it splits the paragraph. Where the text put
+    /// in ends.
+    @discardable
+    public fn insert(_ text: String, at place: TextPosition, style: RichTextStyle? = none) -> TextPosition {
+        let at = clamp(place)
+        let around = held[at.line]
+        return replace(TextRange(at: at), with: RichText(text, style ?? around.style(at: at.column), style: around.style))
+    }
+
+    /// Takes out the text of a range. Where the hole is.
+    @discardable
+    public fn delete(_ range: TextRange) -> TextPosition => replace(range, with: RichText("", styled(at: range.start)))
+
+    /// Puts formatted text in place of that of a range, as one edit. Where
+    /// what was put in ends.
+    ///
+    /// The paragraphs put in keep their own style but for the first, which is
+    /// part of the one it goes in where there is text before it, or where it
+    /// is the only one.
+    ///
+    /// ```sable
+    /// let buffer = RichTextBuffer(RichText("one two"))
+    /// let items = RichText("a\nb", style: RichTextParagraphStyle(list: .Bulleted))
+    /// let end = buffer.replace(TextRange(start: TextPosition(line: 0, column: 3), end: TextPosition(line: 0, column: 4)), with: items)
+    /// assert(buffer.text == "onea\nbtwo" && end == TextPosition(line: 1, column: 1))
+    /// assert(buffer.paragraph(0).style.list == .None && buffer.paragraph(1).style.list == .Bulleted)
+    /// ```
+    @discardable
+    public fn replace(_ range: TextRange, with content: RichText) -> TextPosition {
+        let edit = replacing(range, with: content)
+        apply(edit)
+        return edit.newEnd
+    }
+
+    /// Changes the style of the characters of a range, each run's from what
+    /// it is. An empty paragraph in it takes it for what is typed there.
+    public fn restyle(_ range: TextRange, _ change: (inout RichTextStyle) -> Void) {
+        apply(restyling(range, change))
+    }
+
+    /// Changes how some paragraphs are laid out, each from what it is.
+    public fn restyleParagraphs(_ paragraphs: Range<Int>, _ change: (inout RichTextParagraphStyle) -> Void) {
+        apply(restylingParagraphs(paragraphs, change))
+    }
+
+    /// Hears every change, once it is made, until what it returns is
+    /// canceled or goes.
+    @discardable
+    public fn observe(_ listener: @escaping (RichTextChange) -> Void) -> Subscription => listeners.subscribe(listener)
+
+    /// A range that every edit moves (`TrackedRange`), until it is
+    /// `untrack`ed.
+    ///
+    /// ```sable
+    /// let buffer = RichTextBuffer(RichText("one two"))
+    /// let mark = buffer.track(TextRange(start: TextPosition(line: 0, column: 4), end: TextPosition(line: 0, column: 7)))
+    /// buffer.insert("\n", at: TextPosition(line: 0, column: 4))
+    /// assert(buffer.slice(mark.range).text == "two" && mark.range.start.line == 1)
+    /// buffer.untrack(mark)
+    /// ```
+    public fn track(_ range: TextRange, stickiness: TrackedRangeStickiness = .NeverGrows) -> TrackedRange => letters.track(range, stickiness: stickiness)
+
+    /// Moves a range no more.
+    public fn untrack(_ tracked: TrackedRange) {
+        letters.untrack(tracked)
+    }
+
+    // ---- Edits ------------------------------------------------------------------
+
+    // The style of what is typed at a place.
+    fn styled(at place: TextPosition) -> RichTextStyle {
+        let at = clamp(place)
+        return held[at.line].style(at: at.column)
+    }
+
+    static fn joined(_ parts: RichTextRun[][:]) -> RichTextRun[] {
+        var all: RichTextRun[] = []
+        for part in parts {
+            all.append(contentsOf: part)
+        }
+
+        return all
+    }
+
+    fn replacing(_ range: TextRange, with content: RichText) -> RichTextEdit {
+        let from = clamp(range.start)
+        let to = clamp(range.end)
+        let head = held[from.line].slice(from: 0, to: from.column)
+        let tail = held[to.line].slice(from: to.column, to: letters.length(of: to.line))
+        let given = content.paragraphs
+        let last = given.count - 1
+        var after: RichTextParagraph[] = []
+        if last == 0 {
+            after.append(RichTextParagraph(RichTextBuffer.joined([head.runs, given[0].runs, tail.runs]), style: head.style))
+        } else {
+            after.append(RichTextParagraph(RichTextBuffer.joined([head.runs, given[0].runs]), style: from.column == 0 ? given[0].style : head.style))
+            for index in 1..<last {
+                after.append(given[index])
+            }
+
+            after.append(RichTextParagraph(RichTextBuffer.joined([given[last].runs, tail.runs]), style: given[last].style))
+        }
+
+        let end = TextPosition(line: from.line + last, column: (last == 0 ? from.column : 0) + given[last].count)
+        return RichTextEdit(
+            start: from, oldEnd: to, newEnd: end,
+            oldText: letters.slice(from: from, to: to), newText: content.text,
+            first: from.line, before: held[from.line..<to.line + 1].toArray(), after: after
+        )
+    }
+
+    fn restyling(_ range: TextRange, _ change: (inout RichTextStyle) -> Void) -> RichTextEdit {
+        let from = clamp(range.start)
+        let to = clamp(range.end)
+        return styling(from.line..<to.line + 1) { line, paragraph in
+            paragraph.restyled(from: line == from.line ? from.column : 0, to: line == to.line ? to.column : letters.length(of: line), change)
+        }
+    }
+
+    fn restylingParagraphs(_ paragraphs: Range<Int>, _ change: (inout RichTextParagraphStyle) -> Void) -> RichTextEdit {
+        let from = CodeBuffer.within(paragraphs.lowerBound, 0, held.count)
+        let to = CodeBuffer.within(paragraphs.upperBound, from, held.count)
+        return styling(from..<to) { _, paragraph in
+            var made = paragraph
+            change(&made.style)
+            return made
+        }
+    }
+
+    // An edit of no characters.
+    fn styling(_ lines: Range<Int>, _ change: (Int, RichTextParagraph) -> RichTextParagraph) -> RichTextEdit {
+        let place = TextPosition(line: lines.lowerBound, column: 0)
+        var after: RichTextParagraph[] = []
+        for line in lines {
+            after.append(change(line, held[line]))
+        }
+
+        return RichTextEdit(start: place, oldEnd: place, newEnd: place, oldText: "", newText: "", first: lines.lowerBound, before: held[lines].toArray(), after: after)
+    }
+
+    // Makes an edit of the text as it is; whether it changed anything.
+    @discardable
+    fn apply(_ edit: RichTextEdit) -> Bool {
+        if edit.before == edit.after && edit.oldText == edit.newText {
+            return false
+        }
+
+        letters.replace(from: edit.start, to: edit.oldEnd, with: edit.newText)
+        let lines = edit.first..<edit.first + edit.before.count
+        held.replaceSubrange(lines, with: edit.after)
+        tell(lines, edit.after.count)
+        return true
+    }
+
+    fn tell(_ lines: Range<Int>, _ count: Int) {
+        version += 1
+        listeners.tell(RichTextChange(paragraphs: lines, count: count, version: version))
+    }
+}

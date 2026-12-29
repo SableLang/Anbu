@@ -48,6 +48,11 @@ card {
 - **States of its own.** `:leaving` matches an element that is on its way out,
   and `:moving` a row that glides to its new place. `:open` matches what is
   open.
+- **Text cannot be selected unless a sheet says so.** `user-select` is `none`
+  at the root of a document, where a browser's is `text`: an application's
+  headings and labels are not a page's. `user-select: text` turns it on for a
+  part, and `:root { user-select: text }` for all of it. Text fields and the
+  editors have a selection of their own.
 
 ## Which selectors are read
 

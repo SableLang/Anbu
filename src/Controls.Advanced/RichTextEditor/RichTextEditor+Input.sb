@@ -1,0 +1,436 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Anbu.Text
+import Sable.Drawing
+import Sable.Time
+
+// The keys, the pointer, and how they move the caret through the text as it
+// is laid out.
+extension RichTextEditor {
+    // ---- Moving -------------------------------------------------------------------
+
+    // The caret where a key puts it, in view.
+    fn step(to place: TextPosition, extending: Bool, leaning side: CaretAffinity = .Downstream) {
+        go(to: place, from: extending ? anchor : none, leaning: side)
+        reveal()
+    }
+
+    // Whether the line the caret is on is read from right to left.
+    fn isReadLeft(_ row: RichTextRow?) -> Bool {
+        guard let shown = row else {
+            return false
+        }
+
+        if !shown.isSettled {
+            return false
+        }
+
+        let lines = shown.lines()
+        let piece = lines[shown.index == caret.line ? RichTextRow.line(of: caret.column, leaning, in: lines) : lines.count - 1].pieces[0]
+        return shown.pieces[piece.run].textLayout!.isReadLeft(line: piece.line)
+    }
+
+    fn goAcross(right: Bool, extending: Bool, byWord: Bool) {
+        let forward = right != isReadLeft(row(of: caret.line))
+        if anchor != caret && !extending && !byWord {
+            let range = selection.range
+            step(to: forward ? range.end : range.start, extending: false)
+            return
+        }
+
+        step(to: byWord ? word(forward) : beside(forward), extending: extending)
+    }
+
+    fn beside(_ forward: Bool) -> TextPosition => forward ? store.letters.forward(caret) : store.letters.back(caret)
+
+    fn word(_ forward: Bool) -> TextPosition => forward ? store.letters.wordEnd(caret) : store.letters.wordStart(caret)
+
+    // The ends of the line the caret is on, and which side of a break the
+    // second is on.
+    fn lineEnds() -> (TextPosition, TextPosition, CaretAffinity) {
+        let whole = store.paragraph(caret.line).count
+        if let row = row(of: caret.line), composing.isEmpty && row.isSettled {
+            let lines = row.lines()
+            let at = RichTextRow.line(of: caret.column, leaning, in: lines)
+            return (caret.at(column: lines[at].first), caret.at(column: lines[at].last), at + 1 < lines.count ? .Upstream : .Downstream)
+        }
+
+        return (caret.at(column: 0), caret.at(column: whole), .Downstream)
+    }
+
+    // The caret a line down or up, at the place across where a run of such
+    // moves began.
+    fn goVertical(down: Bool, extending: Bool) {
+        let at = lineBeside(caret, leaning, down: down)
+        let across = aim ?? caretRect?.x
+        step(to: at.0, extending: extending, leaning: at.1)
+        aim = across
+    }
+
+    fn lineBeside(_ place: TextPosition, _ side: CaretAffinity, down: Bool) -> (TextPosition, CaretAffinity) {
+        guard let row = row(of: place.line), row.isSettled, let mark = row.caret(at: place.column, side) else {
+            return (TextPosition(line: place.line + (down ? 1 : -1), column: place.column), .Downstream)
+        }
+
+        let across = aim ?? mark.x
+        let lines = row.lines()
+        let next = RichTextRow.line(of: place.column, side, in: lines) + (down ? 1 : -1)
+        if next >= 0 && next < lines.count {
+            let (column, leaning) = row.hit(lines[next], isLast: next + 1 == lines.count, x: across)
+            return (place.at(column: column), leaning)
+        }
+
+        let line = place.line + (down ? 1 : -1)
+        if line < 0 {
+            return (.start, .Downstream)
+        }
+
+        if line >= store.paragraphCount {
+            return (store.end, .Downstream)
+        }
+
+        if let other = self.row(of: line), other.isSettled {
+            let all = other.lines()
+            let index = down ? 0 : all.count - 1
+            let (column, leaning) = other.hit(all[index], isLast: index + 1 == all.count, x: across)
+            return (TextPosition(line: line, column: column), leaning)
+        }
+
+        return (TextPosition(line: line, column: 0), .Downstream)
+    }
+
+    // The caret a view down or up: over lines that are laid out, and to where
+    // there are none, to the paragraph that would be there.
+    fn goPage(down: Bool, extending: Bool) {
+        let room = scroller.viewport.height
+        guard let from = caretRect else {
+            goVertical(down: down, extending: extending)
+            return
+        }
+
+        let across = aim ?? from.x
+        aim = across
+        var place = caret
+        var side = leaning
+        var gone: F32 = 0
+        while gone < room {
+            let (next, leaning) = lineBeside(place, side, down: down)
+            if next == place && leaning == side {
+                break
+            }
+
+            guard let mark = row(of: next.line)?.caret(at: next.column, leaning) else {
+                // Past what is built.
+                let far = top(of: place.line) + F64(down ? room - gone : gone - room)
+                place = TextPosition(line: paragraph(at: far > 0 ? far : 0).0, column: 0)
+                side = .Downstream
+                break
+            }
+
+            let moved = down ? mark.maxY - from.maxY : from.y - mark.y
+            if moved > room {
+                break
+            }
+
+            gone = moved
+            place = next
+            side = leaning
+        }
+
+        step(to: place, extending: extending, leaning: side)
+        aim = across
+    }
+
+    // ---- The keys ---------------------------------------------------------------------
+
+    fn keyed(_ event: RoutedEvent<KeyEvent>) {
+        let args = event.args
+        let held = args.modifiers
+        let key = args.shortcutKey
+        if isDisabled || args.phase != .Down || EditingKeymap.isApplications(key, held) {
+            return
+        }
+
+        let keymap = document?.editingKeymap ?? EditingKeymap.current
+        let shift = held.contains(.Shift)
+        let byWord = held.contains(keymap.wordModifier)
+        let toEdge = keymap == .MacOs && held.contains(.Meta)
+        let command: KeyModifiers = keymap == .MacOs ? .Meta : .Control
+        let lineChord = keymap == .MacOs && (held & ~KeyModifiers.Shift) == .Control && (key == .A || key == .E)
+        let verb = keymap.command(for: key, held) ?? ""
+        if (key == .Left || key == .Right) && !toEdge {
+            if keymap == .Windows && held.contains(.Alt) {
+                // Back and forward, the application's.
+                return
+            }
+
+            goAcross(right: key == .Right, extending: shift, byWord: byWord)
+        } else if (key == .Home || key == .End) && keymap == .Windows && held.contains(.Control) {
+            step(to: key == .Home ? .start : store.end, extending: shift)
+        } else if key == .Home || key == .End || key == .Left || key == .Right || lineChord {
+            let (start, end, side) = lineEnds()
+            let toStart = key == .Home || key == .A || ((key == .Left || key == .Right) && (key == .Left) != isReadLeft(row(of: caret.line)))
+            step(to: toStart ? start : end, extending: shift, leaning: toStart ? .Downstream : side)
+        } else if key == .Up || key == .Down {
+            if toEdge {
+                step(to: key == .Up ? .start : store.end, extending: shift)
+            } else {
+                goVertical(down: key == .Down, extending: shift)
+            }
+        } else if (key == .PageUp || key == .PageDown) && (held & ~KeyModifiers.Shift).isEmpty {
+            goPage(down: key == .PageDown, extending: shift)
+        } else if verb == UndoCommands.selectAll {
+            selectAll()
+        } else if verb == UndoCommands.copy || verb == UndoCommands.cut {
+            // What cannot be cut is copied; with nothing selected it is what
+            // the document has selected.
+            if !(verb == UndoCommands.cut && cut()) && !copy() {
+                return
+            }
+        } else if !canEdit {
+            return
+        } else if verb == UndoCommands.undo {
+            if !undo() {
+                return
+            }
+        } else if verb == UndoCommands.redo {
+            if !redo() {
+                return
+            }
+        } else if verb == UndoCommands.paste {
+            if document?.clipboard == none {
+                return
+            }
+
+            paste()
+        } else if key == .Backspace || key == .Delete {
+            eraseBeside(back: key == .Backspace, byWord: byWord, toEdge: toEdge)
+        } else if (key == .Enter || key == .KeypadEnter) && !held.contains(.Control) && !held.contains(.Meta) {
+            split()
+        } else if key == .Tab && (held & ~KeyModifiers.Shift).isEmpty && currentParagraphStyle.list != .None {
+            restyleParagraphs { $0.indent += shift ? -1 : 1 }
+        } else if held == command && (key == .B || key == .I || key == .U) {
+            if key == .B {
+                toggleBold()
+            } else if key == .I {
+                toggleItalic()
+            } else {
+                toggleUnderline()
+            }
+        } else {
+            return
+        }
+
+        event.handled = true
+    }
+
+    // Enter: another paragraph like this one, or, in an item with nothing in
+    // it, the end of the list.
+    fn split() {
+        let style = currentParagraphStyle
+        if style.list != .None && anchor == caret && store.paragraph(caret.line).count == 0 {
+            restyleParagraphs {
+                if $0.indent > 0 {
+                    $0.indent -= 1
+                } else {
+                    $0.list = .None
+                }
+            }
+
+            return
+        }
+
+        let start = selection.range.start
+        insert(RichText("\n", styleAtCaret, style: store.paragraph(start.line).style))
+    }
+
+    // Backspace and Delete.
+    fn eraseBeside(back: Bool, byWord: Bool, toEdge: Bool) {
+        if anchor != caret {
+            let range = selection.range
+            erase(range.start, range.end)
+            return
+        }
+
+        let style = currentParagraphStyle
+        if back && caret.column == 0 && (style.list != .None || style.indent > 0) {
+            restyleParagraphs {
+                if $0.list != .None {
+                    $0.list = .None
+                } else {
+                    $0.indent -= 1
+                }
+            }
+
+            return
+        }
+
+        if toEdge {
+            let (start, end, _) = lineEnds()
+            erase(back ? start : caret, back ? caret : end)
+            return
+        }
+
+        erase(caret, byWord ? word(!back) : beside(!back))
+    }
+
+    // ---- The pointer ----------------------------------------------------------------------
+
+    fn pointed(_ event: RoutedEvent<PointerEvent>) {
+        let args = event.args
+        guard let document = self.document else {
+            return
+        }
+
+        if document.isHeld(self, byAnotherThan: args.pointer) {
+            // A second finger, on what the first drags.
+            return
+        }
+
+        if args.endsPress() && dragging {
+            dragging = false
+            scrolledAt = none
+            document.releasePointer()
+            event.handled = true
+            return
+        }
+
+        if isDisabled || (args.button != .Primary && args.phase != .Move) {
+            return
+        }
+
+        if args.phase == .Down {
+            // A press on a scroll bar is that one's.
+            if !isText(event.source) {
+                return
+            }
+
+            let (at, side) = place(at: args.point)
+            endComposition()
+            following = false
+            let extending = args.modifiers.contains(.Shift)
+            presses = extending ? 1 : DocumentSelection.press(args, after: presses, in: document)
+            unit = extending ? .Character : .of(presses: presses)
+            pointer = args.point
+            if unit == .Character {
+                go(to: at, from: extending ? anchor : none, leaning: side)
+                pressed = TextRange(at: anchor)
+            } else {
+                pressed = around(at, side)
+                go(to: pressed.end, from: pressed.start)
+            }
+
+            dragging = true
+            scrolledAt = none
+            document.capturePointer(self)
+            event.handled = true
+        } else if args.phase == .Move && dragging {
+            pointer = args.point
+            followPointer()
+            event.handled = true
+        }
+    }
+
+    // Whether something pressed is the editor, its view, or in the text.
+    fn isText(_ source: Element?) -> Bool {
+        guard let pressed = source else {
+            return true
+        }
+
+        return pressed === self || pressed === scroller || pressed === scroller.content || scroller.content.contains(pressed)
+    }
+
+    // The word or the paragraph a place is in, as the presses select by.
+    fn around(_ at: TextPosition, _ side: CaretAffinity) -> TextRange {
+        let text = store.letters.line(at.line)
+        if unit == .Paragraph {
+            return TextRange(start: at.at(column: 0), end: at.at(column: text.count))
+        }
+
+        let column = side == .Upstream && at.column > 0 ? at.column - 1 : at.column
+        let (start, end) = TextWords.range(at: text.slice(from: 0, to: column).utf8Count, in: text)
+        let before = text.piece(text.startIndex..<String.Index(utf8Offset: start)).count
+        return TextRange(start: at.at(column: before), end: at.at(column: before + text.piece(String.Index(utf8Offset: start)..<String.Index(utf8Offset: end)).count))
+    }
+
+    // The selection taken to where the pointer is: what was pressed stays in.
+    fn followPointer() {
+        let (at, side) = place(at: pointer)
+        if unit == .Character {
+            if at != caret || side != leaning {
+                go(to: at, from: anchor, leaning: side)
+            }
+
+            return
+        }
+
+        let there = around(at, side)
+        let back = there.start < pressed.start
+        let from = back ? pressed.end : pressed.start
+        let to = back ? there.start : (there.end > pressed.end ? there.end : pressed.end)
+        if from != anchor || to != caret {
+            go(to: to, from: from)
+        }
+    }
+
+    // The place nearest a point of the document, or, for one out of view,
+    // nearest the edge of that.
+    fn place(at point: PointF) -> (TextPosition, CaretAffinity) {
+        var at = scroller.content.localPoint(point)
+        let room = scroller.viewport
+        at.y = at.y < room.y ? room.y : (at.y >= room.maxY ? room.maxY - 0.5 : at.y)
+        for index in 0..<rows.count {
+            let row = rows[index]
+            if at.y < row.bounds.maxY || index + 1 == rows.count {
+                if !row.isSettled {
+                    return (TextPosition(line: row.index, column: 0), .Downstream)
+                }
+
+                let (shown, side) = row.hit(at)
+                // Of what is composed, the caret.
+                var column = shown
+                if row.index == caret.line && !composing.isEmpty && column > caret.column {
+                    let past = column - composing.count
+                    column = past > caret.column ? past : caret.column
+                }
+
+                return (TextPosition(line: row.index, column: column), side)
+            }
+        }
+
+        return (caret, leaning)
+    }
+
+    // A frame of a drag: held past an edge there is more text beyond, the
+    // text goes on by as far as that is `DocumentSelection.edgeRate` times a
+    // second, and the selection with it.
+    fn pull(_ now: Duration) {
+        if !dragging {
+            return
+        }
+
+        if scrolledAt != none {
+            followPointer()
+        }
+
+        let room = scroller.viewport
+        let at = scroller.localPoint(pointer)
+        let past = at.y < room.y ? at.y - room.y : (at.y > room.maxY ? at.y - room.maxY : 0)
+        if past == 0 {
+            scrolledAt = none
+            return
+        }
+
+        if let last = scrolledAt {
+            let share = F32((now - last).inSeconds) * DocumentSelection.edgeRate
+            if share > 0 {
+                scroller.scrollTop = scroller.scrollTop + past * share
+            }
+        }
+
+        scrolledAt = now
+    }
+}
