@@ -18,7 +18,7 @@ the glyphs HarfBuzz shapes them to. This script reads each as data (the
 options split as a shell would, never run) and decides what to skip by the
 rules of Sable's tools/conformance/drawing/shape.py, which the code below is
 ported from, so that the cases run here are the cases Sable runs against
-OpenTypeShaper. The two were last compared at Sable v0.28.0; compare them
+OpenTypeShaper. The two were last compared at Sable v0.29.0; compare them
 again when sable-toolchain is raised. Skipped, with the reason, are: a script
 no tier shapes yet (Ethiopic...), variations, AAT tables, a cluster level
 other than 0, context before or after the text, the beginning of the text
@@ -86,7 +86,7 @@ URL = f"https://github.com/harfbuzz/harfbuzz/archive/refs/tags/{RELEASE}.tar.gz"
 SHA256 = "c758fdce8587641b00403ee0df2cd5d30cbea7803d43c65fddd76224f7b49b88"
 SUITES = ("in-house", "aots", "text-rendering-tests")
 
-# ---- From Sable v0.28.0's tools/conformance/drawing/shape.py ---------------
+# ---- From Sable v0.29.0's tools/conformance/drawing/shape.py ---------------
 
 MAC_NAMES = """.notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle
 parenleft parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon
