@@ -156,6 +156,7 @@ A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 | `<MarkdownView>` | `markdown-view` | `markdown` |
 | `<ProblemsView>` | `problems-view` |  |
 | `<PropertyGrid>` | `property-grid` |  |
+| `<RichTextEditor>` | `rich-text-editor` | `isReadOnly`, `caretBlink`, `buffer` |
 | `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
 | `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `renameOnActivate`, `typeAhead` |
 
