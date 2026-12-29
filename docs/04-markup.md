@@ -300,5 +300,10 @@ var types = ControlTypes.registry()
 types.register(components: Views.markupComponents())
 ```
 
+The documents are checked against Anbu's elements where the enum's file
+imports Anbu, or a module of a kit that hands it on (`public import Anbu`).
+One whose markup makes something else imports `Anbu.Markup.Core` itself, and
+is given nothing of Anbu's elements.
+
 [`examples/markup-code`](../examples/markup-code) is such a program, and
 `anbu check ui` says what is wrong in the documents without building it.
