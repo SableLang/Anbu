@@ -174,14 +174,14 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, selects, menus, dialogs, scroll views, virtualized rows and tiles | `Vixen.Ui.Controls` (49.9k) |
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, diff and merge editors, rich text editor, Markdown view, key bindings' view, problems view, command palette, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
-| `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([license](src/Symbols/MaterialDesignIcons.LICENSE), the [Apache License 2.0](src/Symbols/Apache-2.0.LICENSE); `SymbolLibrary.license` is both, for an application to show) | new in this port, after SF Symbols |
+| `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([license](src/Symbols/MaterialDesignIcons.LICENSE), the [Apache License 2.0](src/Symbols/Apache-2.0.LICENSE) but for icons under licenses of their own, which it does not name; `SymbolLibrary.license` is both, for an application to show) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
 | `Anbu.Testing` | extension | mounting, querying by selector, role, label or placeholder, raising input, image comparison, a trace of a failed test | `Vixen.Ui.Testing` (4.9k) |
 | `Anbu.HotReload` | extension | watching and reapplying markup, stylesheets and code | `Vixen.Ui.HotReload` (1.2k) |
 | `Anbu.Previews` | extension | a component's `@preview`s drawn headless to PNGs, and drawn again on each save (`anbu preview`), or shown live in an editor (`PreviewLink`, `PreviewView`), and a running program's window inspected (`WindowInspector`) | new in this port, after SwiftUI's `#Preview` |
 | `Anbu.Charts` | extension | charts built for live data: the typed option tree, live series handles, layout, markup | new in this port, after ECharts and Highcharts |
 | `Anbu.Charts.Geo` | extension | maps: GeoJSON and TopoJSON, projections, a geographic coordinate system with roam and drill-down, choropleth, map points, bubbles, lines and flows | new in this port, after ECharts and Highcharts Maps |
-| `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files | new in this port |
+| `Anbu.CommandLine` | extension | the `anbu` command's subcommands: `check` and `fmt` of `.axml` and `.acss` files, and `lsp`, their language service | new in this port |
 
 Two things replace a dependency Vixen had rather than being ported:
 
@@ -307,8 +307,9 @@ component's tag to its document, from an attribute to its `@param`, from
 `@name` to its declaration, from a class to the rules that select it, and in a
 sheet from a component, a class or an id to the documents; it finds the
 references to a component, a class, an id, a custom property or a `@param`, and
-renames all but an id, or says why it does not (what Sable code names is not
-edited); of a custom property, in a sheet or a utility such as `bg-(--accent)`,
+renames all but an id, or says why it does not (the name of a custom property
+is changed in the strings of the program's Sable that write it whole too, and
+nothing else in Sable is edited); of a custom property, in a sheet or a utility such as `bg-(--accent)`,
 it finds where it is given a value and says each on hover, and it shows the
 colors a sheet writes or names; it lists a file's symbols for an outline;
 its hover says an attribute's type and an element's computed style; and it
@@ -394,6 +395,7 @@ editor has open, by the number the editor gave it. An editor says:
 | Attach | look at a window of the program's, by name |
 | Close | let a view go, and leave its document as it was |
 | Pointer, Scroll, Key, Typed, Composed, Blurred | the input given a view; a window takes none |
+| Entered | Tab came into the view from what is before it in the editor, or with Shift from what is after it |
 | Hold, HoldOn | hold states such as `:hover` on the element at a point, or on one by its number |
 | Text | a file's text as it is being edited, or none: it is as saved |
 | Inspect | whether to tell a view's tree, and its layers |
@@ -411,6 +413,9 @@ and a program:
 | FontGone, FontFileGone | a font, or a font's file, that is named no more |
 | Drawn | a view's draw list, its size and the cursor to show |
 | Scrolled | whether the view used a turn of the wheel |
+| Tabbed | whether a Tab pressed in the view went past its last element, for the editor to go on |
+| Windows | the windows there are now, by name |
+| Ended | the window of a view is gone |
 | Problems | what is wrong in the files: path, line, column, code and message |
 | NeedsBuild | only a build shows the change, and why |
 | Tree | the elements that changed, each with its boxes and markup, and those gone |

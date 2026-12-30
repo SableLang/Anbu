@@ -25,7 +25,8 @@
 // SURFACE is the same, under the shipped default theme rather than the
 // editor's, for what the editor does not happen to use: one probe of every
 // family and every keyword (Vixen's own UtilityFamilies.Surface), and every
-// variant over two utilities, with the modifiers either side.
+// variant over three utilities ('p-4', 'bg-red-500' and 'space-x-2'), with the
+// modifiers either side.
 
 using System.Text;
 using Vixen.Ui.Styling.Utilities;

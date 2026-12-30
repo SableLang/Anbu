@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Measure the subgrid fixtures in Chrome and write them as layout cases (#402).
+"""Measure our own layout fixtures in Chrome and write them as layout cases (#402).
 
-`subgrid.html` beside this script holds each fixture: subgrids in every
-writing mode and direction, with the edges, gutters, names, baselines and
-automatic repetitions no check-layout test of web-platform-tests covers.
-The `grid-` ones have no subgrid: ordinary grids that comparing random ones
-with Chrome found laid out otherwise (#506 to #510).
+`chrome.html` beside this script holds each fixture, and says what each group
+of them is: subgrids in every writing mode and direction, with the edges,
+gutters, names, baselines and automatic repetitions no check-layout test of
+web-platform-tests covers, and ordinary grids, flex containers, floats and
+orthogonal flows, most of them found by comparing random trees with Chrome.
 This script opens the page in headless Chrome, reads each fixture's markup
 the way `fetch.py` reads web-platform-tests' (the same converter, so the
 same shape), takes the boxes Chrome gave it as what is expected, and writes
-both to `tests/Layout/SubgridChromeCases.json` (or `--out`), which
+both to `tests/Layout/LayoutChromeCases.json` (or `--out`), which
 `LayoutConformanceTests` lays out.
 
 Nothing is downloaded: the page is ours, and Chrome is the one on the
@@ -17,7 +17,7 @@ machine (`--chrome`, `CHROME`, or where `../chrome.py` looks). The output is
 committed, unlike the other suites' data, because no CI runner has the
 browser to make it.
 
-    python3 -I tools/conformance/layout/subgrid.py [--chrome PATH] [--out PATH]
+    python3 -I tools/conformance/layout/measure.py [--chrome PATH] [--out PATH]
 
 Python 3's standard library alone.
 """
@@ -33,7 +33,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import chrome as browser  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PAGE = os.path.join(HERE, "subgrid.html")
+PAGE = os.path.join(HERE, "chrome.html")
 CASE_WIDTH = 600.0
 
 
@@ -72,7 +72,7 @@ def rounded(box):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     browser.add_argument(parser)
-    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Layout", "SubgridChromeCases.json"))
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Layout", "LayoutChromeCases.json"))
     args = parser.parse_args()
 
     chrome = browser.find_chrome(args.chrome)
@@ -114,7 +114,7 @@ def main():
         lines.append(json.dumps(case, separators=(",", ":")))
 
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
-        f.write('{"suite":"subgrid","source":"tools/conformance/layout/subgrid.html","agent":%s,\n"defaults":%s,\n"cases":[\n'
+        f.write('{"suite":"chrome","source":"tools/conformance/layout/chrome.html","agent":%s,\n"defaults":%s,\n"cases":[\n'
                 % (json.dumps(measured["agent"]), json.dumps(fetch.WPT_DEFAULTS, separators=(",", ":"))))
         f.write(",\n".join(lines))
         f.write("\n]}\n")
