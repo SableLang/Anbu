@@ -57,8 +57,24 @@ card {
 ## Which selectors are read
 
 Type, class, id and attribute selectors, `*`, `&`, the combinators `>`, `+`,
-`~` and the descendant's space, and `::before`, `::after`, `::placeholder`,
-`::part()` and `::slotted()`. Of the pseudo-classes, these:
+`~` and the descendant's space. Of the pseudo-elements, these:
+
+<!-- begin: pseudo-elements -->
+
+`::after`, `::before`, `::marker`, `::part`, `::slotted`
+
+<!-- end: pseudo-elements -->
+
+Any other is refused, `::placeholder` among them, and the rule goes with it.
+A field's placeholder is an element of its own, `field-placeholder`, and
+`:placeholder-shown` matches the field while it shows one:
+
+```css
+textbox field-placeholder { color: gray; }
+textbox:placeholder-shown { border-color: gray; }
+```
+
+Of the pseudo-classes, these:
 
 <!-- begin: pseudo-classes -->
 
