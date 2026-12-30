@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Measure the generated-content fixtures in Chrome: markers and counters (#581).
+"""Measure the generated-content fixtures in Chrome: markers, counters and query containers (#581).
 
 `generated.html` beside this script holds the fixtures — lists of
 `display: list-item` elements, their `::marker`s, `list-style-*`,
-`counter()`s and `@counter-style` rules — in the test font TestMono. A
+`counter()`s and `@counter-style` rules, and containers, their units and
+their `@container` queries — in the test font TestMono. A
 generated box's text and place are not in the DOM a page's script can read,
 so this script serves the repository's root on a loopback port, opens the
 page in headless Chrome over its DevTools pipe (`--remote-debugging-pipe`),
@@ -166,7 +167,7 @@ def main():
         agent = evaluate("navigator.userAgent")
         fixtures = evaluate("FIXTURES.map(f => [f[0], BASE + f[1]])")
         lines = [
-            "# Chrome's markers and counters, of the fixtures in tools/conformance/generated/generated.html (#581).",
+            "# Chrome's markers, counters and query containers, of the fixtures in tools/conformance/generated/generated.html (#581).",
             "# Written by measure.py; do not edit. Measured by: " + agent,
             "# Device pixel ratio: %d. An empty field is spelled '-'." % SCALE,
             "# case\tname\tsheet (the page's BASE and the fixture's own)",

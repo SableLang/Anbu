@@ -90,6 +90,110 @@ The options that a kind reads are in the comment of its type, which is in
 conforms to `SeriesKind`, registered in the `SeriesKinds` that the chart is
 given.
 
+## In markup
+
+`ChartTypes.register(into:)` adds `<Chart>` and what is written inside it,
+`<Series>`, `<XAxis>`, `<YAxis>`, `<Legend>` and `<ChartCalendar>`, to a
+registry. `ControlTypes.registry()` does not have them, and
+`ChartTypes.registry()` has them and nothing else.
+
+```sable
+import Anbu.Controls
+import Anbu.Markup
+
+var types = ControlTypes.registry()
+ChartTypes.register(into: &types)
+let made = MarkupTemplate.parse(#"""
+    <Chart>
+        <XAxis type="category" categories="Mon, Tue"/>
+        <YAxis/>
+        <Series kind="line" name="Load" data="3, 5"/>
+    </Chart>
+    """#, types: types).build()
+let chart = made.roots[0] as! Chart
+assert(chart.series(at: 0)!.values == [3, 5])
+```
+
+## Themes
+
+A `ChartTheme` is a palette, a background and an ink, given to a document as a
+stylesheet. `ChartTheme.automatic` is the light one, the dark one where the
+platform prefers dark, and the high-contrast one where it prefers more
+contrast or forces colors:
+
+```sable
+import Anbu
+import Anbu.Styling
+
+let document = Document(width: 200, height: 100)
+document.load(ChartTheme.automatic)
+let chart = Chart()
+document.root.append(chart)
+document.update()
+assert(chart.color == ChartTheme.light.ink)
+document.media.colorScheme = .Dark
+document.update()
+assert(chart.color == ChartTheme.dark.ink)
+```
+
+The `scoped` sheet of a theme is for the charts that have its name as a class,
+so that one document can show several:
+
+```sable
+import Anbu
+
+let document = Document(width: 200, height: 100)
+document.load(ChartTheme.light.sheet + ChartTheme.dark.scoped)
+let chart = Chart()
+chart.addClass("dark")
+document.root.append(chart)
+document.update()
+assert(chart.color == ChartTheme.dark.ink)
+```
+
+A theme sets the palette as `--chart-color-1`, `--chart-color-2` and on, which
+a sheet of one's own can set too. The options' `color` goes before it.
+
+## The toolbox and the timeline
+
+`ChartToolbox` is four buttons for one chart: save its image, show its data,
+restore its options and reset its zoom. It is an element, and is put where it
+is wanted. It writes no file and shows no table: it raises an event with the
+image or the table, and what is done with that is the program's. The first two
+buttons are disabled while nothing hears their event.
+
+```sable
+import Anbu
+
+let chart = Chart(ChartOptions(series: [BasicSeriesOptions(kind: "line", data: [1, 2])]))
+let toolbox = ChartToolbox(for: chart)
+var rows = 0
+EventRouter.addHandler(ChartDataViewedEvent.self, on: toolbox) { _, event in
+    rows = event.args.table.rowCount
+}
+assert(toolbox.saveButton.isDisabled && !toolbox.dataButton.isDisabled)
+toolbox.dataButton.activate()
+assert(rows == 2)
+```
+
+`ChartTimeline` applies a list of options to a chart in turn, with buttons to
+go back, to play and pause, and to go on. While it plays it goes on a step each
+`interval`, by its chart's clock. The series kind `timeline` is another thing:
+it draws events along a line of time.
+
+```sable
+let chart = Chart()
+let timeline = ChartTimeline(chart, steps: [
+    ChartOptions(title: [TitleOptions(text: "2024")]),
+    ChartOptions(title: [TitleOptions(text: "2025")]),
+], labels: ["2024", "2025"])
+timeline.next()
+assert(timeline.index == 1 && chart.options.title![0].text == "2025")
+```
+
+Neither holds its chart, so a program keeps the chart, as a document that it is
+in does.
+
 ## Where things are, and how long they take
 
 What is a rectangle — a grid, a calendar, a matrix, parallel axes, a single

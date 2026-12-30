@@ -1,7 +1,7 @@
 # The layout conformance suites
 
 `fetch.py` fetches Yoga's and Taffy's layout test suites, and web-platform-tests'
-check-layout tests of floats, at pinned revisions and converts them into one JSON
+check-layout tests of floats and subgrids, at pinned revisions and converts them into one JSON
 file per suite, in a shape `Anbu.Layout`'s tests can
 read as data through `@test(arguments:)`.
 
@@ -20,13 +20,15 @@ Taffy used to generate Rust tests under `tests/generated/`; as of the pinned
 revision it generates these XML fixtures instead, read at run time by
 `tests/xml.rs`.
 
-### The `wpt` suite: floats from web-platform-tests (#33)
+### The `wpt` suite: floats and subgrids from web-platform-tests (#33)
 
 Almost every float test in web-platform-tests is a reftest, which compares two
 renderings and carries no number a layout tree can be held to. The exception is a
 test that loads `/resources/check-layout-th.js`: its boxes are plain markup and
 each checked box carries its answer in `data-*` attributes. `WPT_FILES` in
-`fetch.py` lists every such test at the pinned revision whose subject is a float
+`fetch.py` lists 30 at the pinned revision. Seventeen are the check-layout tests
+of `css/css-grid/subgrid`, all but one whose script changes the grid before it
+checks. The other thirteen are every one whose subject is a float
 or `clear`: the four in `css/CSS2/floats` (of the directory's 230 files, 130 are
 reftests and the rest crash tests, script tests and their references;
 `css/CSS2/floats-clear` has none), and nine elsewhere, found by a search of the
@@ -38,11 +40,12 @@ files alone from `raw.githubusercontent.com`, and caches them.
 Each file is one case. Its root is the `<body>`, as wide as WPT's 800-pixel
 window less the body's margins (8 unless a `<style>` says otherwise), and the
 body's elements are its children. The style is what the file's `<style>` rules
-(type, class and id selectors, by specificity) and `style` attributes give each
+(selectors by specificity; which are read is below) and `style` attributes give each
 element, from HTML's defaults: `display: block`, `box-sizing: content-box`. An
 offset is translated from the `offsetParent`'s padding edge, where CSSOM View
-measures it, to the parent's border edge, where a case records it, and is read
-only where the parent is that `offsetParent` (or the body). A used
+measures it, to the parent's border edge, where a case records it, where the
+parent is that `offsetParent` (or the body). From a farther ancestor it is
+written as `offsetLeft` or `offsetTop`, from that ancestor's border edge. A used
 `margin-left` is read as the left edge it puts a block-level box at, in a
 horizontal writing mode, and one that is `auto` on the right as
 where it leaves the box's right edge: `right` in `expected`, from the parent's
@@ -60,7 +63,7 @@ are. A `<div>` holding one word of text and nothing else is a measured leaf in A
 `font`, `font-size`, `font-family` and `line-height` are inherited down to it,
 and its `measure` carries the font size as `fontSize`, each glyph a square of
 that size with its baseline 0.8 of it down; text in any other font, or with a
-line height other than 1, is refused.
+line height that is not 1, `normal` or the font size in pixels, is refused.
 
 A `<span>` is inline, an `inline-block` one mostly, and a `<br>` is a leaf whose
 `measure` is `{"kind": "lineBreak"}`: it ends its line and takes no room on it.
@@ -82,21 +85,32 @@ says why, and `LayoutConformanceTests.wptFixture` skips it with that note.
 `SUITES` in `fetch.py` has how many of each suite's cases there are and how many
 are `unparsed`.
 
-### The `subgrid` suite: our own subgrids, measured in Chrome (#402)
+### The `chrome` suite: our own fixtures, measured in Chrome (#402)
 
-web-platform-tests holds an orthogonal subgrid, a wider gutter or a
-`repeat(auto-fill, …)` to a reference page, not to numbers. `subgrid.html` has
-fixtures of our own: each subgrid edge, gutter, name, baseline and repetition in
-each writing mode and direction, and a few nested ones a program made up.
-`subgrid.py` opens it in headless Chrome, reads the markup with `fetch.py`'s
+`chrome.html` has fixtures of our own, for what no fetched suite holds to
+numbers. Its header says what the names of each group begin with:
+
+- subgrids: each edge, gutter, name, baseline and repetition in each writing mode
+  and direction, and a few nested ones a program made up. web-platform-tests holds
+  an orthogonal subgrid, a wider gutter or a `repeat(auto-fill, …)` to a reference
+  page;
+- ordinary grids: spans, locked items, `justify-self: baseline`, areas and
+  `fit-content()`;
+- flex containers: lines, flexible lengths, bases, columns that wrap and
+  percentages;
+- orthogonal and vertical flows, and what they are fitted to;
+- baselines of what is measured before it is placed;
+- percentages in boxes sized for their content;
+- trees of flex containers, grids and floats that size one another.
+
+`measure.py` opens it in headless Chrome, reads the markup with `fetch.py`'s
 converter, and writes both with the boxes Chrome gave to
-`tests/Layout/SubgridChromeCases.json`. That file is committed, since no CI runner has
-the browser to make it, and `LayoutConformanceTests.subgridFixture` runs it with
+`tests/Layout/LayoutChromeCases.json`. That file is committed, since no CI runner has
+the browser to make it, and `LayoutConformanceTests.chromeFixture` runs it with
 nothing fetched. What every box says unless it says otherwise is written once,
-as `defaults`. Its `grid-` fixtures are ordinary grids, kept beside them for the
-same reason.
+as `defaults`.
 
-    python3 -I tools/conformance/layout/subgrid.py [--chrome PATH]
+    python3 -I tools/conformance/layout/measure.py [--chrome PATH]
 
 ## Running it
 
@@ -194,9 +208,9 @@ combined files, the indexes and the case files alike, lands under
 | `taffy` | [DioxusLabs/taffy](https://github.com/DioxusLabs/taffy) | `497de49c200daee81a18ce627bec98d5340ae57a` |
 | `wpt` | [web-platform-tests/wpt](https://github.com/web-platform-tests/wpt) | `e18fbe34b8b26992a6908709dcdbc29f663f9228` (the same as `text/fetch.py`'s) |
 
-To raise one: put the new **full** commit sha in `YOGA_REVISION` or
-`TAFFY_REVISION` at the top of `fetch.py`, and the SHA-256 the script then says
-beside it, re-run the script, and say in the
+To raise one: put the new **full** commit sha in `YOGA_REVISION`,
+`TAFFY_REVISION` or `WPT_REVISION` in `fetch.py`, and the SHA-256 the script then
+says beside it (for `wpt`, one beside each of the pages in `WPT_FILES`), re-run the script, and say in the
 commit message why it was raised and how the case counts moved. How many cases
 come of each revision, and how many of them `unparsed`, stands beside it in
 `SUITES`: where what was read differs, the script writes it and ends with an
@@ -243,7 +257,11 @@ The combined document. One element of its `cases` array is exactly what a
   for an axis the source leaves undefined (Yoga's `YGUndefined`, Taffy's
   `max-content`).
 - **`expected`** — mirrors the node tree. Positions are relative to the parent,
-  as both suites assert them. Where a suite also asserts a scroll/content size
+  as the suites assert them, and a node has the keys its suite asserts: `left`,
+  `top`, `width` and `height`, and of a `wpt` case also `right` (from the parent's
+  right border edge), `offsetLeft` and `offsetTop` (from the border edge of the
+  nearest positioned ancestor, or of the root) and `notCompared` (the names of the
+  assertions a case does not carry). Where a suite also asserts a scroll/content size
   (Taffy's `scroll_width`/`scroll_height`), a resolved grid track list
   (`resolved-rows`/`resolved-columns`) or computed margins, that is ignored.
 
@@ -267,7 +285,7 @@ case's are ten. The `kind` is `"text"`, or `"lineBreak"` for a `wpt` case's
 
 Two groups of keys, with different rules:
 
-**Always written, as the suite's own effective value.** The two suites have
+**Always written, as the suite's own effective value.** The suites have
 different defaults, so "key absent" would be ambiguous between them; a reader
 never needs per-suite knowledge for these.
 
@@ -292,7 +310,7 @@ meaningful state there; an unset one is *not* filled in with `auto` or `0`:
   "alignSelf": "<alignment>",
   "alignContent": "<alignment>",
   "position": "relative|absolute|static",
-  "display": "flex|none|contents|block|flowRoot|grid|inline|inlineBlock|inlineGrid|table|tableRow|tableCell",
+  "display": "flex|none|contents|block|flowRoot|grid|inline|inlineBlock|inlineFlex|inlineGrid|table|tableRow|tableCell",
   "overflow": "visible|hidden|scroll",
   "boxSizing": "borderBox|contentBox",
   "flex": 1.0, "flexGrow": 1.0, "flexShrink": 1.0,
@@ -312,7 +330,7 @@ meaningful state there; an unset one is *not* filled in with `auto` or `0`:
 
 `<alignment>` is the camelCase of the CSS keyword:
 `normal`, `auto`, `start`, `end`, `flexStart`, `flexEnd`, `selfStart`,
-`selfEnd`, `center`, `baseline`, `stretch`, `spaceBetween`, `spaceAround`,
+`selfEnd`, `center`, `baseline`, `lastBaseline`, `stretch`, `spaceBetween`, `spaceAround`,
 `spaceEvenly` — optionally with a CSS Box Alignment overflow-position prefix
 folded in: `safeCenter`, `safeEnd`, `unsafeCenter`, `unsafeEnd` (Taffy only).
 
@@ -330,7 +348,8 @@ as `start` and `end`.
 written only where a node's direction differs from its parent's, the case's for
 the root: a box inherits it), `overflowX`, `overflowY`, `scrollbarWidth`,
 `justifyItems`, `justifySelf`, `float`, `clear`, `contain`, `textAlign`,
-`flexLineCount`, and the grid keys `gridTemplateRows`, `gridTemplateColumns`,
+`flexLineCount`, `writingMode` (`"verticalRl"` or `"verticalLr"`, of `wpt` alone,
+on every box that is vertical), and the grid keys `gridTemplateRows`, `gridTemplateColumns`,
 `gridAutoRows`, `gridAutoColumns`, `gridAutoFlow` (raw CSS strings, e.g.
 `"0fr minmax(0px, 1fr)"`) and `gridRow` / `gridColumn` (`{"start": …, "end": …}`
 of raw CSS placement strings, e.g. `"span 2"`, `"-2 mid"`).
@@ -349,7 +368,7 @@ margins/padding/borders and aspect ratio are all in scope and are never marked.
 | `text` | a leaf sized by the harness measure function |
 | `baseline` | a measured leaf is aligned on its baseline, so the harness must report one for it |
 | `display-contents` | `display:contents` |
-| `box-sizing` | `box-sizing:content-box` (both suites default to `border-box`) |
+| `box-sizing` | `box-sizing:content-box` (`yoga` and `taffy` default to `border-box`, `wpt` to `content-box`) |
 | `scrollbar` | a non-zero scrollbar width that takes up space |
 | `overflow-scroll` | `overflow:scroll` on either axis |
 | `contain` | the `contain` property (Taffy only) |

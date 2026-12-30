@@ -64,7 +64,8 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
                     ^                            \          /    Anbu.Charts <-- Anbu.Charts.Geo
               Anbu.Terminal                      Anbu.Previews
                                           (Anbu.Terminal on Anbu.Input alone)
-              Anbu.CommandLine                  (on Anbu.Controls.Advanced, Anbu.Charts and Anbu.Previews)
+              Anbu.Symbols                      (on Anbu.Controls)
+              Anbu.CommandLine                  (on Anbu.Controls.Advanced, Anbu.Charts, Anbu.Previews and Anbu.Symbols)
 ```
 
 `Anbu.Markup.Core` reads markup and names no element: the `.axml` parser and
@@ -79,7 +80,9 @@ reflection and its docking layout needs YAML.
 alone, so that a terminal user interface's tests can hold one; the
 `TerminalView` of `Anbu.Controls.Advanced` shows it.
 `Anbu.Symbols` is a library of icons on `Anbu.Controls`, embedded whole in a
-program that names it, which is why nothing here imports it.
+program that names it, which is why only `Anbu.CommandLine` imports it here:
+`anbu lsp` and `anbu check` know the icons a program includes, so a program that
+runs those subcommands carries them.
 `Anbu.Previews` draws a component's previews, on `Anbu.Testing`'s drawing
 and `Anbu.HotReload`'s reloads.
 `Anbu.Charts` is built on the controls, and `Anbu.Charts.Geo` on

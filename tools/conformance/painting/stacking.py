@@ -4,9 +4,10 @@
 Each page is up to nine boxes over one another, made from a seed: positioned
 or not, with a `z-index`, an `opacity`, a transform, a clip or a margin below
 zero, and, for each other seed, flex containers with an `order` and boxes that
-are `display: contents`. A row of the file is the seed, the sheet, the tree
-(`a(bc)d`, a letter a box), and the letters seen every eight pixels, a line
-of them after each '/', '.' being none.
+are `display: contents`. The file starts with a line that names the Chrome.
+A row of it is the seed, the sheet, the tree (`a(bc)d`, a letter a box), and
+the letters seen every eight pixels, a line of them after each '/', '.' being
+none.
 
 The pages are drawn side by side on one page, each in a stacking context of
 its own that cuts it, in headless Chrome at one device pixel to a CSS pixel.
@@ -174,11 +175,13 @@ def main():
             server.check()
         rows, each = pixels(path)
 
+    version = browser.version(chrome)
     with open(args.out, "w") as out:
+        out.write("# Written by tools/conformance/painting/stacking.py; do not edit. Measured by: %s\n" % version)
         for seed, (rules, kids) in enumerate(pages):
             seen = letters(rows, each, seed % ACROSS * WIDTH, seed // ACROSS * HEIGHT)
             out.write("\t".join((str(seed), " ".join(rules), spec(kids), seen)) + "\n")
-    print("wrote %d pages to %s with %s" % (args.count, os.path.relpath(args.out, browser.ROOT), browser.version(chrome)))
+    print("wrote %d pages to %s with %s" % (args.count, os.path.relpath(args.out, browser.ROOT), version))
 
 
 if __name__ == "__main__":

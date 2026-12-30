@@ -60,7 +60,8 @@ sable test --coverage
 
 `--affected origin/master` runs only the tests a change since master can
 reach (`--list` says which and why); a pull request's CI runs the same, and
-master's CI runs every test.
+master's CI runs every test. The doc examples run on Linux there, and each night
+on macOS and Windows too.
 
 A failed test names the files it leaves in `target/test-attachments`: the
 images of a golden that did not match, and `trace.html`, each step of the test
