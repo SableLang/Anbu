@@ -30,6 +30,7 @@ and every control these too:
 |---|---|
 | `click`, `dblclick` | a control is activated by a press or a key, or an element is tapped |
 | `openchanged` | an overlay or an expander opens or closes |
+| `toastclosed` | a toast goes away |
 | `submit` | a form is submitted, or Enter is pressed in a field |
 | `selectionchanged` | the selection of a multi-select, a tree or a grid changes |
 | `scrolled` | a scroll view moves |
