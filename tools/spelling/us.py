@@ -118,6 +118,9 @@ flavour harbour honour humour labour misbehaviour neighbour odour parlour rancou
 saviour savour splendour succour tumour valour vapour vigour
 """.split()
 
+# Whole words that are already right despite a match in INSIDE.
+KEEP = {"exchequer", "exchequers", "greyhound", "greyhounds"}
+
 # Found anywhere in a word.
 INSIDE = {
     "aluminium": "aluminum",
@@ -135,7 +138,9 @@ INSIDE = {
     "defence": "defense",
     "draught": "draft",
     "encyclopaedi": "encyclopedi",
-    "focuss": "focus",
+    "focussed": "focused",
+    "focusses": "focuses",
+    "focussing": "focusing",
     "greyed": "grayed",
     "grey": "gray",
     "jewellery": "jewelry",
@@ -230,6 +235,8 @@ WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
 def respelled_word(word):
     """The word in US spelling, or none where it is."""
     lower = word.lower()
+    if lower in KEEP:
+        return None
     made = WHOLE.get(lower)
     if made is None:
         made = INSIDE_IN.sub(lambda m: INSIDE[m[0]], lower)
