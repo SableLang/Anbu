@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fetch and convert the Yoga and Taffy layout conformance suites, and the
-web-platform-tests check-layout tests of floats (see "web-platform-tests"
+web-platform-tests check-layout tests of floats and subgrids (see "web-platform-tests"
 below: those are HTML, read by html.parser, not generated tests).
 
 Both projects generate their layout tests from HTML fixtures by driving Chrome,
@@ -31,43 +31,17 @@ lands in a gitignored path and is never committed.
 
 Python 3 standard library only.
 
---------------------------------------------------------------------------------
-The `features` tokens this script emits
---------------------------------------------------------------------------------
-`features` names everything a case needs that is NOT flexbox. Flexbox, absolute
-positioning, writing direction (ltr/rtl), gaps, min/max, margins, padding,
-borders and aspect ratio are all in scope and are never marked.
-
-    "grid"                   CSS Grid: display:grid, or any grid-* property
-    "block"                  CSS block layout: display:block or display:flow-root
-    "float"                  float / clear
-    "text"                   a leaf sized by the harness measure function
-    "baseline"               a measured (text) leaf is an item of a container
-                             using baseline alignment, so the harness must
-                             report a baseline for it
-    "display-contents"       display:contents
-    "box-sizing"             box-sizing:content-box (both suites default to
-                             border-box)
-    "scrollbar"              a non-zero scrollbar width that takes up space
-    "overflow-scroll"        overflow:scroll on either axis
-    "contain"                the `contain` property (Taffy only)
-    "table"                  display:table, table-row or table-cell (WPT only)
-    "inline"                 display:inline or inline-block (WPT only)
-    "text-align"             the `text-align` property (Taffy only, block layout)
-    "vertical-writing-mode"  writing-mode:vertical-* (Taffy only)
-    "flex-balance"           flex-wrap:balance / flex-line-count, from CSS
-                             Flexbox Level 2 (Taffy only)
-    "no-rounding"            the suite asserts unrounded layout for this case
-    "unparsed"               the parser could not fully understand the case; it
-                             is kept, with a "note" saying what defeated it, and
-                             with whatever was understood left out
+`features` names everything a case needs that is NOT flexbox. README.md beside
+this script lists the tokens, under "The `features` tokens".
 
 --------------------------------------------------------------------------------
 Raising the pinned revisions
 --------------------------------------------------------------------------------
-Pick the new commit, put its FULL sha in YOGA_REVISION / TAFFY_REVISION below,
-re-run this script, and say in the commit message why the revision was raised and
-how the case counts moved. The counts stand beside each suite in SUITES, and the
+Pick the new commit and put its FULL sha in YOGA_REVISION, TAFFY_REVISION or
+WPT_REVISION below, and the SHA-256 of what is read of it in YOGA_SHA256 or
+TAFFY_SHA256, or beside each page in WPT_FILES: the script ends where it is
+another, and says the one it found. Re-run it, and say in the commit message why
+the revision was raised and how the case counts moved. The counts stand beside each suite in SUITES, and the
 script ends with an error where they differ from what it read. If a suite changes
 shape, the parser marks cases "unparsed" rather than dropping them, and that
 count moves.
@@ -1234,7 +1208,7 @@ def convert_taffy(files):
 
 
 # ==============================================================================
-# web-platform-tests: check-layout-th.js tests of floats
+# web-platform-tests: check-layout-th.js tests of floats and subgrids
 # ==============================================================================
 #
 # WPT holds the only browser-written float expectations outside Taffy, and
@@ -1245,7 +1219,8 @@ def convert_taffy(files):
 # `data-expected-width` or `data-expected-height` (offsetLeft, offsetTop,
 # offsetWidth, offsetHeight) or `data-expected-margin-left` / `-right`.
 #
-# WPT_FILES is every such test at WPT_REVISION that is about floats or clear:
+# WPT_FILES is every such test at WPT_REVISION that is about subgrids (its last
+# part says which are left out), and every one about floats or clear:
 # all four in css/CSS2/floats (the directory's other 226 files are 130
 # reftests, crash tests, script tests and their references; css/CSS2/
 # floats-clear has none), and those elsewhere whose subject is a float. They
@@ -1389,8 +1364,7 @@ WPT_DEFAULTS = {
     "flexShrink": 1.0,
 }
 
-# Properties that paint and do not lay out: read and dropped. `font-size`
-# lays out only text, and a case with text in it is refused.
+# Properties that paint and do not lay out: read and dropped.
 WPT_PAINT_ONLY = {
     "background",
     "background-color",
@@ -2275,7 +2249,7 @@ SUITES = {
         "sha256": YOGA_SHA256,
         "source": "https://github.com/" + YOGA_OWNER_REPO,
         "fetch": fetch_archive,
-        # The generated gtest files, plus the measure function they install.
+        # The generated gtest files.
         "keep": lambda p: p.startswith(YOGA_DIR) and p.endswith(".cpp"),
         "convert": convert_yoga,
         "cases": 1086,
@@ -2425,8 +2399,10 @@ def run_suite(suite, out_dir, cache_dir, use_cache):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Fetch the Yoga and Taffy layout conformance suites at pinned "
-            "revisions and convert their committed generated tests to JSON."
+            "Fetch the layout conformance suites at pinned revisions and "
+            "convert them to JSON: yoga and taffy, the generated tests those "
+            "projects commit, and wpt, web-platform-tests' check-layout tests "
+            "of floats and subgrids."
         ),
         epilog=(
             "A relative --out is resolved against tools/conformance/, so the "

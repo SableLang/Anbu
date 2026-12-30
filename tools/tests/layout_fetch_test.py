@@ -3,9 +3,11 @@ made-up tests, a few lines each."""
 
 import contextlib
 import importlib.util
+import inspect
 import io
 import json
 import os
+import re
 import tarfile
 import tempfile
 import unittest
@@ -272,6 +274,24 @@ class Suites(unittest.TestCase):
                 self.assertEqual(fetch.files_digest(fetch.read_members(file.read(), lambda _: True)), pinned)
             with open(os.path.join(out, "yoga", "index.json"), encoding="utf-8") as handle:
                 return status, said.getvalue(), json.load(handle)["caseCount"]
+
+    def test_the_help_and_the_readme_name_every_suite_and_what_is_expected(self):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), mock.patch("sys.argv", ["fetch.py", "--help"]), self.assertRaises(SystemExit):
+            fetch.main()
+        described = said.getvalue().split("options:")[0].split("optional arguments:")[0]
+        described = described[described.index("Fetch"):]
+        with open(os.path.join(HERE, "..", "conformance", "layout", "README.md"), encoding="utf-8") as file:
+            readme = file.read()
+        for suite in fetch.SUITES:
+            self.assertRegex(described, r"\b%s\b" % suite)
+            self.assertIn("| `%s` |" % suite, readme)
+        # What `wpt_node` writes into `expected`: by name, or by a side.
+        contract = readme[readme.index("- **`expected`**"):readme.index("### A node")]
+        written = set(re.findall(r'expected(?:\.setdefault\(|\[)"(\w+)"[\],]', inspect.getsource(fetch.wpt_node))) - {"offset", "children"}
+        self.assertLessEqual({"width", "height", "notCompared"}, written)
+        for key in written | {"left", "top", "right", "offsetLeft", "offsetTop"}:
+            self.assertIn("`%s`" % key, contract)
 
     def test_a_damaged_archive_in_the_cache_is_downloaded_again(self):
         text = ("TEST(YogaTest, one) {\n" + YOGA_BODY % "").encode()
