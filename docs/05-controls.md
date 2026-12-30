@@ -51,7 +51,10 @@ of an `Expander` and `second` of a `SplitView`.
 
 A `<template slot="item">` is made for each item of a `Select`, a `ComboBox`, a
 `MultiSelect`, a `VirtualizingPanel`, a `VirtualizingGrid` and a `TreeView`. A
-`MultiSelect` takes one for `chip` as well.
+`MultiSelect` takes one for `chip` as well. A `<DataGridColumn>` takes one too,
+for its cells. A `DataGrid` takes one by a column's heading, for a column added
+in code; a column written in markup is better given its own, which stays as the
+heading is translated.
 
 ## `Anbu.Controls`
 

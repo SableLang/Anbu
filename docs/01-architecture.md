@@ -273,16 +273,19 @@ import `Anbu.Charts.Geo`.
   never building it again: `VirtualizingPanel`'s rows and
   `VirtualizingGrid`'s tiles, the options of `ComboBox`, `Select` and
   `MultiSelect` for their `items` and `MultiSelect`'s chips, `TreeView`'s
-  rows, and `DataGrid`'s cells, by column heading or
+  rows, and `DataGrid`'s cells: by the `item` of the `<DataGridColumn>` it
+  is written in, which stays as the heading is translated, by column
+  heading, for a column added in code, or by
   `DataGridColumn.template` (#465). One spelling across them, recorded in
   `TemplateHost`: the slot of what a control makes per item is `item`
   (another part has its own name: `chip`; a grid's column, its heading);
   in the context, `item` is the item itself and `index` its index in the
   control's items, a control holding only a count giving `index` alone;
   a fact about the item is named as the item's property is (`text`,
-  `depth`, `isExpanded`, `isSelected`, `label`), and a value a template
-  could not reach through the item (markup reads no field of a Sable
-  object) is given beside it. A control written in Sable keeps its code
+  `depth`, `isExpanded`, `isSelected`, `label`). A `let:` name is of any
+  type, so a field of the item is read after a cast
+  (`@((item as! TreeNode).text)`), and what most templates need is given
+  beside the item to spare them it. A control written in Sable keeps its code
   way (`makeRow`/`bindRow`, `TreeView.rowBound`) for a program with no
   markup. The controls that take their items as children (`Tabs`,
   `Menu`, `MenuBar`, `Breadcrumb`, `KeyValueList`, `RadioGroup`,
