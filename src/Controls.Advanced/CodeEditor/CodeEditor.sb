@@ -250,13 +250,16 @@ public final class CodeEditor: Control, TextInputTarget {
         "source",
         on: CodeEditor.self,
         defaultValue: "",
+        // As the buffer joins its lines: the same text is then the same.
+        coerce: (text: String) => CodeBuffer.unified(text),
         changed: (owner, _, now) => {
             owner.store.text = now
         },
         read: (owner) => owner.store.text
     )
 
-    /// The text it edits (`buffer`), for a binding.
+    /// The text it edits (`buffer`), for a binding. Set to none, it edits a
+    /// new, empty one: no file is open.
     public static var bufferProperty: ElementProperty<CodeBuffer?> => unsafe { madeBufferProperty }
 
     // `unsafe` for the sake of its type: a buffer can change, and the key
@@ -266,9 +269,7 @@ public final class CodeEditor: Control, TextInputTarget {
         on: CodeEditor.self,
         defaultValue: none,
         changed: (editor: CodeEditor, before: CodeBuffer?, after: CodeBuffer?) => {
-            if let given = after {
-                editor.buffer = given
-            }
+            editor.buffer = after ?? CodeBuffer()
         },
         read: (editor: CodeEditor) => editor.store,
         ownerMakes: true
@@ -820,6 +821,17 @@ public final class CodeEditor: Control, TextInputTarget {
     // How many times its edits hold the buffer (`holdEdits`).
     var holds: Int = 0
 
+    // The lines edited since the folds were last checked (`foldsMoved`), and
+    // whether they are to be as the edits held are let go.
+    let editedLines: CodeEditedLines = CodeEditedLines()
+    var foldsHeld: Bool = false
+
+    // Whether the decorations are to be put in order as the edits held are
+    // let go (`decorationsMoved`), and the lines with inlays measured then:
+    // what is measured before is without them (`CodeRowMap.holding`).
+    var decorationsHeld: Bool = false
+    var inlaysHeld: Bool = false
+
     // The cells across the long rows had runs for when last scrolled
     // (`window`).
     var windowLeft: Int = -1
@@ -1111,7 +1123,7 @@ public final class CodeEditor: Control, TextInputTarget {
     /// All of its text, for a caller who does not want the buffer
     /// (`sourceProperty`). Named for the file rather than `text`, which is
     /// what an element draws. Set to the text it has, it changes nothing: not
-    /// the caret, nor the undo.
+    /// the caret, nor the undo; a `\r\n` or a lone `\r` in it is a `\n`.
     public var source: String {
         get => store.text
         set => CodeEditor.sourceProperty.set(newValue, on: self)
@@ -1138,7 +1150,10 @@ public final class CodeEditor: Control, TextInputTarget {
         set => CodeEditor.autoFoldProperty.set(newValue, on: self)
     }
 
-    /// Whether the text cannot be changed (`isReadOnlyProperty`).
+    /// Whether the text cannot be changed (`isReadOnlyProperty`): by the
+    /// keys, by its own calls, or by an undo of its undo manager's, which
+    /// waits at an edit of the editor's until it can be. The buffer can still
+    /// be.
     public var isReadOnly: Bool {
         get => CodeEditor.isReadOnlyProperty.value(of: self)
         set => CodeEditor.isReadOnlyProperty.set(newValue, on: self)
@@ -1187,12 +1202,14 @@ public final class CodeEditor: Control, TextInputTarget {
             fitRows()
         }
 
-        if property === CodeEditor.autoFoldProperty {
+        if property === CodeEditor.autoFoldProperty || (property === CodeEditor.tabSizeProperty && autoFold && !collapsedMarks.isEmpty) {
+            // How deep a line is indented is told by the size of a tab.
             foldsChanged()
         } else if property === CodeEditor.wordWrapProperty || property === CodeEditor.wordWrapColumnProperty || property === CodeEditor.wrappingIndentProperty || property === CodeEditor.tabSizeProperty {
             refresh()
         } else if property === CodeEditor.isReadOnlyProperty {
             setState(.ReadOnly, isReadOnly)
+            undoEra?.isLocked = isReadOnly
             if isReadOnly {
                 cancelComposition()
                 if completing {
@@ -1248,6 +1265,10 @@ public final class CodeEditor: Control, TextInputTarget {
     /// caller that wants them all.
     public var rows: Int[] {
         get {
+            if holds > 0 {
+                settleEdits()
+            }
+
             var made: Int[] = []
             let count = rowMap.rowCount
             for row in 0..<count {
@@ -1262,6 +1283,10 @@ public final class CodeEditor: Control, TextInputTarget {
     /// wraps. Made of `rowMap` each time it is read, as `rows` is.
     public var rowStarts: Int[] {
         get {
+            if holds > 0 {
+                settleEdits()
+            }
+
             var made: Int[] = []
             let count = rowMap.rowCount
             for row in 0..<count {
@@ -1385,6 +1410,10 @@ public final class CodeEditor: Control, TextInputTarget {
         if batching > 0 {
             batched = true
             return
+        }
+
+        if holds > 0 {
+            settleEdits()
         }
 
         let columns = wrapColumns
@@ -2111,7 +2140,11 @@ public final class CodeEditor: Control, TextInputTarget {
 
         // First, since a line is measured with the inlays on it.
         if decor != none {
-            decorationsMoved()
+            if holds > 0 {
+                decorationsHeld = true
+            } else {
+                decorationsMoved()
+            }
         }
 
         rowMap.edited(change, store)
@@ -2143,16 +2176,13 @@ public final class CodeEditor: Control, TextInputTarget {
             displayEdited(change)
         }
 
-        if !givenMarks.isEmpty {
-            givenFoldsMoved()
-        }
-
-        if !collapsedMarks.isEmpty || rowMap.hidesAreas {
-            collapsedFoldsMoved(change)
-            // The rows hidden are counted over every line's: those of a
-            // batch held are measured first.
-            rowMap.settle(store)
-            hideFolds()
+        if !givenMarks.isEmpty || !collapsedMarks.isEmpty || rowMap.hidesAreas {
+            editedLines.add(change)
+            if holds > 0 {
+                foldsHeld = true
+            } else {
+                foldsMoved(change)
+            }
         }
 
         if let find = finder {
@@ -2306,6 +2336,26 @@ public final class CodeEditor: Control, TextInputTarget {
     // in after it does not grow it.
     fn rangeOf(_ fold: CodeFold) -> TextRange => TextRange(start: TextPosition(line: fold.start, column: 0), end: TextPosition(line: fold.end, column: store.length(of: fold.end)))
 
+    // The folds after an edit, or after a batch of them held (`holdEdits`),
+    // the lines they changed in `editedLines`: those given, those collapsed,
+    // and the rows they hide.
+    @inline(never)
+    fn foldsMoved(_ change: CodeChange? = none) {
+        if !givenMarks.isEmpty {
+            givenFoldsMoved()
+        }
+
+        if !collapsedMarks.isEmpty || rowMap.hidesAreas {
+            collapsedFoldsMoved(change)
+            // The rows hidden are counted over every line's: those of a
+            // batch held are measured first.
+            rowMap.settle(store)
+            hideFolds()
+        }
+
+        editedLines.clear()
+    }
+
     // The folds given, after the buffer moved them: one left on a single
     // line is no fold and goes, as does one that now starts where the one
     // before it does.
@@ -2329,14 +2379,13 @@ public final class CodeEditor: Control, TextInputTarget {
         }
     }
 
-    // The folds collapsed, after the buffer moved them through an edit: a
-    // given one keeps to its fold and goes with it; one of the indentation
+    // The folds collapsed, after the buffer moved them through an edit, or a
+    // batch of them where none is said: a given one keeps to its fold and goes with it; one of the indentation
     // whose lines the edit reached is worked out again, and goes where
     // there is no fold on its line any more — its lines would be hidden
     // with no arrow to bring them back.
-    fn collapsedFoldsMoved(_ change: CodeChange) {
-        let low = change.range.start.line
-        let high = change.end.line
+    fn collapsedFoldsMoved(_ change: CodeChange?) {
+        CodeWork.add(collapsedMarks.count)
         let auto = autoFold
         var kept = 0
         var last = -1
@@ -2344,12 +2393,12 @@ public final class CodeEditor: Control, TextInputTarget {
             let start = mark.range.start.line
             // One whose text was all taken out went with it.
             var keep = start != last && !mark.range.isEmpty
-            if keep && (!auto || reaches(mark, low, high)) {
+            if keep && (!auto || isReached(mark)) {
                 let was = mark.range.end.line
-                if let fold = auto ? refold(mark, change) : foldAt(start) {
+                if let fold = auto ? (change == none ? indentFold(start) : refold(mark, change!)) : foldAt(start) {
                     mark.range = rangeOf(fold)
                     // It would hide the line just written after it.
-                    keep = !(editing && was < low && fold.end >= low)
+                    keep = !(editing && editedLines.starts(after: was, by: fold.end))
                 } else {
                     keep = false
                 }
@@ -2386,13 +2435,14 @@ public final class CodeEditor: Control, TextInputTarget {
             return none
         }
 
-        let indent = store.indent(of: start)
         // The text before an edit that starts past the indent is as it
         // was, so the indent is.
-        if low < start || (low == start && change.range.start.column <= indent) {
+        if low < start || (low == start && change.range.start.column <= store.indent(of: start)) {
             return indentFold(start)
         }
 
+        let size = tabWidth
+        let indent = store.indentCells(of: start, tabSize: size)
         let was = mark.range.end.line
         let count = store.lineCount
         var line = low > start + 1 ? low : start + 1
@@ -2412,7 +2462,7 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             if !store.isBlank(line) {
-                if store.indent(of: line) <= indent {
+                if store.indentCells(of: line, tabSize: size) <= indent {
                     break
                 }
 
@@ -2425,11 +2475,12 @@ public final class CodeEditor: Control, TextInputTarget {
         return end > start ? CodeFold(start: start, end: end) : none
     }
 
-    // Whether an edit of the lines from `low` to `high` reaches what the
-    // indentation fold on a line is: its first line, a line inside it, or
-    // the first line after it not blank, which is where it stops.
-    fn reaches(_ mark: TrackedRange, _ low: Int, _ high: Int) -> Bool {
-        if high < mark.range.start.line {
+    // Whether the lines edited reach what the indentation fold on a line
+    // is: its first line, a line inside it, or the first line after it not
+    // blank, which is where it stops.
+    fn isReached(_ mark: TrackedRange) -> Bool {
+        let start = mark.range.start.line
+        if !editedLines.touches(start, store.lineCount) {
             return false
         }
 
@@ -2439,7 +2490,7 @@ public final class CodeEditor: Control, TextInputTarget {
             stop += 1
         }
 
-        return low <= stop
+        return editedLines.touches(start, stop)
     }
 
     // Every collapsed fold checked against the folds there are now: after
@@ -2547,18 +2598,35 @@ public final class CodeEditor: Control, TextInputTarget {
             return indentFold(line)
         }
 
-        for mark in givenMarks {
-            let start = mark.range.start.line
-            if start == line {
-                return CodeFold(start: line, end: mark.range.end.line)
-            }
-
-            if start > line {
-                break
+        let index = CodeEditor.first(givenMarks, from: line)
+        if index < givenMarks.count {
+            let range = givenMarks[index].range
+            if range.start.line == line {
+                return CodeFold(start: line, end: range.end.line)
             }
         }
 
         return none
+    }
+
+    // Where the first of some folds, in order, that starts on a line or
+    // after it is, found by halves: how many there are for none.
+    static fn first(_ marks: TrackedRange[], from line: Int) -> Int {
+        var low = 0
+        var high = marks.count
+        var looked = 0
+        while low < high {
+            looked += 1
+            let middle = (low + high) / 2
+            if marks[middle].range.start.line < line {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        CodeWork.add(looked)
+        return low
     }
 
     // Whether a fold starts on a line, which the gutter asks of each row:
@@ -2579,7 +2647,8 @@ public final class CodeEditor: Control, TextInputTarget {
             next += 1
         }
 
-        return next < count && store.indent(of: next) > store.indent(of: line)
+        let size = tabWidth
+        return next < count && store.indentCells(of: next, tabSize: size) > store.indentCells(of: line, tabSize: size)
     }
 
     // The fold of the indentation on a line: it and the lines after it
@@ -2593,11 +2662,12 @@ public final class CodeEditor: Control, TextInputTarget {
             return none
         }
 
-        let indent = store.indent(of: line)
+        let size = tabWidth
+        let indent = store.indentCells(of: line, tabSize: size)
         var end = line
         for next in line + 1..<count {
             if !store.isBlank(next) {
-                if store.indent(of: next) <= indent {
+                if store.indentCells(of: next, tabSize: size) <= indent {
                     break
                 }
 
@@ -2610,21 +2680,8 @@ public final class CodeEditor: Control, TextInputTarget {
 
     // Where in the collapsed folds the one starting on a line is, or -1.
     fn collapsedIndex(_ line: Int) -> Int {
-        var index = 0
-        for mark in collapsedMarks {
-            let start = mark.range.start.line
-            if start == line {
-                return index
-            }
-
-            if start > line {
-                break
-            }
-
-            index += 1
-        }
-
-        return -1
+        let index = CodeEditor.first(collapsedMarks, from: line)
+        return index < collapsedMarks.count && collapsedMarks[index].range.start.line == line ? index : -1
     }
 
     /// Whether the fold that starts on a line is collapsed.
@@ -3177,8 +3234,7 @@ public final class CodeEditor: Control, TextInputTarget {
         let typing = typed && !hasSelection && !inserted.contains("\n") && !inserted.contains("\r")
         let edit = begin()
         editing = true
-        let at = deleteSelection()
-        let end = put(inserted, at: at)
+        let end = put(inserted, over: selection)
         if isCalledOff {
             return
         }
@@ -3286,7 +3342,7 @@ public final class CodeEditor: Control, TextInputTarget {
             return false
         }
 
-        let pasted = board!.read().replacing("\r\n", with: "\n").replacing("\r", with: "\n")
+        let pasted = CodeBuffer.unified(board!.read())
         if !others.isEmpty {
             pasteEach(pasted)
         } else {
@@ -3357,20 +3413,6 @@ public final class CodeEditor: Control, TextInputTarget {
         return at
     }
 
-    // Selects from the caret to a place and takes that out; a selection
-    // that is there already is what goes.
-    fn erase(to position: TextPosition) {
-        if !hasSelection {
-            if position == place {
-                return
-            }
-
-            self.move(to: position, extending: true)
-        }
-
-        erase(forward: false)
-    }
-
     // ---- Undo --------------------------------------------------------------------
 
     /// Undoes the last edit on its undo manager (`findUndoManager()`, or its
@@ -3386,7 +3428,7 @@ public final class CodeEditor: Control, TextInputTarget {
     /// ```
     @discardable
     public fn undo() -> Bool {
-        if isReadOnly {
+        if isReadOnly || isDisabled {
             return false
         }
 
@@ -3402,7 +3444,7 @@ public final class CodeEditor: Control, TextInputTarget {
     /// Redoes the last edit undone; whether there was one.
     @discardable
     public fn redo() -> Bool {
-        if isReadOnly {
+        if isReadOnly || isDisabled {
             return false
         }
 
@@ -3415,11 +3457,13 @@ public final class CodeEditor: Control, TextInputTarget {
         return stack.redo()
     }
 
-    /// Whether `undo()` would undo something now.
-    public var canUndo: Bool => !isReadOnly && (undoStack?.canUndo ?? false)
+    /// Whether `undo()` would undo something now: not in a read-only or a
+    /// disabled one.
+    public var canUndo: Bool => !isReadOnly && !isDisabled && (undoStack?.canUndo ?? false)
 
-    /// Whether `redo()` would redo something now.
-    public var canRedo: Bool => !isReadOnly && (undoStack?.canRedo ?? false)
+    /// Whether `redo()` would redo something now: not in a read-only or a
+    /// disabled one.
+    public var canRedo: Bool => !isReadOnly && !isDisabled && (undoStack?.canRedo ?? false)
 
     // Where its edits are recorded: the nearest manager, else its own
     // stack, if it has made one.
@@ -3490,6 +3534,10 @@ public final class CodeEditor: Control, TextInputTarget {
             store.release()
         }
 
+        foldsHeld = false
+        decorationsHeld = false
+        inlaysHeld = false
+        editedLines.clear()
         rowMap.letGo()
     }
 
@@ -3664,6 +3712,16 @@ public final class CodeEditor: Control, TextInputTarget {
         return endStep(step, store.replace(from: start, to: finish, with: text))
     }
 
+    // Puts text in place of a range, as one edit of the buffer whatever of the
+    // two there is; where it ends.
+    fn put(_ text: String, over range: TextRange) -> TextPosition {
+        if range.isEmpty {
+            return text.isEmpty ? range.start : put(text, at: range.start)
+        }
+
+        return text.isEmpty ? take(from: range.start, to: range.end) : swap(from: range.start, to: range.end, for: text)
+    }
+
     // Whether an edit recorded is of a text that is no longer there: the
     // buffer was changed by something else since, or is another.
     //
@@ -3692,6 +3750,7 @@ public final class CodeEditor: Control, TextInputTarget {
             }
 
             let made = UndoEra()
+            made.isLocked = isReadOnly
             undoEra = made
             return made
         }
@@ -3827,8 +3886,9 @@ public final class CodeEditor: Control, TextInputTarget {
     }
 
     // Many edits from here to `releaseEdits`, where there are many: the lines
-    // measured once each when every one is made (#431), and the ranges tracked
-    // moved once through all of them (`CodeBuffer.hold`).
+    // measured once each when every one is made (#431), the ranges tracked
+    // moved once through all of them (`CodeBuffer.hold`), the decorations put
+    // in order once, and the folds checked and their rows hidden once.
     fn holdEdits(_ many: Bool) {
         if many {
             holds += 1
@@ -3841,7 +3901,49 @@ public final class CodeEditor: Control, TextInputTarget {
         if many {
             holds -= 1
             store.release()
+            if holds > 0 {
+                rowMap.release(store)
+                return
+            }
+
+            // First, since a line is measured with the inlays on it.
+            settleDecorations()
             rowMap.release(store)
+            if inlaysHeld {
+                inlaysHeld = false
+                if let held = decor {
+                    for set in held.sets {
+                        rowMap.remeasure(set.inlayLines, store)
+                    }
+                }
+            }
+
+            if foldsHeld {
+                foldsHeld = false
+                foldsMoved()
+            }
+        }
+    }
+
+    // The decorations put in order, where that waits for the edits held.
+    @inline(never)
+    fn settleDecorations() {
+        if decorationsHeld {
+            decorationsHeld = false
+            inlaysHeld = true
+            decorationsMoved()
+        }
+    }
+
+    // What waits for the edits held to be let go, done now: something shows
+    // or reads the text between two of them.
+    @inline(never)
+    fn settleEdits() {
+        settleDecorations()
+        rowMap.settle(store)
+        if foldsHeld {
+            foldsHeld = false
+            foldsMoved()
         }
     }
 
@@ -4360,13 +4462,39 @@ public final class CodeEditor: Control, TextInputTarget {
                 return point(given, here, across: origin.x + self.across(rowAt(at), at) - here.x)
             }
 
-            let left = origin.x + F32(cellsAcross(row, place.line, place.column)) * characterWidth
-            let wide = F32(CodeBuffer.cells(composing, to: composing.count, tabSize: tabWidth)) * characterWidth
-            across = across > left + wide ? across - wide : (across > left ? left : across)
+            across = besideComposition(row, across)
         }
 
         cancelComposition()
         return point(given, here, across: across - here.x)
+    }
+
+    // How wide what is composed is, on a row whose letters are at their cells.
+    var composedWidth: F32 => F32(CodeBuffer.cells(composing, to: composing.count, tabSize: tabWidth)) * characterWidth
+
+    // How far across the composition's row a point would be without it, where
+    // the row's letters are at their cells.
+    private fn besideComposition(_ row: Int, _ x: F32) -> F32 {
+        let left = scroller.content.bounds.x + F32(cellsAcross(row, place.line, place.column)) * characterWidth
+        let wide = composedWidth
+        return x > left + wide ? x - wide : (x > left ? left : x)
+    }
+
+    // The place in the text nearest a point as it is drawn, what is composed
+    // among it, which goes on being composed.
+    fn drawnPosition(at given: PointF) -> TextPosition {
+        let here = localPoint(given)
+        let row = isComposing ? rowAt(place) : -1
+        let origin = scroller.content.bounds
+        if row < 0 || Int(((here.y - origin.y) / rowHeight).floor()) != row {
+            return position(local: here.x, here.y)
+        }
+
+        if let order = order(ofRow: row) {
+            return store.clamp(hit(order, here.x - origin.x).0)
+        }
+
+        return position(local: besideComposition(row, here.x), here.y)
     }
 
     // A point of the surface moved by so much along the lines, `here` being
@@ -4598,6 +4726,10 @@ public final class CodeEditor: Control, TextInputTarget {
         }
 
         if args.phase == .Down && args.button == .Secondary && !args.device.isDirect {
+            if isText(event.source) && !gutter.contains(event.source) {
+                pressedForMenu(x: args.x, y: args.y)
+            }
+
             showContextMenu(at: args.point)
             event.handled = true
             return
@@ -4694,6 +4826,21 @@ public final class CodeEditor: Control, TextInputTarget {
 
             event.handled = true
         }
+    }
+
+    // A secondary press on the text: what the menu does is done where it was
+    // opened, so the caret goes there, but where that is in or at the edge of
+    // what a caret selects, as in VS Code.
+    private fn pressedForMenu(x: F32, y: F32) {
+        let point = isComposing ? pressComposing(x: x, y: y) : PointF(x: x, y: y)
+        let at = position(at: point)
+        for each in selections {
+            if at >= each.range.start && at <= each.range.end {
+                return
+            }
+        }
+
+        move(toPoint: point)
     }
 
     // Another buffer: what is dragged was of the last one.
