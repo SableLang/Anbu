@@ -72,8 +72,9 @@ sable fmt --check
   `sable test --affected origin/master` selects the test modules of the
   units your branch changed (commits, staged and unstaged edits, new files)
   and of every unit depending on them; `--list` says which and why. A pull
-  request's CI runs the same selection, and master's CI runs everything after
-  the merge. While developing, a filter (`sable test <TestClass>`) is enough.
+  request's CI runs the same selection, with the doc examples on Linux alone,
+  and master's CI runs everything after the merge and, on every system, each
+  night. While developing, a filter (`sable test <TestClass>`) is enough.
 - A change to `package.sb`, `sable.lock` or `sable-toolchain` selects every
   test. That is the one case where the whole suite runs, and it does so
   through `--affected` too.
