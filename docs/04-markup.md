@@ -96,7 +96,7 @@ White space beside other text is part of that text, and is shown as the
 @param title: String
 @param size: Int = 2
 @param note: String?
-<tile>@title, @size, @(note ?? "no note")</tile>
+<label>@title, @size, @(note ?? "no note")</label>
 ```
 
 ## Components
@@ -109,11 +109,12 @@ list where there are none.
 ```xml
 @component Greeting
 @param name: String
-<greeting>Hello, @name</greeting>
+<label>Hello, @name</label>
 ```
 
 The element of a component has the component's name as its tag, which is what a
-sheet selects. `@tag` gives it another.
+sheet selects. `@tag` gives it another. A plain element in a document that is
+spelled like a component gives warning `M326`.
 
 ```xml
 @component CommandMenu
@@ -311,10 +312,10 @@ A component shows what its tag holds where its `<slot/>` is. An element with a
 
 ```xml
 @component Frame
-<frame>
+<article>
     <header><slot name="header"/></header>
     <slot/>
-</frame>
+</article>
 ```
 
 A `<template>` is made once for each item, by the control or the component it
@@ -362,7 +363,7 @@ each one to a PNG.
 ```xml
 @component Price
 @param amount: Int
-<price>@amount kr</price>
+<label>@amount kr</label>
 
 @preview "Large" (width: 120, height: 40) { amount: 12000 }
 ```
