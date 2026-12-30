@@ -15,7 +15,8 @@ import Sable.Drawing
 // hit, in passes. Of items there may be as many as there are elements, so
 // they are not kept: one is under a block after it only where something is
 // past the box it is in, or a block over the one before it, and the arrange
-// pass keeps those (`DocumentStacking.strays`).
+// pass keeps those (`DocumentStacking.strays`); or where its shadow is, and
+// what casts one is among those that may.
 //
 // Not looked for is a block brought back over one of them, past another
 // that is clear of it, by a negative margin: only the first of a run of
@@ -65,6 +66,53 @@ extension Document {
                 markStray(element, state)
             }
         }
+
+        if !state.places.isEmpty {
+            state.places = [:]
+        }
+    }
+
+    // Where the children of an element are that a walk over them has to look
+    // at, found once however many walks there are.
+    @inline(never)
+    fn places(in owner: Element) -> FlowPlaces {
+        let state = stackingMade()
+        if let known = state.places[owner.layoutId.index] {
+            return known
+        }
+
+        let count = owner.childCount
+        let isItems = holdsItems(owner)
+        var made = FlowPlaces()
+        made.nextPassed.append(repeating: count, count: count + 1)
+        made.nextFlowing.append(repeating: count, count: count + 1)
+        made.lastUnfloated.append(repeating: -1, count: count)
+        for at in 0..<count {
+            besideLooked += 1
+            let child = owner.child(at: at)
+            let isThere = child.surfaceLink == none && !child.paint.undrawn && child.layoutId.isValid
+            let layer = !isThere || isItems ? .Atomic : flowLayer(of: child)
+            // For now, whether it is one of them at all.
+            made.nextPassed[at] = isPassed(layer) ? at : count
+            made.nextFlowing[at] = isPassed(layer) || layer == .Float ? at : count
+            made.lastUnfloated[at] = isThere && layer != .Float ? at : at > 0 ? made.lastUnfloated[at - 1] : -1
+        }
+
+        var at = count - 1
+        while at >= 0 {
+            if made.nextPassed[at] == count {
+                made.nextPassed[at] = made.nextPassed[at + 1]
+            }
+
+            if made.nextFlowing[at] == count {
+                made.nextFlowing[at] = made.nextFlowing[at + 1]
+            }
+
+            at -= 1
+        }
+
+        state.places[owner.layoutId.index] = made
+        return made
     }
 
     // Marks the element whose content an `inline` box or a float is painted
@@ -75,12 +123,14 @@ extension Document {
         }
 
         let layer = paintLayer(of: element)
-        if layer != .Inline && layer != .Float {
-            return
+        let reach = PaintReach(element, isFloat: layer == .Float)
+        if layer == .Inline || layer == .Float {
+            spread(reach, from: element, layer == .Inline ? meets(reach, in: element, from: -2, 0) : .None, state)
         }
 
-        let reach = PaintReach(element, isFloat: layer == .Float)
-        spread(reach, from: element, layer == .Inline ? meets(reach, in: element, from: -2, 0) : .None, state)
+        if reach.isWider {
+            markAround(element, reach, state)
+        }
     }
 
     // Marks the element whose content is split where what reaches meets what
@@ -140,9 +190,9 @@ extension Document {
 
     // Whether an element is placed, at `rect`, past the box it is in or over
     // the block before it: asked of each as it is placed, in a document with
-    // blocks.
+    // blocks. `runs` is what those before it found that had far to look.
     @inline(never)
-    fn isStray(_ element: Element, _ rect: RectF) -> Bool {
+    fn isStray(_ element: Element, _ rect: RectF, _ runs: inout [Int: FlowRun]) -> Bool {
         guard element.surfaceLink == none, let owner = element.parentLink else {
             return false
         }
@@ -157,21 +207,40 @@ extension Document {
 
         // Past what is no block before it: a float, what is out of flow, and
         // what has no size.
-        var at = element.position - 1
+        let last = element.position - 1
+        let near = last - FlowRun.short
+        var run: FlowRun? = none
+        var at = last
         while at >= 0 {
-            let before = owner.child(at: at)
-            at -= 1
-            if before.surfaceLink != none || !before.layoutId.isValid || before.box.width == 0 || before.box.height == 0 {
-                continue
+            if at <= near {
+                if at == near {
+                    run = runs[owner.layoutId.index]
+                }
+
+                if let known = run, at <= known.end {
+                    // As one before it found, whose siblings are all placed.
+                    at = known.block
+                    break
+                }
             }
 
-            let flow = layout.flow(of: before.layoutId)
-            if flow.float == .None && flow.position != .Absolute {
-                return Document.overlap(before.box, rect)
+            besideLooked += 1
+            let before = owner.child(at: at)
+            if before.surfaceLink == none && before.layoutId.isValid && before.box.width != 0 && before.box.height != 0 {
+                let flow = layout.flow(of: before.layoutId)
+                if flow.float == .None && flow.position != .Absolute {
+                    break
+                }
             }
+
+            at -= 1
         }
 
-        return false
+        if at <= near {
+            runs[owner.layoutId.index] = FlowRun(end: last, block: at)
+        }
+
+        return at >= 0 && Document.overlap(owner.child(at: at).box, rect)
     }
 
     // Whether any of a rectangle is outside another.
@@ -195,6 +264,14 @@ extension Document {
             markUnder(element, state)
         }
 
+        markAround(element, reach, state)
+    }
+
+    // Splits the order where an atomic box, which is painted whole, meets a
+    // block after it with what reaches out of an element: that box itself, or
+    // something in it.
+    fn markAround(_ element: Element, _ reach: PaintReach, _ state: DocumentStacking) {
+        let whole = reach.box
         var node = element
         while let owner = node.parentLink {
             if !owner.layoutId.isValid || node.surfaceLink != none {
@@ -210,7 +287,7 @@ extension Document {
             }
 
             // What clips it is a stray of its own where it is past its box.
-            if owner.paint.clips || (layout.flow(of: owner.layoutId).display.generatesBox && !Document.isPast(element.box, owner.box)) {
+            if owner.paint.clips || (layout.flow(of: owner.layoutId).display.generatesBox && !Document.isPast(whole, owner.box)) {
                 return
             }
 
@@ -266,8 +343,10 @@ extension Document {
         let isItems = holdsItems(owner)
         let start = pair == none ? 0 : -2
         var at = end
+        var skipped = 0
         while at > start {
             at -= 1
+            besideLooked += 1
             guard let child = GeneratedPair.ordered(owner, pair, at) else {
                 continue
             }
@@ -297,6 +376,11 @@ extension Document {
                     }
                 } else if layer == .Block && child.box.width > 0 && child.box.height > 0 {
                     return false
+                }
+            } else {
+                skipped += 1
+                if skipped > FlowPlaces.short && at > 0 && at < owner.childCount {
+                    at = places(in: owner).lastUnfloated[at - 1] + 1
                 }
             }
         }
@@ -328,7 +412,18 @@ extension Document {
         // A `while`: a `for` costs each element drawn a few instructions more.
         var at = pair == none && from < 0 ? 0 : from
         var met = PaintSplit.None
+        var skipped = 0
         while at < end {
+            besideLooked += 1
+            if skipped > FlowPlaces.short && at >= 0 && at < owner.childCount {
+                let known = places(in: owner)
+                let next = reach.isFloat ? known.nextPassed[at] : known.nextFlowing[at]
+                if next > at {
+                    at = next
+                    continue
+                }
+            }
+
             guard let child = GeneratedPair.ordered(owner, pair, at) else {
                 at += 1
                 continue
@@ -341,6 +436,7 @@ extension Document {
 
             let layer = flowLayer(of: child)
             if layer == .Atomic {
+                skipped += 1
                 continue
             }
 
@@ -349,6 +445,7 @@ extension Document {
                     return .Draws
                 }
 
+                skipped += 1
                 continue
             }
 
