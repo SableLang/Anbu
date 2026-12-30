@@ -25,6 +25,7 @@ def in_us(text, path="lib/a.sb"):
 class USSpelling(unittest.TestCase):
     def test_a_word_is_found_in_a_name_and_keeps_its_case(self):
         for british, american in [
+            ("focussed, focusses, focussing, refocussed", "focused, focuses, focusing, refocused"),
             ("isCancelled", "isCanceled"), ("colour_count", "color_count"), ("SABLE_OPTIMISED", "SABLE_OPTIMIZED"), ("JpegColour", "JpegColor"),
             ("SIMDVectorised", "SIMDVectorized"), ("unspecialised", "unspecialized"), ("Initialisers", "Initializers"), ("greyLevel", "grayLevel"),
             ("Devirtualise.sb", "Devirtualize.sb"), ("millimetres", "millimeters"), ("fulfil", "fulfill"), ("misspelt", "misspelled"), ("5 per cent", "5 percent"), ("mitred, noughts, respelt, chequerboard", "mitered, zeros, respelled, checkerboard"),
@@ -35,6 +36,7 @@ class USSpelling(unittest.TestCase):
     def test_a_word_that_is_right_stays(self):
         for word in ["precise", "raised", "exercise", "promise", "advertised", "otherwise", "likewise", "noise", "surprised", "madvise", "four", "hour", "contour",
                      "cancellation", "cancellable", "controlled", "installed", "called", "enrolled", "fulfilled", "analyses", "towards", "dialogue",
+                     "greyhound", "greyhounds", "exchequer", "exchequers", "focusscope", "focusstyle", "Greyhound", "EXCHEQUER", "focuss",
                      "sameTree", "unmetRequirement", "genres", "programmer", "programmed", "realIsEqual", "unitIsEven", "kerberos", "spelter", "discs", "emphasis"]:
             self.assertEqual(in_us(word), word)
         for word in """advertise advise appraise apprise arise bruise chastise chemise circumcise clockwise comprise compromise concise cruise demise
