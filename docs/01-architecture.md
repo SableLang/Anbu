@@ -9,7 +9,7 @@ that way, and each is a module here with the other side elsewhere:
 |---|---|---|
 | drawing | `Anbu.Draw`: the draw list, and a software back end over `Sable.Drawing` | the GPU back end, `platform-ui` in [SableLang/Platform](https://github.com/SableLang/Platform) |
 | input | `Anbu.Input`: the event types, as data | the devices that raise them, in SableLang/Platform |
-| windowing | `Surface`, a document's place on a window; `WindowRequest`; and the `Window` and `WindowHost` protocols a host conforms to (#199). Nothing here opens a window | the window host, `platform-ui` in SableLang/Platform, and `platform-ui-desktop` for the desktop |
+| windowing | `Surface`, a document's place on a window; `WindowRequest`, and `PopupRequest` for one that is a popup (a menu, a list, a calendar past its window's edge: #4117); and the `Window` and `WindowHost` protocols a host conforms to (#199). Nothing here opens a window | the window host, `platform-ui` in SableLang/Platform, and `platform-ui-desktop` for the desktop |
 
 A dependency may point from SableLang/Platform, or from an engine such as
 [SableLang/Engine](https://github.com/SableLang/Engine), at Anbu. None
