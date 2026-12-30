@@ -3,7 +3,8 @@
 A sheet is an `.acss` file: CSS, read by Anbu's own parser. A program loads
 one with `Document.load(_:)`, a control brings its own, and a component has
 one in its `<style>`. [The architecture page](01-architecture.md) lists the
-CSS modules and the level of each that is the target.
+CSS modules and the level of each that is the target. Classes such as `p-4`,
+which no sheet has to declare, are on [their own page](08-utilities.md).
 
 ```css
 :root { --accent: #3366cc; font-family: Helvetica, Arial; }
@@ -57,8 +58,24 @@ card {
 ## Which selectors are read
 
 Type, class, id and attribute selectors, `*`, `&`, the combinators `>`, `+`,
-`~` and the descendant's space, and `::before`, `::after`, `::placeholder`,
-`::part()` and `::slotted()`. Of the pseudo-classes, these:
+`~` and the descendant's space. Of the pseudo-elements, these:
+
+<!-- begin: pseudo-elements -->
+
+`::after`, `::before`, `::marker`, `::part`, `::slotted`
+
+<!-- end: pseudo-elements -->
+
+Any other is refused, `::placeholder` among them, and the rule goes with it.
+A field's placeholder is an element of its own, `field-placeholder`, and
+`:placeholder-shown` matches the field while it shows one:
+
+```css
+textbox field-placeholder { color: gray; }
+textbox:placeholder-shown { border-color: gray; }
+```
+
+Of the pseudo-classes, these:
 
 <!-- begin: pseudo-classes -->
 

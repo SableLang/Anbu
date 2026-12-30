@@ -145,6 +145,8 @@ has the syntax and the three lines, and
 - [Markup](docs/04-markup.md): each construct with an example
 - [The controls](docs/05-controls.md): their tags and properties
 - [Charts](docs/06-charts.md): the kinds of series
+- [Utility classes](docs/08-utilities.md): `p-4`, `hover:bg-blue-500`, `@theme`
+  and `@apply`, and what differs from Tailwind
 - [Reading files](docs/07-reading.md): how a reader tells of damage, and what limits it has
 - [Architecture](docs/01-architecture.md), and
   [how a type declares a property](docs/02-properties.md)

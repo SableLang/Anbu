@@ -28,7 +28,7 @@ a key there is not, is left out and named in the answer.
 | `ChartData.csv` | thrown, `CsvError` | line and column |
 | `GeoJson.read`, `TopoJson.read` | thrown, `GeoError` | line and column of JSON that is broken; what is wrong with a map that is not one |
 | `DockLayout.load` | thrown, `YamlError` | line and column |
-| `KeyMapYaml.read`, `readPreset` | thrown, `KeyMapYamlError` | line and column; the commands left out are the answer |
+| `KeyMapYaml.read`, `readPreset` | thrown, `KeyMapYamlError`, for an empty name of a preset too | line and column; the commands left out are the answer |
 | `ImageTable.add` | thrown, `ImageError` | the kind of mistake; line and column of an SVG |
 | `MarkupTemplate.parse` | kept as `diagnostics` | line, column and a code |
 | `SelectorParser.parse` | kept as `diagnostics` | line, column and a code |
@@ -47,7 +47,7 @@ told as damage is, unless the table says otherwise.
 | AXML | elements 256 (`AxmlParser.deepest`), interpolations 64 | none |
 | Markdown | 100 to read, 40 to show; deeper blocks are shown at that depth | none |
 | snippets | 500 | 1,000,000 steps of a transform (`CodeSnippetTransform.stepLimit`) |
-| JSON: `ChartJson`, `ChartData.json`, `GeoJson`, `TopoJson` | 512, the toolchain's | `ChartData`: 1,000,000 cells filled in for short rows (`ChartData.mostFilled`; the rows left out are counted, `leftOutRows`). `TopoJson`: 16 positions made for each one read, or 100,000 |
+| JSON: `ChartJson`, `ChartData.json`, `GeoJson`, `TopoJson` | 512, the toolchain's | `ChartData`: 1,000,000 cells filled in for short rows (`ChartData.mostFilled`; the rows left out are counted, `leftOutRows`). `ChartJson`: 10,000 warnings (`ChartJson.mostWarnings`; one more counts the others), each path with at most 200 bytes of a key. `TopoJson`: 16 positions made for each one read, or 100,000 |
 | CSV: `ChartData.csv` | does not nest | the same 1,000,000 cells |
 | YAML: `DockLayout`, `KeyMapYaml` | 256, the toolchain's | 100,000 nodes from aliases, the toolchain's |
 | images: `ImageTable.add` | an SVG's, the toolchain's | 16,384 pixels a side and 268,435,456 bytes of pixels, unless `ImageTable.limits` says otherwise |
