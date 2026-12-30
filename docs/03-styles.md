@@ -3,7 +3,8 @@
 A sheet is an `.acss` file: CSS, read by Anbu's own parser. A program loads
 one with `Document.load(_:)`, a control brings its own, and a component has
 one in its `<style>`. [The architecture page](01-architecture.md) lists the
-CSS modules and the level of each that is the target.
+CSS modules and the level of each that is the target. Classes such as `p-4`,
+which no sheet has to declare, are on [their own page](08-utilities.md).
 
 ```css
 :root { --accent: #3366cc; font-family: Helvetica, Arial; }
