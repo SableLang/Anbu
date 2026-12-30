@@ -493,18 +493,22 @@ import `Anbu.Charts.Geo`.
   |---|---|---|---|
   | css-syntax | 3 | CRD | tokenizing and parsing. **There is no Level 4.** |
   | selectors | 4 | WD | `:is()`, `:where()`, `:has()`, `nth-child(… of …)`; Level 5 (FPWD) tracked |
-  | css-cascade | 5 | CR | `@layer`; Level 6 (WD) for the scoped cascade |
+  | css-cascade | 5 | CR | `@layer`; Level 6 (WD) for `@scope` and the scoped cascade |
   | css-nesting | 1 | WD | nested rules and `&` |
-  | css-scoping | 1 | FPWD | `@scope`; `:host`, `:host()` and `::slotted()` in a component's `<style>` |
+  | css-scoping | 1 | FPWD | `:host`, `:host()` and `::slotted()` in a component's `<style>` |
   | css-shadow-parts | 1 | WD | `::part()` into a component |
   | css-contain | 3 | WD | container queries, `@container` |
   | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
-  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`; Level 5 (WD) tracked |
-  | css-color | 4 | CRD | `oklch()`, `oklab()`; Level 5 (WD) for `color-mix()`; relative colors are not read yet |
+  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`, `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`; Level 5 (WD) tracked |
+  | css-color | 4 | CRD | `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`; Level 5 (WD) for `color-mix()` and `light-dark()`; relative colors are not read yet |
+  | css-color-adjust | 1 | CR | `color-scheme` |
   | css-properties-values-api | 1 | WD | `@property` |
   | css-transitions | 2 | WD | `@starting-style`, after `display: none` too; `allow-discrete` on `display` |
-  | css-lists | 3 | WD | `list-style-*`, `::marker` and the counters, without an image for a marker |
+  | css-animations | 1 | WD | `@keyframes`, `animation-*` |
+  | css-easing | 1 | CRD | `cubic-bezier()`, `steps()` and the keywords; Level 2 (FPWD) for `linear()`; `spring()` is Anbu's own |
+  | css-transforms | 1 | CR | `transform`; Level 2 (WD) for the 3D functions, drawn flat, without `matrix3d()`, `perspective()` and a turn about a slanted axis |
+  | css-lists | 3 | WD | `list-style-*`, `::marker` and the counters; the image of a marker is a `url()`, not a gradient |
   | css-counter-styles | 3 | CR | `@counter-style`, without an image for a symbol |
 
   A declaration of a value its property surely does not take
