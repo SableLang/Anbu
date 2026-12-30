@@ -7,10 +7,11 @@
 # out. Nothing here runs anything from the clone — the files are read by awk
 # and nothing else.
 #
-# What is extracted, from the three helpers WPT's
+# What is extracted, from the helpers WPT's
 # css/support/parsing-testcommon.js declares:
 #
 #   test_valid_selector(s) / test_invalid_selector(s)  -> selectors.tsv
+#   test_valid_forgiving_selector(s)                   -> selectors.tsv
 #   test_valid_rule(r)     / test_invalid_rule(r)      -> rules.tsv
 #   test_valid_value(p, v) / test_invalid_value(p, v)  -> values.tsv
 #
@@ -30,7 +31,7 @@
 # per-property parser's (#7), fetched here so that one script fetches the
 # suite once.
 #
-# ⚠ These three helpers are every generic parsing case WPT has for the
+# ⚠ These helpers are every generic parsing case WPT has for the
 # modules in #6's table. '@media' is tested there through CSSOM
 # ('matchMedia(…)'), which is behavior and not parse data, and its parsing
 # is covered by AcssParserTests instead. '@container' and '@supports' are
