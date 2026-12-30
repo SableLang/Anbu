@@ -28,7 +28,7 @@ a key there is not, is left out and named in the answer.
 | `ChartData.csv` | thrown, `CsvError` | line and column |
 | `GeoJson.read`, `TopoJson.read` | thrown, `GeoError` | line and column of JSON that is broken; what is wrong with a map that is not one |
 | `DockLayout.load` | thrown, `YamlError` | line and column |
-| `KeyMapYaml.read`, `readPreset` | thrown, `KeyMapYamlError` | line and column; the commands left out are the answer |
+| `KeyMapYaml.read`, `readPreset` | thrown, `KeyMapYamlError`, for an empty name of a preset too | line and column; the commands left out are the answer |
 | `ImageTable.add` | thrown, `ImageError` | the kind of mistake; line and column of an SVG |
 | `MarkupTemplate.parse` | kept as `diagnostics` | line, column and a code |
 | `SelectorParser.parse` | kept as `diagnostics` | line, column and a code |
