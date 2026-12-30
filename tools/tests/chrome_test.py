@@ -122,6 +122,27 @@ class ChromeTest(unittest.TestCase):
                     missing.write_bytes(kept)
                     self.assertEqual(out.read_text(), "the old one")
 
+    def test_a_chrome_that_is_named_and_not_there_is_not_replaced(self):
+        out = self.root / "out.tsv"
+        out.write_text("the old one")
+        folder = self.root / "Chrome.app"
+        folder.mkdir()
+        for script in MEASURING:
+            for named in ("/no/such/chrome", str(folder)):
+                with self.subTest(script, named=named):
+                    done = self.run_script(script, "--chrome", named, "--out", str(out))
+                    self.assertEqual(done.returncode, 1, done.stdout)
+                    self.assertIn("--chrome names no program that can be run: " + named, done.stderr)
+                    self.assertEqual(out.read_text(), "the old one")
+        working, self.browser = self.browser, self.root / "gone"
+        done = self.run_script("floats/measure.py", "--out", str(out))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("CHROME names no program that can be run: " + str(self.browser), done.stderr)
+        self.assertEqual(out.read_text(), "the old one")
+        # The one given is asked, whatever CHROME names.
+        done = self.run_script("floats/measure.py", "--chrome", str(working), "--out", str(out))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_a_chrome_that_says_no_version_is_refused(self):
         self.browser.write_text("#!/bin/sh\necho hello\n")
         done = self.run_script("painting/scenes.py")
