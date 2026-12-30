@@ -36,6 +36,56 @@ letter is one that a selector can match. An attribute with no value is `true`.
 <label title="@name">@name has @(count * 2) wheels</label>
 ```
 
+Without parentheses an expression is a name and the members, calls and indexes
+right after it. Anything else ends it and is text: an operator, a space, a
+mark at the end of a sentence. With `1`, `2` and `Ada` this shows
+`1 + 2 is 3, Ada!`:
+
+```xml
+@param a: Int
+@param b: Int
+@param name: String
+<sum>@a + @b is @(a + b), @name!</sum>
+```
+
+`@@` is an at sign, in text and in an attribute.
+
+```xml
+@param owner: String
+<footer>@owner, me@@example.com</footer>
+```
+
+## Comments
+
+`<!-- … -->` is a comment between tags and in text. After a header, on its
+line, Sable's `// …` and `/* … */` are comments too.
+
+```xml
+<!-- The title of a page. -->
+@param title: String // what it is called
+@param size: Int /* in pages */ = 1
+<heading>
+    <!-- Its number of pages is not shown. -->
+    @title
+</heading>
+```
+
+## White space
+
+White space alone is no text where it has a line break in it, so a document can
+be indented. On one line it is text: here there is a space between the two
+names, and nothing before the year.
+
+```xml
+<person>
+    <b>Ada</b> <b>Lovelace</b>
+    <i>1815</i>
+</person>
+```
+
+White space beside other text is part of that text, and is shown as the
+`white-space` of a sheet says.
+
 ## Parameters
 
 `@param` declares what a document is given: a name, a type, and a default after
@@ -61,6 +111,17 @@ list where there are none.
 @param name: String
 <greeting>Hello, @name</greeting>
 ```
+
+The element of a component has the component's name as its tag, which is what a
+sheet selects. `@tag` gives it another.
+
+```xml
+@component CommandMenu
+@tag command-menu
+<commands>…</commands>
+```
+
+`@using`, `@namespace` and `@inherits` are read as headers and do nothing yet.
 
 ## Code
 
@@ -92,6 +153,21 @@ again. `appeared` and `disappeared` run as the view comes and goes.
         <label>@name</label>
     } else {
         <Button label="Sign in"/>
+    }
+</status>
+```
+
+`else if` asks again. The first that holds is shown.
+
+```xml
+@param count: Int
+<status>
+    @if (count == 0) {
+        <label>empty</label>
+    } else if (count == 1) {
+        <label>one file</label>
+    } else {
+        <label>@count files</label>
     }
 </status>
 ```
