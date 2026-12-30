@@ -743,8 +743,8 @@ struct InlinePass {
         let mayReorder = performLayout && (tree.textFunctionCount > 0 || tree.hasUnicodeBidi || holdsTurned)
         var isDecided = false
         var reorders = false
-        if mayReorder && scratch.bidiBase == streamBase {
-            scratch.bidiBase = -1
+        if mayReorder {
+            forgetBidi(from: streamBase)
         }
 
         // Where the last block-in-inline box's bottom margin ended, and
@@ -4479,9 +4479,38 @@ struct InlinePass {
 
     // Makes the walk's paragraph the first time.
     private fn resolveBidi(_ container: Int, _ frame: LineFrame, _ streamBase: Int, _ streamEnd: Int) {
-        if scratch.bidiBase != streamBase || scratch.bidi == none {
-            scratch.bidi = makeBidi(container, streamBase, streamEnd, frame.direction)
-            scratch.bidiBase = streamBase
+        if scratch.bidiBase == streamBase && scratch.bidi != none {
+            return
+        }
+
+        // Those of walks inside this one, which are over.
+        forgetBidi(from: streamBase + 1)
+        if scratch.bidiBase == streamBase {
+            return
+        }
+
+        if scratch.bidiBase >= 0, let outer = scratch.bidi {
+            scratch.outerBidi.append((bidi: outer, base: scratch.bidiBase))
+        }
+
+        scratch.bidi = makeBidi(container, streamBase, streamEnd, frame.direction)
+        scratch.bidiBase = streamBase
+    }
+
+    // Drops the paragraphs of walks whose streams start at `base` or after
+    // it, and has the one around them back, if it was made: a walk inside
+    // another's has its stream after the other's.
+    private fn forgetBidi(from base: Int) {
+        while scratch.bidiBase >= base {
+            if scratch.outerBidi.isEmpty {
+                scratch.bidi = none
+                scratch.bidiBase = -1
+                return
+            }
+
+            let outer = scratch.outerBidi.removeLast()
+            scratch.bidi = outer.bidi
+            scratch.bidiBase = outer.base
         }
     }
 
@@ -4686,6 +4715,7 @@ struct InlinePass {
             paragraphDirection = none
         }
 
+        scratch.bidiVisits += text.utf8Count
         let made = InlineBidi(text, paragraphDirection, starts, ends)
         made.isWhole = whole
         for each in inserted {
@@ -4740,20 +4770,25 @@ struct InlinePass {
     // without the white space at its end where the line's end took that
     // off the piece, which is what is left of the piece's advance past
     // where the part starts.
-    private fn segmentWidth(_ item: Int, _ from: Int, _ to: Int, _ origin: F32) -> F32 {
+    private fn segmentWidth(_ item: Int, _ from: Int, _ to: Int, _ origin: F32) -> F32 =>
+        partWidth(item, from, to, origin).width
+
+    // The same, and how much of it is a hyphen drawn where the part ends.
+    private fn partWidth(_ item: Int, _ from: Int, _ to: Int, _ origin: F32) -> (width: F32, hyphen: F32) {
         let piece = scratch.pieces[item]
         if from == piece.start && to == piece.end {
-            return piece.advance
+            return (width: piece.advance, hyphen: 0)
         }
 
         if to == piece.end && piece.trimmed {
-            return LayoutMath.larger(piece.advance - (origin - piece.origin), 0)
+            return (width: LayoutMath.larger(piece.advance - (origin - piece.origin), 0), hyphen: 0)
         }
 
-        return tree.textPiece(
+        let part = tree.textPiece(
             scratch.items[item].node,
             InlineTextRequest(start: from, room: 0, closing: 0, force: true, end: to, origin: origin)
-        ).advance
+        )
+        return (width: part.advance, hyphen: part.hyphen)
     }
 
     // How wide the white space at the end of the part of a piece of text
@@ -4938,7 +4973,22 @@ struct InlinePass {
         }
 
         // ── 1. In the order they are shown ──────────────────────────────
-        for run in bidi.runs(from, to) {
+        // The runs are gone through in the order they are read, so that each
+        // part of a text is measured from where the part before it ended, and
+        // not the whole of them again from the line's start (#4267).
+        let runs = bidi.runs(from, to)
+        let order = InlinePass.readingOrder(runs)
+        // Where the pieces of each run end, by that order, where it is not
+        // the one they are shown in.
+        var runEnds: Int[] = []
+        // The part measured last: its text, where it ended, and where the
+        // next one's pen starts, but for the hyphen drawn at that end.
+        var partItem = -1
+        var partEnd = 0
+        var partPen: F32 = 0
+        var partHyphen: F32 = 0
+        for k in 0..<runs.count {
+            let run = runs[order.isEmpty ? k : order[k]]
             let low = run.range.lowerBound.utf8Offset
             let high = run.range.upperBound.utf8Offset
             let runBase = scratch.segmentTop
@@ -4959,8 +5009,16 @@ struct InlinePass {
                         let lo = low > base + piece.start ? low : base + piece.start
                         let hi = high < base + piece.end ? high : base + piece.end
                         if lo < hi {
-                            let origin = partOrigin(i, lo - base)
-                            let width = segmentWidth(i, lo - base, hi - base, origin)
+                            // What is left of a piece whose end was taken off
+                            // is told from its start, to the last digit: it
+                            // may be nothing.
+                            let follows = partItem == i && partEnd == lo - base && !(piece.trimmed && hi - base == piece.end)
+                            let origin = follows ? partPen + partHyphen : partOrigin(i, lo - base)
+                            let (width, hyphen) = partWidth(i, lo - base, hi - base, origin)
+                            partItem = i
+                            partEnd = hi - base
+                            partPen = (follows ? partPen : origin) + width - hyphen
+                            partHyphen = hyphen
                             // White space a line's end took off, which L1
                             // sets apart at the paragraph's level: nothing
                             // to show, and no place of its own.
@@ -4992,6 +5050,27 @@ struct InlinePass {
                     scratch.segments[b] = swapped
                     a += 1
                     b -= 1
+                }
+            }
+
+            if !order.isEmpty {
+                runEnds.append(scratch.segmentTop)
+            }
+        }
+
+        if !order.isEmpty {
+            // And put in the order they are shown.
+            let read = scratch.segments[segmentBase..<scratch.segmentTop].toArray()
+            var places = Int[](repeating: 0, count: runs.count)
+            for k in 0..<order.count {
+                places[order[k]] = k
+            }
+
+            var at = segmentBase
+            for k in places {
+                for n in (k == 0 ? segmentBase : runEnds[k - 1])..<runEnds[k] {
+                    scratch.segments[at] = read[n - segmentBase]
+                    at += 1
                 }
             }
         }
@@ -5120,6 +5199,24 @@ struct InlinePass {
 
         scratch.segmentTop = segmentBase
         return true
+    }
+
+    // The runs of a line, given in the order they are shown, in the one they
+    // are read: which run comes first and so on, or nothing where the two are
+    // one order.
+    private static fn readingOrder(_ runs: BidiRun[]) -> Int[] {
+        var isRead = true
+        for k in 0..<runs.count {
+            isRead = isRead && (k == 0 || runs[k - 1].range.lowerBound < runs[k].range.lowerBound)
+        }
+
+        if isRead {
+            return []
+        }
+
+        var order = (0..<runs.count).toArray()
+        order.sort(by: { runs[$0].range.lowerBound < runs[$1].range.lowerBound })
+        return order
     }
 
     // Puts each inline box's edges among a reordered line's pieces: its
