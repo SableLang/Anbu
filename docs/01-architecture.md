@@ -506,7 +506,7 @@ import `Anbu.Charts.Geo`.
   | css-contain | 3 | WD | container queries, `@container` |
   | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
-  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`, `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`; Level 5 (WD) tracked |
+  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()` (of a percentage and a length too, in sizes, positions and translations), `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`; Level 5 (WD) for `color-mix()` and `light-dark()`; relative colors are not read yet |
   | css-color-adjust | 1 | CR | `color-scheme` |
   | css-properties-values-api | 1 | WD | `@property` |

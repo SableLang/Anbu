@@ -114,6 +114,16 @@ let chart = made.roots[0] as! Chart
 assert(chart.series(at: 0)!.values == [3, 5])
 ```
 
+Options and markup go together by kind. Of the kinds that the markup has, the
+chart has what is written and nothing else, and what is taken out of the markup
+is taken out of the chart. Of the others it keeps what its options give: a
+chart that was given its series and axes in code and has a `<Legend>` in markup
+has all three.
+
+What has no element, a title, a tooltip, a grid or a zoom, is bound as one
+value of the program's, a `ChartOptions?`: `<Chart options=@given>`. It lies
+under what is written inside the chart.
+
 ## Themes
 
 A `ChartTheme` is a palette, a background and an ink, given to a document as a

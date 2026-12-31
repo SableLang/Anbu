@@ -185,13 +185,14 @@ These are shorthands. The cascade keeps their longhands:
 `border-left`, `border-radius`, `border-right`, `border-style`, `border-top`,
 `border-width`, `container`, `flex`, `flex-flow`, `font`, `font-stretch`,
 `font-synthesis`, `font-variant`, `gap`, `grid`, `grid-area`, `grid-column`,
-`grid-row`, `grid-template`, `inset`, `inset-block`, `inset-inline`,
-`list-style`, `margin`, `margin-block`, `margin-inline`, `mask`, `outline`,
-`overflow`, `overscroll-behavior`, `padding`, `padding-block`,
-`padding-inline`, `place-content`, `place-items`, `place-self`,
-`scroll-margin`, `scroll-margin-block`, `scroll-margin-inline`,
-`scroll-padding`, `scroll-padding-block`, `scroll-padding-inline`,
-`text-decoration`, `text-wrap`, `transition`, `white-space`, `word-wrap`
+`grid-column-gap`, `grid-gap`, `grid-row`, `grid-row-gap`, `grid-template`,
+`inset`, `inset-block`, `inset-inline`, `list-style`, `margin`,
+`margin-block`, `margin-inline`, `mask`, `outline`, `overflow`,
+`overscroll-behavior`, `padding`, `padding-block`, `padding-inline`,
+`place-content`, `place-items`, `place-self`, `scroll-margin`,
+`scroll-margin-block`, `scroll-margin-inline`, `scroll-padding`,
+`scroll-padding-block`, `scroll-padding-inline`, `text-decoration`,
+`text-wrap`, `transition`, `white-space`, `word-wrap`
 
 <!-- end: shorthands -->
 
