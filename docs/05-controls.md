@@ -33,6 +33,7 @@ and every control these too:
 | `closing` | Escape, a press outside or a dialog's close button is about to close an overlay, which a handler may refuse |
 | `toastclosed` | a toast goes away |
 | `submit` | a form is submitted, or Enter is pressed in a field |
+| `submitrefused` | a form is not submitted, because of fields that are not valid |
 | `selectionchanged` | the selection of a multi-select, a tree or a grid changes |
 | `scrolled` | a scroll view moves |
 | `navigate` | a step of a breadcrumb is clicked |
