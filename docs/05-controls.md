@@ -163,7 +163,7 @@ heading is translated.
 | `<PropertyGrid>` | `property-grid` |  |
 | `<RichTextEditor>` | `rich-text-editor` | `isReadOnly`, `caretBlink`, `buffer` |
 | `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
-| `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `renameOnActivate`, `typeAhead` |
+| `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `allowsRename`, `renameOnActivate`, `typeAhead` |
 
 <!-- end: advanced controls -->
 
