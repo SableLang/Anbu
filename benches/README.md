@@ -85,7 +85,7 @@ says when one no longer fails, so that it can be taken off.
 | `hit-test` | what is under the pointer on a page of a hundred sections of a hundred rows, nearly all out of view, beside one section: a section that does not reach the point is passed over with all in it |
 | `inline-fragments` | a frame of one inline box over 4,000 lines with a gradient, a shadow and corners in percent, beside one of 100: only its fragments in view are drawn |
 | `text-typing` | a key typed at the end of a text area of forty lines and taken back with Backspace, a frame after each: what a keystroke costs a document showing a page of text |
-| `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, and the frame after one beside a frame where one paragraph's color changed |
+| `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, the frame after one beside a frame where one paragraph's color changed, and a move within one text of a thousand lines and of a hundred thousand |
 | `theme-switch` | the same 2,047 elements colored through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 | `charts-data` | a sample appended to a full ring of 100,000 rows (time, value, category), and a thousand values into a column's reserved room: neither allocates |
