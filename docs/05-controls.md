@@ -30,6 +30,7 @@ and every control these too:
 |---|---|
 | `click`, `dblclick` | a control is activated by a press or a key, or an element is tapped |
 | `openchanged` | an overlay or an expander opens or closes |
+| `closing` | Escape, a press outside or a dialog's close button is about to close an overlay, which a handler may refuse |
 | `toastclosed` | a toast goes away |
 | `submit` | a form is submitted, or Enter is pressed in a field |
 | `selectionchanged` | the selection of a multi-select, a tree or a grid changes |
@@ -162,7 +163,7 @@ heading is translated.
 | `<PropertyGrid>` | `property-grid` |  |
 | `<RichTextEditor>` | `rich-text-editor` | `isReadOnly`, `caretBlink`, `buffer` |
 | `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
-| `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `renameOnActivate`, `typeAhead` |
+| `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `allowsRename`, `renameOnActivate`, `typeAhead` |
 
 <!-- end: advanced controls -->
 

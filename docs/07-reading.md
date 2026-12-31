@@ -24,7 +24,7 @@ a key there is not, is left out and named in the answer.
 | Reader | Damage is | It says |
 |---|---|---|
 | `ChartJson.read` | thrown, `ChartJsonError` | line and column, or the path of the member |
-| `ChartData.json` | thrown, `JsonError` | line and column |
+| `ChartData.json` | thrown, `ChartJsonError` | line and column of JSON that is broken; the item that is no row of a table |
 | `ChartData.csv` | thrown, `CsvError` | line and column |
 | `GeoJson.read`, `TopoJson.read` | thrown, `GeoError` | line and column of JSON that is broken; what is wrong with a map that is not one |
 | `DockLayout.load` | thrown, `YamlError` | line and column |

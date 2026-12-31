@@ -37,17 +37,25 @@ CANDIDATES = [
 
 
 def add_argument(parser):
-    parser.add_argument("--chrome", help="the Chrome or Chromium executable (default: CHROME, the usual install paths, or a headless shell of Playwright's)")
+    parser.add_argument("--chrome", help="the Chrome or Chromium executable (default: CHROME, or where that is not set the usual install paths, or a headless shell of Playwright's); one that is named and cannot be run ends the script")
+
+
+def executable(candidate):
+    """The program a path or a name is; none where there is none to run."""
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return shutil.which(candidate)
 
 
 def find_chrome(given):
-    """The Chrome to ask; the script ends where there is none."""
-    for candidate in [given, os.environ.get("CHROME")] + CANDIDATES:
-        if not candidate:
-            continue
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-        found = shutil.which(candidate)
+    """The Chrome to ask; the script ends where there is none. One that is
+    named, by --chrome or else by CHROME, is the only one tried: another would
+    measure something else without a word."""
+    for named, where in ((given, "--chrome"), (os.environ.get("CHROME"), "CHROME")):
+        if named:
+            return executable(named) or sys.exit("%s names no program that can be run: %s" % (where, named))
+    for candidate in CANDIDATES:
+        found = executable(candidate)
         if found:
             return found
     sys.exit("no Chrome found: pass --chrome PATH or set CHROME")

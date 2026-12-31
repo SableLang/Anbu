@@ -102,6 +102,7 @@ The same thing has the same name on every control, in code and in markup:
 |---|---|---|
 | More than one may be chosen or open | `allowsMultiple` | `Accordion`, `DataGrid`, `TreeView` |
 | What it holds may be dragged | `allowsDrag` | `TreeView` |
+| What it holds may be renamed | `allowsRename` | `TreeView` |
 | A part of it is shown | `shows` and the part | `ColorPicker.showsOpacity`, `CodeDiffEditor.showsReverts`, `CodeMergeEditor.showsBase` |
 | What closes it | `closesOn` and what does | `Overlay.closesOnPressOutside`, `Overlay.closesOnEscape` |
 | Someone may do something to it | `is` and `-able` | `DockPanel.isClosable`, `DataGridColumn.isSortable`, `SplitView.isCollapsible` |

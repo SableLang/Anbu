@@ -193,7 +193,9 @@ again. `appeared` and `disappeared` run as the view comes and goes.
 
 `@for` builds its body for each item. The index after the comma may be left
 out. With a `key` on the first element, a row is kept for as long as its key is
-in the list, and moved with what it holds. `@empty` shows for an empty list.
+in the list, and moved with what it holds. A key is best a number, a text or
+another `Hashable` value: one with only an `==` is compared with every other,
+which is slow for a long list and a warning. `@empty` shows for an empty list.
 
 ```xml
 @param names: String[]

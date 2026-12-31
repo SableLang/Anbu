@@ -80,6 +80,8 @@ says when one no longer fails, so that it can be taken off.
 | `vertical-text` | a vertical paragraph of Japanese with Latin words and figures, `text-orientation: mixed`: shaped, its characters cut into upright and turned runs; and laid out in columns 600 pixels tall, every glyph's place read out |
 | `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
 | `controls-screen` | a screenful of controls — sixty rows of a button, a toggle button, a check box, a switch, a radio group of three, a link and a separator — built, themed and shown, and the two frames after one check box is ticked and unticked |
+| `hit-test` | what is under the pointer on a page of a hundred sections of a hundred rows, nearly all out of view, beside one section: a section that does not reach the point is passed over with all in it |
+| `inline-fragments` | a frame of one inline box over 4,000 lines with a gradient, a shadow and corners in percent, beside one of 100: only its fragments in view are drawn |
 | `text-typing` | a key typed at the end of a text area of forty lines and taken back with Backspace, a frame after each: what a keystroke costs a document showing a page of text |
 | `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, and the frame after one beside a frame where one paragraph's color changed |
 | `theme-switch` | the same 2,047 elements colored through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
