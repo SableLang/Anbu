@@ -106,6 +106,7 @@ heading is translated.
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
 | `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
+| `<OptionGroup>` | `option-group` | `label` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
 | `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
