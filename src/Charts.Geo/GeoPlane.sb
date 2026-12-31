@@ -1,0 +1,328 @@
+module Anbu.Charts.Geo
+
+import Sable.Math
+
+// Rings and lines of positions laid on a projection's plane: cut where it
+// tears the globe (`GeoClip`), followed along their edges as those bend, and
+// projected. What a map's regions, a line and a band are all drawn from. A
+// path of the plane is a `GeoPath` too, its longitudes x and its latitudes y.
+//
+// An edge between two positions is straight in longitude and latitude, as RFC
+// 7946 (§ 3.1.1) has it: along its parallel, not along a great circle. A
+// projection bends it, so it is given positions on its way until what is
+// between two of them is straight to within `slack` (as d3's adaptive
+// resampling does along great circles). An edge of less than `least` degrees
+// is taken as straight: a file's borders are nearly all of those.
+enum GeoPlane {
+    // How far off an edge may be, in units of the plane: a quarter of a pixel
+    // where a unit is 10,000 of them, a map of a country zoomed ten times.
+    static let slack: F64 = 2.5e-5
+
+    // The edges that are looked at.
+    static let least: F64 = 0.5
+
+    // How many times an edge is halved at the most, and how many positions a
+    // path is given: whatever a file holds, there is an end to them.
+    static let mostHalvings = 8
+    static let mostAdded = 10_000
+
+    // The rings a ring is on the plane; none where none of it is drawn.
+    // `isFlat` is said of one whose inside is that it has on a flat map.
+    static fn rings(_ given: GeoPath, for projection: any GeoProjection, hole: Bool = false, isFlat: Bool = false) -> GeoPath[] {
+        let parts = projection.parts
+        if !parts.isEmpty {
+            // A ring in each, less what those after it lie over.
+            var made: GeoPath[] = []
+            for (at, part) in parts.enumerated() {
+                let over = GeoPlane.over(parts, at)
+                for path in GeoPlane.rings(given, for: part.projection, hole: hole, isFlat: isFlat) {
+                    made.append(contentsOf: GeoBox.rings(path, in: part.box, less: over))
+                }
+            }
+
+            return made
+        }
+
+        var ring = given
+        if projection.horizon != none {
+            // The cut at a horizon is where the edge crosses it as it bends.
+            ring = GeoClip.inRange(GeoClip.isWhole(given) ? given : GeoClip.present(given))
+            ring = GeoPlane.bent(ring, closed: true, GeoPlane.onGlobe)
+        }
+
+        var made: GeoPath[] = []
+        for piece in GeoClip.cut(ring, for: projection, hole: hole, isFlat: isFlat) {
+            var path = GeoPath()
+            let whole = GeoPlane.followed(piece, on: projection, closed: true)
+            for index in 0..<whole.count {
+                // It goes on from the position before one that is not drawn to
+                // the one after.
+                if let (x, y) = GeoPlane.place(whole.longitudes[index], whole.latitudes[index], on: projection) {
+                    path.append(longitude: x, latitude: y)
+                }
+            }
+
+            made.append(path)
+        }
+
+        return made
+    }
+
+    // The rings of a band between two longitudes and two latitudes, each the
+    // lesser first: as much of it as is between the poles, and no more than a
+    // turn.
+    static fn band(_ west: F64, _ east: F64, _ south: F64, _ north: F64, for projection: any GeoProjection) -> GeoPath[] {
+        if !(west.isFinite && east.isFinite && !south.isNaN && !north.isNaN) {
+            return []
+        }
+
+        if projection.isPlanar {
+            return GeoPlane.rings(GeoPath(longitudes: [west, east, east, west], latitudes: [south, south, north, north]), for: projection)
+        }
+
+        let isWhole = east - west > 360
+        let from = isWhole ? projection.centralMeridian - 180 : west
+        let to = isWhole ? projection.centralMeridian + 180 : east
+        let low = GeoMath.clampLatitude(south, 90)
+        let high = GeoMath.clampLatitude(north, 90)
+        // Counter-clockwise, in steps that each go the short way round.
+        let corners = [(from, low), (to, low), (to, high), (from, high)]
+        var ring = GeoPath()
+        for side in 0..<4 {
+            let (a, b) = (corners[side], corners[(side + 1) % 4])
+            for step in 0..<8 {
+                let t = F64(step) / 8
+                ring.append(longitude: a.0 + (b.0 - a.0) * t, latitude: a.1 + (b.1 - a.1) * t)
+            }
+        }
+
+        return GeoPlane.rings(ring, for: projection, isFlat: true)
+    }
+
+    // The lines a line is on the plane, in its order, and whether the last of
+    // them is drawn up to its end. One that `bends` not is made of steps so
+    // short that each is straight.
+    static fn lines(_ given: GeoPath, for projection: any GeoProjection, bends: Bool = true) -> (paths: GeoPath[], arrives: Bool) {
+        let parts = projection.parts
+        if !parts.isEmpty {
+            return GeoPlane.lines(given, in: parts, bends: bends)
+        }
+
+        var line = given
+        if bends && projection.horizon != none {
+            line = GeoPlane.bent(GeoClip.inRange(given), closed: false, GeoPlane.onGlobe)
+        }
+
+        var made: GeoPath[] = []
+        var arrives = false
+        for piece in GeoClip.line(line, for: projection) {
+            let whole = bends ? GeoPlane.followed(piece, on: projection, closed: false) : piece
+            var path = GeoPath()
+            for index in 0..<whole.count {
+                if let (x, y) = GeoPlane.place(whole.longitudes[index], whole.latitudes[index], on: projection) {
+                    path.append(longitude: x, latitude: y)
+                    continue
+                }
+
+                if path.count > 1 {
+                    made.append(path)
+                }
+
+                path = GeoPath()
+            }
+
+            arrives = path.count > 1
+            if arrives {
+                made.append(path)
+            }
+        }
+
+        let last = given.count - 1
+        return (paths: made, arrives: arrives && GeoPlane.place(given.longitudes[last], given.latitudes[last], on: projection) != none)
+    }
+
+    // A line in the parts of a composite, an edge at a time, so that what is
+    // drawn of it in each comes in its own order.
+    static fn lines(_ given: GeoPath, in parts: GeoPart[], bends: Bool) -> (paths: GeoPath[], arrives: Bool) {
+        var made: GeoPath[] = []
+        let over = (0..<parts.count).map { at in GeoPlane.over(parts, at) }
+        // The edge each ends in and whether it comes to that edge's end; and
+        // for each part which of them that is, for the next edge to go on.
+        var ends: (edge: Int, arrives: Bool)[] = []
+        var open = Int?[](repeating: none, count: parts.count)
+        for edge in 1..<(given.count > 1 ? given.count : 1) {
+            let step = GeoPath(longitudes: [given.longitudes[edge - 1], given.longitudes[edge]], latitudes: [given.latitudes[edge - 1], given.latitudes[edge]])
+            // The part a position is told in is the first that has it: it
+            // comes last here, so that the line ends in it.
+            for back in 0..<parts.count {
+                let at = parts.count - 1 - back
+                var before = open[at]
+                open[at] = none
+                let (paths, arrives) = GeoPlane.lines(step, for: parts[at].projection, bends: bends)
+                for (index, path) in paths.enumerated() {
+                    let (pieces, isWhole) = GeoBox.lines(path, in: parts[at].box, less: over[at])
+                    for (count, piece) in pieces.enumerated() {
+                        let isLast = index == paths.count - 1 && count == pieces.count - 1 && isWhole && arrives
+                        if let run = before, GeoPlane.isJoined(made[run], piece) {
+                            GeoPlane.take(piece, from: 1, to: piece.count, into: &made[run])
+                            ends[run] = (edge: edge, arrives: isLast)
+                            open[at] = isLast ? run : none
+                        } else {
+                            made.append(piece)
+                            ends.append((edge: edge, arrives: isLast))
+                            open[at] = isLast ? made.count - 1 : none
+                        }
+
+                        before = none
+                    }
+                }
+            }
+        }
+
+        // By where each ends; of one edge, those that come to its end last.
+        var order = (0..<made.count).map { run in run }
+        order.sort { a, b in
+            if ends[a].edge != ends[b].edge {
+                return ends[a].edge < ends[b].edge
+            }
+
+            return ends[a].arrives != ends[b].arrives ? !ends[a].arrives : a < b
+        }
+
+        let arrives = order.last.map({ run in ends[run].edge == given.count - 1 && ends[run].arrives }) ?? false
+        return (paths: order.map { run in made[run] }, arrives: arrives)
+    }
+
+    // The boxes that lie over a part's: those of the parts after it.
+    static fn over(_ parts: GeoPart[], _ at: Int) -> GeoBounds[] => ((at + 1)..<parts.count).map { later in parts[later].box }
+
+    // Whether a path goes on where another ends.
+    static fn isJoined(_ path: GeoPath, _ next: GeoPath) -> Bool {
+        return path.longitudes[path.count - 1] == next.longitudes[0] && path.latitudes[path.count - 1] == next.latitudes[0]
+    }
+
+    // Where a position is on the plane; none where it is not drawn. One past
+    // a pole is no place, in any projection of the globe, and what is at
+    // infinity is none to draw to or to find.
+    static fn place(_ longitude: F64, _ latitude: F64, on projection: any GeoProjection) -> (F64, F64)? {
+        if !longitude.isFinite || !latitude.isFinite || (latitude.abs() > 90 + 1e-9 && !projection.isPlanar) {
+            return none
+        }
+
+        guard let at = projection.project(longitude: longitude, latitude: latitude) else {
+            return none
+        }
+
+        return at.0.isFinite && at.1.isFinite ? at : none
+    }
+
+    // ---- As an edge bends ----------------------------------------------------
+
+    static fn onGlobe(_ longitude: F64, _ latitude: F64) -> (F64, F64, F64)? => GeoMath.vector(longitude, latitude)
+
+    // A piece with positions on its way as the plane bends it. One of a globe
+    // has them already, and a plane bends none.
+    static fn followed(_ piece: GeoPath, on projection: any GeoProjection, closed: Bool) -> GeoPath {
+        if projection.horizon != none || projection.isPlanar {
+            return piece
+        }
+
+        return GeoPlane.bent(piece, closed: closed) { longitude, latitude in
+            guard let at = GeoPlane.place(longitude, latitude, on: projection) else {
+                return none
+            }
+
+            return (at.0, at.1, 0.0)
+        }
+    }
+
+    // A path with positions on its way where `place` bends it; itself where it
+    // is nowhere bent.
+    static fn bent(_ path: GeoPath, closed: Bool, _ place: (F64, F64) -> (F64, F64, F64)?) -> GeoPath {
+        let n = path.count
+        var made = GeoPath()
+        var room = GeoPlane.mostAdded
+        // How many of its positions are in `made`.
+        var taken = 0
+        for index in 0..<n {
+            let next = index + 1 < n ? index + 1 : 0
+            if (next == 0 && !closed) || room <= 0 {
+                break
+            }
+
+            let (x, y) = (path.longitudes[index], path.latitudes[index])
+            let north = path.latitudes[next] - y
+            var east = path.longitudes[next] - x
+            if (east.abs() < GeoPlane.least && north.abs() < GeoPlane.least) || !east.isFinite || !north.isFinite || GeoClip.isAcross(path, index, next, closed: closed) {
+                continue
+            }
+
+            east = east.abs() > 180 ? GeoMath.wrap(east) : east
+            var way = GeoPath()
+            if let a = place(x, y), let b = place(x + east, y + north) {
+                GeoPlane.halve((x, y), a, (x + east, y + north), b, GeoPlane.mostHalvings, place, &room, &way)
+            }
+
+            if way.isEmpty {
+                continue
+            }
+
+            GeoPlane.take(path, from: taken, to: index + 1, into: &made)
+            taken = index + 1
+            GeoPlane.take(way, from: 0, to: way.count, into: &made)
+        }
+
+        if taken == 0 {
+            return path
+        }
+
+        GeoPlane.take(path, from: taken, to: n, into: &made)
+        return made
+    }
+
+    static fn take(_ path: GeoPath, from first: Int, to end: Int, into made: inout GeoPath) {
+        for index in first..<end {
+            made.append(longitude: path.longitudes[index], latitude: path.latitudes[index])
+        }
+    }
+
+    // Adds the positions between two that what is between them needs: the
+    // middle one, and those of each half. It is looked at in three places, as
+    // an edge that bends both ways may be right in its middle.
+    static fn halve(
+        _ from: (F64, F64), _ a: (F64, F64, F64), _ to: (F64, F64), _ b: (F64, F64, F64), _ halvings: Int,
+        _ place: (F64, F64) -> (F64, F64, F64)?, _ room: inout Int, _ made: inout GeoPath
+    ) {
+        if halvings == 0 || room <= 0 {
+            return
+        }
+
+        // The same from either end, so that two regions share their border.
+        let middle = ((from.0 + to.0) / 2, (from.1 + to.1) / 2)
+        guard let first = place((from.0 + middle.0) / 2, (from.1 + middle.1) / 2),
+            let half = place(middle.0, middle.1),
+            let last = place((middle.0 + to.0) / 2, (middle.1 + to.1) / 2) else {
+            return
+        }
+
+        if !(GeoPlane.isOff(first, a, b) || GeoPlane.isOff(half, a, b) || GeoPlane.isOff(last, a, b)) {
+            return
+        }
+
+        room -= 1
+        GeoPlane.halve(from, a, middle, half, halvings - 1, place, &room, &made)
+        made.append(longitude: middle.0, latitude: middle.1)
+        GeoPlane.halve(middle, half, to, b, halvings - 1, place, &room, &made)
+    }
+
+    // Whether a place is farther than `slack` from the segment between two. A
+    // distance that is no number is none.
+    static fn isOff(_ p: (F64, F64, F64), _ a: (F64, F64, F64), _ b: (F64, F64, F64)) -> Bool {
+        let along = (b.0 - a.0, b.1 - a.1, b.2 - a.2)
+        let length = GeoClip.dot(along, along)
+        let share = length > 0 ? GeoClip.dot((p.0 - a.0, p.1 - a.1, p.2 - a.2), along) / length : 0
+        let t = share < 0 ? 0 : (share > 1 ? 1 : share)
+        let off = (a.0 + t * along.0 - p.0, a.1 + t * along.1 - p.1, a.2 + t * along.2 - p.2)
+        return GeoClip.dot(off, off) > GeoPlane.slack * GeoPlane.slack
+    }
+}
