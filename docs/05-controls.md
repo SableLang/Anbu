@@ -39,6 +39,8 @@ and every control these too:
 | `navigate` | a step of a breadcrumb is clicked |
 | `choose` | an item of a radial menu is chosen |
 | `accesskey` | a control is reached by its access key |
+| `valuecommitted` | a drag of a slider, a range slider or a split view ends, or a key moves it a step |
+| `colorcommitted` | the same of a color picker or a color input, or a color is typed |
 
 For a control's value, `bind:` or `change:` of its property says more than an
 event would.
