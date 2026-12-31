@@ -26,6 +26,11 @@ import Sable.Text
 /// whose prelude does not fit its shape becomes an `UnknownAtRule` too,
 /// rather than being guessed at, and a diagnostic says what was expected.
 ///
+/// The block of an at-rule nobody reads, such as `@font-feature-values` or
+/// another engine's own, is parsed as any other, but a rule in it whose
+/// prelude is no selector is no mistake, as only that at-rule says what goes
+/// there: it is kept as a `KeyframeRule` is, its prelude as tokens.
+///
 /// `--color-*: initial` in an `@theme` is no CSS, and is what empties a
 /// namespace of theme tokens: it is kept as `SkippedTokens` too, with no
 /// diagnostic, for `Anbu.Styling.Utilities` to read. Anywhere else it is a
@@ -55,6 +60,10 @@ public struct AcssParser {
     // What the at-rule being read should have had where it did not fit its
     // shape ('refused'); empty where a token of it already says so.
     var expected: String = ""
+
+    // Whether what is being read is in the block of an at-rule nobody reads
+    // ('isUnread'), however deep: what is no selector there is no mistake.
+    var inUnread: Bool = false
 
     init(_ text: String, _ reuse: SyntaxReuse) {
         var tokenizer = AcssTokenizer(sheet: text)
@@ -364,7 +373,8 @@ public struct AcssParser {
     /// ⚠ **Nor is one that reads differently outside the block it was in.**
     /// The old tree is searched at any depth, so an edit that takes away the
     /// line opening a rule offers what was nested in it, and `> .b { }` is a
-    /// rule only there.
+    /// rule only there. A prelude that is no selector is an error outside the
+    /// block of an at-rule nobody reads, and none in it (`KeyframeRule`).
     ///
     /// ```sable
     /// let closed = StylesheetSyntax.cast(AcssParser.parse(".a { x: 1 }").root)!
@@ -374,6 +384,10 @@ public struct AcssParser {
     /// ```
     public static fn isReusable(_ node: GreenNode) -> Bool {
         if !AcssParser.isRule(node.kind) {
+            return false
+        }
+
+        if AcssParser.holdsUnreadRule(node) {
             return false
         }
 
@@ -400,6 +414,46 @@ public struct AcssParser {
 
         // Every other rule ends with a block; what was skipped is not kept.
         return AcssParser.endsWithBrace(node)
+    }
+
+    // Whether a rule in the node, however deep, was read as one of an at-rule
+    // nobody reads that is around the node. What is in such an at-rule of the
+    // node's own reads the same wherever the node is.
+    static fn holdsUnreadRule(_ node: GreenNode) -> Bool {
+        if node.kind == AcssKind.UnknownAtRule.raw {
+            if let keyword = node.firstToken {
+                let name = AcssParser.atName(keyword.text)
+                if AcssParser.isKeyframes(name) || AcssParser.isUnread(name) {
+                    return false
+                }
+            }
+        }
+
+        for at in 0..<node.slotCount {
+            guard let block = node.slot(at) else {
+                continue
+            }
+
+            if block.kind != AcssKind.Block.raw {
+                continue
+            }
+
+            for part in 0..<block.slotCount {
+                guard let items = block.slot(part) else {
+                    continue
+                }
+
+                for i in 0..<items.slotCount {
+                    if let item = items.slot(i) {
+                        if item.kind == AcssKind.KeyframeRule.raw || (AcssParser.isRule(item.kind) && AcssParser.holdsUnreadRule(item)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
+        return false
     }
 
     // Whether the last thing in the node is a block that its own '}' closes.
@@ -496,6 +550,10 @@ public struct AcssParser {
         }
 
         let selectors = SelectorParser.list(prelude, relative: nested)
+        if inUnread && selectors.containsDiagnostics {
+            return KeyframeRuleSyntax.make(selectors: .list(prelude), block: block())
+        }
+
         return StyleRuleSyntax.make(selectors: selectors, block: block())
     }
 
@@ -747,6 +805,79 @@ public struct AcssParser {
         return true
     }
 
+    // Text as the value of one custom property, to be written before a ';':
+    // with the comment, the string, the 'url()' and the brackets it leaves
+    // open closed, as the end of a sheet closes them; or none where it is no
+    // '<declaration-value>' and would end its declaration, its rule or both.
+    // An '!important' at its end is the declaration's, and stays.
+    package static fn declarationValue(_ text: String) -> String? {
+        var tokenizer = AcssTokenizer(sheet: text)
+        var ends: String[] = []
+        let tokens = tokenizer.all()
+        for token in tokens {
+            match AcssKind.of(token.kind) ?? .EndOfFileToken {
+                case .FunctionToken, .OpenParenToken => ends.append(")")
+                case .OpenSquareToken                => ends.append("]")
+                case .OpenBraceToken                 => ends.append("}")
+                case .CloseParenToken, .CloseSquareToken, .CloseBraceToken => {
+                    // One that closes nothing is seen below.
+                    if ends.last == token.text {
+                        ends.removeLast()
+                    }
+                }
+                default => ()
+            }
+        }
+
+        // A string or a 'url()' never closed is the last token but the end of
+        // the text, and a comment is before that.
+        var closed = text
+        for error in SyntaxNode(SkippedTokensSyntax.make(tokens: .list(tokens))).diagnostics {
+            match error.code {
+                case "A103" => closed += tokens[tokens.count - 2].text.slice(from: 0, to: 1)
+                case "A104" => closed += ")"
+                case "A108" => closed += "*/"
+                default     => ()
+            }
+        }
+
+        while let end = ends.popLast() {
+            closed += end
+        }
+
+        // With what would end the declaration after it, that has to be what
+        // ends it: an escape at the end of the text takes it, say.
+        let (values, isBroken) = ValueTable.componentValues(closed + ";")
+        if isBroken || values.isEmpty {
+            return none
+        }
+
+        var count = values.count - 1
+        guard let semicolon = AcssParser.preserved(values[count]) else {
+            return none
+        }
+
+        if semicolon.kind != AcssKind.SemicolonToken.raw {
+            return none
+        }
+
+        if count >= 2 {
+            if let bang = ComponentValueSyntax.cast(SyntaxNode(values[count - 2])), let word = ComponentValueSyntax.cast(SyntaxNode(values[count - 1])) {
+                if SupportsCondition.isImportant(bang, word) {
+                    count -= 2
+                }
+            }
+        }
+
+        for at in 0..<count {
+            if !AcssParser.isOfDeclarationValue(values[at]) {
+                return none
+            }
+        }
+
+        return closed
+    }
+
     // The token a 'PreservedToken' holds, or none for anything else.
     static fn preserved(_ value: GreenNode) -> GreenNode? {
         if value.kind != AcssKind.PreservedToken.raw {
@@ -849,11 +980,33 @@ public struct AcssParser {
         return AcssText.fold(AcssText.unescape(name))
     }
 
+    // Whether an at-rule of that name, as 'atName' gives it, is an
+    // '@keyframes', under the prefix of a browser too: its block is of stops.
+    package static fn isKeyframes(_ name: String) -> Bool {
+        for word in ["keyframes", "-webkit-keyframes", "-moz-keyframes", "-o-keyframes", "-ms-keyframes"] as String[] {
+            if name == word {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Whether nobody here reads an at-rule of that name, so that what its
+    // block should hold is not known: none with a node of its own, none the
+    // loader reads, and not the '@theme' of `Anbu.Styling.Utilities`.
+    static fn isUnread(_ name: String) -> Bool {
+        return !AcssParser.hasOwnShape(name) && !AcssParser.isKeyframes(name) && name != "theme" && !StyleSheetLoader.atRules.contains(name)
+    }
+
     mutating fn unknownAtRule(_ keyword: GreenNode, nested: Bool) -> GreenNode {
         let prelude = values({ AcssParser.endsPrelude($0, nested: nested) })
         if kind() == .OpenBraceToken {
             let name = AcssParser.atName(keyword.text)
-            let inside = name == "keyframes" ? keyframesBlock() : block(isTheme: name == "theme")
+            let outer = inUnread
+            inUnread = outer || AcssParser.isUnread(name)
+            let inside = AcssParser.isKeyframes(name) ? keyframesBlock() : block(isTheme: name == "theme")
+            inUnread = outer
             return UnknownAtRuleSyntax.make(atKeyword: keyword, prelude: prelude, block: inside, semicolon: none)
         }
 

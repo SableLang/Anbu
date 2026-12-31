@@ -73,6 +73,7 @@ says when one no longer fails, so that it can be taken off.
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
 | `draw-text` | a screenful of text, 48 runs of 180 glyphs, played back in software from outlines read once, beside the same glyphs drawn with `Canvas.drawGlyphs`; one of emoji, from pictures made once; and a line that changes font at each letter, recorded with its text |
 | `selector-matching` | thirteen selectors against every element of a 2,047-element tree, with the ancestor filter and without it, and a whole cascade over the same tree |
+| `condition-groups` | a step of a resize over 1,000 rules with an `@media` nested in each, all of one condition and each of another, and a pass over 100 panels of different widths that 100 `@container` rules ask; no answer changes |
 | `text-shape` | a paragraph of Latin, Cyrillic, Greek and Japanese shaped in a chain of two fonts: bidi, font fallback by grapheme cluster, and OpenType shaping |
 | `text-wrap` | a paragraph of 6,912 bytes, shaped once, broken into lines at a width: UAX #14's opportunities, each segment's width, greedy first fit |
 | `text-balance` | sixteen headings, shaped once, wrapped with `text-wrap: balance`: their opportunities collected once each, greedy first fit, ten bisections of the width |
