@@ -78,7 +78,7 @@ heading is translated.
 | `<ColorPicker>` | `color-picker` | `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
 | `<ComboBox>` | `combo-box` | `isOpen`, `placeholder`, `items`, `value`, `isRequired`, `isReadOnly` |
 | `<ContextMenu>` | `context-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
-| `<DatePicker>` | `date-picker` | `isOpen`, `placeholder`, `isRequired`, `isReadOnly`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `isClearable` |
+| `<DatePicker>` | `date-picker` | `isOpen`, `placeholder`, `isRequired`, `isReadOnly`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `dateLength`, `isEditable`, `isClearable` |
 | `<DiagnosticsOverlay>` | `diagnostics-overlay` | `showsRegions` |
 | `<DiagnosticsPanel>` | `diagnostics-panel` |  |
 | `<Dialog>` | `dialog` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `title` |
