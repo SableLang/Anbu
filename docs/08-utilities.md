@@ -219,7 +219,8 @@ the children of the element.
 ## What differs from Tailwind
 
 - **A few variants style a part of a control.** `placeholder:` and
-  `placeholder-*` are about the prompt of a text field, `backdrop:` about
+  `placeholder-*` are about the prompt of a control that has a
+  `placeholder`, `backdrop:` about
   what is behind a dialog or a drawer, and `details-content:` about the
   content of an expander. `open:` is a control's `:open` state.
 - **`selection:` takes a background only**, as that is the one thing a
