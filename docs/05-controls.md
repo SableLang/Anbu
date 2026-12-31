@@ -141,7 +141,7 @@ heading is translated.
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
 | `<Tooltip>` | `tooltip` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
-| `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount` |
+| `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount`, `stretchesTiles` |
 | `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount` |
 
 <!-- end: controls -->
