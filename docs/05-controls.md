@@ -86,7 +86,7 @@ heading is translated.
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `title`, `isExpanded` |
 | `<Form>` | `form` |  |
-| `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `value`, `orientation`, `warning`, `critical`, `direction`, `sweep` |
+| `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `orientation`, `value`, `warning`, `critical`, `direction`, `sweep` |
 | `<GroupBox>` | `group-box` | `title` |
 | `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `mirrors`, `art` |
 | `<IconButton>` | `icon-button` | `label`, `icon` |
@@ -95,7 +95,7 @@ heading is translated.
 | `<KeyValueRow>` | `key-value-row` | `label`, `value`, `isHeading` |
 | `<KeyboardShortcut>` | `kbd` | `chord` |
 | `<LabeledContent>` | `labeled-content` | `label`, `description` |
-| `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `value`, `orientation`, `warning`, `critical`, `direction`, `segments` |
+| `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `orientation`, `value`, `warning`, `critical`, `direction`, `segments` |
 | `<Link>` | `link` | `label`, `icon`, `href` |
 | `<Menu>` | `menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
@@ -106,12 +106,12 @@ heading is translated.
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
 | `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
-| `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate` |
+| `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `orientation`, `value`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
 | `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `radius`, `deadZone` |
 | `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
-| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
+| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
 | `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop` |
 | `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
@@ -122,7 +122,7 @@ heading is translated.
 | `<Select>` | `select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `value`, `placeholder` |
 | `<Separator>` | `separator` | `orientation` |
 | `<Skeleton>` | `skeleton` |  |
-| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `value`, `orientation`, `isIndeterminate`, `isRequired`, `isReadOnly` |
+| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `orientation`, `value`, `isIndeterminate`, `isRequired`, `isReadOnly` |
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
 | `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
 | `<StatusBar>` | `status-bar` | `message` |
