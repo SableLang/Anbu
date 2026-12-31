@@ -116,7 +116,7 @@ heading is translated.
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
-| `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop` |
+| `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop`, `axes` |
 | `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
 | `<Section>` | `section` | `title` |
 | `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
