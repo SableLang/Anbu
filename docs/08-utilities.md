@@ -14,8 +14,8 @@ a utility.
 
 They are off until a program asks for them. A `HotReloadHost`
 (`Anbu.HotReload`) made with `utilities: true` writes the rules for the
-classes its documents name, reads the `@theme` and `@apply` of the sheets it
-loads, and does all of it again on each reload.
+classes its documents name, reads the `@theme`, `@utility` and `@apply` of
+the sheets it loads, and does all of it again on each reload.
 
 ```sable
 let document = Document()
@@ -92,6 +92,18 @@ there. For a color that is to change as the program runs, name a variable:
 `@apply` writes the declarations of the classes it lists into the rule it is
 in, in the order the utilities have among each other and not that of the list.
 One with a variant becomes a nested rule.
+
+`@utility` at the top of a sheet makes a class of your own, which takes
+variants, `!` and `@apply` as the others do:
+
+```css
+@utility tidy { padding: 1px }
+
+.card { @apply tidy; }
+```
+
+It holds declarations alone. Named like a class there is, `container`, it adds
+to it.
 
 ## The parts of a class
 
@@ -220,9 +232,8 @@ the children of the element.
 
 - **A few variants style a part of a control.** `placeholder:` and
   `placeholder-*` are about the prompt of a control that has a
-  `placeholder`, `backdrop:` about
-  what is behind a dialog or a drawer, and `details-content:` about the
-  content of an expander. `open:` is a control's `:open` state.
+  `placeholder`, `backdrop:` about what is behind a dialog or a drawer, and
+  `details-content:` about the content of an expander. `open:` is a control's `:open` state.
 - **`selection:` takes a background only**, as that is the one thing a
   selection paints.
 - **`hover:` has no `(hover: hover)` around it.** The state comes from a
@@ -243,6 +254,7 @@ the children of the element.
 - **`sr-only` does not clip**, as nothing reads `clip-path`.
 - **`transition` is of every property**, where Tailwind lists some.
 - **A `@theme` is always `inline`**, as above, and `prefix()` is refused.
+- **An `@utility` takes no value** (`@utility tab-*`), and holds no rules.
 
 [`TailwindDifferences.txt`](../tests/Styling.Utilities/TailwindDifferences.txt)
 has every class of Tailwind's own tests whose rule is another here, with the
