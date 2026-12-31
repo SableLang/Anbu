@@ -262,12 +262,19 @@ public final class HotReloadHost {
     /// makes no utilities.
     public internal(set) var utilitySheet: Int? = none
 
-    /// What the theme, `@apply` and the generator could not make, as of the
-    /// last load or reload, or the last style pass before which an
-    /// expression gave a class for the first time: a `@theme` value with no reading, an `@apply`
-    /// of something that cannot be applied, a class that is neither a
-    /// utility nor named by a rule.
-    public internal(set) var utilityDiagnostics: StyleDiagnostic[] = []
+    /// What the theme, `@apply` and the generator could not make of what is
+    /// loaded and of the classes the expressions have given: a `@theme` value
+    /// with no reading, an `@apply` of something that cannot be applied, a
+    /// class that is neither a utility nor named by a rule.
+    public var utilityDiagnostics: StyleDiagnostic[] {
+        get {
+            settleUtilities()
+            return utilityMistakes
+        }
+    }
+
+    // The same, as of the last time the utilities were written.
+    var utilityMistakes: StyleDiagnostic[] = []
 
     var sheets: BoundSheet[] = []
     var documents: BoundDocument[] = []
@@ -279,10 +286,23 @@ public final class HotReloadHost {
     var expander: ApplyExpander? = none
     var utilityText: String = ""
 
-    // The classes they were last written for, and whether an expression gave
-    // another since, which the next style pass is to have.
+    // The classes they were last written for, and beside which rules; whether
+    // the theme or a sheet of the host's is another since; and whether they
+    // are to be looked at again before the next style pass, for any of that
+    // or for what is mounted or a class an expression gave.
     package internal(set) var writtenClasses: [String: Bool] = [:]
+    weak var writtenRules: StyleRuleSet? = none
+    var writtenSelectors: Int = 0
+    var utilitiesStale: Bool = true
     var utilitiesLate: Bool = false
+
+    // Whether the theme is another since the sheets were written out over it.
+    var sheetsStale: Bool = false
+
+    // How many texts of sheets and '<style>' blocks it has written out over
+    // the theme, and how often it generated the utilities.
+    package var sheetsExpanded: Int = 0
+    package var utilitiesWritten: Int = 0
 
     // The elements a code reload remakes, by their type and tag: empty but
     // while one runs.
@@ -295,6 +315,13 @@ public final class HotReloadHost {
 
     // How many old records its reloads have looked at to match the new.
     package var matchLooks: Int = 0
+
+    // How many records its reloads have looked at to find what a `ref` names.
+    package var refLooks: Int = 0
+
+    // How many elements of the components here it has looked at to keep those
+    // made after them.
+    package var keepLooks: Int => documents.reduce(0) { $0 + $1.looks }
 
     // How many records it has looked at to file what a piece built since
     // the mount.
@@ -314,6 +341,7 @@ public final class HotReloadHost {
         document.checksStyleSheets = true
         if utilities {
             rebuildTheme()
+            sheetsStale = false
             // Before any sheet, empty but for the order of its layers: a
             // sheet's own '@layer base' then comes after the theme's, and its
             // '@keyframes' are the ones its animations mean.
@@ -330,6 +358,8 @@ public final class HotReloadHost {
     /// what the file held, and the handle is the one there was. Loaded with
     /// another origin it is taken out, and is a new sheet after the others;
     /// one bound here (`bindStyleSheet`) stays at the origin it has.
+    /// `unloadStyleSheet` takes it out: one removed from the document alone
+    /// comes back as its file is saved.
     ///
     /// Where the host makes utilities, the sheet's `@theme` is read and its
     /// `@apply` written out before it is loaded.
@@ -371,7 +401,7 @@ public final class HotReloadHost {
             bound.origin = origin
         }
 
-        if AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme") {
+        if ThemeTokens.isDeclared(in: text) || ThemeTokens.isDeclared(in: was) {
             rebuildTheme()
         }
 
@@ -379,8 +409,48 @@ public final class HotReloadHost {
         bound.applied = applied
         bound.sheet = put(HotReloadHost.parsed(loaded, path), origin, over: over)
         bound.loaded = loaded
+        utilitiesStale = true
         refreshUtilities()
         return bound.sheet
+    }
+
+    /// Lets go of a stylesheet, one loaded here or bound (`bindStyleSheet`):
+    /// it is taken out of the document, and a save of its file changes
+    /// nothing any more. Whether the file was one of a sheet here.
+    ///
+    /// Where the host makes utilities, what its `@theme` gave is gone with it.
+    ///
+    /// ```sable
+    /// let document = Document()
+    /// let host = HotReloadHost(document: document)
+    /// let dark = FilePath("ui/dark.acss")
+    /// host.loadStyleSheet(dark, "a { color: white }")
+    /// assert(host.unloadStyleSheet(dark))
+    /// assert(!host.watches(dark) && host.reload(dark, "a { color: red }") == none)
+    /// assert(!host.unloadStyleSheet(dark))
+    /// ```
+    @discardable
+    public fn unloadStyleSheet(_ path: FilePath) -> Bool {
+        guard let bound = boundSheet(path) else {
+            return false
+        }
+
+        sheets.removeAll { $0 === bound }
+        // Two files may be bound to one sheet.
+        if !sheets.contains(where: { $0.sheet == bound.sheet }) {
+            document.remove(sheet: bound.sheet)
+        }
+
+        if utilities {
+            if ThemeTokens.isDeclared(in: bound.text) {
+                rebuildTheme()
+            }
+
+            utilitiesStale = true
+            refreshUtilities()
+        }
+
+        return true
     }
 
     // Loads a sheet, or puts it in the place of the one 'over' names.
@@ -453,10 +523,13 @@ public final class HotReloadHost {
             }
         }
 
-        bind(path, sheet, text).origin = none
+        let bound = bind(path, sheet, text)
+        bound.origin = none
         if utilities {
-            if AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme") {
+            if ThemeTokens.isDeclared(in: text) || ThemeTokens.isDeclared(in: was) {
                 rebuildTheme()
+            } else {
+                expand(bound)
             }
 
             refreshUtilities()
@@ -504,11 +577,12 @@ public final class HotReloadHost {
             }
         }
 
+        let known = found
         var refused: Diagnostic[]? = none
         if let bound = found {
             if bound.applied != text {
                 if let report = reload(path, text), !report.applied {
-                    refused = report.diagnostics
+                    refused = report.diagnostics.chained(with: HotReloadHost.placed(report.refusals, in: bound.tree)).toArray()
                 }
             }
         } else {
@@ -526,7 +600,7 @@ public final class HotReloadHost {
         built.mount(in: parent)
 
         bound.mounts.append(MarkupMount(parent: parent, scope: scope, records: records, built: built))
-        restyleDocument(bound, bound.template)
+        restyleDocument(bound, bound.template, isUp: known != none)
         refreshUtilities()
         return built
     }
@@ -644,6 +718,7 @@ public final class HotReloadHost {
                 if bound.applied != component.text {
                     if let report = reload(path, component.text) {
                         found.append(contentsOf: report.diagnostics)
+                        found.append(contentsOf: HotReloadHost.placed(report.refusals, in: bound.tree))
                     }
                 }
 
@@ -714,7 +789,8 @@ public final class HotReloadHost {
         bound.styleText = ""
         bound.styleLoaded = ""
         bound.styleApplied = []
-        if utilities && AcssText.mentionsAtRule(was, "theme") {
+        utilitiesStale = true
+        if utilities && ThemeTokens.isDeclared(in: was) {
             rebuildTheme()
         }
     }
@@ -743,6 +819,14 @@ public final class HotReloadHost {
         }
     }
 
+    // What the cascade refused of a version of a document, as diagnostics each
+    // at its place in it: no parser gave them a code.
+    static let refusal: DiagnosticDescriptor = DiagnosticDescriptor("", "Refused", "{0}", "HotReload", .Error)
+
+    static fn placed(_ refusals: StyleDiagnostic[], in tree: SyntaxTree) -> Diagnostic[] {
+        return refusals.map { Diagnostic(refusal, tree.location(of: TextSpan(start: $0.offset ?? 0, length: 0)), [$0.message]) }
+    }
+
     // The document filed under a path, or none.
     fn boundDocument(_ path: FilePath) -> BoundDocument? {
         let key = HotReloadHost.normalized(path)
@@ -755,9 +839,21 @@ public final class HotReloadHost {
         return none
     }
 
+    // Told of each mistake building a component of one registered here meets:
+    // as it is made, whenever that is, and as its pieces are built again.
+    package var mistaken: ((Diagnostic) -> Void)? = none
+
     // Keeps an element of a component registered here, with the document
     // whose type made it.
     fn keep(_ component: MarkupComponent) {
+        if let tell = mistaken {
+            for diagnostic in component.content.diagnostics {
+                tell(diagnostic)
+            }
+
+            component.content.noted = tell
+        }
+
         for bound in documents {
             if let type = bound.component {
                 if type.template === component.template {
@@ -794,6 +890,21 @@ public final class HotReloadHost {
         return false
     }
 
+    // What a file is: what it was bound here as, whatever its name ends in,
+    // and else what that says.
+    fn kind(of path: FilePath) -> ReloadKind? {
+        let named = ReloadKind.of(path)
+        if named != .Markup && boundSheet(path) != none {
+            return .Stylesheet
+        }
+
+        if named != .Stylesheet && boundDocument(path) != none {
+            return .Markup
+        }
+
+        return named
+    }
+
     // Whether the last text it had of a file holds anything.
     fn holdsText(_ path: FilePath) -> Bool {
         if let bound = boundSheet(path) {
@@ -826,7 +937,8 @@ public final class HotReloadHost {
     // ---- Reloading ------------------------------------------------------------
 
     /// Reapplies a file's new text; what happened, or none for a file nothing
-    /// here came from.
+    /// here came from. One that did is reloaded as what it was loaded or
+    /// mounted as, whatever its extension.
     ///
     /// A `.sb` file's text is not what is reloaded: its patch is, which
     /// `sable run --hot` builds as it is saved. So a `.sb` file applies the
@@ -842,7 +954,7 @@ public final class HotReloadHost {
     /// assert(host.reload(FilePath("ui/other.acss"), "") == none)
     /// ```
     public fn reload(_ path: FilePath, _ text: String) -> ReloadReport? {
-        guard let kind = ReloadKind.of(path) else {
+        guard let kind = kind(of: path) else {
             return none
         }
 
@@ -859,6 +971,8 @@ public final class HotReloadHost {
             return tell(HotReloadHost.codeNotReloaded(path))
         }
 
+        // A report says which mistakes in the utilities are new.
+        settleUtilities()
         let key = HotReloadHost.normalized(path)
         var report: ReloadReport? = none
         if kind == .Stylesheet {
@@ -933,7 +1047,9 @@ public final class HotReloadHost {
     /// has come, as in a program `sable run --hot` did not start.
     ///
     /// A patch Sable refuses — one that changes a declaration — is reported,
-    /// not applied, and the tree is left as it was.
+    /// not applied. Where others built before it were applied with this call,
+    /// the tree is brought up to those first, with a report of its own to who
+    /// observes; else it is left as it was.
     ///
     /// The report's `path` is the folder the patches come from, as a patch
     /// does not say which file was saved.
@@ -947,23 +1063,71 @@ public final class HotReloadHost {
     /// assert(report.kind == .Code && report.path == FilePath("hot/patches"))
     /// ```
     public fn applyPendingCode(remaking names: String[:]? = none) -> ReloadReport? {
-        var functions = 0
+        let directory = patchFolder ?? FilePath("")
+        let waiting = lastPatch()
         do {
-            functions = try Sable.Interop.HotReload.applyPending()
+            let functions = try applyPatches()
+            patched = waiting
+            if functions == 0 {
+                return none
+            }
         } catch {
-            let directory = FilePath(Environment.variable(HotReloadHost.patches) ?? "")
+            // They are applied in turn, and none after the one refused.
+            let refused = HotReloadHost.number(of: error) ?? patched + 1
+            let isChanged = refused > patched + 1
+            patched = refused
+            if isChanged {
+                _ = reloadCode(directory, remaking: remade(names))
+            }
+
+            let rest = isChanged ? "those before it are applied, and the code is else as it was" : "the code is as it was"
             return tell(ReloadReport(
                 path: directory,
                 kind: .Code,
                 applied: false,
-                message: "a patch of the code was refused, and the code is as it was: \(error.description()); restart the program to run it"
+                message: "a patch of the code was refused, and \(rest): \(error.description()); restart the program to run it"
             ))
         }
 
-        if functions == 0 {
-            return none
+        return reloadCode(directory, remaking: remade(names))
+    }
+
+    // What applies the patches that wait, in turn, up to one that is refused:
+    // Sable's, but in a test; the folder they are written to, '1.patch' first,
+    // where there is one; and the last one taken here.
+    package var applyPatches: () throws(PluginError) -> Int = { () throws(PluginError) in try Sable.Interop.HotReload.applyPending() }
+    package var patchFolder: FilePath? = Environment.variable(HotReloadHost.patches).map { FilePath($0) }
+    var patched: Int = 0
+
+    // The last patch there is.
+    fn lastPatch() -> Int {
+        guard let folder = patchFolder else {
+            return patched
         }
 
+        var last = patched
+        while File.exists(folder.appending("\(last + 1).patch")) {
+            last += 1
+        }
+
+        return last
+    }
+
+    // Which patch was refused, by its file's name, where the error says.
+    static fn number(of error: PluginError) -> Int? {
+        let path = match error {
+            case .NotLoaded(let path, _)    => path
+            case .NotAPlugin(let path)      => path
+            case .Incompatible(let path, _) => path
+            case _                          => ""
+        }
+
+        return try? Int.parse((FilePath(path).fileName ?? "").trimmingSuffix(".patch"))
+    }
+
+    // The types whose elements a patch remakes: those named, or each that is
+    // no document's, which is reloaded as its document is.
+    fn remade(_ names: String[:]?) -> String[] {
         var all: String[] = []
         if let named = names {
             all = named.toArray()
@@ -976,8 +1140,7 @@ public final class HotReloadHost {
             }
         }
 
-        let directory = FilePath(Environment.variable(HotReloadHost.patches) ?? "")
-        return reloadCode(directory, remaking: all)
+        return all
     }
 
     /// Brings the live tree up to code whose functions have new bodies: a
@@ -1015,6 +1178,7 @@ public final class HotReloadHost {
     /// assert(now.childCount == 2 && now.hasClass("big") && now.hasClass("lit"))
     /// ```
     public fn reloadCode(_ path: FilePath, remaking names: String[:]) -> ReloadReport {
+        settleUtilities()
         for name in names {
             guard let named = types.type(named: name) else {
                 continue
@@ -1046,15 +1210,16 @@ public final class HotReloadHost {
         remakeKinds = []
         remakeTags = []
         HotReloadHost.invalidate(document.root)
-        let mistakes = utilityDiagnostics
+        let mistakes = utilityMistakes
         refreshUtilities()
+        settleUtilities()
         return tell(ReloadReport(
             path: path,
             kind: .Code,
             applied: true,
             message: "brought the tree up to '\(HotReloadHost.display(path))': \(tally.remade) remade, \(tally.kept) kept, \(tally.made) made, \(tally.removed) removed",
             diagnostics: diagnostics,
-            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityDiagnostics, warnings: true),
+            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityMistakes, warnings: true),
             kept: tally.kept,
             made: tally.made,
             removed: tally.removed,
@@ -1132,7 +1297,7 @@ public final class HotReloadHost {
         }
 
         bound.isFirst = false
-        let mistakes = utilityDiagnostics
+        let mistakes = utilityMistakes
         regenerate()
         return ReloadReport(
             path: path,
@@ -1140,13 +1305,13 @@ public final class HotReloadHost {
             applied: true,
             message: "restyled from '\(name)'",
             diagnostics: tree.diagnostics.toArray(),
-            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityDiagnostics, warnings: true)
+            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityMistakes, warnings: true)
         )
     }
 
     // Puts a version of a bound sheet's text in the document in place of
     // another: as it is, or, where the host makes utilities, with the theme
-    // read again if either version has one, and every sheet's '@apply'
+    // read again if either version has one, and then every sheet's '@apply'
     // written out again over it.
     fn load(_ bound: BoundSheet, _ text: String, _ was: String) {
         bound.text = text
@@ -1156,11 +1321,12 @@ public final class HotReloadHost {
             return
         }
 
-        if AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme") {
+        if ThemeTokens.isDeclared(in: text) || ThemeTokens.isDeclared(in: was) {
             rebuildTheme()
+            reexpand()
+        } else {
+            expand(bound)
         }
-
-        reexpand()
     }
 
     // What is in the second list that the first did not already account for:
@@ -1228,7 +1394,7 @@ public final class HotReloadHost {
 
     // What is wrong in the version of a file that is up: in a document's
     // markup, and in its styles or a sheet's (`mistakes(in:)`).
-    fn wrong(in path: FilePath) -> (diagnostics: Diagnostic[], refusals: StyleDiagnostic[]) {
+    package fn wrong(in path: FilePath) -> (diagnostics: Diagnostic[], refusals: StyleDiagnostic[]) {
         var (diagnostics, refusals) = mistakes(in: path)
         if let bound = boundDocument(path) {
             var all = bound.template.diagnostics.toArray()
@@ -1370,16 +1536,17 @@ public final class HotReloadHost {
             rebind(naming: type.name, but: bound, &diagnostics)
         }
 
-        let mistakes = utilityDiagnostics
+        let mistakes = utilityMistakes
         restyleDocument(bound, template)
         refreshUtilities()
+        settleUtilities()
         return ReloadReport(
             path: path,
             kind: .Markup,
             applied: true,
             message: "rebuilt '\(name)': \(tally.kept) kept, \(tally.made) made, \(tally.removed) removed",
             diagnostics: diagnostics,
-            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityDiagnostics, warnings: true),
+            utilityDiagnostics: HotReloadHost.introduced(mistakes, utilityMistakes, warnings: true),
             kept: tally.kept,
             made: tally.made,
             removed: tally.removed,
@@ -1540,11 +1707,13 @@ public final class HotReloadHost {
                 takeOut(entry.records.roots, of: element)
                 entry.records.roots = []
                 element.wait(for: template)
+                bound.note(entry, element)
                 continue
             }
 
             if element.waiting {
-                // Kept again as it is built (`keep`).
+                // Kept again as it is built (`keep`), in the list there is now.
+                bound.waiting[ObjectIdentity(element)] = none
                 element.construct()
                 continue
             }
@@ -1618,8 +1787,10 @@ public final class HotReloadHost {
     // The document's '<style>' blocks. A component's are its type's
     // styles (#447), scoped to it, which the document swaps for those it
     // had; any other document's are one sheet of its own, loaded the first
-    // time there are any, replaced when they change.
-    fn restyleDocument(_ bound: BoundDocument, _ template: MarkupTemplate) {
+    // time there are any, replaced when they change. `isUp` says that the
+    // version was restyled before, as one mounted once more was: a type's are
+    // then as they were given it.
+    fn restyleDocument(_ bound: BoundDocument, _ template: MarkupTemplate, isUp: Bool = false) {
         var text = template.joinedStyles(global: false)
         let global = template.joinedStyles(global: true)
         var path = template.stylesPath
@@ -1653,12 +1824,12 @@ public final class HotReloadHost {
 
             let was = bound.styleText
             bound.styleText = text
-            if utilities && text != was && (AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme")) {
+            if utilities && text != was && (ThemeTokens.isDeclared(in: text) || ThemeTokens.isDeclared(in: was)) {
                 rebuildTheme()
             }
 
             if !text.isEmpty || bound.styles != none {
-                restyleComponent(bound, type, template)
+                restyleComponent(bound, type, template, isUp: isUp && text == was)
             }
 
             return
@@ -1673,13 +1844,14 @@ public final class HotReloadHost {
         bound.styleText = text
         var loaded = text
         if utilities {
-            if AcssText.mentionsAtRule(text, "theme") || AcssText.mentionsAtRule(was, "theme") {
+            if ThemeTokens.isDeclared(in: text) || ThemeTokens.isDeclared(in: was) {
                 rebuildTheme()
             }
 
             let (css, applied) = prepared(text)
             loaded = css
             bound.styleApplied = applied
+            utilitiesStale = true
         }
 
         if bound.styleSheet >= 0 {
@@ -1694,8 +1866,9 @@ public final class HotReloadHost {
     // A component's styles as its type holds them, written out over the
     // theme where the host makes utilities, and put in the place of those
     // the document had.
-    fn restyleComponent(_ bound: BoundDocument, _ type: ElementType, _ template: MarkupTemplate) {
-        if utilities {
+    fn restyleComponent(_ bound: BoundDocument, _ type: ElementType, _ template: MarkupTemplate, isUp: Bool = false) {
+        if utilities && !isUp {
+            utilitiesStale = true
             let (scoped, own) = prepared(template.joinedStyles(global: false))
             let (global, shared) = prepared(template.joinedStyles(global: true))
             var applied = own
@@ -1768,7 +1941,7 @@ public final class HotReloadHost {
     // ---- Utilities --------------------------------------------------------------
 
     // The theme read again from the start: the default, and every sheet's
-    // '@theme' over it, the files' in the order they were bound and then the
+    // '@theme' and '@utility' over it, the files' in the order they were bound and then the
     // documents' '<style>' blocks.
     fn rebuildTheme() {
         let tokens = ThemeTokens.makeDefault()
@@ -1783,11 +1956,14 @@ public final class HotReloadHost {
         theme = tokens
         generator = UtilityGenerator(tokens: tokens, families: families)
         expander = ApplyExpander(tokens: tokens, families: families)
+        sheetsStale = true
+        utilitiesStale = true
     }
 
-    // A sheet's text as the cascade is given it: its '@theme' taken out and
-    // its '@apply' written out, with what could not be.
+    // A sheet's text as the cascade is given it: its '@theme' and '@utility'
+    // taken out and its '@apply' written out, with what could not be.
     fn prepared(_ text: String) -> (String, StyleDiagnostic[]) {
+        sheetsExpanded += 1
         let expanding = expander!
         // The '@apply's first, so that where each diagnostic says it is is a
         // place in the text as it was written.
@@ -1795,20 +1971,27 @@ public final class HotReloadHost {
         return (css, expanding.diagnostics)
     }
 
-    // Every sheet the host loaded, written out again over the theme, and
-    // replaced where that is not what the document holds.
-    fn reexpand() {
-        for bound in sheets {
-            if bound.sheet < 0 {
-                continue
-            }
+    // A sheet the host loaded, written out over the theme, and replaced where
+    // that is not what the document holds.
+    fn expand(_ bound: BoundSheet) {
+        if bound.sheet < 0 {
+            return
+        }
 
-            let (loaded, applied) = prepared(bound.text)
-            bound.applied = applied
-            if loaded != bound.loaded {
-                document.replace(bound.sheet, HotReloadHost.parsed(loaded, bound.shown))
-                bound.loaded = loaded
-            }
+        utilitiesStale = true
+        let (loaded, applied) = prepared(bound.text)
+        bound.applied = applied
+        if loaded != bound.loaded {
+            document.replace(bound.sheet, HotReloadHost.parsed(loaded, bound.shown))
+            bound.loaded = loaded
+        }
+    }
+
+    // Every one of them, now that the theme is another.
+    fn reexpand() {
+        sheetsStale = false
+        for bound in sheets {
+            expand(bound)
         }
 
         for bound in documents {
@@ -1835,14 +2018,49 @@ public final class HotReloadHost {
     }
 
     // After a load or a reload, where the host makes utilities: every
-    // sheet's '@apply' over the theme as it now is, and the utilities.
+    // sheet's '@apply' over the theme where that is another, and the utilities
+    // before the next style pass, once for all that is loaded until then.
     fn refreshUtilities() {
         if !utilities {
             return
         }
 
-        reexpand()
-        regenerate()
+        if sheetsStale {
+            reexpand()
+        }
+
+        writeLater()
+    }
+
+    // Has the utilities written as the next style pass begins, unless
+    // somebody asks for them first (`settleUtilities`).
+    fn writeLater() {
+        if utilitiesLate {
+            return
+        }
+
+        utilitiesLate = true
+        document.beforeStyle([weak self] () => {
+            self?.settleUtilities()
+        })
+    }
+
+    // Writes the utilities now where they wait to be.
+    fn settleUtilities() {
+        if utilitiesLate {
+            regenerate()
+        }
+    }
+
+    // Whether the utilities are for these classes, and nothing they are made
+    // of is another since.
+    fn isWritten(for classes: String[:]) -> Bool {
+        if utilitiesStale || classes.count != writtenClasses.count || !classes.allSatisfy({ self.writtenClasses[$0] != none }) {
+            return false
+        }
+
+        let rules = document.styles.rules
+        return writtenRules === rules && writtenSelectors == rules.selectors.simpleCount
     }
 
     // The sheet of utilities for the classes the documents name now,
@@ -1876,7 +2094,13 @@ public final class HotReloadHost {
             }
         }
 
+        if isWritten(for: classes) {
+            return
+        }
+
         writtenClasses = seen
+        utilitiesStale = false
+        utilitiesWritten += 1
         let making = generator!
         let css = making.generate(classes: classes, besides: document.styles.rules, lastGenerated: utilityText)
         // The variables the utilities and the sheets' '@apply' reference.
@@ -1900,15 +2124,15 @@ public final class HotReloadHost {
         }
 
         diagnostics.append(contentsOf: making.diagnostics)
-        utilityDiagnostics = diagnostics
-        if text == utilityText {
-            return
-        }
-
-        if let sheet = utilitySheet {
+        utilityMistakes = diagnostics
+        if text != utilityText, let sheet = utilitySheet {
             document.replace(sheet, AcssParser.parse(text, path: "(utilities)"))
             utilityText = text
         }
+
+        let rules = document.styles.rules
+        writtenRules = rules
+        writtenSelectors = rules.selectors.simpleCount
     }
 
     // Has the builds of a document keep the classes their expressions give,
@@ -1929,12 +2153,7 @@ public final class HotReloadHost {
             return
         }
 
-        utilitiesLate = true
-        document.beforeStyle([weak self] () => {
-            if let host = self, host.utilitiesLate {
-                host.regenerate()
-            }
-        })
+        writeLater()
     }
 
     // Adds the classes not seen yet, in order.
@@ -1983,15 +2202,17 @@ public final class HotReloadHost {
         mount.records.roots = pair(mount.records.roots, fresh, under: mount.parent, madeUnder: none, before: next, &tally, &replaced)
         mount.records.follow(built)
         // A ref names the element that was kept, not the one the build made.
-        for name in mount.scope.elementNames {
-            guard let held = mount.scope.element(named: name) else {
-                continue
+        let names = mount.scope.elementNames
+        if !names.isEmpty {
+            var filed: [ObjectIdentity: MarkupRecord] = [:]
+            for record in replaced {
+                refLooks += 1
+                filed[ObjectIdentity(record.made!)] = record
             }
 
-            for record in replaced {
-                if record.made! === held {
+            for name in names {
+                if let held = mount.scope.element(named: name), let record = filed[ObjectIdentity(held)] {
                     mount.scope.rename(name, to: record.element)
-                    break
                 }
             }
         }
@@ -2078,30 +2299,22 @@ public final class HotReloadHost {
     // but for one that holds something else by now: what the program gave it,
     // or another document's 'ref'.
     fn forget(_ names: String[:], of mount: MarkupMount) {
+        var gone: String[] = []
         for name in names {
             if !mount.scope.isWritten(name) {
                 continue
             }
 
             if let held = mount.scope.element(named: name) {
-                if !HotReloadHost.anyRecord(mount.records.roots, of: held) {
+                if mount.records.record(of: held) == none {
                     continue
                 }
             }
 
-            mount.scope.forget(name)
-        }
-    }
-
-    // Whether any of the records, or one under them, is of an element.
-    static fn anyRecord(_ records: MarkupRecord[:], of element: Element) -> Bool {
-        for record in records {
-            if record.element === element || anyRecord(record.children, of: element) {
-                return true
-            }
+            gone.append(name)
         }
 
-        return false
+        mount.scope.forget(gone)
     }
 
     // Whether any of the records' elements is a child of the parent.
@@ -2574,6 +2787,14 @@ final class BoundDocument {
     var components: BoundComponent[] = []
     var pruneAt: Int = 8
 
+    // Those of them kept as they waited for a parameter, which are kept once
+    // more when they are built: by the element, whose number may be another's
+    // once it is gone.
+    var waiting: [ObjectIdentity: BoundComponent] = [:]
+
+    // How many entries it has looked at to keep one.
+    var looks: Int = 0
+
     // Whether what is up is the text it was mounted or registered with, in
     // use whether or not it reads.
     var isFirst: Bool = true
@@ -2591,19 +2812,41 @@ final class BoundDocument {
     fn keep(_ component: MarkupComponent) {
         if components.count >= pruneAt {
             var live: BoundComponent[] = []
+            var left: [ObjectIdentity: BoundComponent] = [:]
             for entry in components {
-                if entry.element != none {
+                looks += 1
+                if let element = entry.element {
                     live.append(entry)
+                    if waiting[ObjectIdentity(element)] === entry {
+                        left[ObjectIdentity(element)] = entry
+                    }
                 }
             }
 
             components = live
+            waiting = left
             pruneAt = live.count * 2 + 8
         }
 
-        // One that waited for a parameter was kept already.
-        components.removeAll(where: { $0.element === component })
-        components.append(BoundComponent(component, records: MarkupRecords(component.content)))
+        if let had = waiting[ObjectIdentity(component)] {
+            waiting[ObjectIdentity(component)] = none
+            if had.element === component {
+                had.records = MarkupRecords(component.content)
+                note(had, component)
+                return
+            }
+        }
+
+        let made = BoundComponent(component, records: MarkupRecords(component.content))
+        components.append(made)
+        note(made, component)
+    }
+
+    // Files an entry by its element while that waits.
+    fn note(_ entry: BoundComponent, _ component: MarkupComponent) {
+        if component.waiting {
+            waiting[ObjectIdentity(component)] = entry
+        }
     }
 }
 
@@ -2612,7 +2855,7 @@ final class BoundDocument {
 // made in it.
 final class BoundComponent {
     weak var element: MarkupComponent?
-    let records: MarkupRecords
+    var records: MarkupRecords
 
     init(_ element: MarkupComponent, records: MarkupRecords) {
         self.element = element

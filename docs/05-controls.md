@@ -33,11 +33,14 @@ and every control these too:
 | `closing` | Escape, a press outside or a dialog's close button is about to close an overlay, which a handler may refuse |
 | `toastclosed` | a toast goes away |
 | `submit` | a form is submitted, or Enter is pressed in a field |
+| `submitrefused` | a form is not submitted, because of fields that are not valid |
 | `selectionchanged` | the selection of a multi-select, a tree or a grid changes |
 | `scrolled` | a scroll view moves |
 | `navigate` | a step of a breadcrumb is clicked |
 | `choose` | an item of a radial menu is chosen |
 | `accesskey` | a control is reached by its access key |
+| `valuecommitted` | a drag of a slider, a range slider, a split view or a scroll bar ends, or a key moves it a step |
+| `colorcommitted` | the same of a color picker or a color input, or a color is typed |
 
 For a control's value, `bind:` or `change:` of its property says more than an
 event would.
@@ -103,6 +106,7 @@ heading is translated.
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
 | `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
+| `<OptionGroup>` | `option-group` | `label` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
 | `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
@@ -113,7 +117,7 @@ heading is translated.
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
-| `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop` |
+| `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop`, `axes` |
 | `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
 | `<Section>` | `section` | `title` |
 | `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
@@ -138,7 +142,7 @@ heading is translated.
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
 | `<Tooltip>` | `tooltip` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
-| `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount` |
+| `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount`, `stretchesTiles` |
 | `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount` |
 
 <!-- end: controls -->

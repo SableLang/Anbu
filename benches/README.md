@@ -68,6 +68,7 @@ says when one no longer fails, so that it can be taken off.
 | `block-margin-collapse` | one block pass over 2,047 boxes whose margins fold |
 | `inline-layout` | one inline formatting pass over a page of 48 paragraphs, 4,657 boxes: words, padded spans that fragment across lines, `inline-block` badges, `super` and `middle` alignment, struts, four `text-align` keywords, and figures that split a run into two anonymous block boxes |
 | `float-layout` | one block pass over 1,616 boxes with floats in every section: placement, boxes that keep clear of them, and `clear` |
+| `length-comparisons` | one block pass over a thousand rows whose width and padding are a percentage, a `calc()` of one and a length, or a `min()` of the two, each its own benchmark: a `min()` is to cost what a `calc()` does, to a few percent |
 | `grid-track-sizing` | one grid pass over 833 boxes, three grids deep, whose tracks mix every class § 12 branches on |
 | `grid-line-names` | one grid pass over twelve items placed by a line's name among 1,000 named lines, and among 4,000, which is to cost four times as much |
 | `draw-record` | a screenful of controls recorded into a draw list, played back in software, and the damage between two frames |
@@ -84,7 +85,7 @@ says when one no longer fails, so that it can be taken off.
 | `hit-test` | what is under the pointer on a page of a hundred sections of a hundred rows, nearly all out of view, beside one section: a section that does not reach the point is passed over with all in it |
 | `inline-fragments` | a frame of one inline box over 4,000 lines with a gradient, a shadow and corners in percent, beside one of 100: only its fragments in view are drawn |
 | `text-typing` | a key typed at the end of a text area of forty lines and taken back with Backspace, a frame after each: what a keystroke costs a document showing a page of text |
-| `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, and the frame after one beside a frame where one paragraph's color changed |
+| `text-selection` | a selection dragged back and forth over two lines of a long document, all the rest of it selected: a move of the pointer over 200 paragraphs and over 2,000, the frame after one beside a frame where one paragraph's color changed, and a move within one text of a thousand lines and of a hundred thousand |
 | `theme-switch` | the same 2,047 elements colored through twelve tokens, switched from a light theme to a dark one and styled again, beside Vixen's switch by a class on the root, and the frame after a switch |
 | `utility-generation` | the utility sheet for one document's 153 classes, steady and from nothing, and generated then loaded |
 | `charts-data` | a sample appended to a full ring of 100,000 rows (time, value, category), and a thousand values into a column's reserved room: neither allocates |
