@@ -156,6 +156,21 @@ class USSpelling(unittest.TestCase):
             with open(target, encoding="utf-8") as file:
                 self.assertEqual(file.read(), "grey")
 
+    def test_a_path_through_a_link_is_in_its_repository(self):
+        with tempfile.TemporaryDirectory() as root:
+            real = os.path.join(root, "r")
+            os.mkdir(real)
+            self.git("init", "-q", where=real)
+            self.commit(real, "first", **{"a.sb": "grey"})
+            link = os.path.join(root, "link")
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except OSError:
+                self.skipTest("no links may be made here")
+            for path in [link, os.path.join(link, "a.sb")]:
+                checked = self.run_tool("us.py", "--check", path, where=root)
+                self.assertEqual((checked.returncode, checked.stdout), (1, "a.sb:1: 'grey' is 'gray' in US spelling\n"))
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)

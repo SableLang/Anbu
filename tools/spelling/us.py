@@ -335,6 +335,15 @@ def git(*arguments, where="."):
     return done.stdout.decode("utf-8", "surrogateescape")
 
 
+def resolved(path):
+    """A path with the links in its folders followed, and its own where it is
+    a folder's: as git gives the repository's."""
+    path = os.path.abspath(path)
+    if os.path.isdir(path):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
 def listed(paths):
     """The files git tracks or does not ignore, of these paths or all."""
     names = git("--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
@@ -404,7 +413,7 @@ def main():
     # From here on, paths are the repository's.
     first = os.path.abspath(arguments.paths[0]) if arguments.paths else os.getcwd()
     top = git("rev-parse", "--show-toplevel", where=first if os.path.isdir(first) else os.path.dirname(first)).strip()
-    paths = [os.path.relpath(os.path.abspath(p), top).replace(os.sep, "/") for p in arguments.paths]
+    paths = [os.path.relpath(resolved(p), top).replace(os.sep, "/") for p in arguments.paths]
     os.chdir(top)
     files = listed(paths)
     names = [(f, respelled_name(f)) for f in files]
