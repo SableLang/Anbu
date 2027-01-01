@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -96,6 +97,35 @@ class Cached(unittest.TestCase):
             with self.assertRaises(SystemExit) as end:
                 self.cached(error)
             self.assertEqual(str(end.exception), f"{URL}: {type(error).__name__}")
+
+
+class Read(unittest.TestCase):
+    def read(self, *answers):
+        """What is given back or raised, and how long it waited each time."""
+        left, waited = list(answers), []
+
+        def open_url(request, timeout):
+            answer = left.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(answer)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return download.read(URL, open_url=open_url, sleep=waited.append), waited
+            except (OSError, AssertionError) as error:
+                return error, waited
+
+    def test_what_may_be_another_a_moment_later_is_tried_again(self):
+        busy = urllib.error.HTTPError(URL, 503, "busy", None, None)
+        reset = urllib.error.URLError(ConnectionResetError("reset"))
+        self.assertEqual(self.read(busy, reset, ConnectionResetError(), TimeoutError(), GOOD), (GOOD, [2, 5, 15, 30]))
+        self.assertEqual(self.read(*[reset] * 5), (reset, [2, 5, 15, 30]))
+
+    def test_what_stays_as_it_is_fails_at_once(self):
+        refused = ssl.SSLCertVerificationError("certificate verify failed")
+        for error in (urllib.error.HTTPError(URL, 404, "Not Found", None, None), urllib.error.URLError(refused), refused, urllib.error.URLError("unknown url type: x")):
+            self.assertEqual(self.read(error), (error, []))
 
 
 if __name__ == "__main__":

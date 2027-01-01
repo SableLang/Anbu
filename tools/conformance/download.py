@@ -10,6 +10,7 @@ script's own folder out.
 import hashlib
 import http.client
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -23,6 +24,13 @@ WAITS = (2, 5, 15, 30)
 
 # The answers that may be another a moment later.
 BUSY = (429, 500, 502, 503, 504)
+
+
+def is_lasting(error):
+    """Whether a failure is the same at each new try: a certificate that is
+    refused, or what urllib says in words of its own (an unknown scheme)."""
+    reason = getattr(error, "reason", None)
+    return isinstance(error, ssl.SSLCertVerificationError) or isinstance(error, urllib.error.URLError) and isinstance(reason, (str, ssl.SSLCertVerificationError))
 
 
 def read(request, timeout=120, waits=WAITS, open_url=urllib.request.urlopen, sleep=time.sleep):
@@ -39,7 +47,7 @@ def read(request, timeout=120, waits=WAITS, open_url=urllib.request.urlopen, sle
             reason = f"HTTP {error.code}"
         except (OSError, http.client.HTTPException) as error:
             # URLError, a time-out and a reset connection are OSErrors.
-            if wait is None:
+            if wait is None or is_lasting(error):
                 raise
             reason = str(error) or type(error).__name__
         print(f"{url}: {reason}, tried again in {wait} s", file=sys.stderr)
