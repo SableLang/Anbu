@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -38,7 +39,7 @@ class Record(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.program("tmux", "echo tmux 0.1")
-        for patch in (mock.patch.object(record, "PATHS", f"{self.bin}:/usr/bin:/bin"), mock.patch.object(record, "QUIET", 0.2),
+        for patch in (mock.patch.object(record, "PATHS", f"{self.bin}:/usr/bin:/bin"), 
                       mock.patch.object(tempfile, "tempdir", str(self.temporary))):
             patch.start()
             self.addCleanup(patch.stop)
@@ -80,6 +81,17 @@ class Record(unittest.TestCase):
     def test_a_program_starts_in_a_terminal_of_the_size(self):
         self.session("stty size; read a", ["q\r"])
         self.assertIn(b"16 60", record.record("less")[0])
+
+    def test_how_long_it_waits_is_what_it_is_set_to(self):
+        ours, others = os.pipe()
+        self.addCleanup(os.close, ours)
+        self.addCleanup(os.close, others)
+        began = time.monotonic()
+        with mock.patch.object(record, "QUIET", 30):
+            self.assertTrue(record.drain(ours, bytearray(), most=0.2))
+        with mock.patch.object(record, "QUIET", 0.01):
+            self.assertTrue(record.drain(ours, bytearray(), most=30))
+        self.assertLess(time.monotonic() - began, 20)
 
     def test_a_program_slow_to_end_has_ended(self):
         self.session("read a; sleep 0.5; echo bye", ["q\r"])

@@ -56,7 +56,10 @@ import termios
 import time
 
 COLUMNS, ROWS = 60, 16
+# How long a program is quiet, in seconds, once it has done what was asked,
+# and once it has started.
 QUIET = 0.5
+STARTED = 1.0
 # The longest path a socket may have: 104 bytes on macOS and 108 on Linux,
 # with the zero that ends it.
 SOCKET_PATH = 103
@@ -231,9 +234,10 @@ def furnish(home):
     return work
 
 
-def drain(fd, written, quiet=QUIET, most=15.0):
+def drain(fd, written, quiet=None, most=15.0):
     # What the program writes until it has been quiet for a while; whether
     # it is still there.
+    quiet = QUIET if quiet is None else quiet
     began = time.monotonic()
     last = began
     while time.monotonic() - began < most:
@@ -278,7 +282,7 @@ def record(name):
                 os.write(2, f"{command[0]}: {error.strerror}".encode("utf-8"))
             finally:
                 os._exit(127)
-        there = drain(fd, written, quiet=1.0)
+        there = drain(fd, written, quiet=STARTED)
         if not there:
             raise Ended(f"{command[0]} ended at once, having written:\n{written.decode('utf-8', errors='replace')}")
         for index, step in enumerate(steps):
