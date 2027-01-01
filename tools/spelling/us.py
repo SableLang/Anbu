@@ -222,8 +222,8 @@ for word in DOUBLED:
     for ending in ["led", "ling", "ler"]:
         INSIDE[word + ending] = word + ending[1:]
 
-ISE_IN = re.compile(r"(" + "|".join(sorted(ISE, key=len, reverse=True)) + r")is(?=e|ing|able|abilit|ation)")
-YSE_IN = re.compile(r"(" + "|".join(YSE) + r")ys(?=e(?!s)|ing|able)")
+ISE_IN = re.compile(r"(" + "|".join(sorted(ISE, key=len, reverse=True)) + r")is(?=e|ing|abl|abilit|ation)")
+YSE_IN = re.compile(r"(" + "|".join(YSE) + r")ys(?=e(?!s)|ing|abl|abilit)")
 INSIDE_IN = re.compile("|".join(sorted(INSIDE, key=len, reverse=True)))
 
 # ---- Respelling ------------------------------------------------------------

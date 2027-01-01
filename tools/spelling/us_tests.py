@@ -25,6 +25,7 @@ def in_us(text, path="lib/a.sb"):
 class USSpelling(unittest.TestCase):
     def test_a_word_is_found_in_a_name_and_keeps_its_case(self):
         for british, american in [
+            ("recognisably, unrecognisably, analysably, analysability", "recognizably, unrecognizably, analyzably, analyzability"),
             ("manoeuvre, manoeuvres, manoeuvred, manoeuvring, manoeuvrable, manoeuvrer", "maneuver, maneuvers, maneuvered, maneuvering, maneuverable, maneuverer"),
             ("focussed, focusses, focussing, refocussed", "focused, focuses, focusing, refocused"),
             ("isCancelled", "isCanceled"), ("colour_count", "color_count"), ("SABLE_OPTIMISED", "SABLE_OPTIMIZED"), ("JpegColour", "JpegColor"),
