@@ -358,6 +358,12 @@ def rename(pairs):
             git("mv", "--", old, new)
         else:
             os.rename(old, new)
+        if os.path.dirname(old):
+            # And each above it, up to one that holds something.
+            try:
+                os.removedirs(os.path.dirname(old))
+            except OSError:
+                pass
 
 
 def visit(path, write):

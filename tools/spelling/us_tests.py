@@ -125,6 +125,20 @@ class USSpelling(unittest.TestCase):
             checked = self.run_tool("us.py", "--check", "[a].sb", where=root)
             self.assertEqual((checked.returncode, checked.stdout, checked.stderr), (0, "", ""))
 
+    def test_a_folder_left_empty_by_its_renames_is_gone(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.git("init", "-q", where=root)
+            for folder in ["colours/greys", "centres", "metres"]:
+                os.makedirs(os.path.join(root, folder))
+            self.commit(root, "first", **{"colours/greys/a.sb": "a", "colours/b.sb": "b", "centres/c.sb": "c", ".gitignore": "*.out\n"})
+            for name in ["centres/kept.out", "metres/untracked.sb"]:
+                with open(os.path.join(root, name), "w", encoding="utf-8") as file:
+                    file.write("x")
+            self.assertEqual(self.run_tool("us.py", "--write", where=root).returncode, 0)
+            self.assertEqual(sorted(os.listdir(root)), [".git", ".gitignore", "centers", "centres", "colors", "meters"])
+            self.assertEqual(os.listdir(os.path.join(root, "centres")), ["kept.out"])
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "colors"))), ["b.sb", "grays"])
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
