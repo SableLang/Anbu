@@ -675,8 +675,12 @@ def main(argv):
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
     out = args.out.resolve()
+    fonts = out / "fonts"
+    if fonts.exists() and (not fonts.is_dir() or any(fonts.iterdir())) and not all((out / name).is_file() for name in ("REVISION", "cases.tsv")):
+        sys.exit(f"fetch.py: {fonts} holds something this script did not make, or not to its end, and what is in it would be removed: "
+                 "give --out another folder, or remove that one")
     made, kept, skipped = digest(read_data(fetch(out / "cache" / f"harfbuzz-{RELEASE}.tar.gz")))
-    made.write(out / "fonts")
+    made.write(fonts)
     (out / "cases.tsv").write_text("".join(row + "\n" for row in kept), encoding="utf-8")
     (out / "skipped.tsv").write_text("".join(f"{n}\t{r}\n" for n, r in skipped), encoding="utf-8")
     (out / "REVISION").write_text(f"harfbuzz {RELEASE} {SHA256}\n", encoding="utf-8")
