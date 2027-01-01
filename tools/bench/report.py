@@ -303,6 +303,7 @@ def main():
     parser.add_argument("--targets", default="benches/targets.toml")
     parser.add_argument("--markdown")
     options = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")
 
     targets, known, problems = load_targets(options.targets)
     results, unreadable = load_results(options.results)
@@ -383,7 +384,7 @@ def main():
     text = "\n".join(out)
     print(text)
     if options.markdown:
-        with open(options.markdown, "a") as f:
+        with open(options.markdown, "a", encoding="utf-8") as f:
             f.write(text + "\n")
     return 1 if problems else 0
 

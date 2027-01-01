@@ -1,6 +1,7 @@
 """tools/bench/report.py, run over small results, logs and targets."""
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -37,8 +38,8 @@ class BenchReportTest(unittest.TestCase):
             (root / "log").write_text("\n".join(log), encoding="utf-8")
             (root / "targets").write_text(targets, encoding="utf-8")
             done = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", str(SCRIPT), *arguments, "--log", str(root / "log"), "--targets", str(root / "targets")],
-                capture_output=True, text=True, encoding="utf-8",
+                [sys.executable, "-I", "-X", "utf8=0", str(SCRIPT), *arguments, "--log", str(root / "log"), "--targets", str(root / "targets")],
+                capture_output=True, text=True, encoding="utf-8", env={**os.environ, "LC_ALL": "C"},
             )
             self.assertEqual(done.stderr, "")
             self.assertEqual((root / "sum.md").read_text(encoding="utf-8"), done.stdout)
