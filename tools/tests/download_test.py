@@ -92,6 +92,10 @@ class Cached(unittest.TestCase):
                 self.cached(error)
             self.assertTrue(str(end.exception).startswith(URL + ": "), end.exception)
             self.assertIn(str(error), str(end.exception))
+        for error in (TimeoutError(), ConnectionResetError()):
+            with self.assertRaises(SystemExit) as end:
+                self.cached(error)
+            self.assertEqual(str(end.exception), f"{URL}: {type(error).__name__}")
 
 
 if __name__ == "__main__":

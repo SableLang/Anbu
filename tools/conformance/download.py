@@ -53,7 +53,7 @@ def fetch(url, headers=None):
     try:
         return read(urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})}))
     except (OSError, http.client.HTTPException) as error:
-        sys.exit(f"{url}: {error or type(error).__name__}")
+        sys.exit(f"{url}: {str(error) or type(error).__name__}")
 
 
 class Refused(Exception):
