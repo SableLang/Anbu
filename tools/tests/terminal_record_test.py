@@ -147,6 +147,12 @@ class Record(unittest.TestCase):
                     mock.patch.object(record, "record", side_effect=AssertionError("it started")):
                 self.assertStopped(name + " is not in ")
 
+    def test_what_a_session_runs_in_its_program_is_looked_for_too(self):
+        for name in ("zsh", "less"):
+            with self.subTest(name), mock.patch.object(record, "PATHS", str(self.bin)), mock.patch.object(record, "record", side_effect=AssertionError("it started")):
+                self.assertStopped(name + " is not in ", arguments=("tmux",))
+                self.program(name, "true")
+
     def test_a_program_that_ends_at_once_is_reported_with_what_it_wrote(self):
         self.session("echo cannot open the thing; exit 3", ["x"])
         self.assertStopped("ended at once", "cannot open the thing")

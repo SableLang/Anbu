@@ -181,6 +181,9 @@ SESSIONS = {
     ]),
 }
 
+# What a session runs beside its own program.
+ALSO = {"tmux": ["zsh", "less"]}
+
 # What each program is asked for its version, whose first line is kept.
 VERSION_OPTIONS = {"tmux": "-V"}
 
@@ -441,7 +444,7 @@ def main():
     for name in names:
         if name not in SESSIONS:
             sys.exit(f"no session of '{name}'")
-    for program in ["tmux"] + ([] if asked.screens else [SESSIONS[name][0][0] for name in names]):
+    for program in ["tmux"] + ([] if asked.screens else [program for name in names for program in (SESSIONS[name][0][0], *ALSO.get(name, []))]):
         found(program)
     folder = os.path.abspath(asked.out)
     if asked.screens:
