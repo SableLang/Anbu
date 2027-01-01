@@ -176,6 +176,12 @@ class Record(unittest.TestCase):
         self.assertIn(repr(held["less.vt"]), held["less.screens"].decode())
         self.assertEqual(held["VERSIONS"].decode(), "less.screens\ttmux 0.1\nless.vt\tstand-in 1.2\nvim.vt\tother\n")
 
+    def test_a_tmux_that_ends_or_makes_no_screen_changes_nothing(self):
+        for there, said in (("exit 1", "tmux ended before it had made the screen 'old'"), ("exit 0", "tmux has not made the screen 'old' in 0.3 s")):
+            with self.subTest(there), mock.patch.object(record, "SCREEN_MADE", 0.3):
+                self.program("tmux", f'case "$*" in *has-session*) {there};; esac; echo tmux 0.1')
+                self.assertStopped(said, arguments=("--screens", "less"))
+
     def test_the_screens_alone_leave_the_recording_and_its_version(self):
         with mock.patch.object(record, "screens", lambda path, marks: f"{marks}"):
             self.main("--screens", "less")

@@ -62,6 +62,8 @@ QUIET = 0.5
 STARTED = 1.0
 # How long it may write without being so.
 MOST = 15.0
+# And how long tmux may take to make a screen.
+SCREEN_MADE = 60
 # The longest path a socket may have: 104 bytes on macOS and 108 on Linux,
 # with the zero that ends it.
 SOCKET_PATH = 103
@@ -375,7 +377,12 @@ def screens(path, marks):
             subprocess.run([*tmux, "set", "-g", "status", "off"], env=env, check=True)
             subprocess.run([*tmux, "resize-window", "-x", str(COLUMNS), "-y", str(ROWS)], env=env, check=True)
             open(go, "w").close()
+            until = time.monotonic() + SCREEN_MADE
             while not os.path.exists(ready):
+                if subprocess.run([*tmux, "has-session"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                    sys.exit(f"tmux ended before it had made the screen '{what}'")
+                if time.monotonic() > until:
+                    sys.exit(f"tmux has not made the screen '{what}' in {SCREEN_MADE} s")
                 time.sleep(0.05)
             time.sleep(0.3)
             text = subprocess.run([*tmux, "capture-pane", "-p"], env=env, check=True, capture_output=True).stdout.decode()
