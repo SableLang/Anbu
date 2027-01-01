@@ -271,13 +271,13 @@ def record(name):
         if child == 0:
             # Whatever fails here, the child never runs the parent's code.
             try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
                 os.chdir(work)
                 os.execvpe(command[0], command, env)
             except OSError as error:
                 os.write(2, f"{command[0]}: {error.strerror}".encode("utf-8"))
             finally:
                 os._exit(127)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
         there = drain(fd, written, quiet=1.0)
         if not there:
             raise Ended(f"{command[0]} ended at once, having written:\n{written.decode('utf-8', errors='replace')}")

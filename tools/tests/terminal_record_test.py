@@ -77,6 +77,10 @@ class Record(unittest.TestCase):
         self.session("echo ready; read a; echo got $a; exec sleep 100", ["q\r", ("mark", "the end")])
         self.assertStopped("still there after its last step, 'q\\r'", "got q")
 
+    def test_a_program_starts_in_a_terminal_of_the_size(self):
+        self.session("stty size; read a", ["q\r"])
+        self.assertIn(b"16 60", record.record("less")[0])
+
     def test_a_program_slow_to_end_has_ended(self):
         self.session("read a; sleep 0.5; echo bye", ["q\r"])
         written, marks = record.record("less")
