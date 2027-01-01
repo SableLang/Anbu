@@ -337,7 +337,7 @@ def git(*arguments, where="."):
 
 def listed(paths):
     """The files git tracks or does not ignore, of these paths or all."""
-    names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
+    names = git("--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
     return sorted({n for n in names if n and os.path.isfile(n) and not os.path.islink(n)})
 
 

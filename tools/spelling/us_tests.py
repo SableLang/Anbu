@@ -118,6 +118,13 @@ class USSpelling(unittest.TestCase):
             self.assertEqual(self.git("ls-files", where=root), "color\nother\n")
             self.assertEqual(self.run_tool("us.py", "--check", where=root).returncode, 0)
 
+    def test_a_path_is_no_pattern(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.git("init", "-q", where=root)
+            self.commit(root, "first", **{"[a].sb": "x", "a.sb": "colour"})
+            checked = self.run_tool("us.py", "--check", "[a].sb", where=root)
+            self.assertEqual((checked.returncode, checked.stdout, checked.stderr), (0, "", ""))
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
