@@ -146,7 +146,56 @@ public struct SoftwareBackEnd {
     /// back.images = table
     /// assert(back.render(recorder.list, width: 2, height: 2)[1, 1].b == 255)
     /// ```
-    public var images: (any ImageResolver)? = none
+    public var images: (any ImageResolver)? {
+        get => resolver
+        set {
+            // A handle is an image of its own table's.
+            if let now = newValue as? ImageTable, let last = resolver as? ImageTable, now === last {
+                return
+            }
+
+            resolver = newValue
+            shrunk.removeAll()
+        }
+    }
+
+    var resolver: (any ImageResolver)? = none
+
+    /// Whether a stroke of width 0 is a hairline, one pixel wide whatever the
+    /// transform, as a document format such as PDF has it. It draws nothing
+    /// unless this is set.
+    ///
+    /// ```sable
+    /// var recorder = DrawRecorder()
+    /// recorder.stroke(line: PointF(x: 0, y: 1.5), to: PointF(x: 4, y: 1.5), Stroke(width: 0), with: .Solid(.black))
+    /// var back = SoftwareBackEnd()
+    /// assert(back.render(recorder.list, width: 4, height: 4)[1, 1].a == 0)
+    /// back.hairlines = true
+    /// assert(back.render(recorder.list, width: 4, height: 4)[1, 1].a == 255)
+    /// ```
+    public var hairlines: Bool = false
+
+    /// Whether an image drawn at less than half its size, across or down, is
+    /// resized to the size it has on the surface first (Lanczos 3), so that no
+    /// pixel of it is passed over, as the filter does. One drawn with
+    /// `SamplingFilter.Nearest` is not: its pixels are to be seen as they are.
+    ///
+    /// Each is resized once for a size and kept, up to `shrunkImageLimit`, for
+    /// as long as `images` is the same: a resolver is to give a handle the
+    /// same image each time.
+    public var shrinksImages: Bool = false
+
+    /// How many bytes of resized images are kept, those drawn longest ago
+    /// going first: 64 MiB unless it is changed.
+    public var shrunkImageLimit: Int {
+        get => shrunk.limit
+        set {
+            shrunk.limit = newValue > 0 ? newValue : 0
+            shrunk.makeRoom(for: 0)
+        }
+    }
+
+    package var shrunk = ShrunkImages()
 
     /// The fonts, and the outlines read of their glyphs.
     var outlines = GlyphOutlines()
@@ -398,14 +447,15 @@ public struct SoftwareBackEnd {
             }
             case .StrokePath(let path, let paint, let stroke) => {
                 list.geometry.path(path, into: &played)
-                CanvasReach.stroke(played, CanvasReach.furthest(path, in: list.geometry), list.stroke(at: stroke), with: list.paint(at: paint), &canvas)
+                CanvasReach.stroke(played, CanvasReach.furthest(path, in: list.geometry), pen(list.stroke(at: stroke), canvas), with: list.paint(at: paint), &canvas)
             }
             case .DrawGlyphs(let run, let font, let size, let paint, _) => {
                 drawGlyphs(run, font, size, list.paint(at: paint), list, &canvas)
             }
             case .DrawImage(let image, let source, let destination, let opacity, let filter) => {
-                if let pixels = images?.image(for: list.image(at: image)) {
-                    drawImage(pixels, source, destination, opacity, filter, &canvas)
+                let handle = list.image(at: image)
+                if let pixels = resolver?.image(for: handle) {
+                    drawImage(pixels, handle, source, destination, opacity, filter, &canvas)
                 } else {
                     skippedImages += 1
                 }
@@ -444,6 +494,19 @@ public struct SoftwareBackEnd {
                 taken = backdrop(list.geometry.bounds(path), list.filter(at: filter), filter, canvas)
             }
         }
+    }
+
+    // A stroke as it is drawn: of width 0, where that is a hairline, as wide
+    // as a pixel of the surface is under the transform.
+    fn pen(_ stroke: Stroke, _ canvas: Canvas) -> Stroke {
+        if !hairlines || stroke.width != 0 {
+            return stroke
+        }
+
+        let width = 1 / canvas.transform.determinant.abs().squareRoot()
+        var made = stroke
+        made.width = width.isFinite ? width : 0
+        return made
     }
 
     // ---- Filters ----------------------------------------------------------------
@@ -818,8 +881,9 @@ public struct SoftwareBackEnd {
     /// The image's source rectangle painted into the destination, as a
     /// pattern that maps the one onto the other. Nothing outside the source is
     /// read, so that no neighbor of it runs into its edges.
-    fn drawImage(
-        _ image: Image<Rgba8>,
+    mutating fn drawImage(
+        _ whole: Image<Rgba8>,
+        _ handle: ImageHandle,
         _ source: Rect,
         _ destination: RectF,
         _ opacity: F32,
@@ -830,27 +894,40 @@ public struct SoftwareBackEnd {
             return
         }
 
-        guard let part = PixelBounds.cut(source, width: image.width, height: image.height, in: destination) else {
+        guard let part = PixelBounds.cut(source, width: whole.width, height: whole.height, in: destination) else {
             return
+        }
+
+        var image = whole
+        var source = part.source
+        if shrinksImages && filter != .Nearest {
+            // The sides of where it goes, on the surface.
+            let m = canvas.transform
+            let across = part.destination.width * (m.m11 * m.m11 + m.m12 * m.m12).squareRoot()
+            let down = part.destination.height * (m.m21 * m.m21 + m.m22 * m.m22).squareRoot()
+            if across * 2 < F32(source.width) || down * 2 < F32(source.height) {
+                image = shrunk.image(whole, handle, source, width: ShrunkImages.side(across, of: source.width), height: ShrunkImages.side(down, of: source.height))
+                source = image.bounds
+            }
         }
 
         // One image has nothing in it that overlaps, so its pixels made
         // fainter are what a layer of the opacity would show. A layer costs
         // what the surface does, and a copy what the source does.
         let faint = opacity < 1
-        let isLayered = faint && part.source.width * part.source.height > canvas.width * canvas.height
+        let isLayered = faint && source.width * source.height > canvas.width * canvas.height
         if isLayered {
             canvas.beginLayer(opacity: opacity)
         }
 
         if faint && !isLayered {
-            let own = SoftwareBackEnd.faded(image, part.source, opacity)
+            let own = SoftwareBackEnd.faded(image, source, opacity)
             paintImage(own, own.bounds, part.destination, filter, &canvas)
-        } else if part.source != image.bounds && SoftwareBackEnd.readsPast(part.source, part.destination, filter, canvas.transform) {
-            let own = image.cropped(part.source)
+        } else if source != image.bounds && SoftwareBackEnd.readsPast(source, part.destination, filter, canvas.transform) {
+            let own = image.cropped(source)
             paintImage(own, own.bounds, part.destination, filter, &canvas)
         } else {
-            paintImage(image, part.source, part.destination, filter, &canvas)
+            paintImage(image, source, part.destination, filter, &canvas)
         }
 
         if isLayered {
