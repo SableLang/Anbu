@@ -41,7 +41,8 @@ thresholds are the application's (`GestureSettings`). A control that raises a
 other (`ControlTypes`). Text dragged from one element to another
 (`Document.startDrag`) has the pointer until it is let go: what it is over
 hears `DragOverEvent` and then `DropEvent`, as for a drag from outside the
-window. A trackpad's pinch, which its platform says as a whole, is a host's
+window. As it leaves the window, the window host is asked to go on with it
+(`WindowHost.startDrag`), so that another program can take its text and files. A trackpad's pinch, which its platform says as a whole, is a host's
 `TransformEvent` to dispatch; two fingers on a screen are the recognizer's.
 
 `Anbu.Reactive` sits under all of it: an element reads state through it, and a
