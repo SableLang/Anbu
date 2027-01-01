@@ -32,7 +32,7 @@ Right in both, so in no list here:
 - 'analyses', the plural of 'analysis' (PHRASES has the verb).
 - 'cancellation' and 'cancellable', which keep two l's beside 'canceled'.
 - afterwards, backwards, forwards and towards, which US writers use as well
-  as the forms without the s; 'dialogue'; a 'disc' that is round or optical.
+  as the forms without the s; 'burnt' before a noun (burnt sienna); 'dialogue'; a 'disc' that is round or optical.
 """
 
 import argparse
@@ -168,7 +168,6 @@ WHOLE = {
     "amongst": "among",
     "anticlockwise": "counterclockwise",
     "appal": "appall",
-    "burnt": "burned",
     "calibre": "caliber",
     "cosy": "cozy",
     "distil": "distill", "distils": "distills",

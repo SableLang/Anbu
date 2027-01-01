@@ -36,7 +36,7 @@ class USSpelling(unittest.TestCase):
 
     def test_a_word_that_is_right_stays(self):
         for word in ["precise", "raised", "exercise", "promise", "advertised", "otherwise", "likewise", "noise", "surprised", "madvise", "four", "hour", "contour",
-                     "cancellation", "cancellable", "controlled", "installed", "called", "enrolled", "fulfilled", "analyses", "towards", "dialogue",
+                     "cancellation", "cancellable", "controlled", "installed", "called", "enrolled", "fulfilled", "analyses", "towards", "dialogue", "burnt sienna", "burntOrange",
                      "greyhound", "greyhounds", "exchequer", "exchequers", "focusscope", "focusstyle", "Greyhound", "EXCHEQUER", "focuss",
                      "sameTree", "unmetRequirement", "genres", "programmer", "programmed", "realIsEqual", "unitIsEven", "kerberos", "spelter", "discs", "emphasis"]:
             self.assertEqual(in_us(word), word)
