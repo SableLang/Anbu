@@ -296,7 +296,8 @@ the control changes it. `change:property` calls a function with the new value.
 ## Directives
 
 `use:` gives an element a behavior. There are `autofocus`, `help`, which is a
-tooltip, and `context-menu`. A program registers its own
+tooltip, `name`, which is what a screen reader calls the element, and
+`context-menu`. A program registers its own
 (`ElementTypes.register(directive:)`).
 
 ```xml
