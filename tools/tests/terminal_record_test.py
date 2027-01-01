@@ -83,6 +83,24 @@ class Record(unittest.TestCase):
         self.assertIn(b"bye", written)
         self.assertEqual(marks, [(len(written), "after it ended")])
 
+    def test_screens_of_no_recording_or_a_short_one_change_nothing(self):
+        for name, files, said in (
+            ("no recording", {"less.screens": self.old["less.screens"]}, "less.vt is not there"),
+            ("no screens", {"less.vt": self.old["less.vt"]}, "less.screens is not there"),
+            ("a short one", {"less.vt": b"old", "less.screens": self.old["less.screens"]}, "less.vt has 3 bytes, and the mark 'old' is at 9"),
+        ):
+            with self.subTest(name), mock.patch.object(record, "screens", side_effect=AssertionError("it started")):
+                for path in self.out.iterdir():
+                    path.unlink()
+                for file, data in files.items():
+                    (self.out / file).write_bytes(data)
+                self.old = files
+                self.assertStopped(said, arguments=("--screens", "less"))
+        self.out = self.root / "nowhere"
+        with self.assertRaises(SystemExit):
+            self.main("--screens", "less")
+        self.assertFalse(self.out.exists())
+
     def test_a_program_that_is_not_there_is_named_before_anything_starts(self):
         for name, folder in (("no-such-program", self.bin), ("tmux", self.temporary)):
             with self.subTest(name), mock.patch.dict(record.SESSIONS, {"less": ([name], [])}), \

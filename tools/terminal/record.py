@@ -368,6 +368,17 @@ def marks_in(path):
     return marks
 
 
+def check_recording(path):
+    # Ends the script where there are no screens to make again of a recording.
+    for ending in (".vt", ".screens"):
+        if not os.path.isfile(path + ending):
+            sys.exit(f"{path}{ending} is not there: --screens makes the screens again of a recording there is")
+    size = os.path.getsize(path + ".vt")
+    for at, what in marks_in(path + ".screens"):
+        if at > size:
+            sys.exit(f"{path}.vt has {size} bytes, and the mark '{what}' is at {at}: the recording is not the one its screens are of")
+
+
 def versions_in(folder):
     # What VERSIONS says of each file, by its name.
     path = os.path.join(folder, "VERSIONS")
@@ -400,7 +411,11 @@ def main():
     for program in ["tmux"] + ([] if asked.screens else [SESSIONS[name][0][0] for name in names]):
         found(program)
     folder = os.path.abspath(asked.out)
-    os.makedirs(folder, exist_ok=True)
+    if asked.screens:
+        for name in names:
+            check_recording(os.path.join(folder, name))
+    else:
+        os.makedirs(folder, exist_ok=True)
     oracle = version("tmux")
     for name in names:
         path = os.path.join(folder, name)
