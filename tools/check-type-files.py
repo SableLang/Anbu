@@ -36,6 +36,7 @@ Exit status 1 when anything breaks a rule, 0 when nothing does, 2 for a ROOT
 with no src/ to check.
 """
 
+import argparse
 import pathlib
 import re
 import sys
@@ -141,7 +142,9 @@ def incomplete(files):
 
 
 def main():
-    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("root", metavar="ROOT", nargs="?", default=".", help="the repository's root; the current folder where there is none")
+    root = pathlib.Path(parser.parse_args().root).resolve()
     if not (root / "src").is_dir():
         print(f"check-type-files.py: {root} has no src/ to check: run it from the repository's root, or name that", file=sys.stderr)
         return 2

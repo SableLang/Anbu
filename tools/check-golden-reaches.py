@@ -16,6 +16,7 @@ What it cannot see is a golden whose folder is not in the string that names
 it.
 """
 
+import argparse
 import functools
 import pathlib
 import re
@@ -92,7 +93,9 @@ def selects(reach, golden, test):
 
 
 def main():
-    root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("root", metavar="ROOT", nargs="?", default=".", help="the repository's root; the current folder where there is none")
+    root = pathlib.Path(parser.parse_args().root).resolve()
     if not (root / "package.sb").is_file():
         print(f"check-golden-reaches.py: {root} has no package.sb: run it from the repository's root, or name that", file=sys.stderr)
         return 2

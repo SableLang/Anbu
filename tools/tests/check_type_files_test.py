@@ -172,6 +172,15 @@ let commented = Commented()
         self.assert_passes(files)
         self.assert_lacks({"src/Row.sb": "module M\npublic protocol Row { }\n"}, "src/Row.sb:2: 'Row' has no ```sable example in its doc comment")
 
+    # ---- Its arguments ---------------------------------------------------------
+
+    def test_help_says_what_it_does_and_what_it_does_not_know_is_refused(self):
+        for arguments, status in [(["--help"], 0), (["--unknown"], 2), ([".", "other"], 2)]:
+            done = subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, status)
+            self.assertIn("usage:", done.stdout + done.stderr)
+            self.assertEqual("Fails when a" in done.stdout, status == 0)
+
     # ---- A root that is none -----------------------------------------------
 
     def test_a_root_with_no_sources_is_refused(self):

@@ -90,6 +90,13 @@ class CheckGoldenReachesTest(unittest.TestCase):
             "tests/DTests.sb:2: compares a golden of tests/golden/previews/",
         ])
 
+    def test_help_says_what_it_does_and_what_it_does_not_know_is_refused(self):
+        for arguments, status in [(["--help"], 0), (["--unknown"], 2), ([".", "other"], 2)]:
+            done = subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, status)
+            self.assertIn("usage:", done.stdout + done.stderr)
+            self.assertEqual("Fails when a" in done.stdout, status == 0)
+
     def test_a_folder_with_no_manifest_is_refused(self):
         self.assertEqual(self.check({}, manifest=None).returncode, 2)
 
