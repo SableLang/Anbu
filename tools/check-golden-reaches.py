@@ -21,6 +21,10 @@ import pathlib
 import re
 import sys
 
+sys.path.append(str(pathlib.Path(__file__).resolve().parent))
+
+from sable_source import code_of, without_comments
+
 REACH = re.compile(r"TestReach\s*\{(.*?)\}", re.S)
 FIELD = re.compile(r"\b(code|tests):\s*\[(.*?)\]", re.S)
 STRING = re.compile(r'"([^"\n]*)"')
@@ -32,10 +36,13 @@ NAMED = re.compile(r'"(?:tests/golden/)?([\w-]+/)([^"\\\n]*)')
 def reaches(manifest):
     """Each reach: the files it is of, and the tests it selects, none for
     one that selects every test."""
-    text = re.sub(r"^\s*//.*$", "", manifest, flags=re.M)
+    # Where things are is told by the code alone, and the names are read from
+    # the same places of the text that has its strings.
+    code = code_of(manifest)
+    text = without_comments(manifest)
     found = []
-    for reach in REACH.findall(text):
-        fields = {name: STRING.findall(value) for name, value in FIELD.findall(reach)}
+    for reach in REACH.finditer(code):
+        fields = {field[1]: STRING.findall(text[field.start(2) : field.end(2)]) for field in FIELD.finditer(code, *reach.span(1))}
         found.append((fields.get("code", []), fields.get("tests")))
     return found
 
@@ -55,7 +62,7 @@ def main():
 
     failures = 0
     for path in sorted((root / "tests").rglob("*.sb")):
-        text = path.read_text(encoding="utf-8")
+        text = without_comments(path.read_text(encoding="utf-8"))
         if not COMPARES.search(text):
             continue
         test = path.relative_to(root).as_posix()

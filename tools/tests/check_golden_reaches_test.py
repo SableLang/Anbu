@@ -58,6 +58,12 @@ class CheckGoldenReachesTest(unittest.TestCase):
         done = self.check({"CTests.sb": 'GoldenImage("fresh", directory: made)\nlet kind = "draw/plain"\n', "DTests.sb": 'let path = "draw/paths"\n'})
         self.assertEqual((done.returncode, done.stdout), (0, ""))
 
+    def test_a_name_in_a_comment_is_none(self):
+        self.assertEqual(self.check({"CTests.sb": '// Unlike "draw/paths", nothing here is a golden.\n/* "charts/bar-hover" */\nGoldenImage("fresh", directory: made)\n'}).stdout, "")
+        manifest = MANIFEST.replace('"tests/ATests.sb", "tests/BTests.sb"]', '"tests/ATests.sb", // no longer ["tests/BTests.sb"]\n/* } */ "tests/CTests.sb"]')
+        done = self.check({"BTests.sb": '// It is one.\nGoldenImage("draw/paths")\n', "CTests.sb": 'GoldenImage("draw/paths")\n'}, manifest)
+        self.assertEqual(done.stdout.splitlines(), ["tests/BTests.sb:2: compares a golden of tests/golden/draw/, and no reach of that folder in package.sb names the file"])
+
     def test_a_folder_with_no_manifest_is_refused(self):
         self.assertEqual(self.check({}, manifest=None).returncode, 2)
 
