@@ -341,12 +341,16 @@ def listed(paths):
     return sorted({n for n in names if n and os.path.isfile(n) and not os.path.islink(n)})
 
 
-def rename(pairs):
+def refuse_clashes(pairs):
+    """Ends the program where two files would have one name."""
     taken = {}
     for old, new in pairs:
         if new in taken or os.path.exists(new) and new.lower() != old.lower():
             raise SystemExit(f"us.py: {old} would become {new}, which there is already")
         taken[new] = old
+
+
+def rename(pairs):
     tracked = set(git("ls-files", "-z").split("\0"))
     for old, new in pairs:
         os.makedirs(os.path.dirname(new) or ".", exist_ok=True)
@@ -404,6 +408,8 @@ def main():
             print(f"{old}\t{new}")
         return 0
 
+    if arguments.write:
+        refuse_clashes(names)
     visited = visit_all(files, arguments.write)
     lines = [line for _, lines in visited for line in lines]
     for line in lines:

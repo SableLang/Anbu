@@ -128,10 +128,11 @@ class USSpelling(unittest.TestCase):
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
-            self.commit(root, "first", colour="a", color="b")
+            self.commit(root, "first", colour="a grey a", color="b", other="grey")
             done = self.run_tool("us.py", "--write", where=root)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("colour would become color, which there is already", done.stderr)
+            self.assertEqual(self.git("status", "--short", where=root), "")
 
 
 if __name__ == "__main__":
