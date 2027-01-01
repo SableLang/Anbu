@@ -262,6 +262,13 @@ def drain(fd, written, quiet=None):
     raise Restless
 
 
+def orphan(command, env, folder):
+    # Starts a program whose parent is gone, so that a tree of processes does
+    # not show who runs this; its number.
+    line = shlex.join(command) + " >/dev/null 2>&1 & echo $!"
+    return int(subprocess.run(["/bin/sh", "-c", line], env=env, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout)
+
+
 def reap(child, most=2.0):
     # Waits for a program that was hung up, and kills one that does not go.
     until = time.monotonic() + most
@@ -287,8 +294,8 @@ def record(name):
     try:
         work = furnish(home)
         if name == "htop":
-            sleeping = subprocess.Popen(["/bin/sleep", "600"], env=env, cwd=work)
-            command = [part.replace("{sleep}", str(sleeping.pid)) for part in command]
+            sleeping = orphan(["/bin/sleep", "600"], env, work)
+            command = [part.replace("{sleep}", str(sleeping)) for part in command]
         child, fd = pty.fork()
         if child == 0:
             # Whatever fails here, the child never runs the parent's code.
@@ -337,8 +344,7 @@ def record(name):
         if name == "tmux":
             subprocess.run(["tmux", "-L", "anbu-record", "kill-server"], env=env, stderr=subprocess.DEVNULL)
         if sleeping:
-            sleeping.kill()
-            sleeping.wait()
+            os.kill(sleeping, signal.SIGKILL)
         shutil.rmtree(home, ignore_errors=True)
     return bytes(written), marks
 

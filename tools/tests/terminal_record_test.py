@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,15 @@ class Record(unittest.TestCase):
                 began = time.monotonic()
                 self.assertStopped("still there after its last step")
                 self.assertLess(time.monotonic() - began, 30)
+
+    def test_what_htop_shows_is_no_child_of_the_script(self):
+        number = record.orphan(["/bin/sleep", "600"], {"PATH": "/usr/bin:/bin"}, str(self.root))
+        self.addCleanup(os.kill, number, signal.SIGKILL)
+        parent = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(number)], stdout=subprocess.PIPE, check=True).stdout)
+        above = os.getpid()
+        while above > 1:
+            self.assertNotEqual(parent, above)
+            above = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(above)], stdout=subprocess.PIPE, check=True).stdout)
 
     def test_a_program_slow_to_end_has_ended(self):
         self.session("read a; sleep 0.5; echo bye", ["q\r"])
