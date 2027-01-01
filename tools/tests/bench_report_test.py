@@ -77,6 +77,12 @@ class BenchReportTest(unittest.TestCase):
         self.assertIn("| `K.k` ⚠ known failure |", text)
         self.assertIn("| `N.n` ❌ failed |", text)
 
+    def test_a_bar_in_a_name_ends_no_cell(self):
+        name = 'C.c("a|b")'
+        _, text = self.report([bench(name)], log=[result_line(name), 'bench C.c("d|e") ... not there'], targets="[[target]]\nbench = 'C.c(\"a|b\")'\nallocations = 0\nms = 2\n")
+        self.assertEqual(text.count('| `C.c("a\\|b")` |'), 3)
+        self.assertIn('| `C.c("d\\|e")` ❌ failed |', text)
+
     # ---- The targets -------------------------------------------------------
 
     def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):

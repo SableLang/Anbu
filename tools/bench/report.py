@@ -161,6 +161,12 @@ def failure_mark(name, known):
     return " ⚠ known failure" if name in known else " ❌ failed"
 
 
+def cell(name):
+    """A benchmark's name in a table's cell, where a '|' ends one even between
+    backticks."""
+    return "`" + name.replace("|", "\\|") + "`"
+
+
 def table(results, baseline, failed, known):
     compared = baseline is not None
     heads = ["Benchmark"]
@@ -174,7 +180,7 @@ def table(results, baseline, failed, known):
     for name in sorted(results):
         bench = results[name]
         before = baseline.get(name) if compared else None
-        label = f"`{name}`"
+        label = cell(name)
         if name in failed:
             label += failure_mark(name, known)
         elif compared and before is None:
@@ -193,7 +199,7 @@ def table(results, baseline, failed, known):
     # Those with no numbers: a benchmark that failed is not gone.
     for name in sorted((set(baseline or {}) | set(failed)) - set(results)):
         mark = failure_mark(name, known) if name in failed else " (gone since master)"
-        lines.append(f"| `{name}`{mark} |" + " |" * (len(heads) - 1))
+        lines.append(f"| {cell(name)}{mark} |" + " |" * (len(heads) - 1))
     return lines, grown
 
 
@@ -263,7 +269,7 @@ def check_targets(targets, results):
         bench = results.get(name)
         if bench is None:
             misses.append(f"`{name}` has a target but was not measured")
-            lines.append(f"| `{name}` | — | — | not measured | ❌ |")
+            lines.append(f"| {cell(name)} | — | — | not measured | ❌ |")
             continue
         for limit in LIMITS:
             if limit not in target:
@@ -273,7 +279,7 @@ def check_targets(targets, results):
                 measured = milliseconds(bench)
                 shown = time_text(measured, most)
                 if not target.get("check_time", False):
-                    lines.append(f"| `{name}` | ms | ≤ {time_text(most, measured)} (stated) | {shown} | not checked: wall-clock on a shared runner |")
+                    lines.append(f"| {cell(name)} | ms | ≤ {time_text(most, measured)} (stated) | {shown} | not checked: wall-clock on a shared runner |")
                     continue
                 limit_text = f"≤ {time_text(most, measured)}"
             else:
@@ -282,15 +288,15 @@ def check_targets(targets, results):
                 limit_text = f"≤ {count_text(most, measured)}"
             if measured is None and limit == "instructions":
                 unchecked.append(f"`{name}` instructions ≤ {count_text(most)}: this runner gave no instruction counter")
-                lines.append(f"| `{name}` | {limit} | {limit_text} | not counted on this runner | ⚠ unchecked |")
+                lines.append(f"| {cell(name)} | {limit} | {limit_text} | not counted on this runner | ⚠ unchecked |")
             elif measured is None:
                 misses.append(f"`{name}`: no {limit} were counted, so its target cannot be checked")
-                lines.append(f"| `{name}` | {limit} | {limit_text} | not counted | ❌ |")
+                lines.append(f"| {cell(name)} | {limit} | {limit_text} | not counted | ❌ |")
             elif measured > most:
                 misses.append(f"`{name}` {limit}: {shown}, over its target of {limit_text} ({target.get('source', '')})")
-                lines.append(f"| `{name}` | {limit} | {limit_text} | {shown} | ❌ missed |")
+                lines.append(f"| {cell(name)} | {limit} | {limit_text} | {shown} | ❌ missed |")
             else:
-                lines.append(f"| `{name}` | {limit} | {limit_text} | {shown} | ✓ |")
+                lines.append(f"| {cell(name)} | {limit} | {limit_text} | {shown} | ✓ |")
     return lines, misses, unchecked
 
 
