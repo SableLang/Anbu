@@ -164,10 +164,17 @@ import `Anbu.Charts.Geo`.
   property, and a `bind:` of what is none is M324; a child placed in a slot
   its parent has not is M403; an element that what it is in knows by its
   `id` (`IdentifiedElement`: a `DockingHost`'s `DockPanel`) is M348 with
-  none, and M349 with that of another beside it. An attribute with
-  a small letter that names no property is one a selector matches, and no
-  mistake; but on an element that is not shown and only tells what it is in
-  of itself (`DescribingElement`: a chart's `Series`) it is M303, a warning.
+  none, and M349 with that of another beside it. A component's tag without a
+  parameter it needs is M334. A `ref` that is no name is M309, and one of a
+  name that another beside it has M351, a warning; a `slot` that is an
+  expression is M316, and one on what is not directly in an element M350; a
+  `bind:` to a literal is M325, and what a `<template>` does not take M337.
+  An attribute with a small letter that names no property is one a selector
+  matches, and no mistake; but on an element that is not shown and only tells
+  what it is in of itself (`DescribingElement`: a chart's `Series`) it is
+  M303, a warning, which the program says as it binds and the build does not.
+  Nor does the build say that an `on:` names no event (M335 on a component's
+  tag), as the program may register events of its own.
   An `@…` an attribute is given whole is checked by the compiler against what it sets
   (`MarkupCheck`, in an `if false` that costs nothing): a property (M402)
   and a component's parameter (M415) take a value of their type, a
