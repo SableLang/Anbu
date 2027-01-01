@@ -211,9 +211,12 @@ for prefix in ["", "centi", "deci", "kilo", "micro", "milli", "nano"]:
     WHOLE[prefix + "metres"] = prefix + "meters"
 
 # What takes the words round it to tell.
+# Between two of them: blanks, or the end of a line and the marks of a comment.
+GAP = r"(?:[ \t]+|[ \t]*\r?\n[ \t]*(?:(?://[/!]?|\*|#+)[ \t]*)?)"
 PHRASES = [
-    (re.compile(r"\b((?:compiler|it|pass|server|that|which) analy)s(es (?:a|all|an|each|every|its|the|what)\b)"), r"\1z\2"),
-    (re.compile(r"\b([Pp])er cent\b"), r"\1ercent"),
+    (re.compile(r"\b((?:[Cc]ompiler|[Ii]t|[Pp]arser|[Pp]ass|[Ss]erver|[Tt]hat|[Ww]hich)" + GAP + r"analy)s(es" + GAP
+                + r"(?:a|all|an|each|every|its|the|these|this|what|your)\b)"), r"\1z\2"),
+    (re.compile(r"\b([Pp])er [Cc]ent\b"), r"\1ercent"),
 ]
 
 for word in OUR:

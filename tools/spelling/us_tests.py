@@ -55,6 +55,10 @@ class USSpelling(unittest.TestCase):
     def test_analyses_is_a_verb_only_after_what_does_it(self):
         self.assertEqual(in_us("the server analyses the file"), "the server analyzes the file")
         self.assertEqual(in_us("the analyses the server keeps"), "the analyses the server keeps")
+        for text in ["It analyses the file", "Which analyses the file", "it analyses this file", "the parser analyses the file",
+                     "// the compiler\n// analyses the file", "/// it analyses\r\n    /// the file", "it\nanalyses your file"]:
+            self.assertEqual(in_us(text), text.replace("analyses", "analyzes"))
+        self.assertEqual(in_us("5 Per Cent"), "5 Percent")
 
     def test_what_is_from_outside_stays(self):
         for path, text in [
