@@ -197,6 +197,62 @@ def table(results, baseline, failed, known):
     return lines, grown
 
 
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def is_text(value):
+    return isinstance(value, str) and value != ""
+
+
+def is_flag(value):
+    return isinstance(value, bool)
+
+
+# What each table of the targets may hold, what each has to be, and how that
+# is said.
+TEXT, FLAG, NUMBER = (is_text, "a text"), (is_flag, "true or false"), (is_number, "a number from 0 up")
+TABLES = {
+    "target": {"bench": TEXT, "source": TEXT, "check_time": FLAG, **{limit: NUMBER for limit in LIMITS}},
+    "known-failure": {"bench": TEXT, "reason": TEXT, "issue": TEXT},
+}
+
+
+def load_targets(path):
+    """The targets, the known failures by their benchmark, and what is wrong
+    with the file, a line each. What is wrong is left out of the rest."""
+    try:
+        with open(path, "rb") as f:
+            spec = tomllib.load(f)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return [], {}, [f"`{path}` cannot be read, so no target was checked: {getattr(error, 'strerror', None) or error}"]
+    problems = [f"`{path}`: there is no table `{name}`, only {', '.join(f'`[[{table}]]`' for table in TABLES)}" for name in spec if name not in TABLES]
+    read = {table: [] for table in TABLES}
+    for table, keys in TABLES.items():
+        entries = spec.get(table, [])
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            problems.append(f"`{path}`: `{table}` is a list of tables, each `[[{table}]]`")
+            continue
+        for number, entry in enumerate(entries, 1):
+            named = is_text(entry.get("bench"))
+            about = f"`{path}`, {table} {number}" + (f" (`{entry['bench']}`)" if named else "")
+            good = {}
+            for key, value in entry.items():
+                if key not in keys:
+                    problems.append(f"{about}: `{key}` is not one of {', '.join(f'`{known}`' for known in keys)}")
+                elif not keys[key][0](value):
+                    problems.append(f"{about}: `{key}` is {keys[key][1]}, and not {value!r}")
+                else:
+                    good[key] = value
+            if "bench" not in entry:
+                problems.append(f"{about}: it names no `bench`")
+            if table == "target" and not any(limit in entry for limit in LIMITS):
+                problems.append(f"{about}: it has no limit, one of {', '.join(f'`{limit}`' for limit in LIMITS)}")
+            if named:
+                read[table].append(good)
+    return read["target"], {entry["bench"]: entry for entry in read["known-failure"]}, problems
+
+
 def check_targets(targets, results):
     """A line for each limit of each target, and the misses."""
     lines = ["| Benchmark | Limit | Target | Measured | |", "|---|---|---|---|---|"]
@@ -248,18 +304,13 @@ def main():
     parser.add_argument("--markdown")
     options = parser.parse_args()
 
-    with open(options.targets, "rb") as f:
-        spec = tomllib.load(f)
-    targets = spec.get("target", [])
-    known = {k["bench"]: k for k in spec.get("known-failure", [])}
-
+    targets, known, problems = load_targets(options.targets)
     results, unreadable = load_results(options.results)
     log = pathlib.Path(options.log).read_text(encoding="utf-8", errors="replace")
     failed, unread = failed_benchmarks(log)
     baseline, no_baseline = load_results(options.baseline) if options.baseline else (None, None)
 
     out = ["## Benchmarks", ""]
-    problems = []
 
     if results is None:
         problems.append(f"`sable bench` wrote no results that can be read (exit status {options.status}): {unreadable}; its log is in the job's output")

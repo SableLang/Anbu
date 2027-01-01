@@ -76,6 +76,36 @@ class BenchReportTest(unittest.TestCase):
         self.assertIn("| `K.k` ⚠ known failure |", text)
         self.assertIn("| `N.n` ❌ failed |", text)
 
+    # ---- The targets -------------------------------------------------------
+
+    def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):
+        good = '[[target]]\nbench = "A.a"\nallocations = 0\n'
+        cases = {
+            "a misspelled limit": ('[[target]]\nbench = "A.a"\nallocation = 0\n', ["target 1 (`A.a`): `allocation` is not one of", "it has no limit"]),
+            "a misspelled table": (good.replace("target", "targets"), ["there is no table `targets`"]),
+            "a table that is no list": (good.replace("[[target]]", "[target]"), ["`target` is a list of tables"]),
+            "no bench": ("[[target]]\nallocations = 0\n" + good, ["target 1: it names no `bench`"]),
+            "a limit that is text": ('[[target]]\nbench = "A.a"\nallocations = "0"\n', ["(`A.a`): `allocations` is a number from 0 up, and not '0'"]),
+            "a syntax error": ("[[target]\n", ["cannot be read, so no target was checked", "line 1"]),
+            "a known failure": ('[[known-failure]]\nbench = "K.k"\nissues = "#1"\n' + good, ["known-failure 1 (`K.k`): `issues` is not one of"]),
+        }
+        for name, (targets, said) in cases.items():
+            with self.subTest(name):
+                status, text = self.report([bench("A.a")], targets=targets, log=[result_line("A.a")])
+                self.assertEqual(status, 1, text)
+                wrong = text.partition("### ❌ What fails this run")[2]
+                for words in said:
+                    self.assertIn(words, wrong)
+                self.assertIn("| `A.a` |", text.partition("### Targets")[0], "the rest is written")
+        status, text = self.report([bench("A.a")], targets=good, log=[result_line("A.a")])
+        self.assertEqual(status, 0, text)
+
+    def test_the_targets_there_are_have_no_mistake(self):
+        folder = SCRIPT.parents[2] / "benches"
+        status, text = self.report([bench("A.a")], targets=(folder / "targets.toml").read_text(encoding="utf-8"), log=[result_line("A.a")])
+        self.assertNotIn(", target ", text)
+        self.assertNotIn("there is no table", text)
+
     # ---- Files that cannot be read -----------------------------------------
 
     def test_results_that_cannot_be_read_are_a_problem_and_the_log_is_still_read(self):
