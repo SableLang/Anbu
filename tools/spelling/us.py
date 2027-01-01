@@ -335,6 +335,12 @@ def git(*arguments, where="."):
     return done.stdout.decode("utf-8", "surrogateescape")
 
 
+def refuse(message):
+    """Ends the program for a mistake in its arguments, as argparse does."""
+    print(f"us.py: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def resolved(path):
     """A path with the links in its folders followed, and its own where it is
     a folder's: as git gives the repository's."""
@@ -410,12 +416,19 @@ def main():
     parser.add_argument("paths", nargs="*")
     arguments = parser.parse_args()
 
+    for path in arguments.paths:
+        if not os.path.lexists(path):
+            refuse(f"there is no file or folder {path}")
+
     # From here on, paths are the repository's.
     first = os.path.abspath(arguments.paths[0]) if arguments.paths else os.getcwd()
     top = git("rev-parse", "--show-toplevel", where=first if os.path.isdir(first) else os.path.dirname(first)).strip()
     paths = [os.path.relpath(resolved(p), top).replace(os.sep, "/") for p in arguments.paths]
     os.chdir(top)
     files = listed(paths)
+    for given, path in zip(arguments.paths, paths):
+        if path != "." and not any(f == path or f.startswith(path + "/") for f in files):
+            print(f"us.py: {given} has no file that git tracks or does not ignore", file=sys.stderr)
     names = [(f, respelled_name(f)) for f in files]
     names = [(old, new) for old, new in names if old != new]
     if arguments.names:

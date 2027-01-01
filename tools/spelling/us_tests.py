@@ -171,6 +171,18 @@ class USSpelling(unittest.TestCase):
                 checked = self.run_tool("us.py", "--check", path, where=root)
                 self.assertEqual((checked.returncode, checked.stdout), (1, "a.sb:1: 'grey' is 'gray' in US spelling\n"))
 
+    def test_a_path_with_no_file_is_told(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.git("init", "-q", where=root)
+            self.commit(root, "first", **{"a.sb": "grey", ".gitignore": "ignored.sb\n"})
+            with open(os.path.join(root, "ignored.sb"), "w", encoding="utf-8") as file:
+                file.write("grey")
+            for what in ["--check", "--write"]:
+                done = self.run_tool("us.py", what, "b.sb", where=root)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (2, "", "us.py: there is no file or folder b.sb\n"))
+            done = self.run_tool("us.py", "--check", "ignored.sb", where=root)
+            self.assertEqual((done.returncode, done.stderr), (0, "us.py: ignored.sb has no file that git tracks or does not ignore\n"))
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
