@@ -180,7 +180,9 @@ def change_text(count, now, before):
     return f"{'▲' if now > before else '▼'} {text}"
 
 
-def failure_mark(name, known):
+def failure_mark(name, failed, known):
+    if name not in failed:
+        return " ❌ line not read"
     return " ⚠ known failure" if name in known else " ❌ failed"
 
 
@@ -190,7 +192,7 @@ def cell(name):
     return "`" + name.replace("|", "\\|") + "`"
 
 
-def table(results, baseline, failed, known):
+def table(results, baseline, failed, unread, known):
     compared = baseline is not None
     heads = ["Benchmark"]
     for count in COUNTS:
@@ -204,8 +206,8 @@ def table(results, baseline, failed, known):
         bench = results[name]
         before = baseline.get(name) if compared else None
         label = cell(name)
-        if name in failed:
-            label += failure_mark(name, known)
+        if name in failed or name in unread:
+            label += failure_mark(name, failed, known)
         elif compared and before is None:
             label += " (new)"
         row = [label]
@@ -220,8 +222,8 @@ def table(results, baseline, failed, known):
         row.append(time_text(milliseconds(bench)))
         lines.append("| " + " | ".join(row) + " |")
     # Those with no numbers: a benchmark that failed is not gone.
-    for name in sorted((set(baseline or {}) | set(failed)) - set(results)):
-        mark = failure_mark(name, known) if name in failed else " (gone since master)"
+    for name in sorted((set(baseline or {}) | set(failed) | set(unread)) - set(results)):
+        mark = failure_mark(name, failed, known) if name in failed or name in unread else " (gone since master)"
         lines.append(f"| {cell(name)}{mark} |" + " |" * (len(heads) - 1))
     return lines, grown
 
@@ -369,7 +371,7 @@ def main():
         out.append("This runner gave no instruction counter (its virtual machine has none to read), so the instructions column is empty and the instruction targets below go unchecked.")
         out.append("")
     if results or failed or unread:
-        rows, grown = table(results, baseline, {**unread, **failed}, known)
+        rows, grown = table(results, baseline, failed, unread, known)
         out += rows
         out.append("")
         if grown:
@@ -396,6 +398,8 @@ def main():
         for name, entry in known.items():
             if name in failed:
                 out.append(f"- ⚠ `{name}` failed, as known: {entry.get('reason', '')} ({entry.get('issue', 'no issue yet')}). `{failed[name]}`")
+            elif name in unread:
+                out.append(f"- ❌ `{name}`: its line could not be read, so whether it failed is not known.")
             elif name in results:
                 out.append(f"- ✓ `{name}` did not fail in this run. Some fail only now and then: take it off the known failures in benches/targets.toml once it is fixed.")
             else:

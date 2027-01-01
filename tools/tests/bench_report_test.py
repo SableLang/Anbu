@@ -102,6 +102,14 @@ class BenchReportTest(unittest.TestCase):
         self.assertNotIn("did not end in a result", text)
         self.assertIn(f"| `{good}` | 1,000 |", text)
 
+    def test_a_line_not_read_is_told_as_such_of_a_known_failure_too(self):
+        status, text = self.report([bench("K.k"), bench("A.a")], status=1, targets=KNOWN, log=["bench K.k ... went away", "bench B.b ... went away"])
+        self.assertEqual(status, 1)
+        self.assertIn("| `K.k` ❌ line not read | 1,000 |", text)
+        self.assertIn("| `B.b` ❌ line not read |", text)
+        self.assertIn("- ❌ `K.k`: its line could not be read", text)
+        self.assertNotIn("did not fail in this run", text)
+
     # ---- The targets -------------------------------------------------------
 
     def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):
