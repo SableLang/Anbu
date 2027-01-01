@@ -291,6 +291,7 @@ def check_targets(targets, results, failed, unread, known):
     lines = ["| Benchmark | Limit | Target | Measured | |", "|---|---|---|---|---|"]
     misses = []
     unchecked = []
+    met = 0
     for target in targets:
         name = target["bench"]
         bench = results.get(name)
@@ -327,8 +328,9 @@ def check_targets(targets, results, failed, unread, known):
                 misses.append(f"`{name}` {limit}: {shown}, over its target of {limit_text} ({target.get('source', '')})")
                 lines.append(f"| {cell(name)} | {limit} | {limit_text} | {shown} | ❌ missed |")
             else:
+                met += 1
                 lines.append(f"| {cell(name)} | {limit} | {limit_text} | {shown} | ✓ |")
-    return lines, misses, unchecked
+    return lines, misses, unchecked, met
 
 
 def main():
@@ -388,7 +390,7 @@ def main():
 
     out.append("### Targets (benches/targets.toml)")
     out.append("")
-    rows, misses, unchecked = check_targets(targets, results, failed, unread, known)
+    rows, misses, unchecked, met = check_targets(targets, results, failed, unread, known)
     out += rows
     out.append("")
     if unchecked:
@@ -416,6 +418,8 @@ def main():
         out.append("### ❌ What fails this run")
         out.append("")
         out += [f"- {p}" for p in problems]
+    elif unchecked:
+        out.append(f"✓ No target missed: {met} met, and {len(unchecked)} could not be checked on this runner. No benchmark failed that is not a known failure.")
     else:
         out.append("✓ Every target met, and no benchmark failed that is not a known failure.")
     out.append("")

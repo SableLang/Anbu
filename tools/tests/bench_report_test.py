@@ -112,6 +112,13 @@ class BenchReportTest(unittest.TestCase):
 
     # ---- The targets -------------------------------------------------------
 
+    def test_targets_not_checked_are_not_said_to_be_met(self):
+        targets = '[[target]]\nbench = "A.a"\ninstructions = 1\nallocations = 0\n'
+        status, text = self.report([bench("A.a", instructions=None)], targets=targets, log=[result_line("A.a")])
+        self.assertEqual(status, 0)
+        self.assertIn("✓ No target missed: 1 met, and 1 could not be checked on this runner.", text)
+        self.assertNotIn("Every target met", text)
+
     def test_a_target_of_a_benchmark_that_failed_is_no_second_problem(self):
         target = '[[target]]\nbench = "%s"\nallocations = 0\n'
         status, text = self.report([bench("A.a")], status=1, targets=KNOWN + target % "K.k", log=["bench K.k ... FAILED (exit status 134)"])
