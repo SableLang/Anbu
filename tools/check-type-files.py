@@ -57,11 +57,6 @@ COMMENT_MARKS = re.compile(r"/\*|\*/")
 
 SEARCHED = ["src", "tests", "benches", "examples", "fuzz", "cli", "generators"]
 
-# What still breaks the last two rules. One that no longer does is reported, so
-# that it is taken out of here.
-KNOWN_UNTESTED: set[str] = set()
-KNOWN_WITHOUT_EXAMPLE: set[str] = set()
-
 # The folders whose files see what is internal to a module they import.
 TESTING = ["tests", "benches", "fuzz"]
 
@@ -209,7 +204,6 @@ def incomplete(files):
     """A line for each public type that has no test file or no example."""
     tests = {file.name for file in files if file.folder == "tests" and re.search(r"^@test\b", file.code, re.M)}
     found = []
-    known = {name: False for name in KNOWN_UNTESTED | KNOWN_WITHOUT_EXAMPLE}
     for home in files:
         if home.folder != "src":
             continue
@@ -220,17 +214,9 @@ def incomplete(files):
             place = f"{home.name}:{home.line(declared.start('name'))}: '{name}'"
             wanted = "/".join(["tests", *home.name.split("/")[1:-1], f"{name}Tests.sb"])
             if declared["kind"] != "protocol" and wanted not in tests:
-                if name in KNOWN_UNTESTED:
-                    known[name] = True
-                else:
-                    found.append(f"{place} has no tests: they go in {wanted}")
+                found.append(f"{place} has no tests: they go in {wanted}")
             if not re.search(r"^/// ?```sable\b", comment_before(home.text, declared.start()), re.M):
-                if name in KNOWN_WITHOUT_EXAMPLE:
-                    known[name] = True
-                else:
-                    found.append(f"{place} has no ```sable example in its doc comment")
-            if known.get(name) is False:
-                found.append(f"{place} has what it lacked: take it out of the known ones in tools/check-type-files.py")
+                found.append(f"{place} has no ```sable example in its doc comment")
     return found
 
 
