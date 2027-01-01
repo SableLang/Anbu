@@ -10,7 +10,8 @@ and exits 1 if there is one. --write respells the files where they are, and
 renames those whose names have one ('git mv', where git tracks them). --names
 lists the renames alone, the old path and the new one with a tab between.
 Without paths, every file git tracks or does not ignore; a path is a file or
-a folder, of the working directory's repository or of any other one.
+a folder, of the working directory's repository or of any other one, but all
+of them of the same.
 
 It comes from Sable's repository (Rikarin/Sable, tools/spelling/us.py), whose
 changes are to be carried over: Anbu's own are EXCEPTIONS and the words that
@@ -341,6 +342,18 @@ def refuse(message):
     raise SystemExit(2)
 
 
+@functools.lru_cache(maxsize=None)
+def top_of(folder):
+    done = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    return done.stdout.decode("utf-8", "surrogateescape").rstrip("\n") if done.returncode == 0 else None
+
+
+def repository(path):
+    """The top folder of the repository a path is in, or none."""
+    path = resolved(path)
+    return top_of(path if os.path.isdir(path) else os.path.dirname(path))
+
+
 def resolved(path):
     """A path with the links in its folders followed, and its own where it is
     a folder's: as git gives the repository's."""
@@ -421,8 +434,14 @@ def main():
             refuse(f"there is no file or folder {path}")
 
     # From here on, paths are the repository's.
-    first = os.path.abspath(arguments.paths[0]) if arguments.paths else os.getcwd()
-    top = git("rev-parse", "--show-toplevel", where=first if os.path.isdir(first) else os.path.dirname(first)).strip()
+    top = None
+    for path in arguments.paths or ["."]:
+        own = repository(path)
+        if own is None:
+            refuse(f"{path} is in no repository")
+        if top is not None and own != top:
+            refuse(f"{path} is of another repository than {arguments.paths[0]}")
+        top = own
     paths = [os.path.relpath(resolved(p), top).replace(os.sep, "/") for p in arguments.paths]
     os.chdir(top)
     files = listed(paths)

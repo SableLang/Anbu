@@ -183,6 +183,20 @@ class USSpelling(unittest.TestCase):
             done = self.run_tool("us.py", "--check", "ignored.sb", where=root)
             self.assertEqual((done.returncode, done.stderr), (0, "us.py: ignored.sb has no file that git tracks or does not ignore\n"))
 
+    def test_the_paths_are_of_one_repository(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ["one", "two", "none"]:
+                os.mkdir(os.path.join(root, name))
+            for name in ["one", "two"]:
+                self.git("init", "-q", where=os.path.join(root, name))
+                self.commit(os.path.join(root, name), "first", a="grey")
+            for paths, said in [
+                (["nodir/b.sb"], "there is no file or folder nodir/b.sb"), (["none"], "none is in no repository"),
+                (["one", "two/a"], "two/a is of another repository than one"),
+            ]:
+                done = self.run_tool("us.py", "--check", *paths, where=root)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (2, "", f"us.py: {said}\n"))
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
