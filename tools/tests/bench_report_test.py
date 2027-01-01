@@ -112,6 +112,17 @@ class BenchReportTest(unittest.TestCase):
 
     # ---- The targets -------------------------------------------------------
 
+    def test_a_target_of_a_benchmark_that_failed_is_no_second_problem(self):
+        target = '[[target]]\nbench = "%s"\nallocations = 0\n'
+        status, text = self.report([bench("A.a")], status=1, targets=KNOWN + target % "K.k", log=["bench K.k ... FAILED (exit status 134)"])
+        self.assertEqual(status, 0, text)
+        self.assertIn("| `K.k` | — | — | not measured: it failed | ⚠ |", text)
+        status, text = self.report([bench("A.a")], status=1, targets=target % "B.b" + target % "C.c", log=["bench B.b ... FAILED (exit status 134)"])
+        self.assertEqual(status, 1)
+        self.assertIn("| `B.b` | — | — | not measured: it failed | ❌ |", text)
+        self.assertNotIn("`B.b` has a target", text)
+        self.assertIn("- `C.c` has a target but was not measured", text)
+
     def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):
         good = '[[target]]\nbench = "A.a"\nallocations = 0\n'
         cases = {

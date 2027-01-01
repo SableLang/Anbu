@@ -34,7 +34,8 @@ What fails the run (exit status 1):
 
 A baseline that cannot be read is said to be so, and nothing is compared.
 
-A known failure that fails is reported as such, and does not fail the run;
+A known failure that fails is reported as such, and does not fail the run,
+nor does a target it has and was not measured for;
 one that did not fail is reported too, though some fail only now and then.
 
 Standard library only: Anbu depends on nothing but the Sable toolchain.
@@ -284,14 +285,19 @@ def load_targets(path):
     return read["target"], {entry["bench"]: entry for entry in read["known-failure"]}, problems
 
 
-def check_targets(targets, results):
-    """A line for each limit of each target, and the misses."""
+def check_targets(targets, results, failed, unread, known):
+    """A line for each limit of each target, and the misses. A benchmark that
+    failed is told of with the failures, and is no miss."""
     lines = ["| Benchmark | Limit | Target | Measured | |", "|---|---|---|---|---|"]
     misses = []
     unchecked = []
     for target in targets:
         name = target["bench"]
         bench = results.get(name)
+        if bench is None and (name in failed or name in unread):
+            mark = "⚠" if name in failed and name in known else "❌"
+            lines.append(f"| {cell(name)} | — | — | not measured: {'it failed' if name in failed else 'its line was not read'} | {mark} |")
+            continue
         if bench is None:
             misses.append(f"`{name}` has a target but was not measured")
             lines.append(f"| {cell(name)} | — | — | not measured | ❌ |")
@@ -382,7 +388,7 @@ def main():
 
     out.append("### Targets (benches/targets.toml)")
     out.append("")
-    rows, misses, unchecked = check_targets(targets, results)
+    rows, misses, unchecked = check_targets(targets, results, failed, unread, known)
     out += rows
     out.append("")
     if unchecked:
