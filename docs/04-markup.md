@@ -173,7 +173,8 @@ again. `appeared` and `disappeared` run as the view comes and goes.
 </status>
 ```
 
-`@switch` takes Sable's patterns, `when` guards too.
+`@switch` takes Sable's patterns, `when` guards too. What a pattern binds can be
+read in its section, and follows the value.
 
 ```xml
 @param laps: Int
@@ -182,7 +183,7 @@ again. `appeared` and `disappeared` run as the view comes and goes.
         case 0:
             <label>ready</label>
         case let lap when lap > 10:
-            <label>late</label>
+            <label>late by @(lap - 10)</label>
         default:
             <label>running</label>
     }
