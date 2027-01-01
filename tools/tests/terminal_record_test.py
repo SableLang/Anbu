@@ -98,6 +98,14 @@ class Record(unittest.TestCase):
         with mock.patch.object(record, "MOST", 2):
             self.assertStopped("still writing 2 s after step 1 of 3, 'q\\r'")
 
+    def test_a_program_that_writes_as_it_is_hung_up_or_does_not_go_is_not_waited_for(self):
+        for trapped in ("echo bye; exit", ""):
+            with self.subTest(trapped):
+                self.session(f"trap '{trapped}' HUP; echo ready; read a; i=0; while [ $i -lt 300 ]; do sleep 0.2; i=$((i + 1)); done", ["q\r"])
+                began = time.monotonic()
+                self.assertStopped("still there after its last step")
+                self.assertLess(time.monotonic() - began, 30)
+
     def test_a_program_slow_to_end_has_ended(self):
         self.session("read a; sleep 0.5; echo bye", ["q\r"])
         written, marks = record.record("less")

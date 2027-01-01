@@ -262,6 +262,17 @@ def drain(fd, written, quiet=None):
     raise Restless
 
 
+def reap(child, most=2.0):
+    # Waits for a program that was hung up, and kills one that does not go.
+    until = time.monotonic() + most
+    while os.waitpid(child, os.WNOHANG) == (0, 0):
+        if time.monotonic() > until:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            return
+        time.sleep(0.02)
+
+
 def record(name):
     # A session's bytes, and the places marked in them; `Ended` where the
     # program did not take all of it.
@@ -320,7 +331,9 @@ def record(name):
                 os.kill(child, signal.SIGHUP)
             except ProcessLookupError:
                 pass
-            os.waitpid(child, 0)
+            # Output nobody reads holds a program that is ending on macOS.
+            os.close(fd)
+            reap(child)
         if name == "tmux":
             subprocess.run(["tmux", "-L", "anbu-record", "kill-server"], env=env, stderr=subprocess.DEVNULL)
         if sleeping:
