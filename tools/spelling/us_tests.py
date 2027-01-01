@@ -49,6 +49,7 @@ class USSpelling(unittest.TestCase):
 
     def test_an_escape_s_letter_is_no_part_of_the_word(self):
         self.assertEqual(in_us(r'"\ncancelled\tcolours\nnormal"'), r'"\ncanceled\tcolors\nnormal"')
+        self.assertEqual(in_us(r'"\nought to be"'), r'"\nought to be"')
 
     def test_analyses_is_a_verb_only_after_what_does_it(self):
         self.assertEqual(in_us("the server analyses the file"), "the server analyzes the file")

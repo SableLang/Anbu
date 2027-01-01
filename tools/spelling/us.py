@@ -276,14 +276,11 @@ def changes(text, spans):
     # Nearly every file has none: ask its distinct words first.
     if any(respelled_word(w) or respelled_word(w[1:]) for w in set(WORD.findall(text))):
         for m in WORD.finditer(text):
-            made = respelled_word(m[0])
+            # An escape's letter is no part of its word: "\ncancelled".
+            letter = 1 if m.start() > 0 and text[m.start() - 1] == "\\" and m[0][0] in "nrt" else 0
+            made = respelled_word(m[0][letter:])
             if made is not None:
-                found.append((m.start(), m.end(), made))
-            elif m.start() > 0 and text[m.start() - 1] == "\\" and m[0][0] in "nrt":
-                # An escape's letter: "\ncancelled".
-                made = respelled_word(m[0][1:])
-                if made is not None:
-                    found.append((m.start() + 1, m.end(), made))
+                found.append((m.start() + letter, m.end(), made))
 
     for pattern, new in PHRASES:
         found += [(m.start(), m.end(), m.expand(new)) for m in pattern.finditer(text)]
