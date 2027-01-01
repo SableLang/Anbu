@@ -29,7 +29,7 @@ class CheckGoldenReachesTest(unittest.TestCase):
     def check(self, tests, manifest=MANIFEST):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
-            for golden in ("draw/paths", "draw/deep/one", "charts/bar-hover"):
+            for golden in ("draw/paths", "draw/deep/one", "charts/bar-hover", "previews/card"):
                 file = root / "tests" / "golden" / f"{golden}.png"
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b"")
@@ -82,6 +82,13 @@ class CheckGoldenReachesTest(unittest.TestCase):
         self.assertEqual(self.check(deep, 'let p = TestReach { code: ["tests/golden/draw/deep/"], tests: ["tests/ATests.sb"] }').stdout, "")
         done = self.check(deep, 'let p = TestReach { code: ["tests/golden/draw/*.png"], tests: ["tests/ATests.sb"] }')
         self.assertIn("tests/ATests.sb:1: compares a golden of tests/golden/draw/deep/,", done.stdout)
+
+    def test_a_preview_s_comparison_names_its_folder_alone_or_none(self):
+        done = self.check({"CTests.sb": 'drawing.verify(goldens: "draw")\n', "DTests.sb": "let board = PreviewBoard()\nexpect(board.draw()[0].failure() == none)\n", "ETests.sb": "form.verify()\n"})
+        self.assertEqual([line.partition(", and")[0] for line in done.stdout.splitlines()], [
+            "tests/CTests.sb:1: compares a golden of tests/golden/draw/",
+            "tests/DTests.sb:2: compares a golden of tests/golden/previews/",
+        ])
 
     def test_a_folder_with_no_manifest_is_refused(self):
         self.assertEqual(self.check({}, manifest=None).returncode, 2)

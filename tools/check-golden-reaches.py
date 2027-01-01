@@ -7,7 +7,7 @@
 package.sb's reaches name for its folder. One left out there is not run when
 its golden changes, and nothing says so, as the file is mapped by the others.
 This looks in each file of tests/ that compares images (`GoldenImage`,
-`expectImage`) for the strings that begin the name of a golden there is, as
+`expectImage`, a preview's `verify` and `failure`) for the strings that begin the name of a golden there is, as
 "draw/paths" and "charts/\\(name)" do, and lists the folders of tests/golden/
 no reach of the file has. Exit status 1 when there is any, 0 when there is
 none, 2 for a ROOT with no package.sb.
@@ -28,7 +28,10 @@ from sable_source import code_of, without_comments
 REACH = re.compile(r"TestReach\s*\{(.*?)\}", re.S)
 FIELD = re.compile(r"\b(code|tests):\s*\[(.*?)\]", re.S)
 STRING = re.compile(r'"([^"\n]*)"')
-COMPARES = re.compile(r"\b(?:GoldenImage|expectImage)\b")
+COMPARES = re.compile(r"\b(?:GoldenImage|expectImage|PreviewDrawing|PreviewBoard|goldens:)")
+# A preview's comparison (`PreviewDrawing`): with its folder, or with none
+# given, where that is previews/.
+PREVIEWS = re.compile(r'\b(?:verify|failure)\(\s*(?:goldens:\s*"([^"\\\n]*)"|(?=\)|tolerance:))')
 # The start of a string, to where it interpolates or ends.
 NAMED = re.compile(r'"(?:tests/golden/)?([\w-]+/[^"\\\n]*)("?)')
 
@@ -104,17 +107,20 @@ def main():
             continue
         test = path.relative_to(root).as_posix()
         missing = {}
-        for found in NAMED.finditer(text):
+        named = [(found.start(), found[1], found[2]) for found in NAMED.finditer(text)]
+        # A preview's golden is in the folder itself.
+        named += [(found.start(), (found[1] or "previews") + "/", None) for found in PREVIEWS.finditer(text)]
+        for at, start, end in named:
             # A whole name is that golden's, and the start of one of each that
             # begins so: which of them, the string does not say, so one that
             # is covered is enough for its folder.
-            begun = [name for name in goldens if name.startswith(found[1])]
-            if found[2] and f"{found[1]}.png" in begun:
-                begun = [f"{found[1]}.png"]
+            begun = [name for name in goldens if name.startswith(start) and (end is not None or "/" not in name[len(start) :])]
+            if end and f"{start}.png" in begun:
+                begun = [f"{start}.png"]
             covered = {name.rpartition("/")[0] for name in begun if any(selects(reach, name, test) for reach in listed)}
             for folder in {name.rpartition("/")[0]: None for name in begun}:
                 if folder not in covered:
-                    missing.setdefault(f"tests/golden/{folder}/", text.count("\n", 0, found.start()) + 1)
+                    missing.setdefault(f"tests/golden/{folder}/", text.count("\n", 0, at) + 1)
         for folder, line in missing.items():
             failures += 1
             print(f"{test}:{line}: compares a golden of {folder}, and no reach of that folder in package.sb names the file")
