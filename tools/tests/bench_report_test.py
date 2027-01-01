@@ -179,6 +179,12 @@ class BenchReportTest(unittest.TestCase):
         self.assertIn("The last master run's numbers cannot be read", text)
         self.assertIn("| `A.a` | 1,000 |", text)
 
+    def test_the_time_is_named_by_what_was_measured(self):
+        for metric, name in [("processor", "processor time"), ("wall", "wall-clock time")]:
+            _, text = self.report(json.dumps({"metric": metric, "benchmarks": [bench("A.a")]}), log=[result_line("A.a")], targets='[[target]]\nbench = "A.a"\nms = 2\n')
+            self.assertIn(f"| {name} (not compared) |", text)
+            self.assertIn(f"| not checked: {name} on a shared runner |", text)
+
     # ---- Numbers -----------------------------------------------------------
 
     def test_numbers_that_are_not_equal_are_not_printed_as_if_they_were(self):

@@ -6,7 +6,7 @@ run's, and against the targets in benches/targets.toml.
                                      [--baseline FILE] [--targets FILE]
                                      [--markdown FILE]
 
---results is what 'sable bench --counters --json' wrote, --log what it
+--results is what 'sable bench --counters --metric processor --json' wrote, --log what it
 printed and --status its exit status. --baseline is the results file of the
 last successful master run, if there is one: without it, the table has this
 run's numbers alone. --markdown appends the report to a file, as for
@@ -57,6 +57,9 @@ COUNTS = {
     "retains": lambda b: b["retains"],
 }
 
+# What 'sable bench --metric' measures, and how it is named.
+TIMES = {"wall": "wall-clock time", "processor": "processor time"}
+
 # How far a count may move, in percent, and still be the same: an
 # instruction count moves a little from one process to another (where the
 # heap's pages fall, the loop's iterations), the others are exact.
@@ -81,21 +84,23 @@ def named(bench):
 
 
 def load_results(path):
-    """Each benchmark's JSON by its name, and why there is none where the
-    file cannot be read."""
+    """Each benchmark's JSON by its name, why there is none where the file
+    cannot be read, and the time they have, as it is named."""
     try:
-        results = {named(b): b for b in json.loads(pathlib.Path(path).read_text(encoding="utf-8"))["benchmarks"]}
+        read_all = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        results = {named(b): b for b in read_all["benchmarks"]}
+        time = TIMES.get(read_all.get("metric", "wall"), "time")
         for bench in results.values():
             milliseconds(bench)
             for read in COUNTS.values():
                 read(bench)
     except FileNotFoundError:
-        return None, "there is no such file"
+        return None, "there is no such file", "time"
     except (OSError, ValueError) as error:
-        return None, str(error)
+        return None, str(error), "time"
     except (KeyError, TypeError, AttributeError) as error:
-        return None, f"it is not what `sable bench --json` writes ({type(error).__name__}: {error})"
-    return results, None
+        return None, f"it is not what `sable bench --json` writes ({type(error).__name__}: {error})", "time"
+    return results, None, time
 
 
 def parted(line, names):
@@ -193,14 +198,14 @@ def cell(name):
     return "`" + name.replace("|", "\\|") + "`"
 
 
-def table(results, baseline, failed, unread, known):
+def table(results, baseline, failed, unread, known, time):
     compared = baseline is not None
     heads = ["Benchmark"]
     for count in COUNTS:
         heads.append(count)
         if compared:
             heads.append("Δ")
-    heads.append("processor time (not compared)")
+    heads.append(f"{time} (not compared)")
     lines = ["| " + " | ".join(heads) + " |", "|" + "---|" * len(heads)]
     grown = []
     for name in sorted(results):
@@ -285,7 +290,7 @@ def load_targets(path):
     return read["target"], {entry["bench"]: entry for entry in read["known-failure"]}, problems
 
 
-def check_targets(targets, results, failed, unread, known):
+def check_targets(targets, results, failed, unread, known, time):
     """A line for each limit of each target, and the misses. A benchmark that
     failed is told of with the failures, and is no miss."""
     lines = ["| Benchmark | Limit | Target | Measured | |", "|---|---|---|---|---|"]
@@ -311,7 +316,7 @@ def check_targets(targets, results, failed, unread, known):
                 measured = milliseconds(bench)
                 shown = time_text(measured, most)
                 if not target.get("check_time", False):
-                    lines.append(f"| {cell(name)} | ms | ≤ {time_text(most, measured)} (stated) | {shown} | not checked: wall-clock on a shared runner |")
+                    lines.append(f"| {cell(name)} | ms | ≤ {time_text(most, measured)} (stated) | {shown} | not checked: {time} on a shared runner |")
                     continue
                 limit_text = f"≤ {time_text(most, measured)}"
             else:
@@ -345,10 +350,10 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
 
     targets, known, problems = load_targets(options.targets)
-    results, unreadable = load_results(options.results)
+    results, unreadable, time = load_results(options.results)
     log = pathlib.Path(options.log).read_text(encoding="utf-8", errors="replace")
     failed, unread = failed_benchmarks(log, results or {})
-    baseline, no_baseline = load_results(options.baseline) if options.baseline else (None, None)
+    baseline, no_baseline, _ = load_results(options.baseline) if options.baseline else (None, None, None)
 
     out = ["## Benchmarks", ""]
 
@@ -379,7 +384,7 @@ def main():
         out.append("This runner gave no instruction counter (its virtual machine has none to read), so the instructions column is empty and the instruction targets below go unchecked.")
         out.append("")
     if results or failed or unread:
-        rows, grown = table(results, baseline, failed, unread, known)
+        rows, grown = table(results, baseline, failed, unread, known, time)
         out += rows
         out.append("")
         if grown:
@@ -390,7 +395,7 @@ def main():
 
     out.append("### Targets (benches/targets.toml)")
     out.append("")
-    rows, misses, unchecked, met = check_targets(targets, results, failed, unread, known)
+    rows, misses, unchecked, met = check_targets(targets, results, failed, unread, known, time)
     out += rows
     out.append("")
     if unchecked:
