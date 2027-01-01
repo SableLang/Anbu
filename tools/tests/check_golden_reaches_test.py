@@ -29,9 +29,9 @@ class CheckGoldenReachesTest(unittest.TestCase):
     def check(self, tests, manifest=MANIFEST):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
-            for golden in ("draw/paths", "charts/bar-hover"):
+            for golden in ("draw/paths", "draw/deep/one", "charts/bar-hover"):
                 file = root / "tests" / "golden" / f"{golden}.png"
-                file.parent.mkdir(parents=True)
+                file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(b"")
             for name, text in tests.items():
                 (root / "tests" / name).write_text(text, encoding="utf-8")
@@ -63,6 +63,25 @@ class CheckGoldenReachesTest(unittest.TestCase):
         manifest = MANIFEST.replace('"tests/ATests.sb", "tests/BTests.sb"]', '"tests/ATests.sb", // no longer ["tests/BTests.sb"]\n/* } */ "tests/CTests.sb"]')
         done = self.check({"BTests.sb": '// It is one.\nGoldenImage("draw/paths")\n', "CTests.sb": 'GoldenImage("draw/paths")\n'}, manifest)
         self.assertEqual(done.stdout.splitlines(), ["tests/BTests.sb:2: compares a golden of tests/golden/draw/, and no reach of that folder in package.sb names the file"])
+
+    def test_a_reach_s_patterns_are_matched_as_sable_matches_them(self):
+        test = '"tests/ATests.sb"'
+        for code, tests, passes in [
+            ("tests/golden/draw/", "", True), ("tests/golden/draw/", '"tests/"', True), ("tests/golden/draw/", '"tests/*Tests.sb"', True),
+            ("tests/golden/draw/", '"*Tests.sb"', True), ("tests/golden/draw/", '"tests/[!B]{Tests,Cases}.sb"', True), ("tests/golden/draw/", '"tests/[B-Z]Tests.sb"', False),
+            ("tests/golden/draw", test, True), ("/tests/golden/draw/", test, True), ("tests/golden/draw/paths.png", test, True), ("tests/golden/draw/p*.png", test, True),
+            ("tests/**/paths.png", test, True), ("**/paths.png", test, True), ("paths.png", test, True), ("golden", test, True),
+            ("tests/golden/*.png", test, False), ("tests/golden/draw/p?.png", test, False), ("tests/golden/draw/deep/", test, False), ("golden/draw/", test, False),
+        ]:
+            with self.subTest(code=code, tests=tests):
+                done = self.check({"ATests.sb": 'GoldenImage("draw/paths")\n'}, f'let p = [TestReach {{ code: ["{code}"], tests: [{tests}] }}]\n')
+                self.assertEqual(done.returncode, 0 if passes else 1, done.stdout + done.stderr)
+
+    def test_a_golden_in_a_folder_of_a_folder_is_asked_for_by_its_own(self):
+        deep = {"ATests.sb": 'GoldenImage("draw/deep/one")\n'}
+        self.assertEqual(self.check(deep, 'let p = TestReach { code: ["tests/golden/draw/deep/"], tests: ["tests/ATests.sb"] }').stdout, "")
+        done = self.check(deep, 'let p = TestReach { code: ["tests/golden/draw/*.png"], tests: ["tests/ATests.sb"] }')
+        self.assertIn("tests/ATests.sb:1: compares a golden of tests/golden/draw/deep/,", done.stdout)
 
     def test_a_folder_with_no_manifest_is_refused(self):
         self.assertEqual(self.check({}, manifest=None).returncode, 2)

@@ -16,7 +16,7 @@ What it cannot see is a golden whose folder is not in the string that names
 it.
 """
 
-import fnmatch
+import functools
 import pathlib
 import re
 import sys
@@ -30,12 +30,12 @@ FIELD = re.compile(r"\b(code|tests):\s*\[(.*?)\]", re.S)
 STRING = re.compile(r'"([^"\n]*)"')
 COMPARES = re.compile(r"\b(?:GoldenImage|expectImage)\b")
 # The start of a string, to where it interpolates or ends.
-NAMED = re.compile(r'"(?:tests/golden/)?([\w-]+/)([^"\\\n]*)')
+NAMED = re.compile(r'"(?:tests/golden/)?([\w-]+/[^"\\\n]*)("?)')
 
 
 def reaches(manifest):
-    """Each reach: the files it is of, and the tests it selects, none for
-    one that selects every test."""
+    """Each reach: the patterns of the files it is of, and of the tests it
+    selects, none or an empty list for one that selects every test."""
     # Where things are is told by the code alone, and the names are read from
     # the same places of the text that has its strings.
     code = code_of(manifest)
@@ -47,8 +47,45 @@ def reaches(manifest):
     return found
 
 
-def covers(pattern, folder):
-    return folder.startswith(pattern) if pattern.endswith("/") else fnmatch.fnmatch(folder + "x.png", pattern)
+GLOB = re.compile(r"\*\*/|\*\*|\*|\?|\[[!^]?\]?[^\]]*\]|[{},]|[^*?\[{},]+|.")
+
+
+@functools.lru_cache(maxsize=None)
+def compiled(pattern):
+    """A pattern of a manifest as a regular expression, by the rules of Sable's
+    FileGlob: '*' and '?' stop at a '/' and '**' does not, one with no '/'
+    but at its end is a name at any depth, and one that matches a folder
+    matches all in it."""
+    trimmed = pattern.rstrip("/")
+    text = trimmed.lstrip("/") if "/" in trimmed else f"**/{trimmed}"
+    made, depth = "", 0
+    for part in GLOB.findall(text):
+        if part == "**/":
+            made += "(?:.*/)?"
+        elif part == "**":
+            made += ".*"
+        elif part in "*?":
+            made += {"*": "[^/]*", "?": "[^/]"}[part]
+        elif part[0] == "[" and len(part) > 1:
+            made += "(?!/)[" + ("^" if part[1] in "!^" else "") + part[1:-1].lstrip("!^").replace("\\", "\\\\").replace("[", "\\[") + "]"
+        elif part == "{":
+            made, depth = made + "(?:", depth + 1
+        elif part == "}" and depth:
+            made, depth = made + ")", depth - 1
+        elif part == "," and depth:
+            made += "|"
+        else:
+            made += re.escape(part)
+    return re.compile(f"(?:{made})(?:/.*)?")
+
+
+def matches(patterns, path):
+    return any(compiled(pattern).fullmatch(path) for pattern in patterns)
+
+
+def selects(reach, golden, test):
+    code, tests = reach
+    return matches(code, f"tests/golden/{golden}") and (not tests or matches(tests, test))
 
 
 def main():
@@ -68,14 +105,16 @@ def main():
         test = path.relative_to(root).as_posix()
         missing = {}
         for found in NAMED.finditer(text):
-            folder = f"tests/golden/{found[1]}"
-            if folder in missing or not any(name.startswith(found[1] + found[2]) for name in goldens):
-                continue
-            if not any(
-                (tests is None or test in tests) and any(covers(pattern, folder) for pattern in code)
-                for code, tests in listed
-            ):
-                missing[folder] = text.count("\n", 0, found.start()) + 1
+            # A whole name is that golden's, and the start of one of each that
+            # begins so: which of them, the string does not say, so one that
+            # is covered is enough for its folder.
+            begun = [name for name in goldens if name.startswith(found[1])]
+            if found[2] and f"{found[1]}.png" in begun:
+                begun = [f"{found[1]}.png"]
+            covered = {name.rpartition("/")[0] for name in begun if any(selects(reach, name, test) for reach in listed)}
+            for folder in {name.rpartition("/")[0]: None for name in begun}:
+                if folder not in covered:
+                    missing.setdefault(f"tests/golden/{folder}/", text.count("\n", 0, found.start()) + 1)
         for folder, line in missing.items():
             failures += 1
             print(f"{test}:{line}: compares a golden of {folder}, and no reach of that folder in package.sb names the file")
