@@ -338,14 +338,14 @@ def git(*arguments, where="."):
 def listed(paths):
     """The files git tracks or does not ignore, of these paths or all."""
     names = git("--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
-    return sorted({n for n in names if n and os.path.isfile(n) and not os.path.islink(n)})
+    return sorted({n for n in names if n and (os.path.isfile(n) or os.path.islink(n))})
 
 
 def refuse_clashes(pairs):
     """Ends the program where two files would have one name."""
     taken = {}
     for old, new in pairs:
-        if new in taken or os.path.exists(new) and new.lower() != old.lower():
+        if new in taken or os.path.lexists(new) and new.lower() != old.lower():
             raise SystemExit(f"us.py: {old} would become {new}, which there is already")
         taken[new] = old
 
@@ -416,7 +416,8 @@ def main():
 
     if arguments.write:
         refuse_clashes(names)
-    visited = visit_all(files, arguments.write)
+    # A link's text is that of what it goes to.
+    visited = visit_all([f for f in files if not os.path.islink(f)], arguments.write)
     lines = [line for _, lines in visited for line in lines]
     for line in lines:
         print(line)

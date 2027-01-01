@@ -139,6 +139,23 @@ class USSpelling(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(root, "centres")), ["kept.out"])
             self.assertEqual(sorted(os.listdir(os.path.join(root, "colors"))), ["b.sb", "grays"])
 
+    def test_a_link_has_its_name_respelled_and_what_it_goes_to_left(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            self.git("init", "-q", where=root)
+            target = os.path.join(outside, "b")
+            with open(target, "w", encoding="utf-8") as file:
+                file.write("grey")
+            try:
+                os.symlink(target, os.path.join(root, "colour.sb"))
+            except OSError:
+                self.skipTest("no links may be made here")
+            self.commit(root, "first")
+            self.assertEqual(self.run_tool("us.py", "--check", where=root).stdout, "colour.sb: the file is 'color.sb' in US spelling\n")
+            self.assertEqual(self.run_tool("us.py", "--write", where=root).returncode, 0)
+            self.assertEqual(self.git("ls-files", where=root), "color.sb\n")
+            with open(target, encoding="utf-8") as file:
+                self.assertEqual(file.read(), "grey")
+
     def test_two_files_never_become_one(self):
         with tempfile.TemporaryDirectory() as root:
             self.git("init", "-q", where=root)
