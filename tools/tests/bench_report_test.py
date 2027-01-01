@@ -23,12 +23,12 @@ KNOWN = '[[known-failure]]\nbench = "K.k"\nreason = "r"\nissue = "#1"\n'
 
 
 class BenchReportTest(unittest.TestCase):
-    def report(self, results, log=(), status=0, baseline=None, targets=""):
+    def report(self, results, log=(), status=0, baseline=None, targets="", more=()):
         """The report's exit status and text. Results are benchmarks, or the
         text of a file; none for no file."""
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
-            arguments = ["--status", str(status), "--markdown", str(root / "sum.md")]
+            arguments = ["--status", str(status), "--markdown", str(root / "sum.md"), *more]
             for name, given in (("results", results), ("baseline", baseline)):
                 if given is not None:
                     text = given if isinstance(given, str) else json.dumps({"benchmarks": given})
@@ -184,6 +184,11 @@ class BenchReportTest(unittest.TestCase):
             _, text = self.report(json.dumps({"metric": metric, "benchmarks": [bench("A.a")]}), log=[result_line("A.a")], targets='[[target]]\nbench = "A.a"\nms = 2\n')
             self.assertIn(f"| {name} (not compared) |", text)
             self.assertIn(f"| not checked: {name} on a shared runner |", text)
+
+    def test_a_baseline_that_is_not_there_is_no_first_run(self):
+        status, text = self.report([bench("A.a")], log=[result_line("A.a")], more=["--baseline", "nowhere/results.json"])
+        self.assertEqual(status, 0)
+        self.assertIn("The last master run's numbers cannot be read (there is no such file)", text)
 
     # ---- Numbers -----------------------------------------------------------
 
