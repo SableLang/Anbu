@@ -47,7 +47,8 @@ DECLARATION = re.compile(
     re.M,
 )
 MODULE = re.compile(r"^module ([\w.]+)", re.M)
-IMPORT = re.compile(r"^import ([\w.]+)", re.M)
+# A module, and its other name or the list of what is taken from it.
+IMPORT = re.compile(r"^(?:public )?import (\w+(?:\.\w+)*)(?:\s+as\s+(\w+)|\.\{([^}]*)\})?", re.M)
 WORD = re.compile(r"\w+")
 
 # What starts something that is not plain code.
@@ -157,7 +158,17 @@ class Source:
         self.words = set(WORD.findall(self.text))
         module = MODULE.search(self.text)
         self.module = module.group(1) if module else ""
-        self.imports = set(IMPORT.findall(self.text))
+        # Of each module, what may be named with nothing before it, '*' for all,
+        # and what its own name or another one may be before.
+        self.imports = {}
+        for name, other, listed in IMPORT.findall(self.text):
+            taken, called = self.imports.setdefault(name, (set(), {name}))
+            if other:
+                called.add(other)
+            elif listed:
+                taken.update(item.split()[0] for item in listed.split(",") if item.strip())
+            else:
+                taken.add("*")
         self.held = None
 
     @property
@@ -168,6 +179,15 @@ class Source:
 
     def line(self, at):
         return self.text.count("\n", 0, at) + 1
+
+    def first_use(self, name, home):
+        """Where the code names a type of another file, or none."""
+        taken, called = self.imports.get(home.module, (set(), {home.module}))
+        before = "|".join(rf"(?<={re.escape(module)}\.)" for module in sorted(called))
+        # A '.' before it is a case's or a member's, and '..' a range's.
+        if self.module == home.module or taken & {"*", name}:
+            before += r"|(?<!(?<!\.)\.)"
+        return re.search(rf"(?<!\w)(?:{before}){name}\b", self.code)
 
     def can_name(self, home, is_public):
         if self.module == home.module:
@@ -240,13 +260,11 @@ def main():
             if name == home.stem or "private" in modifiers or "fileprivate" in modifiers:
                 continue
             is_public = "public" in modifiers or "package" in modifiers or "open" in modifiers
-            # A '.' before it is a case's or a member's, and '..' a range's.
-            use = re.compile(rf"(?<!\w)(?:(?<!(?<!\.)\.)|(?<={re.escape(home.module)}\.)){name}\b")
             users = []
             for file in files:
                 if file is home or name not in file.words or not file.can_name(home, is_public):
                     continue
-                if used := use.search(file.code):
+                if used := file.first_use(name, home):
                     users.append(f"{file.name}:{file.line(used.start())}")
             if users:
                 failures += 1

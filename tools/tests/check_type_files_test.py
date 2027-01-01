@@ -76,6 +76,17 @@ struct Other {
             ("src/M/Home.sb:5", "C", "src/M/Other.sb:4"),
         )
 
+    def test_a_use_through_a_list_or_another_name_of_the_module_is_one(self):
+        home = {"src/M/Home.sb": "module M\nstruct Home { }\npackage struct Row { }\n"}
+        for text, line in [
+            ("import M.{ Row }\n\nlet x = Row()\n", 3), ("import M.{\n    Home,\n    Row as Line\n}\nlet x = Line()\n", 5),
+            ("import M.{ * }\nlet x = Row()\n", 4), ("import M as N\nlet x = N.Row()\n", 4), ("import M.{ Home }\nlet x = M.Row()\n", 4),
+            ("public import M\nlet x = Row()\n", 4),
+        ]:
+            self.assert_used({**home, "cli/a.sb": "module Main\n\n" + text}, ("src/M/Home.sb:3", "Row", f"cli/a.sb:{line}"))
+        for text in ["import M.{ Home }\nstruct Row { }\n", "import M as N\nlet x = Row()\n", "import M as N\nlet x = O.Row()\n"]:
+            self.assert_passes({**home, "cli/a.sb": "module Main\n\n" + text})
+
     # ---- Trees with none ---------------------------------------------------
 
     def test_the_same_name_for_something_else_is_no_use(self):
