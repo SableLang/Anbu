@@ -60,6 +60,8 @@ COLUMNS, ROWS = 60, 16
 # and once it has started.
 QUIET = 0.5
 STARTED = 1.0
+# How long it may write without being so.
+MOST = 15.0
 # The longest path a socket may have: 104 bytes on macOS and 108 on Linux,
 # with the zero that ends it.
 SOCKET_PATH = 103
@@ -187,6 +189,10 @@ class Ended(Exception):
     """A program that ended before all was typed at it."""
 
 
+class Restless(Exception):
+    """A program that went on writing."""
+
+
 def temporary():
     # A folder of the script's own, near enough to the root that tmux's
     # socket in it has a path the system takes.
@@ -234,13 +240,13 @@ def furnish(home):
     return work
 
 
-def drain(fd, written, quiet=None, most=15.0):
+def drain(fd, written, quiet=None):
     # What the program writes until it has been quiet for a while; whether
-    # it is still there.
+    # it is still there. `Restless` where it is never quiet.
     quiet = QUIET if quiet is None else quiet
     began = time.monotonic()
     last = began
-    while time.monotonic() - began < most:
+    while time.monotonic() - began < MOST:
         ready, _, _ = select.select([fd], [], [], 0.05)
         if ready:
             try:
@@ -253,7 +259,7 @@ def drain(fd, written, quiet=None, most=15.0):
             last = time.monotonic()
         elif time.monotonic() - last > quiet:
             return True
-    return True
+    raise Restless
 
 
 def record(name):
@@ -266,6 +272,7 @@ def record(name):
     written = bytearray()
     marks = []
     env = environment(home)
+    asked = "it started"
     try:
         work = furnish(home)
         if name == "htop":
@@ -290,6 +297,7 @@ def record(name):
                 marks.append((len(written), step[1]))
                 continue
             left = steps[index + 1:]
+            asked = f"step {index + 1} of {len(steps)}, {step!r}"
             try:
                 os.write(fd, step.encode("utf-8"))
             except OSError:
@@ -304,6 +312,8 @@ def record(name):
             raise Ended(f"{command[0]} is still there after its last step, {last}, having written at the end:\n"
                         + written[-400:].decode("utf-8", errors="replace"))
         marks.append((len(written), "after it ended"))
+    except Restless:
+        raise Ended(f"{command[0]} was still writing {MOST:g} s after {asked}") from None
     finally:
         if child:
             try:

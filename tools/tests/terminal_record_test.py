@@ -87,11 +87,16 @@ class Record(unittest.TestCase):
         self.addCleanup(os.close, ours)
         self.addCleanup(os.close, others)
         began = time.monotonic()
-        with mock.patch.object(record, "QUIET", 30):
-            self.assertTrue(record.drain(ours, bytearray(), most=0.2))
-        with mock.patch.object(record, "QUIET", 0.01):
-            self.assertTrue(record.drain(ours, bytearray(), most=30))
+        with mock.patch.object(record, "QUIET", 30), mock.patch.object(record, "MOST", 0.2), self.assertRaises(record.Restless):
+            record.drain(ours, bytearray())
+        with mock.patch.object(record, "QUIET", 0.01), mock.patch.object(record, "MOST", 30):
+            self.assertTrue(record.drain(ours, bytearray()))
         self.assertLess(time.monotonic() - began, 20)
+
+    def test_a_program_that_is_never_quiet_changes_nothing(self):
+        self.session("echo ready; read a; while :; do echo x; sleep 0.05; done", ["q\r", ("mark", "settled"), "z"])
+        with mock.patch.object(record, "MOST", 2):
+            self.assertStopped("still writing 2 s after step 1 of 3, 'q\\r'")
 
     def test_a_program_slow_to_end_has_ended(self):
         self.session("read a; sleep 0.5; echo bye", ["q\r"])
