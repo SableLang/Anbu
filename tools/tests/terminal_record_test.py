@@ -61,9 +61,9 @@ class Record(unittest.TestCase):
     def held(self):
         return {path.name: path.read_bytes() for path in self.out.iterdir()}
 
-    def assertStopped(self, *said):
+    def assertStopped(self, *said, arguments=("less",)):
         with self.assertRaises(SystemExit) as end:
-            self.main("less")
+            self.main(*arguments)
         for text in said:
             self.assertIn(text, str(end.exception))
         self.assertEqual(self.held(), self.old)
@@ -72,6 +72,16 @@ class Record(unittest.TestCase):
     def test_a_session_that_ends_early_changes_nothing(self):
         self.session("read a; echo bye", ["x\r", ("mark", "the end"), "never\r"])
         self.assertStopped("after 1 of 3 steps", "the mark 'the end'", "'never\\r'")
+
+    def test_a_program_that_stays_after_its_last_step_changes_nothing(self):
+        self.session("echo ready; read a; echo got $a; exec sleep 100", ["q\r", ("mark", "the end")])
+        self.assertStopped("still there after its last step, 'q\\r'", "got q")
+
+    def test_a_program_slow_to_end_has_ended(self):
+        self.session("read a; sleep 0.5; echo bye", ["q\r"])
+        written, marks = record.record("less")
+        self.assertIn(b"bye", written)
+        self.assertEqual(marks, [(len(written), "after it ended")])
 
     def test_a_program_that_is_not_there_is_named_before_anything_starts(self):
         for name, folder in (("no-such-program", self.bin), ("tmux", self.temporary)):

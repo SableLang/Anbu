@@ -278,7 +278,8 @@ def record(name):
             finally:
                 os._exit(127)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
-        if not drain(fd, written, quiet=1.0):
+        there = drain(fd, written, quiet=1.0)
+        if not there:
             raise Ended(f"{command[0]} ended at once, having written:\n{written.decode('utf-8', errors='replace')}")
         for index, step in enumerate(steps):
             if isinstance(step, tuple):
@@ -289,9 +290,15 @@ def record(name):
                 os.write(fd, step.encode("utf-8"))
             except OSError:
                 left = steps[index:]
-            if not drain(fd, written) and left:
+            there = drain(fd, written)
+            if not there and left:
                 raise Ended(f"{command[0]} ended after {index + 1} of {len(steps)} steps; what was left: "
                             + ", ".join(f"the mark '{step[1]}'" if isinstance(step, tuple) else repr(step) for step in left))
+        # One that is slow to go is given a while more.
+        if there and drain(fd, written, quiet=QUIET * 5):
+            last = next((repr(step) for step in reversed(steps) if not isinstance(step, tuple)), "no step")
+            raise Ended(f"{command[0]} is still there after its last step, {last}, having written at the end:\n"
+                        + written[-400:].decode("utf-8", errors="replace"))
         marks.append((len(written), "after it ended"))
     finally:
         if child:
