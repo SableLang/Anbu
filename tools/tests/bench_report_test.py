@@ -83,6 +83,15 @@ class BenchReportTest(unittest.TestCase):
         self.assertEqual(text.count('| `C.c("a\\|b")` |'), 3)
         self.assertIn('| `C.c("d\\|e")` ❌ failed |', text)
 
+    def test_each_job_has_its_row_and_its_failure(self):
+        _, text = self.report(
+            [{**bench("A.a"), "job": "fast"}, {**bench("A.a", instructions=2000), "job": "slow"}], status=1,
+            log=[result_line("A.a [fast]"), result_line("A.a [slow]"), "bench B.b [fast] ... not there", result_line("B.b [slow]")],
+        )
+        self.assertIn("| `A.a [fast]` | 1,000 |", text)
+        self.assertIn("| `A.a [slow]` | 2,000 |", text)
+        self.assertIn("| `B.b [fast]` ❌ failed |", text)
+
     # ---- The targets -------------------------------------------------------
 
     def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):

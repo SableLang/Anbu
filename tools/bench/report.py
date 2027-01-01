@@ -66,19 +66,25 @@ NOISE = {"instructions": 0.5}
 LIMITS = (*COUNTS, "ms")
 
 # A line 'sable bench' prints of a benchmark: its name, which has a space
-# where a '@bench(arguments:)' case has several arguments or a text, the job
-# where there are several, and what became of it.
-BENCH_LINE = re.compile(r"^bench (?P<name>\S.*?)(?: \[[^\]]*\])? \.\.\. (?P<said>.*)$")
+# where a '@bench(arguments:)' case has several arguments or a text, with the
+# job where there are several (`named`), and what became of it.
+BENCH_LINE = re.compile(r"^bench (?P<name>\S.*?) \.\.\. (?P<said>.*)$")
 FAILURE = re.compile(r"computed '|did not call 'iterate'$|not there$|FAILED")
 # A result starts with its mean and margin: '1.35 ms ± 0.02 ms (median …'.
 RESULT = re.compile(r"[\d.,]+ \S+ ± ")
+
+
+def named(bench):
+    """A benchmark's name as 'sable bench' prints it: with its job, where the
+    run had several."""
+    return bench["name"] + (f" [{bench['job']}]" if bench.get("job") else "")
 
 
 def load_results(path):
     """Each benchmark's JSON by its name, and why there is none where the
     file cannot be read."""
     try:
-        results = {b["name"]: b for b in json.loads(pathlib.Path(path).read_text(encoding="utf-8"))["benchmarks"]}
+        results = {named(b): b for b in json.loads(pathlib.Path(path).read_text(encoding="utf-8"))["benchmarks"]}
         for bench in results.values():
             milliseconds(bench)
             for read in COUNTS.values():
