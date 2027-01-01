@@ -32,6 +32,16 @@ esac
 """
 
 
+def environment(home, tools):
+    """An environment of a test's own, with a folder before the PATH and one
+    for its home: git reads no settings of the user's, and no repository of
+    the caller's."""
+    return {
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com",
+    }
+
+
 def make(root):
     """The checkout's folder and the environment to run a script in."""
     vixen = root / "vixen"
@@ -42,10 +52,7 @@ def make(root):
     tools.mkdir()
     (tools / "dotnet").write_text(DOTNET)
     (tools / "dotnet").chmod(0o755)
-    environment = {
-        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com",
-    }
+    own = environment(root, tools)
     for arguments in (["init", "--quiet"], ["add", "--all"], ["commit", "--quiet", "--message", "files"]):
-        subprocess.run(["git", "-C", str(vixen), *arguments], env=environment, check=True)
-    return vixen, environment
+        subprocess.run(["git", "-C", str(vixen), *arguments], env=own, check=True)
+    return vixen, own

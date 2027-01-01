@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import made_up_vixen  # noqa: E402
@@ -68,10 +69,12 @@ class CollectTest(unittest.TestCase):
         dotnet = self.root / "bin" / "dotnet"
         dotnet.write_text(DOTNET, encoding="utf-8")
         dotnet.chmod(0o755)
+        # Its own, and nothing of the caller's: a hook of git's has a GIT_DIR,
+        # which is the developer's repository (#4781).
+        self.environment = made_up_vixen.environment(self.root, self.root / "bin")
 
     def git(self, folder, *arguments):
-        settings = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-        subprocess.run(["git", "-C", str(folder), *settings, *arguments], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(folder), *arguments], env=self.environment, check=True, capture_output=True)
 
     def commit(self, folder, files):
         for name, text in files.items():
@@ -89,7 +92,7 @@ class CollectTest(unittest.TestCase):
         return folder
 
     def run_script(self, kind, *arguments, **settings):
-        environment = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", **settings}
+        environment = {**self.environment, **settings}
         script = CONFORMANCE / kind / "collect.sh"
         return subprocess.run(
             ["sh", str(script), *map(str, arguments)],
@@ -115,6 +118,16 @@ class CollectTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertTrue((out / "REVISION").is_file())
                 self.assertEqual([found.name for found in out.parent.glob(".collect.*")], [])
+
+    def test_the_repository_of_a_hook_is_not_its_own(self):
+        theirs = self.root / "theirs"
+        theirs.mkdir()
+        self.git(theirs, "init", "-q")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(theirs / ".git"), "GIT_WORK_TREE": str(theirs)}):
+            self.setUp()
+            done = self.collect("markup", self.checkout("markup"), self.root / "out")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(list((theirs / ".git" / "refs" / "heads").iterdir()), [], "nothing was committed there")
 
     def test_what_is_collected(self):
         out = self.root / "out"
