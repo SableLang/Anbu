@@ -67,8 +67,7 @@ LIMITS = (*COUNTS, "ms")
 
 # A line 'sable bench' prints of a benchmark: its name, which has a space
 # where a '@bench(arguments:)' case has several arguments or a text, with the
-# job where there are several (`named`), and what became of it.
-BENCH_LINE = re.compile(r"^bench (?P<name>\S.*?) \.\.\. (?P<said>.*)$")
+# job where there are several (`named`), and what became of it, one of these.
 FAILURE = re.compile(r"computed '|did not call 'iterate'$|not there$|FAILED")
 # A result starts with its mean and margin: '1.35 ms ± 0.02 ms (median …'.
 RESULT = re.compile(r"[\d.,]+ \S+ ± ")
@@ -98,19 +97,37 @@ def load_results(path):
     return results, None
 
 
-def failed_benchmarks(log):
+def parted(line, names):
+    """A line of a benchmark as its name and what became of it, or none of
+    another. Either may have ' ... ' in it: the name is one of those in the
+    results, or else ends where an outcome this knows begins."""
+    if not line.startswith("bench ") or " ... " not in line:
+        return None
+    line = line[len("bench "):]
+    parts = [(line[:m.start()], line[m.start() + len(" ... "):]) for m in re.finditer(r"(?= \.\.\. )", line)]
+    for name, said in reversed(parts):
+        if name in names:
+            return name, said
+    for name, said in parts:
+        if FAILURE.match(said) or RESULT.match(said):
+            return name, said
+    return parts[0]
+
+
+def failed_benchmarks(log, names=()):
     """What failed, by name: the line 'sable bench' printed of each. And the
     lines that are no result and no failure this knows, by name too."""
     failed = {}
     unread = {}
     for line in log.splitlines():
         line = line.rstrip()
-        if not (m := BENCH_LINE.match(line)):
+        if not (found := parted(line, names)):
             continue
-        if FAILURE.match(m["said"]):
-            failed.setdefault(m["name"], line)
-        elif not RESULT.match(m["said"]):
-            unread.setdefault(m["name"], line)
+        name, said = found
+        if FAILURE.match(said):
+            failed.setdefault(name, line)
+        elif not RESULT.match(said):
+            unread.setdefault(name, line)
     return failed, unread
 
 
@@ -320,7 +337,7 @@ def main():
     targets, known, problems = load_targets(options.targets)
     results, unreadable = load_results(options.results)
     log = pathlib.Path(options.log).read_text(encoding="utf-8", errors="replace")
-    failed, unread = failed_benchmarks(log)
+    failed, unread = failed_benchmarks(log, results or {})
     baseline, no_baseline = load_results(options.baseline) if options.baseline else (None, None)
 
     out = ["## Benchmarks", ""]

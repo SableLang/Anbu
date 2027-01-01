@@ -92,6 +92,16 @@ class BenchReportTest(unittest.TestCase):
         self.assertIn("| `A.a [slow]` | 2,000 |", text)
         self.assertIn("| `B.b [fast]` ❌ failed |", text)
 
+    def test_dots_in_a_name_or_a_value_part_no_line(self):
+        good, bad, other = 'C.c("x ... y")', 'C.c("z ... y")', "C.d"
+        _, text = self.report(
+            [bench(good)], status=1, log=[result_line(good), f"bench {bad} ... FAILED (exit status 134)", f"bench {other} ... computed 'a ... b', and then 'c'"],
+        )
+        self.assertIn(f"- `{bad}` failed:", text)
+        self.assertIn(f"- `{other}` failed:", text)
+        self.assertNotIn("did not end in a result", text)
+        self.assertIn(f"| `{good}` | 1,000 |", text)
+
     # ---- The targets -------------------------------------------------------
 
     def test_a_mistake_in_the_targets_fails_the_run_and_is_named(self):
