@@ -124,19 +124,24 @@ What has no element, a title, a tooltip, a grid or a zoom, is bound as one
 value of the program's, a `ChartOptions?`: `<Chart options=@given>`. It lies
 under what is written inside the chart.
 
+`loading` veils a chart while its data is on its way, as `showLoading()` does,
+and `loadingText` says what the veil says: `<Chart loading=@isBusy>`. A series
+with `visible="false"` starts hidden, and a click on its legend entry shows it.
+
 ## Themes
 
 A `ChartTheme` is a palette, a background and an ink, given to a document as a
-stylesheet. `ChartTheme.automatic` is the light one, the dark one where the
+stylesheet. `ChartTheme.automatic()` is the light one, the dark one where the
 platform prefers dark, and the high-contrast one where it prefers more
-contrast or forces colors:
+contrast or forces colors. It takes three themes of your own in their place, and a
+selector where not every chart is to have them:
 
 ```sable
 import Anbu
 import Anbu.Styling
 
 let document = Document(width: 200, height: 100)
-document.load(ChartTheme.automatic)
+document.load(ChartTheme.automatic())
 let chart = Chart()
 document.root.append(chart)
 document.update()

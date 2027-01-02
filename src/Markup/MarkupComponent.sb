@@ -247,16 +247,19 @@ public final class MarkupComponent: Element, TemplateHost {
     // What made it, for a type's element: what holds the type's styles.
     let source: MarkupComponentSource?
     var built: Bool = false
-    var parameterKinds: MarkupParameter[] = []
+
+    // The parameters its document declares, and those an earlier version of
+    // it did, in the order they were first declared.
+    var parameters: MarkupHeldParameter[] = []
 
     // Whether `scope` is its own, inside the one it was given: made for
     // the first parameter or the first '@code' its document declares.
     var ownsScope: Bool = false
-    var parameterSignals: Signal<any Any>[] = []
 
-    // Where what its document writes to each parameter goes besides: the
-    // way back of a 'bind:' on its tag, or nothing.
-    var parameterWrites: ((any Any) -> Void)?[] = []
+    // What a 'change:' on its tag has called with each write, and the number
+    // each is known by.
+    var parameterWatches: (id: Int, name: String, told: (any Any) -> Void)[] = []
+    var nextWatch: Int = 0
 
     // The version its parameters are of, where a reload has declared one that
     // is not built yet.
@@ -348,22 +351,12 @@ public final class MarkupComponent: Element, TemplateHost {
     }
 
     // Whether a parameter its tag must give has given none it could read.
-    package var needsParameter: Bool {
-        get {
-            for at in 0..<parameterKinds.count {
-                if parameterKinds[at].isRequired && MarkupParameter.holdsNone(parameterSignals[at].peek()) && isDeclared(parameterKinds[at].name) {
-                    return true
-                }
-            }
-
-            return false
-        }
-    }
+    package var needsParameter: Bool => parameters.contains(where: { $0.kind.isRequired && MarkupParameter.holdsNone($0.signal.peek()) && isDeclared($0.kind.name) })
 
     // Whether the version declared last has a parameter: one that an older
     // version had is kept with its value, and nothing waits for it.
     fn isDeclared(_ name: String) -> Bool {
-        return (declared ?? template).parameters.contains(where: { $0.name == name })
+        return (declared ?? template).parameter(named: name) != none
     }
 
     // Builds its document, the newest version of it, and shows in its slots
@@ -411,11 +404,11 @@ public final class MarkupComponent: Element, TemplateHost {
     // Hears when an '@if', '@switch' or '@for' of its document takes a slot
     // out, or makes one.
     fn follow(_ build: MarkupBuild) {
-        build.outletLeaving = [weak self] (outlet) => {
+        build.outletLeaving = [weak self] { outlet in
             self?.park(outlet)
         }
 
-        build.outletsChanged = [weak self] () => {
+        build.outletsChanged = [weak self] {
             self?.settle()
         }
     }
@@ -620,15 +613,7 @@ public final class MarkupComponent: Element, TemplateHost {
     /// The template it takes for a slot of the name: one for each slot its
     /// document marks, with the context that slot gives
     /// (`MarkupDocument.templateSlots`).
-    public fn templateSlot(named name: String) -> MarkupTemplateSlot? {
-        for slot in template.templateSlots {
-            if slot.name == name {
-                return slot
-            }
-        }
-
-        return none
-    }
+    public fn templateSlot(named name: String) -> MarkupTemplateSlot? => template.templateSlot(named: name)
 
     /// Takes a template for a slot its document marks, in place of one
     /// given before: what `<template slot="…">` inside its tag does before
@@ -700,25 +685,19 @@ public final class MarkupComponent: Element, TemplateHost {
     /// assert((made.parameter(named: "label") as? String) == "Size")
     /// ```
     public fn setParameter(_ name: String, _ value: any Any) -> Bool {
-        for at in 0..<parameterKinds.count {
-            if parameterKinds[at].name == name && isDeclared(name) {
-                guard let held = parameterKinds[at].holding(value) else {
-                    return false
-                }
-
-                parameterSignals[at].value = held
-                if waiting && !content.isDisposed && !needsParameter {
-                    // What it reads as it is built is its own bindings'.
-                    scheduler.graph.untracked({
-                        construct()
-                    })
-                }
-
-                return true
-            }
+        guard isDeclared(name), let at = place(ofParameter: name), let held = parameters[at].kind.holding(value) else {
+            return false
         }
 
-        return false
+        parameters[at].signal.value = held
+        if waiting && !content.isDisposed && !needsParameter {
+            // What it reads as it is built is its own bindings'.
+            scheduler.graph.untracked({
+                construct()
+            })
+        }
+
+        return true
     }
 
     /// Ties a parameter of its document to the way back of a `bind:` on its
@@ -741,26 +720,61 @@ public final class MarkupComponent: Element, TemplateHost {
     /// assert(passed == ["typed"] && (made.parameter(named: "label") as? String) == "typed")
     /// ```
     public fn bindParameter(_ name: String, to write: @escaping (any Any) -> Void) -> Bool {
-        for at in 0..<parameterKinds.count {
-            if parameterKinds[at].name == name && isDeclared(name) {
-                parameterWrites[at] = write
-                return true
-            }
+        guard isDeclared(name), let at = place(ofParameter: name) else {
+            return false
         }
 
-        return false
+        parameters[at].write = write
+        return true
+    }
+
+    /// Has `told` called with what its document writes to a parameter, after
+    /// what `bindParameter(_:to:)` ties it to, until what this gives back is
+    /// canceled: a `change:` on its tag. As many as ask for it are told. None
+    /// where its document declares no parameter of the name. A value given
+    /// with `setParameter(_:_:)` is the parent's, and is not told of.
+    ///
+    /// ```sable
+    /// let scheduler = EffectScheduler(in: ReactiveGraph())
+    /// let field = MarkupTemplate.parse("@param label: String\n<field bind:text=\"@label\"/>", types: ElementTypes())
+    /// let made = MarkupComponent("Field", template: field, on: scheduler)
+    /// var told: String[] = []
+    /// let listening = made.watchParameter("label") { value in told.append(value as! String) }
+    /// assert(made.setParameter("label", "given"))
+    /// scheduler.flush()
+    /// made.child(at: 0).text = "typed"
+    /// scheduler.flush()
+    /// assert(told == ["typed"] && listening!.cancel())
+    /// ```
+    public fn watchParameter(_ name: String, _ told: @escaping (any Any) -> Void) -> Subscription? {
+        if !isDeclared(name) || place(ofParameter: name) == none {
+            return none
+        }
+
+        nextWatch += 1
+        let id = nextWatch
+        parameterWatches.append((id: id, name: name, told: told))
+        return Subscription([weak self] {
+            self?.parameterWatches.removeAll(where: { $0.id == id })
+        })
     }
 
     // What its document wrote to a parameter, passed back where its tag
-    // binds it.
+    // binds it, and told where it has a 'change:'.
     fn passBack(_ name: String, _ value: any Any) {
-        for at in 0..<parameterKinds.count {
-            if parameterKinds[at].name == name {
-                if let write = parameterWrites[at] {
-                    write(parameterKinds[at].written(value))
-                }
+        guard let at = place(ofParameter: name) else {
+            return
+        }
 
-                return
+        let now = parameters[at].kind.written(value)
+        if let write = parameters[at].write {
+            write(now)
+        }
+
+        // Those there were as it was written.
+        for watch in parameterWatches {
+            if watch.name == name {
+                watch.told(now)
             }
         }
     }
@@ -769,27 +783,28 @@ public final class MarkupComponent: Element, TemplateHost {
     /// declares none of the name, or it holds none: an optional's none, or
     /// a required one not given.
     public fn parameter(named name: String) -> (any Any)? {
-        for at in 0..<parameterKinds.count {
-            if parameterKinds[at].name == name && isDeclared(name) {
-                let held = parameterSignals[at].peek()
-                return MarkupParameter.holdsNone(held) ? none : held
-            }
+        guard isDeclared(name), let at = place(ofParameter: name) else {
+            return none
         }
 
-        return none
+        let held = parameters[at].signal.peek()
+        return MarkupParameter.holdsNone(held) ? none : held
     }
 
     // The none a parameter that holds none is given back as, where it takes
     // one.
     package fn unset(_ name: String) -> (any Any)? {
-        for kind in parameterKinds {
-            if kind.name == name {
-                return kind.isOptional ? kind.holding(provided: none) : none
-            }
+        guard let at = place(ofParameter: name) else {
+            return none
         }
 
-        return none
+        let kind = parameters[at].kind
+        return kind.isOptional ? kind.holding(provided: none) : none
     }
+
+    // Where a parameter is among those it has, its version's or an earlier
+    // one's (`isDeclared`).
+    fn place(ofParameter name: String) -> Int? => parameters.firstIndex(where: { $0.kind.name == name })
 
     /// Takes the parameters of a version of its document that it does not
     /// have yet, each starting where the scope it was given says or else
@@ -809,7 +824,7 @@ public final class MarkupComponent: Element, TemplateHost {
 
             // What it raises is raised at it, for the handlers on its
             // tag (`MarkupComponentEvent`).
-            scope.sendEvents(to: [weak self] (name, payload) => {
+            scope.sendEvents(to: [weak self] { name, payload in
                 if let component = self {
                     _ = EventRouter.direct(MarkupComponentEvent(name: name, payload: payload), at: component)
                 }
@@ -817,7 +832,7 @@ public final class MarkupComponent: Element, TemplateHost {
 
             // What its code provides is provided on it, for everything
             // inside it.
-            scope.provideValues(through: [weak self] (type, value) => {
+            scope.provideValues(through: [weak self] { type, value in
                 if let component = self {
                     Resource<any Any>(of: type).provide(value, on: component)
                 }
@@ -839,7 +854,7 @@ public final class MarkupComponent: Element, TemplateHost {
 
             // Of another type now, it is the same signal: its code may have
             // read it.
-            let signal = before.first(where: { $0.injection.name == injection.name })?.signal ?? Signal(injection.holding(provided: none), in: scheduler.graph, equals: (a, b) => BoxedValue.same(a, b))
+            let signal = before.first(where: { $0.injection.name == injection.name })?.signal ?? Signal(injection.holding(provided: none), in: scheduler.graph, equals: { a, b in BoxedValue.same(a, b) })
             let resource = Resource<any Any>(of: injection.valueType!)
             let follower = resource.follower(from: self) { value in
                 signal.value = injection.holding(provided: value)
@@ -858,18 +873,11 @@ public final class MarkupComponent: Element, TemplateHost {
         }
 
         for parameter in template.parameters {
-            var known = -1
-            for at in 0..<parameterKinds.count {
-                if parameterKinds[at].name == parameter.name {
-                    known = at
-                }
-            }
-
-            if known >= 0 {
-                let changed = parameterKinds[known].typeName != parameter.typeName || parameterKinds[known].valueType != parameter.valueType
-                parameterKinds[known] = parameter
-                if changed {
-                    let signal = parameterSignals[known]
+            if let known = place(ofParameter: parameter.name) {
+                let old = parameters[known].kind
+                parameters[known].kind = parameter
+                if old.typeName != parameter.typeName || old.valueType != parameter.valueType {
+                    let signal = parameters[known].signal
                     signal.value = parameter.holding(signal.peek()) ?? parameter.initialValue
                     give(parameter, signal)
                 }
@@ -889,10 +897,8 @@ public final class MarkupComponent: Element, TemplateHost {
                 }
             }
 
-            let signal = Signal(initial, in: scheduler.graph, equals: (a, b) => BoxedValue.same(a, b))
-            parameterKinds.append(parameter)
-            parameterSignals.append(signal)
-            parameterWrites.append(none)
+            let signal = Signal(initial, in: scheduler.graph, equals: { a, b in BoxedValue.same(a, b) })
+            parameters.append(MarkupHeldParameter(kind: parameter, signal: signal))
             give(parameter, signal)
         }
     }
@@ -900,7 +906,7 @@ public final class MarkupComponent: Element, TemplateHost {
     // Puts a parameter in the scope its document reads.
     fn give(_ parameter: MarkupParameter, _ signal: Signal<any Any>) {
         let name = parameter.name
-        scope.set(parameter, signal: signal, written: [weak self] (value) => {
+        scope.set(parameter, signal: signal, written: [weak self] { value in
             if let component = self {
                 component.passBack(name, value)
             }
@@ -962,9 +968,7 @@ public final class MarkupComponent: Element, TemplateHost {
     /// Its default slot, or itself where its document marks none. While the
     /// `@if` or `@switch` around the slot shows nothing it is an element in
     /// no document, whose children go into the slot once it is there.
-    public override var contentHost: Element {
-        get => namedHost("default") ?? self
-    }
+    public override var contentHost: Element => namedHost("default") ?? self
 
     /// The slot of that name its document marks, or none.
     public override fn namedHost(_ name: String) -> Element? {
@@ -1007,6 +1011,15 @@ struct MarkupComponentSlot {
             }
         }
     }
+}
+
+// One parameter a component has: what its document declares, the value and
+// where what the document writes to it goes besides: the way back of a
+// 'bind:' on its tag, or nothing.
+struct MarkupHeldParameter {
+    var kind: MarkupParameter
+    let signal: Signal<any Any>
+    var write: ((any Any) -> Void)? = none
 }
 
 // A value a component's document injects: what it says of it, the signal its

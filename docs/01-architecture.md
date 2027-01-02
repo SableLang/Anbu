@@ -164,8 +164,8 @@ import `Anbu.Charts.Geo`.
   than the program when it binds. A capitalized tag that is no component
   of the package, no element class and none `@markupCode(elements:
   ["Gauge"])` names is M301; a capitalized attribute that is no parameter
-  or property of a known tag is M302, as is a `change:` of what is no
-  property, and a `bind:` of what is none is M324; a child placed in a slot
+  or property of a known tag is M302, as is a `change:` of what is
+  neither, and a `bind:` of what is none is M324; a child placed in a slot
   its parent has not is M403; an element that what it is in knows by its
   `id` (`IdentifiedElement`: a `DockingHost`'s `DockPanel`) is M348 with
   none, and M349 with that of another beside it. A component's tag without a
@@ -518,7 +518,7 @@ import `Anbu.Charts.Geo`.
   | css-contain | 3 | WD | container queries, `@container` |
   | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
-  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()` (of a percentage and a length too, in sizes, positions and translations), `round()`, `mod()`, `rem()`, `abs()`, `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()`, `log()`, `exp()`; Level 5 (WD) tracked |
+  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `round()`, `mod()`, `rem()` (of a percentage and a length too, in sizes, positions and translations), `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()` (not of a percentage and a length together), `log()`, `exp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`; Level 5 (WD) for `color-mix()` and `light-dark()`; relative colors are not read yet |
   | css-color-adjust | 1 | CR | `color-scheme` |
   | css-properties-values-api | 1 | WD | `@property` |

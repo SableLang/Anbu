@@ -1,0 +1,640 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+import Sable.Syntax
+import Sable.Text
+
+// The rows of a keyed `@for`: kept by their keys, moved and put in order.
+extension MarkupDocumentBuild {
+    // The element of an '@for''s body whose 'key' keys its rows: the body's
+    // first element, where it has one. None for a loop that is not keyed.
+    static fn keyedRoot(of node: MarkupNode<Target>) -> MarkupNode<Target>? {
+        for child in node.children {
+            if child.kind == .Element {
+                if child.key != none {
+                    return child
+                }
+
+                return none
+            }
+        }
+
+        return none
+    }
+
+    // An '@for' whose rows have a key and whose list reads a signal: each
+    // row is built once for its key, and kept while the key stays — moved
+    // where the key went, its item and index written to the signals it
+    // reads them through — until its key goes. The rows at either end whose
+    // items stay in place are not touched at all (`MarkupSameRows`). One over
+    // a collection needs no key: `keyed` is none, and an item's number is its
+    // key (`MarkupItems.number(at:)`).
+    fn keyedLoop(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ read: MarkupItems?, _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        // Where each item's key is worked out, the item set in it as itself;
+        // the rows, in order, each a piece of its own among the piece's
+        // items, and their keys; and whether a key was said to repeat, which
+        // is said once.
+        let probe = MarkupScope(parent: scope)
+        var rows: MarkupKeyedRow<Target>[] = []
+        var keys: MarkupOutcome?[] = []
+        var warned = false
+        var unhashed = false
+        var repeats = false
+        let graph = scheduler!.graph
+
+        // Whether what the keys were worked out of read a signal, which may
+        // move the key of an item that stays: every key is worked out again
+        // then. A key that read none is its item's as long as the item is
+        // the same.
+        var live = false
+        if let items = read {
+            items.hold()
+            piece.rows = items
+            var inner = level.nested(in: piece)
+            within(piece) {
+                if items.isEmpty {
+                    build(node.otherwise, into: piece.container, scope, &inner)
+                } else {
+                    let before = graph.reads
+                    let fresh = freshRows(node, keyed, items, probe, .nothing)
+                    live = graph.reads != before
+                    keys = fresh.keys
+                    let repeated = keyed == none ? -1 : MarkupKeyedRow<Target>.firstRepeated(keys)
+                    repeats = repeated >= 0
+                    warnRepeated(keyed, keys, repeated, &warned)
+                    warnUnhashed(keyed, keys, &unhashed)
+                    rows = rowsFor(node, fresh.items, piece, scope, &inner)
+                }
+            }
+        }
+
+        follow(at: node.span) {
+            var again = false
+            guard let now = self.items(of: node, scope, &again) else {
+                return
+            }
+
+            var same = MarkupSameRows.nothing
+            if let shown = piece.rows {
+                now.follow(shown)
+                self.listSteps += now.followSteps
+                let start = now.sameAtStart(as: shown)
+                // Where the keys read a signal, that may be what changed.
+                if !live && now.rowsAreSame(as: shown, sameAtStart: start) {
+                    // The next follows this one, which has taken the numbers
+                    // of the one before.
+                    piece.rows = now
+                    return
+                }
+
+                // A key that repeats is matched by its place among all of
+                // them; an index moves with each row after a change of the
+                // count.
+                if !live && !repeats {
+                    let moves = !node.index.isEmpty && now.count != shown.count
+                    same = MarkupSameRows(start: start, end: moves ? 0 : now.sameAtEnd(as: shown, after: start))
+                }
+            }
+
+            piece.rows = now
+            // The keys are read here, so that a key that moves moves its row;
+            // what a row built or written reads is its own bindings'.
+            let before = graph.reads
+            let fresh = self.freshRows(node, keyed, now, probe, same)
+            live = graph.reads != before
+            let reader = graph.stopReading()
+            self.reconcile(node, keyed, piece, &rows, &keys, now, fresh, same, scope, &repeats, &warned)
+            self.warnUnhashed(keyed, keys, &unhashed)
+            graph.readOn(reader)
+        }
+    }
+
+    // The items of a list but those that rows show already, each boxed once
+    // for its key and its row, and its key: what the keyed element's 'key'
+    // says of it.
+    fn freshRows(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ items: MarkupItems, _ probe: MarkupScope, _ same: MarkupSameRows) -> MarkupFreshRows {
+        var fresh = MarkupFreshRows()
+        let end = items.count - same.end
+        fresh.items.reserveCapacity(end - same.start)
+        fresh.keys.reserveCapacity(end - same.start)
+        for at in same.start..<end {
+            let item = items.item(at: at)
+            fresh.items.append(item)
+            guard let written = keyed else {
+                fresh.keys.append(.Whole(whole: items.number(at: at)))
+                continue
+            }
+
+            probe.set(node.item, item)
+            if !node.index.isEmpty {
+                probe.set(node.index, at)
+            }
+
+            fresh.keys.append(key(of: written, probe))
+        }
+
+        return fresh
+    }
+
+    // Says once that a keyed '@for''s list gives two rows one key.
+    fn warnRepeated(_ keyed: MarkupNode<Target>?, _ keys: MarkupOutcome?[:], _ repeated: Int, _ warned: inout Bool) {
+        if repeated < 0 || warned {
+            return
+        }
+
+        warned = true
+        guard let written = keyed?.key else {
+            return
+        }
+
+        var shown = "a value"
+        if let key = keys[repeated] {
+            if let text = key.shown {
+                shown = "'\(text)'"
+            } else {
+                shown = key.kind
+            }
+        }
+
+        report(AxmlDiagnostics.repeatedKey, written.span, [shown])
+    }
+
+    // Says once that a keyed '@for''s keys have no hash, asked of the first.
+    fn warnUnhashed(_ keyed: MarkupNode<Target>?, _ keys: MarkupOutcome?[:], _ warned: inout Bool) {
+        if warned || keys.isEmpty {
+            return
+        }
+
+        guard let written = keyed?.key, let key = keys[0], case .Other(let value) = key else {
+            return
+        }
+
+        if !MarkupKey.hasHash(value) {
+            warned = true
+            report(AxmlDiagnostics.keyWithoutHash, written.span, [key.kind])
+        }
+    }
+
+    // Builds a row for each item, in order, into a keyed '@for''s piece.
+    fn rowsFor(_ node: MarkupNode<Target>, _ items: (any Any)[:], _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) -> MarkupKeyedRow<Target>[] {
+        var rows: MarkupKeyedRow<Target>[] = []
+        rows.reserveCapacity(items.count)
+        for at in 0..<items.count {
+            let row = keyedRow(node, items[at], at, piece, scope, &level)
+            piece.items.append(MarkupRegionItem(element: none, piece: row.piece))
+            rows.append(row)
+        }
+
+        MarkupDocumentBuild.link(rows, from: 0, to: rows.count)
+        return rows
+    }
+
+    // Builds one row of a keyed '@for', where the level places: its body in
+    // a piece of its own, its item and index read through signals of its
+    // own.
+    fn keyedRow(_ node: MarkupNode<Target>, _ item: any Any, _ at: Int, _ piece: MarkupRegion<Target>, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) -> MarkupKeyedRow<Target> {
+        let graph = scheduler!.graph
+        let body = MarkupRegion(container: piece.home(in: document!.types), outer: piece, parentOwner: piece.owner)
+        body.host = piece.host
+        body.slot = piece.slot
+        body.outlet = piece.outlet
+        body.around = piece
+        if let kept = rebinding {
+            body.written = piece.written
+            body.isInRow = piece.isInRow
+            kept.pieces.append(body)
+        }
+
+        let shown = Signal(item, in: graph, equals: { a, b in MarkupKey.same(a, b) })
+        let row = MarkupScope(parent: scope)
+        row.holdsSignals = true
+        row.set(node.item, MarkupSignal(read: { shown.value }, write: none, valueType: MarkupSignal.anyType))
+        var index: Signal<Int>? = none
+        if !node.index.isEmpty {
+            let place = Signal(at, in: graph)
+            row.set(node.index, MarkupSignal(read: { place.value }, write: none, valueType: Int.self))
+            index = place
+        }
+
+        var inner = level.nested(in: body)
+        within(body) {
+            build(node.children, into: body.container, row, &inner)
+        }
+
+        return MarkupKeyedRow(piece: body, item: shown, index: index)
+    }
+
+    // Each row's piece is followed by the next row's: what is at the end of
+    // a row is placed before the next row's first element. The rows from one
+    // place to before another are linked to those after them.
+    static fn link(_ rows: MarkupKeyedRow<Target>[:], from start: Int, to end: Int) {
+        for at in start..<end {
+            rows[at].piece.followerRegion = at + 1 < rows.count ? rows[at + 1].piece : none
+        }
+    }
+
+    // Puts the rows kept in their new order all at once, where more than a
+    // few of them move and the target can (`MarkupTarget.reorder`): what
+    // `sources` and `stays` say of each new row. False where they are to be
+    // moved one by one.
+    fn reorder(_ rows: MarkupKeyedRow<Target>[], from start: Int, _ sources: Int[], _ stays: Bool[]) -> Bool {
+        var moving = 0
+        for at in 0..<sources.count {
+            if sources[at] >= 0 && !stays[at] {
+                moving += 1
+            }
+        }
+
+        if moving < 4 {
+            return false
+        }
+
+        var order: Target.Node[] = []
+        var moved: Target.Node[] = []
+        order.reserveCapacity(sources.count)
+        moved.reserveCapacity(moving)
+        for at in 0..<sources.count {
+            let source = sources[at]
+            if source >= 0 {
+                let first = order.count
+                rows[start + source].piece.collect(&order)
+                if !stays[at] {
+                    moved.append(contentsOf: order[first...])
+                }
+            }
+        }
+
+        return document!.types.reorder(order, moved: moved)
+    }
+
+    // Brings a keyed '@for''s rows, and their keys, to a new list: the rows
+    // whose key went are taken out, those whose key stays are kept — the
+    // fewest moved, so that the others stay in order — and given their item
+    // and index, and a row is built for each new key (`fresh`), in its
+    // place. The rows at either end that show their items already (`same`)
+    // are left as they are.
+    fn reconcile(_ node: MarkupNode<Target>, _ keyed: MarkupNode<Target>?, _ piece: MarkupRegion<Target>, _ rows: inout MarkupKeyedRow<Target>[], _ keys: inout MarkupOutcome?[], _ now: MarkupItems, _ fresh: MarkupFreshRows, _ same: MarkupSameRows, _ scope: MarkupScope, _ repeats: inout Bool, _ warned: inout Bool) {
+        if now.isEmpty || rows.isEmpty {
+            // Every row goes, or there was none — the '@empty' was shown, or
+            // nothing: built again whole.
+            repeats = false
+            keys = fresh.keys
+            if !now.isEmpty {
+                // The numbers of a list followed are each of one item.
+                let repeated = keyed == none ? -1 : MarkupKeyedRow<Target>.firstRepeated(keys)
+                repeats = repeated >= 0
+                warnRepeated(keyed, keys, repeated, &warned)
+            }
+
+            var made: MarkupKeyedRow<Target>[] = []
+            rebuild(piece) { (inner: inout MarkupLevel<Target>) in
+                if now.isEmpty {
+                    self.build(node.otherwise, into: piece.home(in: self.document!.types), scope, &inner)
+                } else {
+                    made = self.rowsFor(node, fresh.items, piece, scope, &inner)
+                }
+            }
+
+            rows = made
+            return
+        }
+
+        // The rows and the items between those that stay: the old from
+        // `start` to `oldEnd`, the new from `start` to `newEnd`, and which
+        // old row each new one keeps, counted from `start`.
+        var start = same.start
+        var oldEnd = rows.count - same.end
+        var newEnd = now.count - same.end
+        let wereBetween = keys[start..<oldEnd].toArray()
+        keys.replaceSubrange(start..<oldEnd, with: fresh.keys)
+        var repeated = -1
+        var sources = MarkupKeyedRow<Target>.match(wereBetween, fresh.keys, repeats: repeats, &repeated)
+        listSteps += wereBetween.count + fresh.keys.count
+        if keyed != none && fresh.keys.count < keys.count && sources.contains(-1) {
+            // A new key may be one of a row that stays: they are matched by
+            // their place among all of them then.
+            listSteps += keys.count
+            repeated = MarkupKeyedRow<Target>.firstRepeated(keys)
+            if repeated >= 0 {
+                var before = keys[..<start].toArray()
+                before.append(contentsOf: wereBetween)
+                before.append(contentsOf: keys[newEnd...])
+                start = 0
+                oldEnd = rows.count
+                newEnd = now.count
+                sources = MarkupKeyedRow<Target>.match(before, keys, repeats: false, &repeated)
+            }
+        }
+
+        repeats = repeated >= 0
+        warnRepeated(keyed, keys, repeated, &warned)
+        let (following, mount) = place(of: piece)
+        forgetWalk()
+        let holder = piece.home(in: document!.types) ?? mount
+        let before = piece.isTop ? piece.count() : 0
+        let beside = neighbors(of: piece, holding: before, before: following, in: mount)
+
+        beginOutlets()
+
+        // Out with the rows whose key went.
+        var kept = Bool[](repeating: false, count: oldEnd - start)
+        var rising = true
+        var last = -1
+        for source in sources {
+            if source >= 0 {
+                kept[source] = true
+                if source < last {
+                    rising = false
+                }
+
+                last = source
+            }
+        }
+
+        // Where each row kept is shown, before anything moves, for it to
+        // glide from: asked once, where the target has glides.
+        if document!.types.mayGlide && document!.types.glides(in: holder) {
+            for at in 0..<rows.count {
+                if at < start || at >= oldEnd || kept[at - start] {
+                    rows[at].piece.glide(in: self)
+                }
+            }
+        }
+
+        // From the last back, as each piece takes its elements out.
+        var removed = false
+        var going = oldEnd - 1
+        while going >= start {
+            if !kept[going - start] {
+                leaving(rows[going].piece)
+                rows[going].piece.takeOut(from: self)
+                removed = true
+            }
+
+            going -= 1
+        }
+
+        if removed {
+            sweep(piece)
+        }
+
+        // The kept rows that stay where they are: all of them, where their
+        // order did not change.
+        var stays: Bool[]? = none
+        if !rising {
+            stays = MarkupKeyedRow<Target>.staying(sources)
+            // Many are put in their order at once: one at a time, each
+            // passes over what is between its two places.
+            if let stay = stays {
+                if reorder(rows, from: start, sources, stay) {
+                    stays = none
+                }
+            }
+        }
+
+        var anchor: Target.Node? = none
+        var after = oldEnd
+        while anchor == none && after < rows.count {
+            anchor = rows[after].piece.firstElement(in: holder, document!.types)
+            after += 1
+        }
+
+        if anchor == none {
+            anchor = following ?? still(beside.next, in: mount)
+        }
+
+        // The rows kept, from the last back, so that what follows each is in
+        // place; and what each new one is built before, where there is one.
+        let isNew = sources.contains(-1)
+        var anchors = isNew ? Target.Node?[](repeating: none, count: newEnd - start) : []
+        var at = newEnd - 1
+        while at >= start {
+            let source = sources[at - start]
+            if source < 0 {
+                anchors[at - start] = anchor
+            } else {
+                let row = rows[start + source]
+                if let stay = stays {
+                    if !stay[at - start] {
+                        row.piece.move(before: anchor, end: holder, in: self)
+                    }
+                }
+
+                if let first = row.piece.firstElement(in: holder, document!.types) {
+                    anchor = first
+                }
+            }
+
+            at -= 1
+        }
+
+        // Then the new ones, in the order shown: a directive in one, and its
+        // components' code, start as it is built.
+        var level = MarkupLevel<Target>()
+        level.piece = piece
+        level.host = piece.host
+        level.slot = piece.slot
+        level.outlet = piece.outlet
+        level.inserting = true
+        level.mount = mount
+        var between: MarkupKeyedRow<Target>[] = []
+        between.reserveCapacity(newEnd - start)
+        var items: MarkupRegionItem<Target>[] = []
+        items.reserveCapacity(newEnd - start)
+        let inRow = rebinding?.isInRow ?? false
+        rebinding?.isInRow = piece.isInRow
+        let recorded = recordAgain()
+        let around = rebinding?.around
+        rebinding?.around = piece.written
+        for at in start..<newEnd {
+            // One matched again among all of them was not boxed.
+            let place = at - same.start
+            let item = place >= 0 && place < fresh.items.count ? fresh.items[place] : now.item(at: at)
+            let source = sources[at - start]
+            var row: MarkupKeyedRow<Target>
+            if source < 0 {
+                level.before = anchors[at - start]
+                row = keyedRow(node, item, at, piece, scope, &level)
+            } else {
+                row = rows[start + source]
+                row.item.value = item
+                if let index = row.index {
+                    index.value = at
+                }
+            }
+
+            between.append(row)
+            items.append(MarkupRegionItem(element: none, piece: row.piece))
+        }
+
+        rebinding?.around = around
+        if recorded {
+            recordedAgain()
+        }
+
+        rebinding?.isInRow = inRow
+        rows.replaceSubrange(start..<oldEnd, with: between)
+        piece.items.replaceSubrange(start..<oldEnd, with: items)
+        MarkupDocumentBuild.link(rows, from: start > 0 ? start - 1 : 0, to: newEnd)
+        built(piece, was: before)
+        endOutlets()
+        keepMount(mount, beside)
+        letGo()
+    }
+
+    // Which section of an '@switch' matches, and what its pattern binds: -1 for
+    // none.
+    fn section(of node: MarkupNode<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> MarkupChosen {
+        guard let subject = node.expression, let value = outcome(of: subject, scope, &reads) else {
+            return MarkupChosen(-1)
+        }
+
+        // The switch's compiled expression is what chooses: Sable's
+        // patterns, in order, and the default where none matches.
+        var chosen = MarkupChosen(-1)
+        if case .Whole(let section) = value {
+            chosen = MarkupChosen(section)
+        } else if case .Other(let held) = value, let bound = held as? MarkupChosen {
+            chosen = bound
+        }
+
+        return chosen.section < node.sections.count ? chosen : MarkupChosen(-1)
+    }
+
+    // The arm of an '@if' or the section of an '@switch' to show, -1 for none.
+    private fn chosen(of node: MarkupNode<Target>, _ scope: MarkupScope, _ reads: inout Bool) -> MarkupChosen {
+        return node.kind == .If ? MarkupChosen(arm(of: node, scope, &reads)) : section(of: node, scope, &reads)
+    }
+
+    // What is built for it.
+    fn nodes(of node: MarkupNode<Target>, arm: Int) -> MarkupNode<Target>[] {
+        return node.kind == .If ? (arm == 0 ? node.children : node.otherwise) : node.sections[arm].nodes
+    }
+
+    // An '@if' or an '@switch': what it shows now, built in place where no
+    // signal says what that is, and else a piece that is built again when
+    // another is to be shown.
+    fn arms(_ node: MarkupNode<Target>, into parent: Target.Node?, _ scope: MarkupScope, _ level: inout MarkupLevel<Target>) {
+        var reads = false
+        let chosen = self.chosen(of: node, scope, &reads)
+        if !reads {
+            if chosen.section >= 0 {
+                let (inside, _) = binding(chosen, in: scope)
+                build(nodes(of: node, arm: chosen.section), into: parent, inside, &level)
+            }
+
+            return
+        }
+
+        let piece = opening(in: parent, &level)
+        piece.arm = chosen.section
+        var (inside, bound) = binding(chosen, in: scope)
+        if chosen.section >= 0 {
+            var inner = level.nested(in: piece)
+            within(piece) {
+                build(nodes(of: node, arm: chosen.section), into: parent, inside, &inner)
+            }
+        }
+
+        follow(at: node.span) {
+            var again = false
+            let now = self.chosen(of: node, scope, &again)
+            if now.section == piece.arm {
+                // The same section, of another value it may be.
+                for at in 0..<bound.count {
+                    bound[at].value = now.values[at]
+                }
+
+                return
+            }
+
+            piece.arm = now.section
+            (inside, bound) = self.binding(now, in: scope)
+            self.rebuild(piece) { (inner: inout MarkupLevel<Target>) in
+                if now.section >= 0 {
+                    self.build(self.nodes(of: node, arm: now.section), into: piece.home(in: self.document!.types), inside, &inner)
+                }
+            }
+        }
+    }
+
+    // The scope a section of an '@switch' is built in, where its pattern binds
+    // names, and the signals that hold what each is bound to.
+    fn binding(_ chosen: MarkupChosen, in scope: MarkupScope) -> (MarkupScope, Signal<any Any>[]) {
+        if chosen.names.isEmpty {
+            return (scope, [])
+        }
+
+        let inside = MarkupScope(parent: scope)
+        inside.holdsSignals = true
+        var bound: Signal<any Any>[] = []
+        for at in 0..<chosen.names.count {
+            let signal = Signal(chosen.values[at], in: scheduler!.graph, equals: { a, b in MarkupKey.same(a, b) })
+            inside.set(chosen.names[at], MarkupSignal(read: { signal.value }, write: none, valueType: MarkupSignal.anyType))
+            bound.append(signal)
+        }
+
+        return (inside, bound)
+    }
+
+    // An '@rows' over the element it is written in: the pool makes a row
+    // when it needs one, each row built once with its index a signal the
+    // pool writes when the row shows another item.
+    fn pool(_ node: MarkupNode<Target>, of host: MarkupNode<Target>, on element: Target.Node, _ scope: MarkupScope) {
+        guard let count = node.expression else {
+            return
+        }
+
+        let maker = MarkupRowMaker(self, node, scope, scheduler!.graph, currentOwner())
+        if rowMakers == none {
+            rowMakers = [maker]
+        } else {
+            rowMakers!.append(maker)
+        }
+
+        // The rows are told first: a pool that has some already shows them as
+        // it is wired again.
+        var reads = false
+        let first = rowCount(count, scope, &reads)
+        maker.count.value = first ?? 0
+        if !document!.types.pool(element, makeRow: { maker.make() }, bindRow: { slot, item in maker.bind(slot, item) }) {
+            report(AxmlDiagnostics.notARowPool, node.span, [host.tag])
+            return
+        }
+
+        if let n = first {
+            document!.setRowCount(n, on: element)
+        }
+
+        if !reads {
+            return
+        }
+
+        follow(at: count.span) {
+            var again = false
+            if let n = self.rowCount(count, scope, &again) {
+                maker.count.value = n
+                self.document!.setRowCount(n, on: element)
+            }
+        }
+    }
+
+    // How many rows an '@rows' has: none is no rows, as in an '@for' over an
+    // optional list (`items`).
+    fn rowCount(_ count: MarkupInterpolation, _ scope: MarkupScope, _ reads: inout Bool) -> Int? {
+        guard let value = outcome(of: count, scope, &reads) else {
+            return none
+        }
+
+        if case .Nothing = value {
+            return 0
+        }
+
+        guard case .Whole(let n) = value else {
+            report(AxmlDiagnostics.wrongValue, count.span, [count.text, value.kind, "@rows"])
+            return none
+        }
+
+        return n
+    }
+}

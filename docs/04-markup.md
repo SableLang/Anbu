@@ -22,7 +22,7 @@ small letter is a plain element, and needs no declaration.
 `class` lists classes. An attribute that names a property of the type sets it;
 the text is converted to the property's type, and the value of an enum is its
 case in small letters with a hyphen between its words, as ACSS writes a keyword
-(`placement="bottom-left"`). Any other attribute with a small
+(`cursorStyle="line-thin"`). Any other attribute with a small
 letter is one that a selector can match. An attribute with no value is `true`.
 
 ## Expressions
@@ -267,6 +267,8 @@ component hands on an event of one inside it, with no function between:
 
 `bind:property` sets the property from a value and writes the value back when
 the control changes it. `change:property` calls a function with the new value.
+On a component's tag both take its parameters as well: a `change:` is called with
+what the component itself writes to the parameter, not with what the tag gives it.
 
 ```xml
 <search>

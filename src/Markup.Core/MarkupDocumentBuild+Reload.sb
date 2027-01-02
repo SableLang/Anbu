@@ -1,0 +1,439 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+import Sable.Syntax
+import Sable.Text
+
+// What a hot reload needs: what a recording build kept of each element, and
+// how that is pointed at the build made again.
+extension MarkupDocumentBuild {
+    // Lets go of what pieces built and threw away since the lists last
+    // doubled: each is made under the owner of the piece it was built in,
+    // which a piece built again disposes (`MarkupRegion.clear`). So however
+    // often a piece builds again, the build holds no more than twice what
+    // is live.
+    fn letGo() {
+        if heldTotal < heldPruneAt {
+            return
+        }
+
+        var live = 0
+        if let kept = rebinding {
+            var left: MarkupRebind<Target>[] = []
+            for rebind in kept.rebinds {
+                if !rebind.parentOwner.isDisposed {
+                    left.append(rebind)
+                }
+            }
+
+            live += left.count
+            kept.rebinds = left
+        }
+
+        if let all = handles {
+            var left: MarkupHandle<Target>[] = []
+            for handle in all {
+                if !MarkupDocumentBuild<Target>.over(handle.owner) {
+                    left.append(handle)
+                }
+            }
+
+            live += left.count
+            handles = left
+        }
+
+        if let all = watches {
+            var left: [ObjectIdentity: MarkupWatch<Target>[]] = [:]
+            watchCount = 0
+            for (element, watching) in all {
+                let kept = watching.filter { !MarkupDocumentBuild<Target>.over($0.owner) }
+                if !kept.isEmpty {
+                    left[element] = kept
+                    watchCount += kept.count
+                }
+            }
+
+            live += watchCount
+            watches = left
+        }
+
+        if let all = identified {
+            let left = all.filter { !MarkupDocumentBuild<Target>.over($0.owner) }
+            live += left.count
+            identified = left
+        }
+
+        if let kept = rebinding {
+            var left: MarkupRegion<Target>[] = []
+            for piece in kept.pieces {
+                if !piece.parentOwner.isDisposed && !piece.takenOut {
+                    left.append(piece)
+                }
+            }
+
+            live += left.count
+            kept.pieces = left
+        }
+
+        if let all = rowMakers {
+            var left: MarkupRowMaker<Target>[] = []
+            for maker in all {
+                if !maker.owner.isDisposed {
+                    left.append(maker)
+                }
+            }
+
+            live += left.count
+            rowMakers = left
+        }
+
+        heldPruneAt = live * 2 + 8
+    }
+
+    // Whether what an owner owns is over; what was made under none — at
+    // the top, before any effect — lasts as long as the build.
+    static fn over(_ owner: Owner?) -> Bool {
+        if let owning = owner {
+            return owning.isDisposed
+        }
+
+        return false
+    }
+
+    // Keeps what a recording build hands back: the element, its key, and what
+    // the document says of which element it is.
+    fn record(_ element: Target.Node, _ key: (any Any)?, _ source: MarkupSource = MarkupSource()) {
+        if recording && !(rebinding?.isInRow ?? false) {
+            elements.append(element)
+            keys.append(key)
+            guard let kept = rebinding else {
+                return
+            }
+
+            kept.arounds.append(kept.around)
+            kept.sources.append(source)
+            if kept.piece != none || !kept.owners.isEmpty {
+                // Those before the first in a piece are in none.
+                while kept.owners.count < elements.count - 1 {
+                    kept.owners.append(none)
+                }
+
+                kept.owners.append(kept.piece)
+            }
+        }
+    }
+
+    // Begins to record what is built again after the build was made, where
+    // somebody follows it (`observe(_:)`), and whether it did: what the build had
+    // recorded waits for `recordedAgain`, and is `elements` again after it.
+    fn recordAgain() -> Bool {
+        guard let kept = rebinding else {
+            return false
+        }
+
+        if kept.followers.isEmpty || recording || kept.isInRow {
+            return false
+        }
+
+        kept.firstElements = elements
+        kept.firstKeys = keys
+        kept.firstOwners = kept.owners
+        kept.firstBounds = kept.bounds
+        kept.firstArounds = kept.arounds
+        kept.firstSources = kept.sources
+        elements = []
+        keys = []
+        kept.owners = []
+        kept.bounds = []
+        kept.arounds = []
+        kept.sources = []
+        recording = true
+        return true
+    }
+
+    // Hands what was built since `recordAgain` to who follows it, each
+    // element before what is inside it.
+    fn recordedAgain() {
+        guard let kept = rebinding else {
+            return
+        }
+
+        let made = elements
+        let madeKeys = keys
+        let madeOwners = kept.owners
+        recording = false
+        elements = kept.firstElements
+        keys = kept.firstKeys
+        kept.owners = kept.firstOwners
+        kept.firstElements = []
+        kept.firstKeys = []
+        kept.firstOwners = []
+        // Those of what was made, until it is told.
+        let firstBounds = kept.firstBounds
+        kept.firstBounds = []
+        let firstArounds = kept.firstArounds
+        kept.firstArounds = []
+        let firstSources = kept.firstSources
+        kept.firstSources = []
+        // As they were: one may stop, or another begin, as it is told.
+        let followers = kept.followers
+        if !followers.isEmpty {
+            scheduler!.graph.untracked({
+                for each in followers {
+                    each.hear(made, madeKeys, madeOwners)
+                }
+            })
+        }
+
+        kept.bounds = firstBounds
+        kept.arounds = firstArounds
+        kept.sources = firstSources
+    }
+
+    fn hearRebuilt(_ listener: @escaping (Target.Node[:], (any Any)?[:], Owner?[:]) -> Void) -> Int {
+        guard let kept = rebinding else {
+            return 0
+        }
+
+        kept.lastFollower += 1
+        kept.followers.append((token: kept.lastFollower, hear: listener))
+        return kept.lastFollower
+    }
+
+    fn unhearRebuilt(_ token: Int) {
+        rebinding?.followers.removeAll { $0.token == token }
+    }
+
+    // Wires an element under an owner of its own, and keeps how, where the
+    // wiring bound anything: so that `redirect(_:to:)` can end it and wire
+    // the element that is kept in its place instead.
+    fn rebindably(_ element: Target.Node, _ wire: (Target.Node) -> Void, keep: () -> (Target.Node) -> Void) {
+        let previous = building
+        let before = handles?.count ?? 0
+        let watched = watchCount
+        // Wiring can wire another element rebindably — a pool makes its
+        // rows when its '@rows' is set — so the enclosing one's state is
+        // put back after.
+        let outerDeferring = deferring
+        let outerParent = deferredParent
+        let outerBound = bound
+        bound = none
+        // Where a recording build recorded it, just before; not where its
+        // '@rows' are wired, after its children, which write nothing of it.
+        let at = recording && !elements.isEmpty && elements[elements.count - 1] === element ? elements.count - 1 : -1
+        // The element's own owner is made by the first effect that needs
+        // one, so an element whose expressions read no signal makes none.
+        deferring = true
+        deferredParent = none
+        wire(element)
+        let made = building
+        let deferred = deferredParent
+        deferring = outerDeferring
+        deferredParent = outerParent
+        building = previous
+        let writes = bound
+        bound = outerBound
+        var own: Owner? = none
+        var parentOwner: Owner? = none
+        if let parent = deferred {
+            own = made
+            parentOwner = parent
+        }
+
+        if own == none && (handles?.count ?? 0) == before && watchCount == watched {
+            return
+        }
+
+        if own == none {
+            let parent = currentOwner()
+            own = parent.makeChild()
+            parentOwner = parent
+        }
+
+        let rebind = MarkupRebind(element: element, parentOwner: parentOwner!, owner: own!, enclosing: enclosing ?? writtenIn, wire: keep())
+        rebind.bound = writes
+        rebinding?.rebinds.append(rebind)
+        if at >= 0 && writes != none {
+            if let kept = rebinding {
+                while kept.bounds.count <= at {
+                    kept.bounds.append(none)
+                }
+
+                kept.bounds[at] = writes
+            }
+        }
+    }
+
+    // What the bindings of the element being wired write, for a recording
+    // build to keep; none for another.
+    fn noting() -> MarkupBound? {
+        if !rebindable {
+            return none
+        }
+
+        if bound == none {
+            bound = MarkupBound()
+        }
+
+        return bound
+    }
+
+    // Keeps a handler the build added, so that disposing the build takes it
+    // off again: in a rebindable build only, whose elements outlive it.
+    fn held(_ listening: Subscription, on element: Target.Node) {
+        if !rebindable {
+            return
+        }
+
+        let handle = MarkupHandle<Target>(element: element, listening: listening, owner: building ?? owner)
+        if handles == none {
+            handles = [handle]
+        } else {
+            handles!.append(handle)
+        }
+    }
+
+    // The nodes it has handlers on, one for each handler.
+    package var hearing: Target.Node[] => (handles ?? []).map { $0.element }
+
+    // Moves everything the build bound to each node made over to the one
+    // kept in its place, going over what it holds once for all of them.
+    fn retarget(_ replaced: (made: Target.Node, kept: Target.Node)[:]) {
+        if disposed || replaced.isEmpty {
+            return
+        }
+
+        guard let moving = rebinding else {
+            return
+        }
+
+        var moves = MarkupMoves<Target>(replaced)
+        let inside = enclosing
+        let rebinds = moving.rebinds
+        for rebind in rebinds {
+            moveSteps += 1
+            guard let kept = moves.node(rebind.element) else {
+                continue
+            }
+
+            rebind.owner.dispose()
+            rebind.owner = rebind.parentOwner.makeChild()
+            rebind.element = kept
+            rewiring = true
+            enclosing = rebind.enclosing
+            bound = rebind.bound
+            bound?.clear()
+            within(rebind.owner) {
+                rebind.wire(kept)
+            }
+            bound?.letGo()
+            rebind.bound = bound
+            bound = none
+            enclosing = inside
+            rewiring = false
+        }
+
+        if let all = handles {
+            var left: MarkupHandle<Target>[] = []
+            for handle in all {
+                moveSteps += 1
+                if moves.node(handle.element) != none {
+                    handle.listening.cancel()
+                } else {
+                    left.append(handle)
+                }
+            }
+
+            handles = left
+        }
+
+        if watchCount > 0 {
+            for pair in replaced {
+                if let gone = watches![ObjectIdentity(pair.made)] {
+                    watchCount -= gone.count
+                    watches![ObjectIdentity(pair.made)] = none
+                }
+            }
+        }
+
+        moves.addHosts(of: replaced, in: document!.types)
+        forgetWalk()
+        for piece in moving.pieces {
+            moveSteps += 1
+            piece.retarget(moves)
+        }
+
+        for outlet in outlets {
+            moveSteps += 1
+            outlet.retarget(moves)
+        }
+
+        for entry in identified ?? [] {
+            if let kept = moves.node(entry.element) {
+                entry.element = kept
+            }
+        }
+
+        // What it is in now may have others than those of the build.
+        idsMoved()
+
+        // A component made in place of a kept one is thrown away, and its
+        // build ends; the kept one's build ends with this build from now on,
+        // and no longer with the build it came from. A directive on it ends
+        // and is set up again on the kept one.
+        if let life = lifetime {
+            let all = life.held
+            for entry in all {
+                moveSteps += 1
+                guard let made = entry.node, let kept = moves.node(made) else {
+                    continue
+                }
+
+                if entry.ended || entry.letGo != none {
+                    // The kept element is given the 'var' as the scope is
+                    // (`MarkupScope.hold`).
+                    continue
+                }
+
+                entry.node = kept
+                if let run = entry.run {
+                    run.move(to: kept)
+                    continue
+                }
+
+                if let thrown = document!.types.content(of: made) {
+                    thrown.dispose()
+                }
+
+                if let held = document!.types.content(of: kept) {
+                    held.lifetimeMade().tie = entry
+                }
+            }
+        }
+
+        // One that has nothing to end yet says so to this build when it has;
+        // the kept one may have something already, which ended with the build
+        // it came from.
+        for pair in replaced {
+            guard let thrown = document!.types.content(of: pair.made), let held = document!.types.content(of: pair.kept) else {
+                continue
+            }
+
+            held.page = outermost
+
+            guard let holder = thrown.holder else {
+                continue
+            }
+
+            thrown.holder = none
+            let own = MarkupHolder(self, pair.kept, holder.owner, in: holder.piece, isInstance: false)
+            if held.lifetime != none {
+                keepLate(held, own)
+            } else {
+                held.holder = own
+            }
+        }
+
+        retargetRoots(moves)
+    }
+}

@@ -80,7 +80,7 @@ says when one no longer fails, so that it can be taken off.
 | `text-balance` | sixteen headings, shaped once, wrapped with `text-wrap: balance`: their opportunities collected once each, greedy first fit, ten bisections of the width |
 | `text-layout` | a 7,000-byte paragraph of both directions laid out at a width: lines ordered by bidi, runs and clusters placed, heights, every glyph's place |
 | `vertical-text` | a vertical paragraph of Japanese with Latin words and figures, `text-orientation: mixed`: shaped, its characters cut into upright and turned runs; and laid out in columns 600 pixels tall, every glyph's place read out |
-| `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes |
+| `element-tree` | a document of 2,047 elements built and styled from nothing, and restyled after one class changes, a row put in while a screen reader listens, and the order of Tab through many groups |
 | `controls-screen` | a screenful of controls — sixty rows of a button, a toggle button, a check box, a switch, a radio group of three, a link and a separator — built, themed and shown, and the two frames after one check box is ticked and unticked |
 | `hit-test` | what is under the pointer on a page of a hundred sections of a hundred rows, nearly all out of view, beside one section: a section that does not reach the point is passed over with all in it |
 | `inline-fragments` | a frame of one inline box over 4,000 lines with a gradient, a shadow and corners in percent, beside one of 100: only its fragments in view are drawn |
