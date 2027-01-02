@@ -82,7 +82,7 @@ flat() {
 # What REVISION says where a program built from the checkout was run: that is
 # built from the files on the disk.
 built_revision() {
-    if [ -n "$(git --no-optional-locks -C "$vixen" status --porcelain --untracked-files=no)" ]; then
+    if [ -n "$(git --no-optional-locks -C "$vixen" status --porcelain --untracked-files=normal)" ]; then
         echo "$revision, and changes that are not committed"
     else
         echo "$revision"

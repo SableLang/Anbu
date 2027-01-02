@@ -227,6 +227,14 @@ class CollectTest(unittest.TestCase):
         self.collect("styling", vixen, self.root / "sheets")
         self.assertEqual((self.root / "sheets" / "sheets" / "a%one.acss").read_text(encoding="utf-8"), "p { }\n")
         self.assertIn("changes that are not committed", (self.root / "sheets" / "REVISION").read_text(encoding="utf-8"))
+        # And from one that is not added, but for what git ignores.
+        self.git(vixen, "checkout", "-q", ".")
+        (vixen / ".git" / "info" / "exclude").write_text("obj/\n", encoding="utf-8")
+        for name, noted in [("a/obj/Made.cs", False), ("a/New.cs", True)]:
+            (vixen / name).parent.mkdir(exist_ok=True)
+            (vixen / name).write_text("", encoding="utf-8")
+            self.assertEqual(self.collect("styling", vixen, self.root / "sheets").returncode, 0)
+            self.assertEqual("changes that are not committed" in (self.root / "sheets" / "REVISION").read_text(encoding="utf-8"), noted, name)
 
     def test_the_help_is_the_comment_and_no_code(self):
         for kind in self.each():
