@@ -153,6 +153,14 @@ class Record(unittest.TestCase):
                 self.assertStopped(name + " is not in ", arguments=("tmux",))
                 self.program(name, "true")
 
+    def test_help_names_the_folder_and_the_programs_it_takes_by_itself(self):
+        said = io.StringIO()
+        with mock.patch.object(sys, "argv", ["record.py", "--help"]), contextlib.redirect_stdout(said), self.assertRaises(SystemExit):
+            record.main()
+        said = "".join(said.getvalue().split())
+        self.assertIn("thefoldertowrite,overtherecordingsthere(default:" + str(RECORDINGS).replace(" ", ""), said)
+        self.assertIn("(default:all)", said)
+
     def test_a_program_that_ends_at_once_is_reported_with_what_it_wrote(self):
         self.session("echo cannot open the thing; exit 3", ["x"])
         self.assertStopped("ended at once", "cannot open the thing")

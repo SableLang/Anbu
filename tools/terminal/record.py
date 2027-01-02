@@ -443,8 +443,9 @@ def put(folder, files):
 
 def main():
     reader = argparse.ArgumentParser(description="Record sessions of real programs for TerminalScreen's tests.")
-    reader.add_argument("names", nargs="*", metavar="program", help="which to record: " + ", ".join(SESSIONS))
-    reader.add_argument("--out", default=os.path.join(ROOT, "tests", "Terminal", "recordings"))
+    reader.add_argument("names", nargs="*", metavar="program", help="which to record: " + ", ".join(SESSIONS) + " (default: all)")
+    reader.add_argument("--out", default=os.path.join(ROOT, "tests", "Terminal", "recordings"),
+                        help="the folder to write, over the recordings there (default: %(default)s)")
     reader.add_argument("--screens", action="store_true", help="only the screens again, of the recordings there are")
     asked = reader.parse_args()
     names = asked.names or list(SESSIONS)
