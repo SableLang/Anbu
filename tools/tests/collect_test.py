@@ -43,6 +43,7 @@ TREE = {
         "Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt": "# pairs\na\tb\tc\n",
         "Core/Vixen.Ui/Vixen.Ui.csproj": "<Project/>",
         "a/one.vcss": "p { }\n",
+        **made_up_vixen.SHEETS,
     },
     "utilities": {
         "Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss": "@theme { }\n",
@@ -142,7 +143,7 @@ class CollectTest(unittest.TestCase):
         self.assertEqual((out / "CENSUS").read_text(encoding="utf-8").splitlines()[1], "documents/a%One.axml\t1\t0\t0\t0\t0\t0")
         out = self.root / "sheets"
         self.collected("styling", self.checkout("styling"), out)
-        self.assertEqual((out / "INDEX").read_text(encoding="utf-8").splitlines()[0], "a%one=a%one.acss")
+        self.assertIn("a%one=a%one.acss", (out / "INDEX").read_text(encoding="utf-8").splitlines())
         out = self.root / "classes"
         self.collected("utilities", self.checkout("utilities"), out)
         files = [line.split("\t")[0] for line in (out / "FILES").read_text(encoding="utf-8").splitlines()]
@@ -230,6 +231,18 @@ class CollectTest(unittest.TestCase):
                 self.assertEqual(len(found), 1)
                 self.assertTrue(found[0].startswith(str(vixen).replace("%", "%25") + "/") and found[0].endswith("/" + reference), found)
                 self.assertTrue(all(pathlib.Path(one.get("Include")).is_file() for one in project.iter("Compile")))
+
+    def test_a_sheet_a_stack_is_made_of_is_looked_for_first(self):
+        vixen, kept = self.checkout("styling"), self.root / "built.csproj"
+        for sheet in made_up_vixen.SHEETS:
+            with self.subTest(sheet):
+                self.git(vixen, "rm", "-q", sheet)
+                self.git(vixen, "commit", "-q", "-m", "without")
+                done = self.collect("styling", vixen, self.root / "out", DOTNET_KEEPS=str(kept))
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(f"{sheet} is missing, so", done.stderr)
+                self.assertFalse(kept.exists() or (self.root / "out").exists())
+                self.commit(vixen, {sheet: made_up_vixen.SHEETS[sheet]})
 
     def test_a_name_no_list_can_hold_is_refused(self):
         done = self.collect("markup", self.checkout("markup", {"d/a\tb.vxml": ""}), self.root / "out")

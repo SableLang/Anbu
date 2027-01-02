@@ -4,11 +4,19 @@ collect.sh scripts: nothing of Vixen is read or built."""
 import os
 import subprocess
 
+# The sheets that styling/collect.sh names.
+SHEETS = {
+    "Core/Vixen.Ui.Controls/ControlTheme.vcss": "a { color: red }\n",
+    "Core/Vixen.Ui.Controls.Advanced/AdvancedTheme.vcss": "",
+    "Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss": "",
+    "Samples/02-HelloUi/Theme/shell.vcss": "",
+    "Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss": "",
+}
 FILES = {
     "Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt": "# pairs\n",
     "Core/Vixen.Ui/Vixen.Ui.csproj": "",
     "Core/Vixen.Ui.Styling.Utilities/Vixen.Ui.Styling.Utilities.csproj": "",
-    "Core/Vixen.Ui.Controls/ControlTheme.vcss": "a { color: red }\n",
+    **SHEETS,
     "Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss": "@theme {}\n",
     "Editor/Vixen.Editor.Ui/A.csproj": "Vixen.Editor.Ui.Styling.targets\n",
     "Editor/Vixen.Editor.Ui/a.vxml": "<box />\n",

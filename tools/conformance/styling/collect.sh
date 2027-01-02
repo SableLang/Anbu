@@ -55,9 +55,18 @@ require_dotnet
 
 census=Core/Vixen.Ui.Styling.Tests/CombinatorPairs.txt
 ui=Core/Vixen.Ui/Vixen.Ui.csproj
+control_theme=Core/Vixen.Ui.Controls/ControlTheme.vcss
+advanced_theme=Core/Vixen.Ui.Controls.Advanced/AdvancedTheme.vcss
+editor_theme=Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss
+hello_sheet=Samples/02-HelloUi/Theme/shell.vcss
+mmo_sheet=Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss
 for required in "$census" "$ui"; do
     git -C "$vixen" cat-file -e "HEAD:$required" 2>/dev/null ||
         say_no "$vixen/$required is missing, so there is nothing to compare against"
+done
+for required in "$control_theme" "$advanced_theme" "$editor_theme" "$hello_sheet" "$mmo_sheet"; do
+    git -C "$vixen" cat-file -e "HEAD:$required" 2>/dev/null ||
+        say_no "$vixen/$required is missing, so a stack this compares cannot be made"
 done
 collect_into CombinatorPairs.txt
 copy "$census" "$new/CombinatorPairs.txt"
@@ -89,19 +98,19 @@ built_revision > "$new/REVISION"
 # The cascade: every sheet alone, as a user-agent sheet (how Vixen's themes
 # install themselves), then the stacks. The cases are this shell's arguments.
 set --
-controls=$(local_of Core/Vixen.Ui.Controls/ControlTheme.vcss)
-editor="$controls,$(local_of Core/Vixen.Ui.Controls.Advanced/AdvancedTheme.vcss),$(local_of Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss)"
+controls=$(local_of "$control_theme")
+editor="$controls,$(local_of "$advanced_theme"),$(local_of "$editor_theme")"
 while IFS= read -r sheet; do
     local=$(local_of "$sheet")
     set -- "$@" "${local%.acss}=$local"
     case $sheet in
-        Editor/Vixen.Editor.Ui/Theming/EditorTheme.vcss) ;;
+        "$editor_theme") ;;
         Editor/*Theme.vcss) editor="$editor,$local" ;;
     esac
 done < "$hold/sheets"
 set -- "$@" "stack-editor=$editor"
-set -- "$@" "stack-hello=$controls,$(local_of Samples/02-HelloUi/Theme/shell.vcss)@Author"
-set -- "$@" "stack-mmo=$controls,$(local_of Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss)@Author"
+set -- "$@" "stack-hello=$controls,$(local_of "$hello_sheet")@Author"
+set -- "$@" "stack-mmo=$controls,$(local_of "$mmo_sheet")@Author"
 
 driver=$hold/driver
 mkdir "$driver"
