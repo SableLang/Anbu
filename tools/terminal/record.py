@@ -451,7 +451,7 @@ def main():
     names = asked.names or list(SESSIONS)
     for name in names:
         if name not in SESSIONS:
-            sys.exit(f"no session of '{name}'")
+            reader.error(f"no session of '{name}': there are {', '.join(SESSIONS)}")
     for program in ["tmux"] + ([] if asked.screens else [program for name in names for program in (SESSIONS[name][0][0], *ALSO.get(name, []))]):
         found(program)
     folder = os.path.abspath(asked.out)

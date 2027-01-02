@@ -161,6 +161,13 @@ class Record(unittest.TestCase):
         self.assertIn("thefoldertowrite,overtherecordingsthere(default:" + str(RECORDINGS).replace(" ", ""), said)
         self.assertIn("(default:all)", said)
 
+    def test_a_session_there_is_not_is_told_with_those_there_are(self):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as end:
+            self.main("emacs")
+        self.assertEqual(end.exception.code, 2)
+        self.assertIn("no session of 'emacs': there are shell, vim, less, htop, tmux", said.getvalue())
+
     def test_a_program_that_ends_at_once_is_reported_with_what_it_wrote(self):
         self.session("echo cannot open the thing; exit 3", ["x"])
         self.assertStopped("ended at once", "cannot open the thing")
