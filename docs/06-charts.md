@@ -124,6 +124,10 @@ What has no element, a title, a tooltip, a grid or a zoom, is bound as one
 value of the program's, a `ChartOptions?`: `<Chart options=@given>`. It lies
 under what is written inside the chart.
 
+`loading` veils a chart while its data is on its way, as `showLoading()` does,
+and `loadingText` says what the veil says: `<Chart loading=@isBusy>`. A series
+with `visible="false"` starts hidden, and a click on its legend entry shows it.
+
 ## Themes
 
 A `ChartTheme` is a palette, a background and an ink, given to a document as a
