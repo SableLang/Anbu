@@ -27,8 +27,10 @@ import argparse
 import contextlib
 import json
 import os
+import select
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -37,8 +39,13 @@ import chrome as browser  # noqa: E402
 SCALE = 2
 
 
+# How long Chrome may take to answer, in seconds.
+LIMIT = 120
+
+
 class Pipe:
-    """The DevTools protocol over the pipe Chrome reads on fd 3 and writes on fd 4."""
+    """The DevTools protocol over the pipe Chrome reads on fd 3 and writes on
+    fd 4. Where Chrome ends, or does not answer, the script does, with why."""
 
     def __init__(self, chrome):
         to_read, self.to_write = os.pipe()
@@ -48,27 +55,36 @@ class Pipe:
             os.dup2(to_read, 3)
             os.dup2(from_write, 4)
 
+        self.said = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
             [chrome, "--headless", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
              "--disable-gpu", "--force-device-scale-factor=%d" % SCALE, "about:blank"],
-            close_fds=False, preexec_fn=descriptors, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=False, preexec_fn=descriptors, stdout=subprocess.DEVNULL, stderr=self.said,
         )
         os.close(to_read)
         os.close(from_write)
         self.pending = b""
         self.last = 0
+        self.there = True
 
     def call(self, method, params=None, session=None):
         self.last += 1
         message = {"id": self.last, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
-        os.write(self.to_write, json.dumps(message).encode() + b"\0")
+        try:
+            os.write(self.to_write, json.dumps(message).encode() + b"\0")
+        except BrokenPipeError:
+            self.ended()
+        until = time.monotonic() + LIMIT
         while True:
             while b"\0" not in self.pending:
+                if not select.select([self.from_read], [], [], max(0, until - time.monotonic()))[0]:
+                    self.there = False
+                    sys.exit("Chrome did not answer %s in %g seconds" % (method, LIMIT))
                 chunk = os.read(self.from_read, 1 << 20)
                 if not chunk:
-                    sys.exit("Chrome closed its pipe")
+                    self.ended()
                 self.pending += chunk
             one, self.pending = self.pending.split(b"\0", 1)
             answer = json.loads(one)
@@ -77,12 +93,32 @@ class Pipe:
                     sys.exit("%s: %s" % (method, answer["error"]))
                 return answer["result"]
 
-    def close(self):
+    def ended(self):
+        self.there = False
+        self.stop()
+        self.said.seek(0)
+        said = self.said.read().decode("utf-8", "replace").strip()
+        sys.exit("Chrome closed its pipe, and ended with %d%s" % (self.process.returncode, ":\n" + said if said else ""))
+
+    def stop(self):
         try:
-            self.call("Browser.close")
-        except SystemExit:
-            pass
-        self.process.wait(timeout=30)
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+    def close(self):
+        if self.there:
+            try:
+                self.call("Browser.close")
+            except SystemExit:
+                pass
+        elif self.process.poll() is None:
+            self.process.kill()
+        self.stop()
+        self.said.close()
+        os.close(self.to_write)
+        os.close(self.from_read)
 
 
 def field(text):
@@ -154,9 +190,14 @@ def main():
         target = pipe.call("Target.createTarget", {"url": "about:blank"})["targetId"]
         session = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         pipe.call("Page.navigate", {"url": url}, session)
-        evaluate = lambda expression: pipe.call(
-            "Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True}, session
-        )["result"].get("value")
+
+        def evaluate(expression, of="the page"):
+            answer = pipe.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True}, session)
+            if "exceptionDetails" in answer:
+                details = answer["exceptionDetails"]
+                sys.exit("%s: %s" % (of, details.get("exception", {}).get("description") or details.get("text", "it threw")))
+            return answer["result"].get("value")
+
         for _ in range(200):
             if evaluate("window.ready === true"):
                 break
@@ -175,7 +216,7 @@ def main():
             "# box\towner id\tmarker, before or after\ttext\tx,y,w,h (the union of its text's boxes)",
         ]
         for k, (name, sheet) in enumerate(fixtures):
-            nodes = evaluate("build(%d)" % k)
+            nodes = evaluate("build(%d)" % k, name)
             snapshot = pipe.call("DOMSnapshot.captureSnapshot", {"computedStyles": []}, session)
             rects, boxes = read(snapshot)
             lines.append("\t".join(["case", name, field(sheet)]))
