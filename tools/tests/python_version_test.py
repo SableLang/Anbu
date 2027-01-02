@@ -15,9 +15,11 @@ OLDEST = (3, 9)
 
 
 def newer_f_strings(source):
-    """The lines of f-strings that need Python 3.12: a backslash, or the
-    string's own quote, inside the braces. An older Python has no such tokens,
-    and refuses them itself."""
+    """The lines of f-strings that need Python 3.12: a backslash, a comment,
+    the quote of any f-string around it, or a line break in one of a single
+    quote mark, inside the braces. The text of an f-string is inside those of
+    the ones around it. An older Python has no such tokens, and refuses them
+    itself."""
     start, middle, end = (getattr(token, name, None) for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END"))
     if start is None:
         return []
@@ -27,7 +29,13 @@ def newer_f_strings(source):
         if part.type == end:
             quotes.pop()
             continue
-        if quotes and part.type != middle and ("\\" in part.string or quotes[-1] in part.string):
+        around = quotes[:-1] if part.type == middle else quotes
+        if around and (
+            part.type == token.COMMENT
+            or "\\" in part.string
+            or any(quote in part.string for quote in around)
+            or ("\n" in part.string and any(len(quote) == 1 for quote in around))
+        ):
             lines.append(part.start[0])
         if part.type == start:
             quotes.append(part.string.lstrip("rRfFbB"))
@@ -49,6 +57,11 @@ class Versions(unittest.TestCase):
         self.assertEqual(newer_f_strings('a = 1\nf"{a.count(b\'\\n\'):,}"\n'), [2])
         self.assertEqual(newer_f_strings('f"{a["b"]}"\n'), [1])
         self.assertEqual(newer_f_strings('f"{a[\'b\']}\\n{f\'{a}\'}"\n'), [])
+        self.assertEqual(newer_f_strings('a = {"b": 1}\nprint(f"{f\'{a["b"]}\'}")\n'), [2])
+        self.assertEqual(newer_f_strings('a = 1\nprint(f"{f\'{a}\\n\'}")\n'), [2])
+        self.assertEqual(newer_f_strings('a = 1\nprint(f"{\n  a\n}")\n'), [2, 3])
+        self.assertEqual(newer_f_strings('f"""{\n  a  # b\n}"""\n'), [2])
+        self.assertEqual(newer_f_strings('f"""{\n  a\n}"""\n'), [])
 
 
 if __name__ == "__main__":
