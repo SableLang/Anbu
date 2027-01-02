@@ -36,7 +36,8 @@ let signIn = SignIn()
 let view = mount(in: document.root) { signIn.body() }
 ```
 
-The look is a stylesheet's, as anywhere else. [`examples/views`](../examples/views)
+The look is a stylesheet's, as anywhere else, which can be made of utility
+classes with [`@apply`](10-guidelines.md#utility-classes-and-apply). [`examples/views`](../examples/views)
 is this as a whole program.
 
 ## How it follows a signal

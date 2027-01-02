@@ -112,6 +112,43 @@ another thread.
 
 [Stylesheets](03-styles.md) has what is read and what differs from a browser.
 
+### Utility classes and `@apply`
+
+Anbu has Tailwind's utility classes. They are off until a program asks for
+them, most simply with a `HotReloadHost` made with `utilities: true`
+([Turning them on](08-utilities.md#turning-them-on)). In markup they go in
+`class`:
+
+```xml
+<card class="flex-col gap-2 p-4">
+    <note>Saved</note>
+</card>
+```
+
+In a sheet, `@apply` makes a rule of them, beside declarations of your own:
+
+```css
+@theme {
+    --color-brand: #3366cc;
+}
+
+note {
+    @apply px-3 rounded-md hover:bg-brand/20;
+    font-weight: bold;
+}
+```
+
+- **Use classes in markup for what one element needs**, and `@apply` where the
+  same list would be written again on each element of a kind.
+- **For a view written in code use `@apply`.** The rules are made for the
+  classes that documents name, so `group("card", classes: ["p-4"])` alone gets
+  none. Name the element in code, and say its look in the sheet.
+- **Put the project's colors, sizes and radii in `@theme`**, rather than
+  `bg-[#3366cc]` in many places.
+- **Have a color that changes as the program runs name a variable:**
+  `--color-brand: var(--brand)`. A utility holds the value of a token, not the
+  token.
+
 ## Input
 
 - Hear what a control means (`ClickEvent`, `SubmitEvent`, a bound value) and
