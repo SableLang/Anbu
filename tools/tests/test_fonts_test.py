@@ -36,6 +36,21 @@ class TestFonts(unittest.TestCase):
         for name in ("AnbuTestEmoji.ttf", "AnbuTestSymbols.ttf"):
             self.assertEqual((out / name).read_bytes(), (ROOT / "tests" / "fonts" / name).read_bytes())
 
+    @unittest.skipIf(os.name == "nt", "the stand-in is a shell script")
+    def test_a_tool_that_is_missing_or_fails_is_told_in_a_line(self):
+        script, asked = loaded("vertical_font"), []
+        arguments = ["vertical_font.py", "--cache", str(self.root), "--out", str(self.root / "font.otf")]
+        for status, said, downloads in [(None, "hb-subset is not installed", 0), (2, "hb-subset ended with 2", 1)]:
+            if status is not None:
+                (self.root / "hb-subset").write_text(f"#!/bin/sh\nexit {status}\n")
+                (self.root / "hb-subset").chmod(0o755)
+            with self.subTest(status), mock.patch.dict(os.environ, {"PATH": str(self.root)}), mock.patch.object(script, "fetch", lambda cache: asked.append(cache) or "font"), \
+                    mock.patch("sys.argv", arguments), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as end:
+                script.main()
+            self.assertIn(said, str(end.exception))
+            self.assertEqual(len(asked), downloads)
+            self.assertFalse((self.root / "font.otf").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
