@@ -291,7 +291,7 @@ sealed class TreeBuilder {
         foreach (var (node, compound) in made) {
             var place = Append(node);
             if (compound is not null) {
-                Has(compound, place, withStates);
+                stated |= Has(compound, place, withStates);
                 last = place;
             }
         }
@@ -323,19 +323,22 @@ sealed class TreeBuilder {
         return Nodes.Count - 1;
     }
 
-    // `:has(rel)` built beneath the element it is on.
-    void Has(string compound, int element, bool withStates) {
+    // `:has(rel)` built beneath the element it is on; whether it carried a
+    // state.
+    bool Has(string compound, int element, bool withStates) {
+        var stated = false;
         foreach (var argument in Functional(compound, "has")) {
             var relative = Sheet.SplitTopLevel(argument, ',')[0].Trim();
             if (relative.StartsWith('>')) {
-                Chain(relative[1..].Trim(), element, withStates);
+                stated |= Chain(relative[1..].Trim(), element, withStates);
             } else if (relative.StartsWith('+') || relative.StartsWith('~')) {
-                Chain(relative[1..].Trim(), Nodes[element].Parent, withStates);
+                stated |= Chain(relative[1..].Trim(), Nodes[element].Parent, withStates);
             } else {
                 var holder = Append(new Node { Parent = element });
-                Chain(relative, holder, withStates);
+                stated |= Chain(relative, holder, withStates);
             }
         }
+        return stated;
     }
 
     public static List<(char Combinator, string Compound)> Steps(string selector) {

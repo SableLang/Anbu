@@ -41,6 +41,7 @@ e:nth-last-child(-n + 2) { a: b }
 [title="a) b"] .z { a: b }
 :is(.m .n, .o) { a: b }
 .p { &:hover { a: b } color: red }
+.ha:has(.hb:hover) { a: b }
 @scope (.card) { .title { a: b } }
 @keyframes k { from { a: b } }
 """
@@ -71,7 +72,7 @@ class Tree(unittest.TestCase):
                 raise AssertionError(done.stdout + done.stderr)
             rows = [line.split("\t") for line in (folder / "tree").read_text(encoding="utf-8").splitlines()]
             cls.unread = (folder / "unread").read_text(encoding="utf-8").splitlines()
-        cls.elements = [{"tag": row[2], "classes": row[4], "attributes": row[5], "parent": int(row[1])} for row in rows]
+        cls.elements = [{"tag": row[2], "classes": row[4], "attributes": row[5], "parent": int(row[1]), "state": int(row[6])} for row in rows]
         for index, element in enumerate(cls.elements):
             siblings = [at for at, other in enumerate(cls.elements) if other["parent"] == element["parent"]]
             element["place"], element["of"] = siblings.index(index) + 1, len(siblings)
@@ -93,6 +94,9 @@ class Tree(unittest.TestCase):
         self.assertEqual(len(self.places(attributes="title=a) b")), 1)
         self.assertEqual(len(self.places(classes="z")), 1)
         self.assertEqual(len(self.places(classes="o")), 1)
+
+    def test_a_state_inside_has_is_built_both_ways(self):
+        self.assertEqual([one["state"] for one in self.elements if one["classes"] == "hb"], [1, 0])
 
     def test_a_rule_that_is_not_read_is_given(self):
         self.assertEqual(self.unread, [".p { &:hover", "@scope (.card) { .title"])
