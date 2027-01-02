@@ -70,6 +70,19 @@ class SymbolsFetch(unittest.TestCase):
         self.assertRegex(self.run_it(), r"a\.tgz: No such file or directory$")
         self.assertEqual(list(self.out.iterdir()), [])
 
+    def test_a_check_names_each_file_that_is_wrong(self):
+        self.assertIsNone(self.run_it())
+        self.assertIsNone(self.run_it("--check"))
+        (self.out / "MaterialDesignIcons.tsv").write_bytes(b"edited")
+        (self.out / "Apache-2.0.LICENSE").write_bytes(b"edited")
+        (self.out / "MaterialDesignIcons.LICENSE").unlink()
+        said = self.run_it("--check").splitlines()
+        self.assertEqual([line.rpartition("/")[2] for line in said[:-1]], [
+            "MaterialDesignIcons.tsv: it is not what this script writes", "MaterialDesignIcons.LICENSE: it is missing", "Apache-2.0.LICENSE: it is not what this script writes",
+        ])
+        self.assertIn("without --check", said[-1])
+        self.assertFalse((self.out / "MaterialDesignIcons.LICENSE").exists())
+
     # ---- What is written ---------------------------------------------------
 
     def test_the_committed_files_are_as_they_were_written(self):

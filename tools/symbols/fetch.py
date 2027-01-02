@@ -111,17 +111,22 @@ def main() -> None:
 
     files = digest(pinned(options.archive, URL, SHA256))
     files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256)
+    wrong = []
     for name, data in files.items():
         path = OUT / name
         if options.check:
-            if not path.is_file() or path.read_bytes() != data:
-                sys.exit(f"{path}: not what the release gives")
+            if not path.is_file():
+                wrong.append(f"{path}: it is missing")
+            elif path.read_bytes() != data:
+                wrong.append(f"{path}: it is not what this script writes")
         else:
             download.replace(path, data)
         lines = data.count(b"\n")
         print(f"{name}: {len(data):,} bytes, {lines:,} lines")
         if (made := hashlib.sha256(data).hexdigest()) != WRITTEN[name]:
             print(f"{name}: its SHA-256 is {made}: WRITTEN in this script has another", file=sys.stderr)
+    if wrong:
+        sys.exit("\n".join([*wrong, "run this without --check to write them"]))
 
 
 if __name__ == "__main__":
