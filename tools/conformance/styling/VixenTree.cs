@@ -443,28 +443,74 @@ sealed class TreeBuilder {
     }
 
     static void Attribute(Node node, string text) {
-        var operators = new[] { "~=", "|=", "^=", "$=", "*=", "=" };
-        foreach (var op in operators) {
-            var index = text.IndexOf(op, StringComparison.Ordinal);
-            if (index < 0) {
-                continue;
+        text = text.Trim();
+        var at = 0;
+        var name = Identifier(text, ref at);
+        if (at == 0 && text.StartsWith("*|", StringComparison.Ordinal)) {
+            name = "*";
+            at = 1;
+        }
+        if (at + 1 < text.Length && text[at] == '|' && text[at + 1] != '=') {
+            // Of a namespace.
+            at++;
+            name += "|" + Identifier(text, ref at);
+        }
+        SkipSpace(text, ref at);
+        if (at < text.Length && text[at] is '~' or '|' or '^' or '$' or '*') {
+            at++;
+        }
+        if (at >= text.Length || text[at] != '=') {
+            if (!node.Attributes.Exists(pair => pair.Item1 == name)) {
+                node.Attributes.Add((name, ""));
             }
-            var name = text[..index].Trim();
-            var value = text[(index + op.Length)..].Trim();
-            if (value.EndsWith(" i") || value.EndsWith(" s")) {
-                value = value[..^2].Trim();
-            }
-            if (value.Length >= 2 && (value[0] is '"' or '\'') && value[^1] == value[0]) {
-                value = value[1..^1];
-            }
-            node.Attributes.RemoveAll(pair => pair.Item1 == name);
-            node.Attributes.Add((name, value));
             return;
         }
-        var bare = text.Trim();
-        if (!node.Attributes.Exists(pair => pair.Item1 == bare)) {
-            node.Attributes.Add((bare, ""));
+        at++;
+        SkipSpace(text, ref at);
+        // A flag after the value changes nothing of it.
+        string value;
+        if (at < text.Length && text[at] is '"' or '\'') {
+            value = Unescaped(text[(at + 1)..Math.Min(Sheet.SkipString(text, at), text.Length)]);
+        } else {
+            value = Identifier(text, ref at);
         }
+        node.Attributes.RemoveAll(pair => pair.Item1 == name);
+        node.Attributes.Add((name, value));
+    }
+
+    static void SkipSpace(string text, ref int at) {
+        while (at < text.Length && char.IsWhiteSpace(text[at])) {
+            at++;
+        }
+    }
+
+    // What is between a string's quotes, its escapes read.
+    static string Unescaped(string text) {
+        var builder = new StringBuilder();
+        for (var at = 0; at < text.Length;) {
+            if (text[at] != '\\') {
+                builder.Append(text[at++]);
+            } else if (at + 1 >= text.Length || text[at + 1] == '\n') {
+                // A line break the string goes on over.
+                at += 2;
+            } else {
+                Escape(text, ref at, builder);
+            }
+        }
+        return builder.ToString();
+    }
+
+    // The character an escape stands for, read past it.
+    static void Escape(string text, ref int at, StringBuilder builder) {
+        var end = Sheet.EscapeEnd(text, at);
+        var digits = text[(at + 1)..end].TrimEnd();
+        if (digits.Length > 0 && digits.All(char.IsAsciiHexDigit)) {
+            var code = Convert.ToInt32(digits, 16);
+            builder.Append(Rune.IsValid(code) && code != 0 ? new Rune(code).ToString() : "\ufffd");
+        } else {
+            builder.Append(text, at + 1, end - at - 1);
+        }
+        at = end;
     }
 
     // What of an `:is()` or a `:where()` is built: the first alternative that
@@ -526,15 +572,7 @@ sealed class TreeBuilder {
         while (at < text.Length) {
             var c = text[at];
             if (c == '\\' && at + 1 < text.Length) {
-                var end = Sheet.EscapeEnd(text, at);
-                var digits = text[(at + 1)..end].TrimEnd();
-                if (digits.Length > 0 && digits.All(char.IsAsciiHexDigit)) {
-                    var code = Convert.ToInt32(digits, 16);
-                    builder.Append(Rune.IsValid(code) && code != 0 ? new Rune(code).ToString() : "\ufffd");
-                } else {
-                    builder.Append(text, at + 1, end - at - 1);
-                }
-                at = end;
+                Escape(text, ref at, builder);
             } else if (char.IsLetterOrDigit(c) || c is '-' or '_' || c > 127) {
                 builder.Append(c);
                 at++;

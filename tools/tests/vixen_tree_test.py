@@ -46,6 +46,12 @@ e:nth-last-child(-n + 2) { a: b }
 .wa:where(:not(:first-child)) { a: b }
 .wb:where(:has(> .wc)) { a: b }
 .ia:is(:nth-child(3)) { a: b }
+[data-a="a\\"b"] { a: b }
+[data-b="a|=b"] { a: b }
+[data-c="a"i] { a: b }
+[data-d |= a\\31 s] { a: b }
+[data-e] { a: b }
+[svg|f = 'g' s] { a: b }
 @scope (.card) { .title { a: b } }
 @keyframes k { from { a: b } }
 """
@@ -109,6 +115,10 @@ class Tree(unittest.TestCase):
         self.assertNotIn(at, [one["parent"] for one in self.elements])
         self.assertEqual(self.places(classes="wa"), [(2, 2)])
         self.assertEqual([self.elements[one["parent"]]["classes"] for one in self.elements if one["classes"] == "wc"], ["wb"])
+
+    def test_the_value_of_an_attribute_selector_is_read(self):
+        found = [one["attributes"] for one in self.elements if one["attributes"].startswith(("data-", "svg"))]
+        self.assertEqual(found, ['data-a=a"b', "data-b=a|=b", "data-c=a", "data-d=a1s", "data-e=", "svg|f=g"])
 
     def test_a_rule_that_is_not_read_is_given(self):
         self.assertEqual(self.unread, [".p { &:hover", "@scope (.card) { .title"])
