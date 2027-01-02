@@ -64,7 +64,8 @@ class DefaultOutput(unittest.TestCase):
                 script = self.root / "repo" / "tools" / "conformance" / area / "collect.sh"
                 shutil.copytree(SCRIPTS / area, script.parent)
                 shutil.copy(SCRIPTS / "vixen.sh", script.parent.parent)
-                subprocess.run(["sh", str(script), "--vixen", str(vixen)], cwd=self.elsewhere, env=environment, capture_output=True)
+                done = subprocess.run(["sh", str(script), "--vixen", str(vixen)], cwd=self.elsewhere, env=environment, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(list(self.elsewhere.iterdir()), [])
                 self.assertTrue((self.root / "repo" / "tools" / "conformance" / "data" / area).is_dir())
 

@@ -101,6 +101,12 @@ class CollectTest(unittest.TestCase):
     def collect(self, kind, vixen, out, **settings):
         return self.run_script(kind, "--vixen", vixen, "--out", out, **settings)
 
+    def collected(self, kind, vixen, out, **settings):
+        """`collect`, which is to work: with what the script said where not."""
+        done = self.collect(kind, vixen, out, **settings)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done
+
     def left(self):
         """The folders a run makes beside its output, and is to take away."""
         return [found.name for found in self.root.glob(".collect.*")]
@@ -127,14 +133,14 @@ class CollectTest(unittest.TestCase):
 
     def test_what_is_collected(self):
         out = self.root / "out"
-        self.collect("markup", self.checkout("markup"), out)
+        self.collected("markup", self.checkout("markup"), out)
         self.assertEqual((out / "MANIFEST").read_text(encoding="utf-8"), "a/One.vxml\tdocuments/a%One.axml\n")
         self.assertEqual((out / "CENSUS").read_text(encoding="utf-8").splitlines()[1], "documents/a%One.axml\t1\t0\t0\t0\t0\t0")
         out = self.root / "sheets"
-        self.collect("styling", self.checkout("styling"), out)
+        self.collected("styling", self.checkout("styling"), out)
         self.assertEqual((out / "INDEX").read_text(encoding="utf-8").splitlines()[0], "a%one=a%one.acss")
         out = self.root / "classes"
-        self.collect("utilities", self.checkout("utilities"), out)
+        self.collected("utilities", self.checkout("utilities"), out)
         files = [line.split("\t")[0] for line in (out / "FILES").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(files, [
             "Editor/My Part/Two.vxml", "Editor/Vixen.Editor.Ui/One.cs", "Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss"])
@@ -219,12 +225,12 @@ class CollectTest(unittest.TestCase):
     def test_what_is_collected_is_what_the_revision_holds(self):
         vixen, out = self.checkout("markup"), self.root / "out"
         (vixen / "a" / "One.vxml").write_text("edited", encoding="utf-8")
-        self.collect("markup", vixen, out)
+        self.collected("markup", vixen, out)
         self.assertEqual((out / "documents" / "a%One.axml").read_text(encoding="utf-8"), TREE["markup"]["a/One.vxml"])
         # A program built from the checkout is built from the edited files.
         vixen = self.checkout("styling")
         (vixen / "a" / "one.vcss").write_text("edited", encoding="utf-8")
-        self.collect("styling", vixen, self.root / "sheets")
+        self.collected("styling", vixen, self.root / "sheets")
         self.assertEqual((self.root / "sheets" / "sheets" / "a%one.acss").read_text(encoding="utf-8"), "p { }\n")
         self.assertIn("changes that are not committed", (self.root / "sheets" / "REVISION").read_text(encoding="utf-8"))
         # And from one that is not added, but for what git ignores.
