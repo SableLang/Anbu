@@ -77,7 +77,7 @@ class SymbolsFetch(unittest.TestCase):
         (self.out / "Apache-2.0.LICENSE").write_bytes(b"edited")
         (self.out / "MaterialDesignIcons.LICENSE").unlink()
         said = self.run_it("--check").splitlines()
-        self.assertEqual([line.rpartition("/")[2] for line in said[:-1]], [
+        self.assertEqual([line.replace("\\", "/").rpartition("/")[2] for line in said[:-1]], [
             "MaterialDesignIcons.tsv: it is not what this script writes", "MaterialDesignIcons.LICENSE: it is missing", "Apache-2.0.LICENSE: it is not what this script writes",
         ])
         self.assertIn("without --check", said[-1])
