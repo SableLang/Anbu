@@ -26,6 +26,31 @@ They mix. `place(…)` puts any element in a view written in code, a component
 among them. Creating elements and calling `append` is what the other ways do
 for you; do it yourself inside an element of your own, not for a screen.
 
+**Markup holds its code too.** A document's `@code` has the state and the
+handlers of its view, in Sable, compiled with the program. A `var` there that a
+handler writes is shown again, with no `Signal` to declare:
+
+```xml
+<counter>
+    <Button label="Add" on:click="@add"/>
+    <label>@count pressed</label>
+</counter>
+
+@code {
+    var count = 0
+
+    fn add() {
+        count += 1
+    }
+}
+```
+
+Use it for what belongs to that one view: what is open, what is typed, what a
+button does. What other views need, or what is worth a test without a view,
+goes in a type of its own that the document is given as a `@param`. The package
+has to list the document for its code to be compiled
+([Compiling it](04-markup.md#compiling-it)).
+
 ## State
 
 **One object for a view's state, of signals.** What can be worked out from

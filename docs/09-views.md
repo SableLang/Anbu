@@ -104,5 +104,7 @@ other.
 
 ## Or markup
 
-[Markup](04-markup.md) is for larger views. It has components with slots and
+[Markup](04-markup.md) is for larger views. Its state and handlers can be in the
+document as well, in [`@code`](04-markup.md#code), where a plain `var` is
+followed as a signal is here. It has components with slots and
 styles of their own, hot reload and previews, which this has not.
