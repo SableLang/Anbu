@@ -11,7 +11,8 @@ import Sable.Time
 // marked by a dotted caret, and a release moves it there — or copies it,
 // with Control held, Option on a Mac — as one step of undo, with what was
 // dropped selected. A release where it was pressed puts the caret there, as
-// a click does. And text dragged over the editor from elsewhere, another
+// a click does. Over something else that takes text, another editor, it goes
+// on as a drag of the document's. And text dragged over the editor from elsewhere, another
 // element of the window (`Document.startDrag`, #645) or outside it, is marked
 // the same way and goes in where it is dropped, as a snippet where its kind
 // says so; files are left to the application.
@@ -168,6 +169,10 @@ extension CodeEditor {
         let at = position(at: args.point)
         held.copying = args.modifiers.contains(copyKey)
         if args.phase == .Move {
+            if dragOut(held, args) {
+                return
+            }
+
             dragText(held, at)
             pull(x: args.x, y: args.y)
             return
@@ -195,6 +200,80 @@ extension CodeEditor {
         } else {
             endTextDrag()
         }
+    }
+
+    // The pointer has left the lines and is over an element of another's that
+    // takes what is dragged: it goes on as a drag of the document's, which may
+    // come back. Over one that takes none it stays the editor's, and scrolls.
+    private fn dragOut(_ held: CodeTextDrag, _ args: PointerEvent) -> Bool {
+        let past = pastEdge(args.x, args.y)
+        if past.0 == 0 && past.1 == 0 {
+            return false
+        }
+
+        guard let document = self.document, let surface = document.surface(of: self), let under = document.hitTest(at: args.point, on: surface) else {
+            return false
+        }
+
+        if contains(under) || under.contains(self) {
+            return false
+        }
+
+        let text = store.slice(from: held.range.start, to: held.range.end)
+        let effects = [DragEffect.Move, .Copy]
+        var asking = DragOverEvent(x: args.x, y: args.y)
+        asking.text = text
+        asking.effects = effects
+        asking.dropEffect = held.copying ? .Copy : .Move
+        asking.modifiers = args.modifiers
+        asking.timestamp = args.timestamp
+        if !EventRouter.raise(asking, at: under).handled {
+            return false
+        }
+
+        held.target = none
+        textDrag = none
+        pulling = false
+        outDrag = held
+        removeClass("dragging-text")
+        removeClass("copying-text")
+        caretLayer.invalidate(.Draw)
+        let session = document.startDrag(from: self, text: text, effects: effects, ended: [weak self] (done) => {
+            self?.draggedOut(done)
+        })
+
+        held.session = session.isRunning ? session : none
+        return true
+    }
+
+    // The document's drag of its selection is over: moved somewhere else, it
+    // is taken out here, as a step of undo of its own.
+    private fn draggedOut(_ done: DragEffect?) {
+        guard let held = outDrag else {
+            return
+        }
+
+        outDrag = none
+        if done != .Move || isReadOnly || held.range.isEmpty {
+            return
+        }
+
+        if !others.isEmpty {
+            dropOthers()
+        }
+
+        let edit = begin()
+        editing = true
+        _ = take(from: held.range.start, to: held.range.end)
+        if isCalledOff {
+            return
+        }
+
+        select(held.range.start, anchor: held.range.start)
+        editing = false
+        commit(edit, typing: false)
+        refresh()
+        moved()
     }
 
     // What is dragged taken over a place.
@@ -265,6 +344,67 @@ extension CodeEditor {
         }
     }
 
+    // How far a point is into the band at each edge of the lines' view, a row
+    // wide, where there is more to scroll to; 0 elsewhere.
+    fn nearEdge(_ x: F32, _ y: F32) -> (F32, F32) {
+        let view = scroller.bounds
+        let band = rowHeight
+        let (left, right) = (view.x + band - x, x - (view.x + view.width - band))
+        let (above, below) = (view.y + band - y, y - (view.y + view.height - band))
+        return (
+            left > 0 && scroller.scrollLeft > 0 ? -left : (right > 0 && scroller.scrollLeft < scroller.maximumLeft ? right : 0),
+            above > 0 && scroller.scrollTop > 0 ? -above : (below > 0 && scroller.scrollTop < scroller.maximumTop ? below : 0)
+        )
+    }
+
+    // Text from elsewhere is held at a point: near the view's edge the lines
+    // scroll on, as past it that text is over something else.
+    fn pullOver(x: F32, y: F32) {
+        pullX = x
+        pullY = y
+        let near = nearEdge(x, y)
+        if near.0 == 0 && near.1 == 0 {
+            pulling = false
+        } else if !pulling {
+            pulling = true
+            pulledAt = none
+            document?.requestFrames(for: self)
+        }
+    }
+
+    // A frame of that, `TreeView.edgeRate` times as far as it is into the band
+    // a second; what is under the pointer then is where it would go.
+    private fn overFrame(_ now: Duration) -> Bool {
+        let near = nearEdge(pullX, pullY)
+        pulling = near.0 != 0 || near.1 != 0
+        let last = pulledAt
+        pulledAt = now
+        guard pulling, let before = last else {
+            return pulling
+        }
+
+        let share = F32((now - before).inSeconds) * TreeView.edgeRate
+        scroller.settle()
+        scroller.scrollTop += near.1 * share
+        scroller.scrollLeft += near.0 * share
+        takeOver(PointF(x: pullX, y: pullY))
+        caretLayer.invalidate(.Draw)
+        return true
+    }
+
+    // Where text from elsewhere at a point would go; nowhere where it is its
+    // own selection and would stay where it is.
+    private fn takeOver(_ point: PointF) {
+        let at = drawnPosition(at: point)
+        if let own = outDrag {
+            aim(own, at)
+            incoming = own.target
+            own.target = none
+        } else {
+            incoming = at
+        }
+    }
+
     // A frame of it: what is dragged follows to what the last one brought
     // under the pointer, and the lines go on by as far as the pointer is past
     // the edge, `DocumentSelection.edgeRate` times a second. Whether there is
@@ -272,6 +412,10 @@ extension CodeEditor {
     @inline(never)
     fn pullFrame(_ now: Duration) -> Bool {
         if !dragging && textDrag == none {
+            if incoming != none {
+                return overFrame(now)
+            }
+
             pulling = false
             return false
         }
@@ -341,12 +485,13 @@ extension CodeEditor {
             incoming = TrackedRange.moved(at, change, sticks: false)
         }
 
-        guard let held = textDrag else {
+        guard let held = textDrag ?? outDrag else {
             return
         }
 
         if change.range.overlaps(held.range) {
             endTextDrag()
+            held.session?.cancel()
             return
         }
 
@@ -405,14 +550,19 @@ extension CodeEditor {
     fn draggedOver(_ event: RoutedEvent<DragOverEvent>) {
         let takes = !event.args.hasLeft && event.args.text != none && !isReadOnly && !isDisabled && dragAndDrop && isText(event.source)
         if takes {
-            let at = drawnPosition(at: event.args.point)
-            incoming = at
-            reveal(at)
-            event.handled = true
+            outDrag?.copying = event.args.dropEffect == .Copy
+            takeOver(event.args.point)
+            if let at = incoming {
+                reveal(at)
+                event.handled = true
+            }
+
+            pullOver(x: event.args.x, y: event.args.y)
         } else if incoming == none {
             return
         } else {
             incoming = none
+            pulling = false
         }
 
         caretLayer.invalidate(.Draw)
@@ -427,6 +577,16 @@ extension CodeEditor {
 
         // Over the find widget or another of its own, it is not the code's.
         if isReadOnly || isDisabled || !dragAndDrop || text.isEmpty || !isText(event.source) {
+            return
+        }
+
+        pulling = false
+        if let own = outDrag {
+            // Its own selection, come back: moved within the text.
+            outDrag = none
+            let isCopied = event.args.dropEffect == .Copy
+            event.handled = move(text: own.range, to: drawnPosition(at: event.args.point), copying: isCopied)
+            document?.focus(self)
             return
         }
 
