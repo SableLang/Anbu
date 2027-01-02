@@ -59,7 +59,7 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
       |             |            |
       +------- Anbu (the element tree) <-- Anbu.Markup <-- Anbu.Markup.Core
                     |                                      (on Anbu.Reactive and Sable.Syntax)
-              Anbu.Controls
+              Anbu.Controls <-- Anbu.Views
                     |
               Anbu.Controls.Advanced   Anbu.Testing   Anbu.HotReload
                     ^                            \          /    Anbu.Charts <-- Anbu.Charts.Geo
@@ -73,6 +73,9 @@ Anbu.Reactive   Anbu.Input   Anbu.Layout        (nothing of their own)
 its tree, and building one into whatever target it is given
 (`MarkupTarget`), on `Anbu.Reactive` alone of Anbu. `Anbu.Markup` gives it the
 element tree, and a program for the web a page's nodes with none of the rest.
+`Anbu.Views` is the other way to write a view, in code: functions over the
+controls and `Anbu.Reactive`, which share nothing with markup
+([Views in code](09-views.md)).
 All that is below `Anbu.Controls` here, and `Anbu.Symbols`, are extensions:
 nothing in the core imports them.
 `Anbu.Controls.Advanced` is an extension because its property grid needs
