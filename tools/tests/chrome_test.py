@@ -143,6 +143,18 @@ class ChromeTest(unittest.TestCase):
         done = self.run_script("floats/measure.py", "--chrome", str(working), "--out", str(out))
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_what_goes_wrong_in_a_page_is_told(self):
+        for page in ("inline/measure.html", "inline/vertical.html", "floats/float-lines.html"):
+            text = (self.conformance / page).read_text(encoding="utf-8")
+            self.assertIn('.catch(e => { document.getElementById("out").textContent = "failed: " + measuring + ": " + e; });', text, page)
+            self.assertRegex(text, r"of FIXTURES\) \{\n +measuring = name;\n", page)
+        self.browser.write_text((FAKE % sys.executable).replace("# measured\\na\\tb", "failed: one: TypeError: x"))
+        for script in ("inline/measure.py", "floats/measure.py"):
+            done = self.run_script(script, "--out", str(self.root / "out.tsv"))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("the page printed no measurements: failed: one: TypeError: x", done.stderr)
+            self.assertFalse((self.root / "out.tsv").exists())
+
     def test_a_chrome_that_says_no_version_is_refused(self):
         self.browser.write_text("#!/bin/sh\necho hello\n")
         done = self.run_script("painting/scenes.py")
