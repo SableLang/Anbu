@@ -108,8 +108,8 @@ another thread.
   colors, so that the dark theme and a forced palette work.
 - **Name plain elements for what they are** (`approval-title`), and select
   those. A class says what state one is in or which kind it is.
-- **Use `setStyle` only for a value worked out as the program runs.** All else
-  is a rule or a class.
+- **Use `.styled`, or `setStyle`, only for a value worked out as the program
+  runs.** All else is a rule or a class.
 - **Ask for the mistakes of a sheet** while developing: set
   `Document.checksStyleSheets` and read `Document.styles.diagnostics`. Anbu
   leaves out what it does not understand, as a browser does.
@@ -119,7 +119,8 @@ another thread.
 ### Utility classes and `@apply`
 
 Anbu has Tailwind's utility classes. They are off until a program asks for
-them, most simply with a `HotReloadHost` made with `utilities: true`
+them: for markup with a `HotReloadHost` made with `utilities: true`, and for
+views in code with `ViewUtilities(in: document)`
 ([Turning them on](08-utilities.md#turning-them-on)). In markup they go in
 `class`:
 
@@ -127,6 +128,14 @@ them, most simply with a `HotReloadHost` made with `utilities: true`
 <card class="flex-col gap-2 p-4">
     <note>Saved</note>
 </card>
+```
+
+In code they go in `classes:` or `.classed`:
+
+```sable ignore
+group("card", classes: ["flex-col", "gap-2", "p-4"]) {
+    text("Saved", tag: "note").classed("text-sm")
+}
 ```
 
 In a sheet, `@apply` makes a rule of them, beside declarations of your own:
@@ -142,11 +151,10 @@ note {
 }
 ```
 
-- **Use classes in markup for what one element needs**, and `@apply` where the
-  same list would be written again on each element of a kind.
-- **For a view written in code use `@apply`.** The rules are made for the
-  classes that documents name, so `group("card", classes: ["p-4"])` alone gets
-  none. Name the element in code, and say its look in the sheet.
+- **Use classes for what one element needs**, and `@apply` where the same list
+  would be written again on each element of a kind.
+- **Do not put a class together from a value that keeps changing**, as
+  `"w-[\(width)px]"`. Each makes a rule that stays. Use `.styled`.
 - **Put the project's colors, sizes and radii in `@theme`**, rather than
   `bg-[#3366cc]` in many places.
 - **Have a color that changes as the program runs name a variable:**

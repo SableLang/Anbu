@@ -26,8 +26,11 @@ document.update()
 assert(document.styleText(of: document.root.child(at: 0), "padding-top") == "8px")
 ```
 
-A class that the program adds in code is not seen: the rules are for what the
-documents say. A class that is no utility, and that no rule names, is in
+A view written in code ([`Anbu.Views`](09-views.md#the-look)) has them with
+`ViewUtilities(in: document)`, whose `load(_:)` takes the sheets.
+
+A class that the program adds to an element by itself (`addClass`) is not seen:
+the rules are for what the documents and the views say. A class that is no utility, and that no rule names, is in
 `utilityDiagnostics`, with what was probably meant.
 
 A `PreviewBoard` takes `utilities: true` too, for the pictures of

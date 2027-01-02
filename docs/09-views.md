@@ -36,8 +36,7 @@ let signIn = SignIn()
 let view = mount(in: document.root) { signIn.body() }
 ```
 
-The look is a stylesheet's, as anywhere else, which can be made of utility
-classes with [`@apply`](10-guidelines.md#utility-classes-and-apply). [`examples/views`](../examples/views)
+The look is [a stylesheet's](#the-look), as anywhere else. [`examples/views`](../examples/views)
 is this as a whole program.
 
 ## How it follows a signal
@@ -77,6 +76,8 @@ What is said of an element comes after it, and gives it back:
 | | |
 |---|---|
 | `.disabled(condition)` | of a control |
+| `.classed("note", "px-3")` | has classes |
+| `.styled("width", "\(done.value)%")` | a property of a sheet, on it alone |
 | `.toggled("class", condition)` | has a class while it holds |
 | `.named("Name")` | what a screen reader calls it, where no label is shown |
 | `.focused()`, `.focused(condition)` | takes the focus; written after `.disabled` |
@@ -84,6 +85,39 @@ What is said of an element comes after it, and gives it back:
 | `.set(property, done.value)` | one way, for any property |
 | `.on(ClickEvent.self) { event in … }` | an event, raised at it or inside it |
 | `.onKey(.Escape) { … }` | a key without modifiers |
+
+## The look
+
+Keep the sheet in an `.acss` file and embed it. [Utility
+classes](08-utilities.md) are turned on once for a document, before its sheets
+are loaded:
+
+```sable ignore
+static let sheet: String = #embed("sign-in.acss")
+
+let utilities = ViewUtilities(in: document)
+utilities.load(SignIn.sheet)
+```
+
+A view can then name them, and the sheet use them with `@apply` and have a
+`@theme`:
+
+```sable ignore
+group("card", classes: ["flex-col", "gap-2", "p-4"]) {
+    text("Saved").classed("text-sm")
+    button("Close") { close() }.classed("mt-2")
+}
+```
+
+Each class is a string of its own. `utilities.diagnostics` says which is no
+utility and named by no rule, with what was probably meant.
+
+`.styled` is for a value worked out as the program runs. It counts over every
+rule, and follows its signals:
+
+```sable ignore
+group("bar").styled("width", "\(done.value)%")
+```
 
 ## `when` and `if`, `each` and `for`
 
