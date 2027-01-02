@@ -101,23 +101,19 @@ class CollectTest(unittest.TestCase):
     def collect(self, kind, vixen, out, **settings):
         return self.run_script(kind, "--vixen", vixen, "--out", out, **settings)
 
-    def each(self):
-        for kind in TREE:
-            with self.subTest(kind):
-                yield kind
-
     def left(self):
         """The folders a run makes beside its output, and is to take away."""
         return [found.name for found in self.root.glob(".collect.*")]
 
     def test_collects_and_collects_again_over_its_own(self):
-        for kind in self.each():
-            vixen, out = self.checkout(kind), self.root / "data" / kind
-            for _ in range(2):
-                done = self.collect(kind, vixen, out)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertTrue((out / "REVISION").is_file())
-                self.assertEqual([found.name for found in out.parent.glob(".collect.*")], [])
+        for kind in TREE:
+            with self.subTest(kind):
+                vixen, out = self.checkout(kind), self.root / "data" / kind
+                for _ in range(2):
+                    done = self.collect(kind, vixen, out)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertTrue((out / "REVISION").is_file())
+                    self.assertEqual([found.name for found in out.parent.glob(".collect.*")], [])
 
     def test_the_repository_of_a_hook_is_not_its_own(self):
         theirs = self.root / "theirs"
@@ -145,18 +141,19 @@ class CollectTest(unittest.TestCase):
         self.assertEqual((out / "SAFELIST").read_text(encoding="utf-8"), "flex\ngrid\n")
 
     def test_a_folder_it_did_not_make_is_refused(self):
-        for kind in self.each():
-            vixen, mine = self.checkout(kind), self.root / f"mine-{kind}"
-            mine.mkdir()
-            (mine / "notes.txt").write_text("precious", encoding="utf-8")
-            done = self.collect(kind, vixen, mine)
-            self.assertEqual(done.returncode, 1)
-            self.assertIn("did not make", done.stderr)
-            self.assertEqual([found.name for found in mine.iterdir()], ["notes.txt"])
-            # Nor one that another script made.
-            (mine / "REVISION").write_text("1", encoding="utf-8")
-            self.assertEqual(self.collect(kind, vixen, mine).returncode, 1)
-            self.assertTrue((mine / "notes.txt").is_file())
+        for kind in TREE:
+            with self.subTest(kind):
+                vixen, mine = self.checkout(kind), self.root / f"mine-{kind}"
+                mine.mkdir()
+                (mine / "notes.txt").write_text("precious", encoding="utf-8")
+                done = self.collect(kind, vixen, mine)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("did not make", done.stderr)
+                self.assertEqual([found.name for found in mine.iterdir()], ["notes.txt"])
+                # Nor one that another script made.
+                (mine / "REVISION").write_text("1", encoding="utf-8")
+                self.assertEqual(self.collect(kind, vixen, mine).returncode, 1)
+                self.assertTrue((mine / "notes.txt").is_file())
 
     def test_an_empty_folder_and_a_link_are_written_to(self):
         vixen = self.checkout("markup")
@@ -173,33 +170,35 @@ class CollectTest(unittest.TestCase):
         self.assertEqual((self.root / "file").read_text(encoding="utf-8"), "precious")
 
     def test_a_run_that_fails_leaves_the_data_from_before(self):
-        for kind in self.each():
-            vixen, out = self.checkout(kind), self.root / f"out-{kind}"
-            self.assertEqual(self.collect(kind, vixen, out).returncode, 0)
-            before = sorted((found.name, found.stat().st_mtime_ns) for found in out.rglob("*"))
-            if kind == "markup":
-                self.git(vixen, "rm", "-q", "-r", ".")
-                self.commit(vixen, {"other": ""})
-                done = self.collect(kind, vixen, out)
-                self.assertIn("tracks no .vxml files", done.stderr)
-            else:
-                done = self.collect(kind, vixen, out, DOTNET_FAILS="1")
-            self.assertNotEqual(done.returncode, 0)
-            self.assertEqual(sorted((found.name, found.stat().st_mtime_ns) for found in out.rglob("*")), before)
-            self.assertEqual(self.left(), [])
+        for kind in TREE:
+            with self.subTest(kind):
+                vixen, out = self.checkout(kind), self.root / f"out-{kind}"
+                self.assertEqual(self.collect(kind, vixen, out).returncode, 0)
+                before = sorted((found.name, found.stat().st_mtime_ns) for found in out.rglob("*"))
+                if kind == "markup":
+                    self.git(vixen, "rm", "-q", "-r", ".")
+                    self.commit(vixen, {"other": ""})
+                    done = self.collect(kind, vixen, out)
+                    self.assertIn("tracks no .vxml files", done.stderr)
+                else:
+                    done = self.collect(kind, vixen, out, DOTNET_FAILS="1")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(sorted((found.name, found.stat().st_mtime_ns) for found in out.rglob("*")), before)
+                self.assertEqual(self.left(), [])
 
     def test_names_with_a_space_and_outside_ascii(self):
-        for kind in self.each():
-            folder, written, read = KINDS[kind]
-            under = "Editor/Vixen.Editor.Ui" if kind == "utilities" else "d"
-            vixen = self.checkout(kind, {f"{under}/with space{written}": "", f"{under}/Größe{written}": ""})
-            out = self.root / f"out-{kind}"
-            done = self.collect(kind, vixen, out)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            found = [file.name for file in (out / folder).iterdir()]
-            flat = under.replace("/", "%")
-            self.assertIn(f"{flat}%with space{read}", found)
-            self.assertIn(f"{flat}%Größe{read}", found)
+        for kind in TREE:
+            with self.subTest(kind):
+                folder, written, read = KINDS[kind]
+                under = "Editor/Vixen.Editor.Ui" if kind == "utilities" else "d"
+                vixen = self.checkout(kind, {f"{under}/with space{written}": "", f"{under}/Größe{written}": ""})
+                out = self.root / f"out-{kind}"
+                done = self.collect(kind, vixen, out)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                found = [file.name for file in (out / folder).iterdir()]
+                flat = under.replace("/", "%")
+                self.assertIn(f"{flat}%with space{read}", found)
+                self.assertIn(f"{flat}%Größe{read}", found)
 
     def test_a_name_no_list_can_hold_is_refused(self):
         done = self.collect("markup", self.checkout("markup", {"d/a\tb.vxml": ""}), self.root / "out")
@@ -207,14 +206,15 @@ class CollectTest(unittest.TestCase):
         self.assertIn("cannot be put in a list", done.stderr)
 
     def test_a_worktree_is_a_checkout_and_a_folder_in_one_is_not(self):
-        for kind in self.each():
-            vixen, tree = self.checkout(kind), self.root / f"tree-{kind}"
-            self.git(vixen, "worktree", "add", "-q", str(tree))
-            done = self.collect(kind, tree, self.root / f"out-{kind}")
-            self.assertEqual(done.returncode, 0, done.stderr)
-            inside = next(found for found in vixen.iterdir() if found.is_dir() and found.name != ".git")
-            for other in (inside, self.root / "bin", self.root / "none"):
-                self.assertIn("no Vixen checkout", self.collect(kind, other, self.root / "other").stderr)
+        for kind in TREE:
+            with self.subTest(kind):
+                vixen, tree = self.checkout(kind), self.root / f"tree-{kind}"
+                self.git(vixen, "worktree", "add", "-q", str(tree))
+                done = self.collect(kind, tree, self.root / f"out-{kind}")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                inside = next(found for found in vixen.iterdir() if found.is_dir() and found.name != ".git")
+                for other in (inside, self.root / "bin", self.root / "none"):
+                    self.assertIn("no Vixen checkout", self.collect(kind, other, self.root / "other").stderr)
 
     def test_what_is_collected_is_what_the_revision_holds(self):
         vixen, out = self.checkout("markup"), self.root / "out"
@@ -237,10 +237,11 @@ class CollectTest(unittest.TestCase):
             self.assertEqual("changes that are not committed" in (self.root / "sheets" / "REVISION").read_text(encoding="utf-8"), noted, name)
 
     def test_the_help_is_the_comment_and_no_code(self):
-        for kind in self.each():
-            lines = self.run_script(kind, "--help").stdout.splitlines()
-            self.assertTrue(lines[0].startswith("Collects"))
-            self.assertIn("--vixen DIR", lines[-1])
+        for kind in TREE:
+            with self.subTest(kind):
+                lines = self.run_script(kind, "--help").stdout.splitlines()
+                self.assertTrue(lines[0].startswith("Collects"))
+                self.assertIn("--vixen DIR", lines[-1])
 
     def test_an_option_it_does_not_have_and_one_with_no_value(self):
         for arguments in (["--nope"], ["--out"], ["--vixen", ""]):
