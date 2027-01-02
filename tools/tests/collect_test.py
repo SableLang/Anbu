@@ -272,6 +272,20 @@ class BuildingScriptsTest(unittest.TestCase):
                 self.assertEqual(sorted(path.name for path in self.out.iterdir()), names)
                 self.assertEqual(list(self.out.parent.iterdir()), [self.out])
 
+    def test_folders_of_the_same_name_in_the_cdpath_are_not_taken(self):
+        other = self.root / "other"
+        for name in ("vixen", "data/out", "data"):
+            (other / name).mkdir(parents=True, exist_ok=True)
+        self.out.mkdir(parents=True)
+        for path in (".", str(other)):
+            for area, names in WRITTEN.items():
+                with self.subTest(area, path=path):
+                    shutil.rmtree(self.out)
+                    self.out.mkdir()
+                    done = self.collect(area, CDPATH=path)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(sorted(path.name for path in self.out.iterdir()), names)
+
     def test_a_run_that_fails_leaves_what_was_there(self):
         # What a script takes for a folder of its own, of either script.
         old = ["CANDIDATES", "CombinatorPairs.txt", "REVISION"]

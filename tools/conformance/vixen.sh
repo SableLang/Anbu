@@ -48,7 +48,7 @@ require_checkout() {
     if ! inside=$(git -C "$vixen" rev-parse --show-prefix 2>/dev/null) || [ -n "$inside" ]; then
         say_no "no Vixen checkout at $vixen — pass --vixen or set VIXEN_ROOT"
     fi
-    vixen=$(cd "$vixen" && pwd)
+    vixen=$(CDPATH= cd -- "$vixen" && pwd)
     revision=$(git -C "$vixen" rev-parse --verify --quiet HEAD) || say_no "$vixen has no commit"
 }
 
@@ -94,7 +94,7 @@ collect_into() {
     mkdir -p "$parent"
     if [ -d "$out" ]; then
         # The folder itself, through a link and out of a '.'.
-        out=$(cd "$out" && pwd -P)
+        out=$(CDPATH= cd -- "$out" && pwd -P)
         parent=$(dirname "$out")
         if [ -n "$(ls -A "$out")" ] && { [ ! -f "$out/REVISION" ] || [ ! -f "$out/$1" ]; }; then
             say_no "$out holds something this script did not make, and what it makes takes the folder's place: give --out a new folder"
@@ -102,7 +102,7 @@ collect_into() {
     elif [ -e "$out" ] || [ -L "$out" ]; then
         say_no "$out is not a folder"
     else
-        parent=$(cd "$parent" && pwd -P)
+        parent=$(CDPATH= cd -- "$parent" && pwd -P)
         out=$parent/$(basename "$out")
     fi
 
