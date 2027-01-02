@@ -108,8 +108,7 @@ def main():
     assert len(reserved) == len(own)
     tables[b"CFF "] = tables[b"CFF "].replace(reserved, own).replace(b"Source Han Sans JP", b"Sable Test Vert JP")
     whole = assemble(tables)
-    with open(args.out, "wb") as file:
-        file.write(whole)
+    download.replace(args.out, whole)
     print("%s: %d bytes, SHA-256 %s" % (args.out, len(whole), hashlib.sha256(whole).hexdigest()))
 
 

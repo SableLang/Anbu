@@ -30,7 +30,11 @@ Nothing but Python 3's standard library, and the same bytes each time.
 import argparse
 import os
 import struct
+import sys
 import zlib
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import download  # noqa: E402 (tools/conformance/download.py)
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 UNITS, ASCENT, DESCENT = 1000, 900, -200
@@ -306,8 +310,7 @@ def main():
     parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts"))
     out = parser.parse_args().out
     for name, data in (("AnbuTestEmoji.ttf", emoji()), ("AnbuTestSymbols.ttf", symbols())):
-        with open(os.path.join(out, name), "wb") as file:
-            file.write(data)
+        download.replace(os.path.join(out, name), data)
         print("%s: %d bytes" % (name, len(data)))
 
 
