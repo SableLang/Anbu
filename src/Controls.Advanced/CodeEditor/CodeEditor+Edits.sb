@@ -1,0 +1,215 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Input
+import Anbu.Reactive
+import Sable.Drawing
+import Sable.Time
+
+// The edits a language service gives, put into the buffer.
+extension CodeEditor {
+    /// Applies edits to the buffer as one step of undo, each range read in
+    /// the text as it was before any of them, and none overlapping another:
+    /// what a rename, a format and a code action do, and Monaco's
+    /// `executeEdits`. Given a `version`, only to that version of the
+    /// buffer (`CodeBuffer.version`), so that edits worked out for a text
+    /// that has since changed are not made to it. Whether they were made:
+    /// not in a read-only editor, not to another version, not where two
+    /// overlap. Insertions at the start of a range replaced go in before its
+    /// new text, in the order given, wherever they are among the edits.
+    ///
+    /// A caret at the end of a range replaced is at the end of the new text
+    /// after, one inside it as far into the new text, and one at its start
+    /// stays there; so is each end of a selection.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "a+b"
+    /// let version = editor.buffer.version
+    /// let spaced: CodeTextEdit[] = [CodeTextEdit(range: TextRange(start: TextPosition(line: 0, column: 1), end: TextPosition(line: 0, column: 2)), text: " + ")]
+    /// assert(editor.applyEdits(spaced, version: version) && editor.source == "a + b")
+    /// assert(!editor.applyEdits(spaced, version: version) && editor.source == "a + b")
+    /// ```
+    @discardable
+    public fn applyEdits(_ edits: CodeTextEdit[], version: Int? = none) -> Bool {
+        if isReadOnly {
+            return false
+        }
+
+        if let wanted = version {
+            if wanted != store.version {
+                return false
+            }
+        }
+
+        guard let ordered = CodeEditor.inOrder(edits) else {
+            return false
+        }
+
+        if ordered.isEmpty {
+            return true
+        }
+
+        var ends = [other, place]
+        for caret in others {
+            ends.append(caret.other)
+            ends.append(caret.place)
+        }
+
+        // Those in a range that is replaced, which the buffer moves to its
+        // start.
+        var inside: Bool[] = []
+        inside.append(repeating: false, count: ends.count)
+        let edit = begin()
+        editing = true
+        // One edit, whose diagnostics are counted once it is made.
+        decor?.saidWaits = true
+        defer {
+            decor?.saidWaits = false
+            tellDiagnostics()
+        }
+
+        // From the last, so that each made moves none still to be made.
+        var index = ordered.count - 1
+        while index >= 0 {
+            let each = ordered[index]
+            let start = store.clamp(each.range.start)
+            let end = store.clamp(each.range.end)
+            var at = start
+            if start < end {
+                at = take(from: start, to: end)
+            }
+
+            var filled = at
+            if !each.text.isEmpty {
+                filled = put(each.text, at: at)
+            }
+
+            if isCalledOff {
+                return true
+            }
+
+            if start < end {
+                for one in 0..<ends.count {
+                    if ends[one] >= end {
+                        inside[one] = inside[one] || ends[one] == end
+                        ends[one] = CodeEditor.shifted(ends[one], from: end, to: filled)
+                    } else if ends[one] > start {
+                        inside[one] = true
+                        let within = store.clamp(ends[one])
+                        ends[one] = within < filled ? within : filled
+                    }
+                }
+            } else if start < filled {
+                for one in 0..<ends.count where ends[one] > start {
+                    ends[one] = CodeEditor.shifted(ends[one], from: end, to: filled)
+                }
+            }
+
+            index -= 1
+        }
+
+        if inside[0] || inside[1] {
+            select(inside[1] ? ends[1] : place, anchor: inside[0] ? ends[0] : other)
+        }
+
+        for one in 0..<others.count {
+            let caret = others[one]
+            let from = one * 2 + 2
+            if inside[from] || inside[from + 1] {
+                caret.select(inside[from + 1] ? ends[from + 1] : caret.place, anchor: inside[from] ? ends[from] : caret.other)
+            }
+        }
+
+        editing = false
+        if !others.isEmpty {
+            mergeCarets()
+        }
+
+        commit(edit, typing: false)
+        refresh()
+        moved()
+        return true
+    }
+
+    // Where a place is once what ended at `from`, at or before it, ends at
+    // `to`.
+    static fn shifted(_ place: TextPosition, from: TextPosition, to: TextPosition) -> TextPosition {
+        if place.line == from.line {
+            return TextPosition(line: to.line, column: to.column + place.column - from.column)
+        }
+
+        return TextPosition(line: place.line + to.line - from.line, column: place.column)
+    }
+
+    // An edit as the smaller ones that make the same text of it, by a diff
+    // of what it replaces and what it puts there: none where the two are the
+    // same. So a formatter that gives a line or the whole text back leaves
+    // what it did not change, with the caret in it.
+    fn smaller(_ edit: CodeTextEdit) -> CodeTextEdit[] {
+        let start = store.clamp(edit.range.start)
+        let end = store.clamp(edit.range.end)
+        if start >= end || edit.text.isEmpty {
+            return start < end || !edit.text.isEmpty ? [edit] : []
+        }
+
+        let was = CodeBuffer(store.slice(from: start, to: end))
+        let now = CodeBuffer(edit.text)
+        let changes = CodeDiff(original: was, modified: now, ignoreTrimWhitespace: false).changes
+        var made: CodeTextEdit[] = []
+        for change in changes {
+            if !change.characters.isEmpty {
+                for each in change.characters {
+                    made.append(CodeEditor.edit(each.original, now.slice(from: each.modified.start, to: each.modified.end), at: start))
+                }
+
+                continue
+            }
+
+            // Whole lines, with the break after them, or before where they
+            // are the last.
+            var from = TextPosition(line: change.originalStart, column: 0)
+            var to = TextPosition(line: change.originalEnd, column: 0)
+            var first = TextPosition(line: change.modifiedStart, column: 0)
+            var last = TextPosition(line: change.modifiedEnd, column: 0)
+            if change.originalEnd == was.lineCount || change.modifiedEnd == now.lineCount {
+                to = CodeEditor.endOfLine(was, change.originalEnd - 1)
+                last = CodeEditor.endOfLine(now, change.modifiedEnd - 1)
+                if change.isInsertion || change.isDeletion {
+                    from = CodeEditor.endOfLine(was, change.originalStart - 1)
+                    first = CodeEditor.endOfLine(now, change.modifiedStart - 1)
+                }
+            }
+
+            made.append(CodeEditor.edit(TextRange(start: from, end: to), now.slice(from: first, to: last), at: start))
+        }
+
+        return made
+    }
+
+    // An edit of a stretch of the text that starts at `start`, in the
+    // text's own places.
+    static fn edit(_ range: TextRange, _ text: String, at start: TextPosition) -> CodeTextEdit {
+        let from = CodeEditor.shifted(range.start, from: .start, to: start)
+        let to = CodeEditor.shifted(range.end, from: .start, to: start)
+        return CodeTextEdit(range: TextRange(start: from, end: to), text: text)
+    }
+
+    static fn endOfLine(_ buffer: CodeBuffer, _ line: Int) -> TextPosition => TextPosition(line: line, column: buffer.length(of: line))
+
+    // Edits in the order of the text; none where two overlap, which cannot
+    // both be made. Of those that start at one place the insertions are
+    // first, as given: they go in before what a replacement there puts in.
+    static fn inOrder(_ edits: CodeTextEdit[]) -> CodeTextEdit[]? {
+        var ordered = edits
+        ordered.sort(by: { a, b in a.range.start < b.range.start || (a.range.start == b.range.start && a.range.isEmpty && !b.range.isEmpty) })
+        for index in 1..<ordered.count {
+            if ordered[index].range.start < ordered[index - 1].range.end {
+                return none
+            }
+        }
+
+        return ordered
+    }
+}

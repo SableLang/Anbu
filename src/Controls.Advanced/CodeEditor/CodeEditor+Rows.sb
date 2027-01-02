@@ -1,0 +1,1016 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Reactive
+import Anbu.Styling
+import Sable.Collections
+import Sable.Drawing
+import Sable.Time
+
+// The rows of a `CodeEditor`: which are in view, what each shows, and the
+// gutter beside them.
+extension CodeEditor {
+    /// Shows the rows again and fills the lines in for them: what the
+    /// editor does after an edit, a fold, a resize or a new file. The rows
+    /// are kept (`rowMap`) and moved with every edit, so this measures the
+    /// lines again only where the width they wrap at or the tab size has
+    /// changed since; otherwise it costs the folds collapsed and the rows
+    /// in view, not the file (#431).
+    public fn refresh() {
+        if batching > 0 {
+            batched = true
+            return
+        }
+
+        if holds > 0 {
+            settleEdits()
+        }
+
+        if !caretHistory.isOf(store.version) {
+            caretHistory.restart(at: CodeSelection(anchor: other, caret: place), otherSelections, version: store.version)
+        }
+
+        let columns = wrapColumns
+        let size = tabWidth
+        if (columns > 0 && rowMap.hanging != wrappingIndent) || columns != rowMap.columns || size != rowMap.tabs || rowMap.lineCount != store.lineCount {
+            if rowMap.hanging != wrappingIndent {
+                // A row may be of the same characters and set in further.
+                rowMap.hanging = wrappingIndent
+                shownGeneration += 1
+            }
+
+            let wrapped = columns > 0 || rowMap.wraps
+            // Two sides scrolled together settle it between them.
+            if wrapped && rowMap.lineCount == store.lineCount && diffHost == none && mergeHost == none {
+                noteFirstShown()
+            }
+
+            rowMap.build(store, columns: columns, tabSize: size)
+            if let host = diffHost {
+                host.showAgain()
+            } else if let host = mergeHost, wrapped {
+                host.showAgain()
+            }
+        } else {
+            rowMap.settle(store)
+        }
+
+        hideFolds()
+        if decor != none {
+            putZones()
+        }
+
+        let count = rowMap.rowCount
+        sizeContent()
+        if panel.itemCount == count {
+            panel.realize()
+        } else {
+            panel.itemCount = count
+        }
+
+        if strut != none {
+            fitRows()
+        }
+
+        toFirstShown()
+        realizeGutter()
+        layersChanged()
+        if let find = finder {
+            // A match is on another row, or there are more rows.
+            find.ruler?.invalidate(.Draw)
+        }
+    }
+
+    // Goes back to what the view started at, if that was noted; again once the
+    // view is laid out where it is not, as its rows are of no width until then.
+    fn toFirstShown() {
+        guard let first = firstShown else {
+            return
+        }
+
+        if scroller.bounds.height > 0 {
+            firstShown = none
+        }
+
+        let row = rowAt(first.at)
+        if row >= 0 {
+            scroller.scrollTop = F32(row) * rowHeight + first.into
+        }
+    }
+
+    // Notes what the view starts at, for `refresh` to go back to once the rows
+    // are made again: nothing while it is scrolling on to something.
+    fn noteFirstShown() {
+        if firstShown == none && strut == none && unshown == none && !scroller.isScrolling {
+            firstShown = firstInView
+        }
+    }
+
+    // What the view starts at: none at the top, which shows what is put in
+    // there. From a zone, the row under it.
+    var firstInView: (at: TextPosition, into: F32)? {
+        get {
+            let cell = rowHeight
+            let top = scroller.scrollTop
+            if top <= 0 || cell <= 0 {
+                return none
+            }
+
+            let count = rowMap.rowCount
+            var row = Int((top / cell).floor())
+            while decor != none && row < count && zoneAt(row) != none {
+                row += 1
+            }
+
+            if row >= count {
+                return none
+            }
+
+            return (at: TextPosition(line: rowMap.line(ofRow: row), column: rowMap.start(ofRow: row)), into: top - F32(row) * cell)
+        }
+    }
+
+    // What the view starts at goes with its text through another's edit: not
+    // where that was replaced, for it is not there any more.
+    private fn firstShownEdited(_ change: CodeChange) {
+        noteFirstShown()
+        guard let first = firstShown else {
+            return
+        }
+
+        if !change.text.isEmpty && change.range.start <= first.at && first.at < change.range.end {
+            firstShown = none
+        } else {
+            firstShown = (at: TrackedRange.moved(first.at, change, sticks: false), into: first.into)
+        }
+    }
+
+    // How wide the rows are: the longest line's cells, no more of them than
+    // lines are broken at, or the widest row with something in it that is
+    // no text of its line's (`widestShown`), and two more. The view's own
+    // width, 0, where lines are broken at its edge and no row passes it.
+    fn sizeContent() {
+        sizedCell = characterWidth
+        let columns = rowMap.columns
+        let widest = widestShown()
+        if columns > 0 && wordWrap != .Column && widest <= columns {
+            panel.contentWidth = 0
+            return
+        }
+
+        let longest = columns > 0 && rowMap.longest > columns ? columns : rowMap.longest
+        panel.contentWidth = F32((widest > longest ? widest : longest) + 2) * characterWidth
+    }
+
+    // The cells of the widest row that shows more than its line: a
+    // collapsed fold's, with its placeholder and what is shown after it,
+    // or the one composed on; or of the widest line a diff editor shows as
+    // taken out. 0 where there is none of them.
+    fn widestShown() -> Int {
+        var widest = 0
+        for fold in 0..<shownFolds.count {
+            let cells = foldRowCells(fold)
+            widest = cells > widest ? cells : widest
+        }
+
+        if isComposing {
+            let row = rowAt(place)
+            if row >= 0 {
+                let on = foldOfRow(row)
+                let cells = (on >= 0 ? foldRowCells(on) : rowCells(row, place.line, endOf(row))) + CodeBuffer.cells(composing, to: composing.count, tabSize: tabWidth)
+                widest = cells > widest ? cells : widest
+            }
+        }
+
+        if let held = decor {
+            for zone in held.zones {
+                if let removed = zone.element as? CodeRemovedLines {
+                    widest = removed.widest > widest ? removed.widest : widest
+                }
+            }
+        }
+
+        return widest
+    }
+
+    // How many characters fit across the view where lines wrap; none where
+    // they do not, or before the view has a width.
+    var wrapColumns: Int {
+        get {
+            // A screen reader reads a line, not a row (#432).
+            let mode = wordWrap
+            if mode == .Off || optimizedForScreenReader {
+                return 0
+            }
+
+            if mode == .Column {
+                return wordWrapColumn
+            }
+
+            let width = scroller.bounds.width
+            let cell = characterWidth
+            if width <= 0 || cell <= 0 {
+                return 0
+            }
+
+            let fit = Int((width / cell).floor())
+            let most = mode == .Bounded && wordWrapColumn < fit ? wordWrapColumn : fit
+            return most > 1 ? most : 1
+        }
+    }
+
+    // The tab stops' spacing.
+    var tabWidth: Int => tabSize
+
+    // The cell a column of a line is drawn at, from the line's start: after
+    // the inlays before it, and before one at it, as a caret there is. The
+    // character itself is drawn after that one too (`characterCells`).
+    fn cellAt(_ line: Int, _ column: Int) -> Int {
+        let cell = store.cells(of: line, to: column, tabSize: tabWidth)
+        return hasInlays ? cell + inlayCells(line, before: column) : cell
+    }
+
+    // The cells the character between two columns of a line is drawn in,
+    // from the line's start: the first, after the inlays at its column, and
+    // the one past its last.
+    fn characterCells(_ line: Int, _ from: Int, _ to: Int) -> (Int, Int) {
+        let left = cellAt(line, from)
+        return (hasInlays ? left + inlayCells(line, at: from) : left, cellAt(line, to))
+    }
+
+    // How many cells across its row a column of a line is drawn: after a
+    // collapsed fold's placeholder, for what it shows of a line it hides.
+    fn cellsAcross(_ row: Int, _ line: Int, _ column: Int) -> Int {
+        if !shownFolds.isEmpty {
+            let shown = foldCells(row, line, column)
+            if shown >= 0 {
+                return shown
+            }
+        }
+
+        return rowCells(row, line, column)
+    }
+
+    // How many cells across its row a column of the line it shows is.
+    fn rowCells(_ row: Int, _ line: Int, _ column: Int) -> Int {
+        let start = startOf(row)
+        let cell = cellAt(line, column)
+        return start > 0 ? cell - rowBase(line, start) : cell
+    }
+
+    // The cell of its line a row starts at, less those it is set in: what a
+    // cell of the line is across its row from.
+    fn rowBase(_ line: Int, _ start: Int) -> Int => start > 0 ? cellAt(line, start) - hang(line) : 0
+
+    // How many cells the rows of a line after its first are set in.
+    fn hang(_ line: Int) -> Int => rowMap.hanging == .None ? 0 : rowMap.hang(store.line(line))
+
+    // The column of a line nearest a number of cells across a row that
+    // starts at a column: the nearer side of the cluster under it — or,
+    // `under`, that cluster's own column, an inlay before it counted with
+    // it — and never before the row's start.
+    fn columnAt(_ line: Int, from start: Int, across x: F32, under: Bool = false) -> Int {
+        let text = store.line(line)
+        // Kept to what an `Int` holds, and no line reaches past; what is no
+        // number is at the row's start.
+        let given = x > 1_000_000_000 ? 1_000_000_000 : (x > 0 ? x : 0)
+        let across = start > 0 ? given - F32(hang(line)) : given
+        let inlaid = hasInlays
+        if !inlaid && CodeBuffer.isPlain(text) {
+            let column = start + Int(under ? across.floor() : across.rounded())
+            return column < start ? start : column
+        }
+
+        CodeBuffer.stops(text, tabSize: tabWidth, columns: &stopColumns, cells: &stopCells)
+        if inlaid {
+            shiftStops(line)
+        }
+
+        var index = 0
+        while index + 1 < stopColumns.count && stopColumns[index] < start {
+            index += 1
+        }
+
+        let want = F32(stopCells[index]) + across
+        while index + 1 < stopColumns.count {
+            let next = F32(stopCells[index + 1])
+            if want < (under ? next : (F32(stopCells[index]) + next) * 0.5) {
+                return stopColumns[index]
+            }
+
+            index += 1
+        }
+
+        return stopColumns[index]
+    }
+
+    // The row a place is on: the last row of its line that starts at or
+    // before its column, so a caret on a break shows at the start of the
+    // row below; -1 for a line folded away, but for what a collapsed
+    // fold's row shows of it after the placeholder.
+    fn rowAt(_ position: TextPosition) -> Int {
+        let row = rowMap.shownRow(of: position.line)
+        if row < 0 {
+            return shownFolds.isEmpty ? row : foldRowAt(position)
+        }
+
+        if !rowMap.wraps {
+            return row
+        }
+
+        var part = 0
+        for start in rowMap.breaksOf(position.line) {
+            if start > position.column {
+                break
+            }
+
+            part += 1
+        }
+
+        return row + part
+    }
+
+    // The column just past the last character a row shows.
+    fn endOf(_ row: Int) -> Int {
+        let (line, part) = rowMap.place(ofRow: row)
+        let next = rowMap.next(line, part)
+        return next >= 0 ? next : store.length(of: line)
+    }
+
+    fn isLastRowOf(_ row: Int) -> Bool {
+        let (line, part) = rowMap.place(ofRow: row)
+        return rowMap.next(line, part) < 0
+    }
+
+    // The furthest column a caret may be at and still be drawn on a row:
+    // one short of the next row's start, since a caret on the break is on
+    // the row below.
+    fn caretLimitOf(_ row: Int) -> Int {
+        let (line, part) = rowMap.place(ofRow: row)
+        let next = rowMap.next(line, part)
+        if next < 0 {
+            return store.length(of: line)
+        }
+
+        let start = rowMap.start(line, part)
+        let before = store.back(TextPosition(line: line, column: next)).column
+        return before > start ? before : start
+    }
+
+    fn startOf(_ row: Int) -> Int => row >= 0 && row < rowMap.rowCount ? rowMap.start(ofRow: row) : 0
+
+    // What a row shows: its line, with what is being composed put in at the
+    // caret on the caret's row, the lower of two where it is at a break;
+    // where the row's part of it ends.
+    fn shown(_ line: Int, _ row: Int) -> (String, Int) {
+        var to = endOf(row)
+        let words = store.line(line)
+        if !isComposing || place.line != line {
+            return (words, to)
+        }
+
+        let length = words.count
+        let at = place.column < 0 ? 0 : (place.column > length ? length : place.column)
+        if at < startOf(row) || (!isLastRowOf(row) && at >= to) {
+            return (words, to)
+        }
+
+        to += composing.count
+        return (words.slice(from: 0, to: at) + composing + words.slice(from: at, to: length), to)
+    }
+
+    // A line's runs as every row of it shows them, in `lineRuns`: its
+    // tokenizer's, with the services' semantic tokens over them, but on a
+    // line being composed on, whose columns have moved. `words` is the line,
+    // with what is being composed put in where the row shows it.
+    fn readRuns(_ line: Int, _ words: String) {
+        let composed = isComposing && place.line == line && words.count != store.length(of: line)
+        if readLine == line && readGeneration == shownGeneration && readComposed == composed {
+            return
+        }
+
+        readLine = line
+        readGeneration = shownGeneration
+        readComposed = composed
+        lineRuns.removeAll(keepingCapacity: true)
+        _ = coloring.tokenize(words, state: lineStates.state(at: line, coloring, store), into: &lineRuns)
+        if serving != none && !(isComposing && place.line == line) {
+            layerSemantic(line, over: &lineRuns)
+        }
+
+        if marksUnseen {
+            CodeLine.partUnseen(words, &lineRuns)
+        }
+    }
+
+    fn bind(_ line: CodeLine, _ row: Int) {
+        if row >= rowMap.rowCount {
+            return
+        }
+
+        if decor != none && bindZone(line, row) {
+            return
+        }
+
+        let (index, part) = rowMap.place(ofRow: row)
+        let from = rowMap.start(index, part)
+        let (words, to) = shown(index, row)
+        let isLong = to - from > CodeEditor.longRow || (!shownFolds.isEmpty && hasLongTail(index, row))
+        let (left, right) = isLong ? window : (-1, -1)
+        if line.at == index && line.boundFrom == from && line.boundTo == to && line.boundGeneration == shownGeneration && line.boundWindow == left && line.boundWindowEnd == right {
+            flag(line, index)
+            return
+        }
+
+        line.at = index
+        line.boundFrom = from
+        line.boundTo = to
+        line.boundGeneration = shownGeneration
+        line.boundWindow = left
+        line.boundWindowEnd = right
+        readRuns(index, words)
+        line.marksUnseen = marksUnseen
+        // What is being composed moves the columns after it: its line's
+        // runs are shown undecorated meanwhile.
+        var marks: CodeLineMarks? = none
+        if let held = decor {
+            if isComposing && place.line == index {
+                held.marks.reset()
+                marks = held.marks
+            } else {
+                marks = gather(index)
+            }
+        }
+
+        let hung = from > 0 ? hang(index) : 0
+        if !store.plain || isComposing {
+            if let order = makeOrder(row, index, words, from, to) {
+                line.bind(order, lineRuns, marks: marks, left: isLong ? left : 0, right: isLong ? right : .max)
+                if let given = marks {
+                    fillRow(line, given, index, from, to)
+                }
+
+                if let tail = order.tail {
+                    let end = order.hang + order.lefts[order.columns.count]
+                    if !isLong || end <= right {
+                        readRuns(tail.line, tail.words)
+                        let fold = shownFold(startingOn: index)
+                        line.bindFold(tail, lineRuns, until: isLong ? right - end - CodeEditor.placeholderCells : .max, selected: hasSelection && selection == hiddenBy(fold))
+                    }
+                }
+
+                flag(line, index)
+                return
+            }
+        }
+
+        var reaches = true
+        if isLong {
+            let (first, end, before) = windowOf(words, index, from, to, hung, left, right)
+            line.bind(words, lineRuns, from: first, to: end, tabSize: words.contains("\t") ? tabWidth : 0, marks: marks, last: end == to && isLastRowOf(row), hang: first == from ? hung : 0, before: first == from ? 0 : F32(before) * characterWidth)
+            reaches = end == to
+        } else {
+            line.bind(words, lineRuns, from: from, to: to, tabSize: words.contains("\t") ? tabWidth : 0, marks: marks, last: isLastRowOf(row), hang: hung)
+        }
+
+        if let given = marks {
+            fillRow(line, given, index, from, to)
+        }
+
+        if reaches && !shownFolds.isEmpty {
+            bindFold(line, row, index, until: isLong ? right : .max)
+        }
+
+        flag(line, index)
+    }
+
+    // The cells across a long row that have runs, from one to before
+    // another: those in view and as many again on either side at least. In
+    // steps, so that a scroll sideways makes runs once a view's width.
+    var window: (Int, Int) {
+        get {
+            let cell = characterWidth
+            let fit = cell > 0 ? Int((scroller.bounds.width / cell).floor()) + 1 : 1
+            let step = fit > 64 ? fit : 64
+            let at = cell > 0 ? Int((scroller.scrollLeft / cell).floor()) / step : 0
+            return (at > 0 ? (at - 1) * step : 0, (at + 3) * step)
+        }
+    }
+
+    // Whether a row is a collapsed fold's that shows a long line after its
+    // placeholder.
+    @inline(never)
+    private fn hasLongTail(_ line: Int, _ row: Int) -> Bool {
+        let fold = shownFold(startingOn: line)
+        return fold >= 0 && isLastRowOf(row) && store.length(of: foldTails[fold]) - foldTailFrom[fold] > CodeEditor.longRow
+    }
+
+    // Which columns of a row's part of a line, from one to before another,
+    // are in some of the row's cells; and how many cells are before them.
+    // `words` is the line as it is shown, with what is being composed;
+    // `bare`, without its inlays.
+    @inline(never)
+    fn windowOf(_ words: String, _ line: Int, _ from: Int, _ to: Int, _ hung: Int, _ left: Int, _ right: Int, bare: Bool = false) -> (Int, Int, Int) {
+        let inlaid = hasInlays && !bare
+        if !inlaid && CodeBuffer.isPlain(words) {
+            let first = from + left - hung
+            let end = from + right - hung
+            return first <= from ? (from, end < to ? end : to, 0) : (first < to ? first : to, end < to ? end : to, (first < to ? first : to) - from + hung)
+        }
+
+        CodeBuffer.stops(words, tabSize: tabWidth, columns: &stopColumns, cells: &stopCells)
+        if inlaid {
+            shiftStops(line)
+        }
+
+        var stop = 0
+        while stop + 1 < stopColumns.count && stopColumns[stop] < from {
+            stop += 1
+        }
+
+        let base = stopCells[stop] - hung
+        while stop + 1 < stopColumns.count && stopColumns[stop + 1] <= to && stopCells[stop + 1] - base <= left {
+            stop += 1
+        }
+
+        let first = stopColumns[stop]
+        let before = stopCells[stop] - base
+        while stop + 1 < stopColumns.count && stopColumns[stop] < to && stopCells[stop] - base < right {
+            stop += 1
+        }
+
+        return (first, stopColumns[stop] < to ? stopColumns[stop] : to, first == from ? 0 : before)
+    }
+
+    // The first column of a text at or past a cell of it, or its end.
+    fn columnOf(_ text: String, atLeast cell: Int) -> Int {
+        if CodeBuffer.isPlain(text) {
+            return cell < 0 ? 0 : (cell < text.count ? cell : text.count)
+        }
+
+        CodeBuffer.stops(text, tabSize: tabWidth, columns: &stopColumns, cells: &stopCells)
+        for stop in 0..<stopColumns.count where stopCells[stop] >= cell {
+            return stopColumns[stop]
+        }
+
+        return text.count
+    }
+
+    // The runs of the long rows in view made for the cells now in view.
+    private fn windowMoved() {
+        let (left, right) = window
+        if left == windowLeft && right == windowRight {
+            return
+        }
+
+        windowLeft = left
+        windowRight = right
+        let first = panel.firstItem
+        for at in 0..<panel.rows.count {
+            let row = panel.rows[at] as! CodeLine
+            if row.boundWindow >= 0 && !row.hasClass("parked") {
+                bind(row, first + at)
+            }
+        }
+    }
+
+    // The gutter's rows, as many as the lines, put beside the rows in view
+    // and moved by the scroll down and not across.
+    fn realizeGutter() {
+        sizeGutter()
+        let built = panel.rows.count
+        while gutterRows.count < built {
+            let made = CodeGutterRow()
+            gutterRows.append(made)
+            gutter.append(made)
+        }
+
+        // A parked line has no line left to show.
+        for row in panel.rows {
+            if row.hasClass("parked") {
+                (row as! CodeLine).at = -1
+            }
+        }
+
+        let first = panel.firstItem
+        let cell = rowHeight
+        let top = scroller.scrollTop
+        for at in 0..<gutterRows.count {
+            let shown = gutterRows[at]
+            let row = first + at
+            if at >= built || row >= rowMap.rowCount || panel.rows[at].hasClass("parked") || zoneAt(row) != none {
+                if decor != none && at < built && !panel.rows[at].hasClass("parked") && bindZoneGlyph(shown, row) {
+                    shown.offset = PointF(x: 0, y: F32(row) * cell - top)
+                    continue
+                }
+
+                shown.at = -1
+                shown.addClass("parked")
+                continue
+            }
+
+            let (index, part) = rowMap.place(ofRow: row)
+            let continued = part > 0
+            shown.removeClass("parked")
+            // The number is written again only for a row now showing
+            // another line, or another row of it: a scroll or a refresh
+            // that leaves the row where it was makes no string.
+            if shown.at != index || shown.hasClass("continued") != continued {
+                shown.at = index
+                if continued {
+                    shown.addClass("continued")
+                    shown.number.text = ""
+                } else {
+                    shown.removeClass("continued")
+                    if numbersVary {
+                        let text = numberText(index)
+                        shown.number.text = text
+                        if lineNumberText != none && text.count > gutterWidest {
+                            widen(text)
+                            sizeGutter()
+                        }
+                    } else {
+                        shown.number.text = "\(index + 1)"
+                    }
+                }
+            }
+
+            shown.offset = PointF(x: 0, y: F32(row) * cell - top)
+            if !continued && hasFold(index) {
+                shown.removeClass("unfoldable")
+                shown.fold.geometry = isCollapsed(index) ? ControlIcons.chevronRight : ControlIcons.chevronDown
+            } else {
+                shown.addClass("unfoldable")
+            }
+
+            flag(shown, index)
+        }
+
+        if decor != none {
+            placeZones()
+        }
+
+        if display != none {
+            displayRealized()
+        }
+
+        if let held = decor {
+            if held.glyphDragging {
+                glyphDragScrolled(held)
+            }
+
+            if held.hintX >= 0 {
+                hintScrolled(held)
+            }
+        }
+    }
+
+    // The gutter as wide as the last line's number needs: the probe, in
+    // the gutter's flow, holds a `0` for each of its digits. Changed only
+    // with the count of digits, and before the first layout for a file
+    // set before it, so the gutter is laid out once at its width.
+    fn sizeGutter() {
+        var digits = 1
+        var count = store.lineCount
+        while count >= 10 {
+            digits += 1
+            count /= 10
+        }
+
+        if let given = lineNumberText {
+            widen(given(store.lineCount - 1))
+            digits = gutterWidest
+        }
+
+        if digits < gutterLeast {
+            digits = gutterLeast
+        }
+
+        if digits != gutterDigits {
+            gutterDigits = digits
+            probe.text = "0".repeated(digits)
+        }
+    }
+
+    private fn widen(_ number: String) {
+        gutterWidest = number.count > gutterWidest ? number.count : gutterWidest
+    }
+
+    // The classes a line's decorations give a row of it, or its gutter
+    // row: nothing to do in an editor that has never had a decoration.
+    fn flag(_ element: Element, _ line: Int) {
+        if decor != none {
+            flagDecorated(element, line)
+        }
+    }
+
+    fn scrolled() {
+        unshown = none
+        windowMoved()
+        realizeGutter()
+        layersChanged()
+        if completing {
+            completionScrolled()
+        }
+
+        if let held = decor {
+            hoverScrolled(held)
+        }
+    }
+
+    // What is drawn over the text is drawn again. Called for more than a
+    // change of the selection, so it takes none from another (`moved`).
+    fn layersChanged() {
+        if !shownFolds.isEmpty {
+            markPlaceholders()
+        }
+
+        selectionLayer.invalidate(.Draw)
+        caretLayer.invalidate(.Draw)
+        if let held = decor {
+            if let layer = held.squiggles {
+                layer.invalidate(.Draw)
+            }
+        }
+    }
+
+    // The lines' view or the digits its characters are measured by have
+    // another size: a wider gutter, a minimap, a padding or another font does
+    // it with the editor's own size as it was. The rows are made again where
+    // that changes how many characters fit, or how wide one is.
+    fn remeasured() {
+        if characterWidth != sizedCell || wrapColumns != rowMap.columns {
+            refreshSized()
+        }
+    }
+
+    // Laid out at another size: with its first, what was to be shown is. That
+    // this settles where the view may be is no scroll (`scrolled`).
+    fn refreshSized() {
+        let wanted = unshown
+        refresh()
+        if let at = wanted {
+            unshown = at
+            showUnshown()
+        }
+    }
+
+    fn watch() {
+        watching = store.observe([weak self] (change) => {
+            if let owner = self {
+                owner.bufferChanged(change)
+            }
+        })
+    }
+
+    // An edit of the buffer, this editor's or anyone's: the selection, the
+    // diagnostics and the folds given have been moved by the buffer
+    // already; the states from its first line on are thrown away, what was
+    // said of text that is gone goes, and the folds collapsed are checked.
+    fn bufferChanged(_ change: CodeChange) {
+        shownGeneration += 1
+        if let follow = follower {
+            follow(change)
+        }
+
+        // Whether it is the one being made here, or made while one is by
+        // something that hears it.
+        let isOwn = change.version == stepVersion
+        let isBetween = !isOwn && (stepFirst > 0 || editing)
+        if stepFirst > 0 && change.version > stepFirst {
+            sinceStep.append(change)
+        }
+
+        if isOwn {
+            if let edit = pending {
+                edit.steps.append(CodeEditStep(start: change.range.start, removed: stepRemoved, inserted: change.text, key: store.stepKey))
+            }
+        } else if isBetween {
+            // What was recorded is of another text, and so is what is being
+            // recorded now.
+            run = none
+            pending?.isSpoiled = true
+            store.recordingInto = none
+            newEra()
+        }
+
+        // While the rows are still those of the text as it was.
+        if !isOwn && !isBetween && !editing {
+            firstShownEdited(change)
+        }
+
+        if holdsCells {
+            dropCells()
+        }
+
+        // First, since a line is measured with the inlays on it.
+        if decor != none {
+            if holds > 0 {
+                decorationsHeld = true
+            } else {
+                decorationsMoved()
+            }
+        }
+
+        rowMap.edited(change, store)
+        lineStates.edited(change)
+        // What a press in progress holds of the text goes with it.
+        if let held = decor {
+            if held.glyphPress >= 0 {
+                glyphPressEdited(held, change)
+            }
+        }
+
+        if textDrag != none || outDrag != none || incoming != none {
+            dragEdited(change)
+        }
+
+        if let at = unshown {
+            unshown = TrackedRange.moved(at, change, sticks: false)
+        }
+
+        // The word or the line a drag of whole ones started from.
+        if dragging {
+            pressedRange = TrackedRange.moved(pressedRange, change, .NeverGrows)
+        }
+
+        if boxing {
+            boxLine = TrackedRange.moved(TextPosition(line: boxLine, column: 0), change, sticks: false).line
+        }
+
+        if serving != none {
+            servicesEdited(change)
+        }
+
+        if minimapMade {
+            displayEdited(change)
+        }
+
+        if display != none {
+            caretsEdited(change)
+        }
+
+        if !givenMarks.isEmpty || !collapsedMarks.isEmpty || rowMap.hidesAreas {
+            editedLines.add(change)
+            if holds > 0 {
+                foldsHeld = true
+            } else {
+                foldsMoved(change)
+            }
+        }
+
+        if let find = finder {
+            find.textChanged(change)
+        }
+
+        if completing {
+            completionEdited(change)
+        }
+
+        if filling {
+            fillingEdited(change)
+        }
+
+        if placeholding {
+            placeholdersEdited()
+        }
+
+        // The offsets a bridge reads, from the edit on (#432).
+        if let kept = speech {
+            kept.edited(change)
+        }
+
+        if listened {
+            post(.TextChanged)
+        }
+
+        let about = store
+        CodeEditor.sourceProperty.readAgain(on: self)
+        // What is bound to it may have given the editor another buffer, which
+        // said so.
+        if store !== about {
+            return
+        }
+
+        // What makes the edit shows it once it is done.
+        if editing || isOwn || isBetween {
+            EventRouter.raise(CodeChangedEvent(change: change, lineCount: store.lineCount), at: self)
+            if decor != none {
+                tellDiagnostics()
+            }
+
+            return
+        }
+
+        // Another's edit. What was recorded is of another text, unless the
+        // edit was recorded into the same manager, which undoes it first.
+        run = none
+        if !recordedAlongside() {
+            newEra()
+        } else if undoGroup != none {
+            splitGroup()
+        }
+
+        // Carets the edit brought together are one.
+        if !others.isEmpty {
+            mergeCarets()
+        }
+
+        refresh()
+        // A fold the edit made longer may have a caret in it now.
+        if !collapsedMarks.isEmpty {
+            unfoldCarets()
+        }
+
+        if completing {
+            completionEditedElsewhere()
+        }
+
+        EventRouter.raise(CodeChangedEvent(change: change, lineCount: store.lineCount), at: self)
+        if decor != none {
+            tellDiagnostics()
+        }
+
+        if caretsAreElsewhere {
+            announce()
+        }
+    }
+
+    // Whether a caret is not where it was last told to be: an edit from
+    // elsewhere moved it.
+    var caretsAreElsewhere: Bool {
+        get {
+            if toldCaret.caret != place || toldCaret.anchor != other || toldOthers.count != others.count {
+                return true
+            }
+
+            for index in 0..<others.count {
+                if others[index].selection != toldOthers[index] {
+                    return true
+                }
+            }
+
+            return false
+        }
+    }
+
+    // Whether the edit being heard is recorded into the manager this
+    // editor records into.
+    fn recordedAlongside() -> Bool {
+        guard let into = store.recordingInto else {
+            return false
+        }
+
+        if let mine = findUndoManager() ?? ownStack {
+            return mine === into
+        }
+
+        return false
+    }
+
+    // Gives the buffer back every range the editor tracks in it.
+    fn untrackAll() {
+        store.untrack(selectionMark)
+        if let find = finder {
+            find.dropScope(from: store)
+        }
+
+        for each in others {
+            store.untrack(each.mark)
+        }
+
+        others.removeAll()
+        for mark in closedPairs {
+            store.untrack(mark)
+        }
+
+        closedPairs.removeAll()
+        if placeholding {
+            dropPlaceholders()
+        }
+
+        if decor != none {
+            dropDecorations()
+        }
+
+        for mark in givenMarks {
+            store.untrack(mark)
+        }
+
+        for mark in collapsedMarks {
+            store.untrack(mark)
+        }
+
+        for mark in rowMap.areas {
+            store.untrack(mark)
+        }
+
+        givenMarks.removeAll()
+        collapsedMarks.removeAll()
+        rowMap.areas.removeAll()
+        rowMap.hidesAreas = false
+    }
+}

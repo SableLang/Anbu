@@ -1,0 +1,559 @@
+module Anbu.Controls.Advanced
+
+import Anbu
+import Anbu.Controls
+import Anbu.Draw
+import Anbu.Input
+import Anbu.Reactive
+import Anbu.Styling
+import Sable.Collections
+import Sable.Drawing
+import Sable.Time
+
+// The undo of a `CodeEditor`: what an edit keeps, and how it is put back.
+extension CodeEditor {
+    /// Undoes the last edit on its undo manager (`findUndoManager()`, or its
+    /// own stack where there is none); whether there was one.
+    ///
+    /// ```sable
+    /// let editor = CodeEditor()
+    /// editor.source = "let x = 1"
+    /// editor.move(to: editor.buffer.end)
+    /// editor.insert("\nlet y = 2")
+    /// assert(editor.undo() && editor.source == "let x = 1" && editor.caret == TextPosition(line: 0, column: 9))
+    /// assert(editor.redo() && editor.source == "let x = 1\nlet y = 2" && !editor.redo())
+    /// ```
+    @discardable
+    public fn undo() -> Bool {
+        if isReadOnly || isDisabled {
+            return false
+        }
+
+        closeUndoGroup()
+        run = none
+        guard let stack = undoStack else {
+            return false
+        }
+
+        return stack.undo()
+    }
+
+    /// Redoes the last edit undone; whether there was one.
+    @discardable
+    public fn redo() -> Bool {
+        if isReadOnly || isDisabled {
+            return false
+        }
+
+        closeUndoGroup()
+        run = none
+        guard let stack = undoStack else {
+            return false
+        }
+
+        return stack.redo()
+    }
+
+    /// Whether `undo()` would undo something now: not in a read-only or a
+    /// disabled one.
+    public var canUndo: Bool => !isReadOnly && !isDisabled && (undoStack?.canUndo ?? false)
+
+    /// Whether `redo()` would redo something now: not in a read-only or a
+    /// disabled one.
+    public var canRedo: Bool => !isReadOnly && !isDisabled && (undoStack?.canRedo ?? false)
+
+    // Where its edits are recorded: the nearest manager, else its own
+    // stack, if it has made one.
+    var undoStack: UndoManager? => findUndoManager() ?? ownStack
+
+    // Starts recording an edit, unless one is being recorded already, which
+    // this one is then part of; what `commit` takes.
+    fn begin() -> CodeEdit? {
+        if pending != none {
+            return none
+        }
+
+        let edit = CodeEdit(store, era, place, other)
+        if !others.isEmpty {
+            edit.othersBefore = otherSelections
+        }
+
+        if placeholding {
+            edit.placeholdersBefore = placeholders
+        }
+
+        // Found once an edit, as the place it is recorded: another view on
+        // the buffer reads it while it hears the edit.
+        store.recordingInto = recordingManager
+        pending = edit
+        return edit
+    }
+
+    // The manager its edits are recorded on: the nearest, or its own, made at
+    // the first.
+    var recordingManager: UndoManager {
+        get {
+            if let near = findUndoManager() {
+                return near
+            }
+
+            if let made = ownStack {
+                return made
+            }
+
+            let made = UndoManager(in: document?.graph ?? ReactiveGraph.current)
+            ownStack = made
+            return made
+        }
+    }
+
+    // Whether the edit begun is over before it is made: what heard a part of
+    // it gave the editor another buffer, which the rest is not for. Whoever
+    // makes an edit asks this after each part, and does no more.
+    var isCalledOff: Bool => pending == none
+
+    // The edit under way is over (`isCalledOff`): nothing of it is recorded,
+    // and its buffer is let go of as `commit` would leave it.
+    @inline(never)
+    fn callOff() {
+        pending = none
+        editing = false
+        carryingLines = false
+        callOffs += 1
+        stepVersion = 0
+        stepRemoved = ""
+        stepFirst = 0
+        sinceStep.removeAll(keepingCapacity: true)
+        store.recordingInto = none
+        store.replaying = none
+        while holds > 0 {
+            holds -= 1
+            store.release()
+        }
+
+        foldsHeld = false
+        decorationsHeld = false
+        inlaysHeld = false
+        editedLines.clear()
+        rowMap.letGo()
+    }
+
+    // Records an edit begun, if it changed anything: into the manager found,
+    // or the editor's own stack. Typing where the run of typing ended
+    // extends that run.
+    fn commit(_ begun: CodeEdit?, typing: Bool) {
+        guard let edit = begun else {
+            return
+        }
+
+        pending = none
+        let found = store.recordingInto
+        store.recordingInto = none
+        if edit.steps.isEmpty {
+            return
+        }
+
+        if edit.isSpoiled {
+            run = none
+            return
+        }
+
+        edit.placeAfter = place
+        edit.otherAfter = other
+        if !others.isEmpty {
+            edit.othersAfter = otherSelections
+        }
+
+        if placeholding {
+            edit.placeholdersAfter = placeholders
+        }
+
+        guard let manager = found else {
+            return
+        }
+
+        if manager.isPerforming {
+            // Made by what hears an undo, and not recorded: what is, is of
+            // another text now.
+            run = none
+            newEra()
+            return
+        }
+
+        if groupDepth > 0 {
+            joinGroup(edit, manager)
+            return
+        }
+
+        if typing || composedOver {
+            if let current = run {
+                if let on = runOn {
+                    // Only while the run is still the manager's top entry:
+                    // anything recorded, undone or redone since moved it.
+                    if on === manager && edit.placeBefore == runEnd && current.era == era && manager.stamp == runVersion && (edit.othersBefore.isEmpty ? current.othersAfter.isEmpty : edit.othersBefore == current.othersAfter) {
+                        for step in edit.steps {
+                            current.steps.append(step)
+                        }
+
+                        current.placeAfter = place
+                        current.otherAfter = other
+                        if !edit.othersAfter.isEmpty || !current.othersAfter.isEmpty {
+                            current.othersAfter = edit.othersAfter
+                        }
+
+                        current.placeholdersAfter = edit.placeholdersAfter
+                        runEnd = place
+                        return
+                    }
+                }
+            }
+        }
+
+        record(edit, typing: typing || composedOver, on: manager)
+    }
+
+    // An edit registered on a manager as one step of undo, the run of
+    // typing it may start.
+    fn record(_ edit: CodeEdit, typing: Bool, on manager: UndoManager) {
+        manager.register(
+            typing ? ControlStrings.undoTyping.text : ControlStrings.undoEditing.text,
+            undo: [weak self] () => {
+                self?.replay(edit, forward: false)
+            },
+            redo: [weak self] () => {
+                self?.replay(edit, forward: true)
+            },
+            era: recordingEra
+        )
+
+        run = typing ? edit : none
+        runOn = manager
+        runVersion = manager.stamp
+        runEnd = place
+    }
+
+    // Puts text into the buffer, written into the edit being recorded;
+    // where it ends.
+    fn put(_ text: String, at: TextPosition) -> TextPosition {
+        if isCalledOff {
+            return at
+        }
+
+        let step = beginStep(removing: "")
+        return endStep(step, store.insert(text, at: store.clamp(at)))
+    }
+
+    // An edit of the buffer about to be made here, and the text it takes
+    // out: what `endStep` is given back. The step is recorded as the editor
+    // hears it, before what something else makes of the text then.
+    fn beginStep(removing removed: String) -> (Int, String) {
+        let outer = (stepVersion, stepRemoved)
+        stepVersion = store.version + 1
+        stepRemoved = removed
+        if store.keepsStepKeys {
+            store.stepKey = CodeStepKey()
+        }
+
+        if stepFirst == 0 {
+            stepFirst = stepVersion
+            sinceStep.removeAll(keepingCapacity: true)
+        }
+
+        return outer
+    }
+
+    // The edit begun is made, and ended at a place: where that is now, after
+    // what was edited by those that heard it.
+    fn endStep(_ outer: (Int, String), _ end: TextPosition) -> TextPosition {
+        let own = stepVersion
+        if own == 0 {
+            // Called off: the place is of a buffer that is no longer here.
+            return end
+        }
+
+        store.stepKey = none
+        if stepFirst == own {
+            stepFirst = 0
+        }
+
+        (stepVersion, stepRemoved) = outer
+        return sinceStep.isEmpty ? end : store.clamp(CodeEditor.carried(end, through: sinceStep, after: own))
+    }
+
+    // Where a place goes through the changes later than a version.
+    static fn carried(_ place: TextPosition, through changes: CodeChange[], after version: Int = 0) -> TextPosition {
+        var at = place
+        for change in changes where change.version > version {
+            at = TrackedRange.moved(at, change, sticks: true)
+        }
+
+        return at
+    }
+
+    // A placeholder, which takes in nothing put at its ends.
+    static fn carried(_ range: TextRange, through changes: CodeChange[]) -> TextRange {
+        var end = range.end
+        for change in changes {
+            end = TrackedRange.moved(end, change, sticks: false)
+        }
+
+        let start = carried(range.start, through: changes)
+        return TextRange(start: start, end: end < start ? start : end)
+    }
+
+    // Takes text out of the buffer, written into the edit being recorded;
+    // where the hole is.
+    fn take(from start: TextPosition, to finish: TextPosition) -> TextPosition {
+        if isCalledOff {
+            return start
+        }
+
+        let removed = store.slice(from: start, to: finish)
+        let step = beginStep(removing: removed)
+        return endStep(step, store.delete(from: start, to: finish))
+    }
+
+    // Puts text in place of what is between two places as one edit of the
+    // buffer, written into the edit being recorded; where it ends.
+    fn swap(from start: TextPosition, to finish: TextPosition, for text: String) -> TextPosition {
+        if isCalledOff {
+            return start
+        }
+
+        let removed = store.slice(from: start, to: finish)
+        let step = beginStep(removing: removed)
+        return endStep(step, store.replace(from: start, to: finish, with: text))
+    }
+
+    // Puts text in place of a range, as one edit of the buffer whatever of the
+    // two there is; where it ends.
+    fn put(_ text: String, over range: TextRange) -> TextPosition {
+        if range.isEmpty {
+            return text.isEmpty ? range.start : put(text, at: range.start)
+        }
+
+        return text.isEmpty ? take(from: range.start, to: range.end) : swap(from: range.start, to: range.end, for: text)
+    }
+
+    // Whether an edit recorded is of a text that is no longer there: the
+    // buffer was changed by something else since, or is another.
+    //
+    // Such an edit is passed over by the manager (`UndoEra`) rather than
+    // remapped or cleared. Remapping it would carry each outside edit back
+    // through every step recorded since, in both directions (what is to be
+    // undone and what to be redone), which is operational transformation;
+    // clearing would take the application's own entries off a manager the
+    // editor shares with it. Passed over, undo reaches the entries below
+    // and says so when there are none. An edit another view records into
+    // the same manager makes nothing stale (`recordedAlongside`).
+    fn isStale(_ edit: CodeEdit) -> Bool {
+        guard let edited = edit.buffer else {
+            return true
+        }
+
+        return edit.era != era || edited !== store
+    }
+
+    // The era its edits are registered in, made at the first: what the
+    // manager reads to pass over the ones an outside edit made stale.
+    var recordingEra: UndoEra {
+        get {
+            if let made = undoEra {
+                return made
+            }
+
+            let made = UndoEra()
+            made.isLocked = isReadOnly
+            undoEra = made
+            return made
+        }
+    }
+
+    // A new era of the buffer: what was recorded before it is stale.
+    fn newEra() {
+        era += 1
+        undoEra?.advance()
+    }
+
+    // Does an edit again, or takes it back: each step's text put in place
+    // of what it replaced, in order, or the other way round in reverse.
+    // Nothing where the buffer has been changed by something else since.
+    fn replay(_ edit: CodeEdit, forward: Bool) {
+        run = none
+        if isStale(edit) {
+            return
+        }
+
+        // Undone, a snippet's stops are nowhere, and it is over.
+        if snippeting && !forward {
+            snippetUndone(edit)
+        }
+
+        editing = true
+        store.recordingInto = findUndoManager() ?? ownStack
+        store.replaying = forward ? .Redo : .Undo
+        // What was edited by those that heard the steps, which the places of
+        // the steps left are carried through.
+        var between: CodeChange[] = []
+        let count = edit.steps.count
+        holdEdits(count > 1)
+        let calledOff = callOffs
+        var carried: CodeCarriedLines? = none
+        var carriedFirst = Int.max
+        var carriedEnd = 0
+        for index in 0..<count {
+            let number = forward ? index : count - 1 - index
+            let step = edit.steps[number]
+            // Lines moved, forward from the step that takes them out, and back
+            // from the one after it, which put them in.
+            if let way = forward ? step.way : (number > 0 ? edit.steps[number - 1].way : none), between.isEmpty {
+                carried = carryLines(forward ? way : way.reversed)
+                carriedFirst = way.first < carriedFirst ? way.first : carriedFirst
+                carriedEnd = way.end > carriedEnd ? way.end : carriedEnd
+            }
+
+            let gone = forward ? step.removed : step.inserted
+            let back = forward ? step.inserted : step.removed
+            let start = CodeEditor.carried(step.start, through: between)
+            let end = CodeEditor.end(of: gone, from: start)
+            if !between.isEmpty && store.slice(from: start, to: end) != gone {
+                // Edited since as well: what is left stays as it is.
+                break
+            }
+
+            let own = beginStep(removing: gone)
+            _ = endStep(own, gone.isEmpty ? store.insert(back, at: start) : store.replace(from: start, to: end, with: back))
+            if callOffs != calledOff {
+                // What heard the step gave the editor another buffer.
+                return
+            }
+
+            if !sinceStep.isEmpty {
+                between.append(contentsOf: sinceStep)
+            }
+
+            if let lines = carried, forward ? step.way == none : step.way != none {
+                // Both steps are done.
+                carried = none
+                if between.isEmpty {
+                    putCarried(lines)
+                }
+            }
+        }
+
+        releaseEdits(count > 1)
+        if carriedEnd > 0 {
+            endCarrying(carriedFirst, carriedEnd)
+        }
+
+        store.recordingInto = none
+        store.replaying = none
+        editing = false
+        place = store.clamp(CodeEditor.carried(forward ? edit.placeAfter : edit.placeBefore, through: between))
+        other = store.clamp(CodeEditor.carried(forward ? edit.otherAfter : edit.otherBefore, through: between))
+        var rest = forward ? edit.othersAfter : edit.othersBefore
+        if !between.isEmpty {
+            for at in 0..<rest.count {
+                rest[at] = CodeSelection(anchor: CodeEditor.carried(rest[at].anchor, through: between), caret: CodeEditor.carried(rest[at].caret, through: between))
+            }
+        }
+
+        if !others.isEmpty || !rest.isEmpty {
+            restoreOthers(rest)
+        }
+
+        var kept = forward ? edit.placeholdersAfter : edit.placeholdersBefore
+        if !between.isEmpty {
+            kept = kept.map({ each in CodeEditor.carried(each, through: between) }).toArray()
+        }
+
+        if placeholding || !kept.isEmpty {
+            restorePlaceholders(kept)
+        }
+
+        if snippeting {
+            snippetReplayed()
+        }
+
+        refresh()
+        expandFolds(around: selections.map({ each in each.caret }))
+        moved()
+    }
+
+    // Many edits from here to `releaseEdits`, where there are many: the lines
+    // measured once each when every one is made (#431), the ranges tracked
+    // moved once through all of them (`CodeBuffer.hold`), the decorations put
+    // in order once, and the folds checked and their rows hidden once.
+    fn holdEdits(_ many: Bool) {
+        if many {
+            holds += 1
+            rowMap.hold()
+            store.hold()
+        }
+    }
+
+    fn releaseEdits(_ many: Bool) {
+        if many {
+            holds -= 1
+            store.release()
+            if holds > 0 {
+                rowMap.release(store)
+                return
+            }
+
+            // First, since a line is measured with the inlays on it.
+            settleDecorations()
+            rowMap.release(store)
+            if inlaysHeld {
+                inlaysHeld = false
+                if let held = decor {
+                    for set in held.sets {
+                        rowMap.remeasure(set.inlayLines, store)
+                    }
+                }
+            }
+
+            if foldsHeld {
+                foldsHeld = false
+                foldsMoved()
+            }
+
+            if decor != none {
+                tellDiagnostics()
+            }
+        }
+    }
+
+    // The decorations put in order, where that waits for the edits held.
+    @inline(never)
+    fn settleDecorations() {
+        if decorationsHeld {
+            decorationsHeld = false
+            inlaysHeld = true
+            decorationsMoved()
+        }
+    }
+
+    // What waits for the edits held to be let go, done now: something shows
+    // or reads the text between two of them.
+    @inline(never)
+    fn settleEdits() {
+        settleDecorations()
+        rowMap.settle(store)
+        if foldsHeld {
+            foldsHeld = false
+            foldsMoved()
+        }
+    }
+
+    // Where text put in at a place ends, as the buffer counts columns.
+    static fn end(of text: String, from start: TextPosition) -> TextPosition {
+        let parts = CodeBuffer.split(text)
+        let last = parts.count - 1
+        if last == 0 {
+            return TextPosition(line: start.line, column: start.column + parts[0].count)
+        }
+
+        return TextPosition(line: start.line + last, column: parts[last].count)
+    }
+}
