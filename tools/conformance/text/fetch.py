@@ -158,8 +158,8 @@ def main(argv):
     cases = sum(1 for line in data.decode("utf-8").splitlines() if line.split("#", 1)[0].strip())
     print(f"LineBreakTest.txt of Unicode {VERSION} ({SHA256[:12]}): {cases} cases, written to {out}")
     pairs, files, not_read = white_space(sources, out)
-    (out / "REVISION").write_text(
-        f"unicode {VERSION} LineBreakTest.txt {SHA256}\nweb-platform-tests {WPT_REVISION} {WPT_DIRECTORY}\n", encoding="utf-8", newline="\n"
+    (out / "REVISION").write_bytes(
+        f"unicode {VERSION} LineBreakTest.txt {SHA256}\nweb-platform-tests {WPT_REVISION} {WPT_DIRECTORY}\n".encode("utf-8")
     )
     print(f"{WPT_DIRECTORY} at {WPT_REVISION[:12]}: {files} files, {pairs} width cases, {not_read} assertions not read, written to {out}")
     return 0
