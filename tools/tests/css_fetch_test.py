@@ -23,6 +23,14 @@ test_valid_selector("a:one");
 test_valid_selector(":is(" + arg + ")");
 test_invalid_selector("x" + y);
 test_valid_selector("a[href='http://b']"); // test_valid_selector("after");
+/* test_valid_selector("in-a-block-comment"); */
+<!-- test_valid_selector("in-an-html-comment"); -->
+/* it's "one
+test_valid_selector("in-a-long-comment");
+*/ <!--
+test_valid_selector("in-another");
+-->
+test_valid_selector(/* the case */ "b/* c */d");
 test_valid_value("color", "re" + "d");
 test_valid_value("co" + "lor", "red");
 test_valid_value("color", "blue", "rgb(0, 0, 255)");
@@ -37,22 +45,31 @@ test_valid_value("grid-template-rows", x);
 TestingUtils.testGridTemplateAreas("one", '"b"', '"b"');
 TestingUtils.testGridTemplateAreas("two", y, '"b"');
 """,
-    "css/css-conditional/container-queries/at-container-parsing.html": "test_cq_rule_valid('(width)');\n",
+    "css/css-conditional/container-queries/at-container-parsing.html": "test_cq_rule_valid('(width)');\n/*\ntest_cq_rule_valid('(height)');\n*/\n",
     "css/css-cascade/at-scope-parsing.html": """\
 test_valid("(.a)");
 test_valid("(.b)" + x);
 test_valid(y);
 // test_valid("(.c)");
+<!--
+test_valid("(.d)");
+-->
 """,
     "css/css-cascade/scope-evaluation.html": "<title>no templates</title>\n",
     "css/css-properties-values-api/register-property-syntax-parsing.html": """\
 assert_valid("<length>", "2px");
 assert_valid("<length>", "1" + unit);
 assert_valid("<len" + "gth>", "3px");
+/*
+assert_valid("<length>", "4px");
+*/
 """,
     "css/css-conditional/js/CSS-supports-L3.html": """\
 assert_equals(CSS.supports("color", "red"), true);
 // assert_equals(CSS.supports("color", "blue"), true);
+/*
+assert_equals(CSS.supports("color", "green"), true);
+*/
 """,
 }
 
@@ -123,12 +140,13 @@ class CssFetchTest(unittest.TestCase):
 
     def test_a_literal_joined_to_something_else_and_a_commented_call_are_no_cases(self):
         done = self.fetched()
-        self.assertEqual(self.rows("selectors.tsv"), [["selector", "valid", "a:one"], ["selector", "valid", "a[href='http://b']"]])
+        self.assertEqual(self.rows("selectors.tsv"), [["selector", "valid", "a:one"], ["selector", "valid", "a[href='http://b']"], ["selector", "valid", "b/* c */d"]])
+        self.assertEqual(self.rows("container-queries.tsv"), [["cq_rule_valid", "(width)"]])
         self.assertEqual(self.rows("values.tsv"), [["value", "invalid", "grid-template-areas", '"a" ".'], ["value", "valid", "color", "blue"], ["value", "valid", "grid-template-areas", '"a"']])
         self.assertEqual(self.rows("scope-rules.tsv"), [["valid", "(.a)"]])
         self.assertEqual(self.rows("property-syntax.tsv"), [["valid", "<length>", "2px"]])
         self.assertEqual(self.rows("supports.tsv"), [["true", "declaration", "color: red"]])
-        self.assertIn("selectors.tsv — 2 unique cases (2 read, 2 left out", done.stdout)
+        self.assertIn("selectors.tsv — 3 unique cases (3 read, 2 left out", done.stdout)
         self.assertIn("property-syntax.tsv left out 2 calls", done.stderr)
 
     def test_calls_left_out_of_the_areas_and_the_scopes_are_counted(self):
