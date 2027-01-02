@@ -64,8 +64,15 @@ keep=0
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --out) out=${2?--out needs a directory}; shift 2 ;;
-        --revision) revision=${2?--revision needs a commit}; shift 2 ;;
+        --out | --revision)
+            if [ -z "${2:-}" ]; then
+                if [ "$1" = --out ]; then what="a directory"; else what="a commit"; fi
+                echo "fetch.sh: $1 needs $what" >&2
+                exit 2
+            fi
+            if [ "$1" = --out ]; then out=$2; else revision=$2; fi
+            shift 2
+            ;;
         --keep) keep=1; shift ;;
         -h|--help) sed -n '2,/^set -eu$/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "fetch.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;

@@ -176,6 +176,13 @@ class CssFetchTest(unittest.TestCase):
                 if not line.startswith("#"):
                     self.assertIn(line.split("\t")[-1], FILES, table.name)
 
+    def test_an_option_with_no_value_or_an_empty_one_is_refused(self):
+        for arguments in (["--out"], ["--out", ""], ["--revision"], ["--revision", ""]):
+            done = self.fetch(*arguments)
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
+            self.assertEqual(done.stderr, f"fetch.sh: {arguments[0]} needs {'a directory' if arguments[0] == '--out' else 'a commit'}\n")
+            self.assertFalse(self.out.exists())
+
     # ---- The clone ---------------------------------------------------------
 
     def test_a_folder_it_did_not_make_is_left_as_it_is(self):
