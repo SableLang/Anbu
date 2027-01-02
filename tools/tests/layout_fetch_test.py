@@ -334,6 +334,24 @@ class Suites(unittest.TestCase):
         problems = fetch.suite_problems({"cases": 3, "unparsed": 0}, cases)
         self.assertEqual(problems, ["2 cases named x#grid: tests/xml/grid/a/x.xml, tests/xml/grid/b/x.xml"])
 
+    def test_a_run_that_is_stopped_leaves_no_index(self):
+        spec = {"source": "s", "revision": "r"}
+        cases = [{"name": "case%d" % k, "features": []} for k in range(4)]
+        with tempfile.TemporaryDirectory() as place:
+            index = fetch.write_split("yoga", spec, cases, place)[0]
+            self.assertTrue(os.path.isfile(index))
+            written, write_json = [], fetch.write_json
+
+            def stopped(path, document):
+                written.append(path)
+                if len(written) == 3:
+                    raise KeyboardInterrupt
+                write_json(path, document)
+
+            with mock.patch.object(fetch, "write_json", stopped), self.assertRaises(KeyboardInterrupt):
+                fetch.write_split("yoga", spec, cases, place)
+            self.assertFalse(os.path.exists(index))
+
     def test_what_is_written_is_json(self):
         with tempfile.TemporaryDirectory() as place, self.assertRaises(ValueError):
             fetch.write_json(os.path.join(place, "a.json"), {"width": float("nan")})

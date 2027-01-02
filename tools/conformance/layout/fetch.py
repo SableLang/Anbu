@@ -2282,9 +2282,8 @@ CASE_FILE_RE = re.compile(r"^\d+\.json$")
 
 
 def write_json(path, document):
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, indent=1, sort_keys=True, allow_nan=False)
-        handle.write("\n")
+    data = json.dumps(document, indent=1, sort_keys=True, allow_nan=False) + "\n"
+    download.replace(path, data.encode("utf-8"))
 
 
 def write_split(suite, spec, cases, out_dir):
@@ -2298,6 +2297,11 @@ def write_split(suite, spec, cases, out_dir):
     suite_dir = os.path.join(out_dir, suite)
     cases_dir = os.path.join(suite_dir, "cases")
     os.makedirs(cases_dir, exist_ok=True)
+
+    # Without it there are no cases, whatever a stopped run leaves of them.
+    index_path = os.path.join(suite_dir, "index.json")
+    if os.path.exists(index_path):
+        os.remove(index_path)
 
     entries = []
     for index, case in enumerate(cases):
@@ -2315,7 +2319,6 @@ def write_split(suite, spec, cases, out_dir):
             os.remove(os.path.join(cases_dir, name))
             stale += 1
 
-    index_path = os.path.join(suite_dir, "index.json")
     write_json(
         index_path,
         {
