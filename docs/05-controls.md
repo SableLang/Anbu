@@ -68,7 +68,7 @@ heading is translated.
 | Markup | Tag | Properties |
 |---|---|---|
 | `<Accordion>` | `accordion` | `allowsMultiple` |
-| `<Alert>` | `alert` | `title`, `message` |
+| `<Alert>` | `alert` | `title`, `message`, `icon` |
 | `<Avatar>` | `avatar` | `name`, `initials`, `source` |
 | `<Badge>` | `badge` |  |
 | `<Breadcrumb>` | `breadcrumb` |  |
@@ -137,13 +137,13 @@ heading is translated.
 | `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
 | `<TextBlock>` | `text` |  |
 | `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
-| `<Toast>` | `toast` | `message`, `duration`, `action` |
+| `<Toast>` | `toast` | `message`, `duration`, `action`, `icon` |
 | `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
 | `<Tooltip>` | `tooltip` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
 | `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount`, `stretchesTiles` |
-| `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount` |
+| `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount`, `contentWidth`, `listRole` |
 
 <!-- end: controls -->
 
