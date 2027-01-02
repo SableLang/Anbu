@@ -29,6 +29,7 @@ case $1 in
         echo "$# cases" ;;
     *VixenUtilities.dll)
         cp "$3" "$5/CANDIDATES"
+        cp "$4" "$5/SURFACE"
         printf 'flex\\trule\\t\\n' > "$5/RULES" ;;
 esac
 """
@@ -47,7 +48,7 @@ TREE = {
         "Editor/Vixen.Editor.Ui/obj/Made.cs": "// made\n",
         "Editor/My Part/My Part.csproj": "Vixen.Editor.Ui.Styling.targets",
         "Editor/My Part/Two.vxml": "<p/>\n",
-        "Editor/All.targets": '<VixenStyleSafelist Include="flex grid"/>\n',
+        "Editor/All.targets": '<VixenStyleSafelist Include="flex; grid;"/>\n',
     },
 }
 
@@ -145,6 +146,15 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(files, [
             "Editor/My Part/Two.vxml", "Editor/Vixen.Editor.Ui/One.cs", "Editor/Vixen.Editor.Ui/Theming/vixen.ui.vcss"])
         self.assertEqual((out / "SAFELIST").read_text(encoding="utf-8"), "flex\ngrid\n")
+
+    def test_a_class_of_the_safelist_is_kept_whole(self):
+        # A file of a name that a shell would take the second class for.
+        (self.root / "a:p-4").write_text("", encoding="utf-8")
+        out = self.root / "classes"
+        targets = '<VixenStyleSafelist Include="grid-cols-[1fr,2fr];*:p-4"/>\n<VixenStyleSafelist Include="[&amp;&gt;*]:p-2"/>\n'
+        self.collected("utilities", self.checkout("utilities", {"Editor/All.targets": targets}), out)
+        for name in ("SAFELIST", "SURFACE"):
+            self.assertEqual((out / name).read_text(encoding="utf-8"), "*:p-4\n[&>*]:p-2\ngrid-cols-[1fr,2fr]\n")
 
     def test_a_folder_it_did_not_make_is_refused(self):
         for kind in TREE:
