@@ -105,21 +105,7 @@ set -- "$@" "stack-mmo=$controls,$(local_of Samples/14-Mmo/Mmo.Ui/Theme/hud.vcss
 
 driver=$hold/driver
 mkdir "$driver"
-cat > "$driver/VixenCascade.csproj" <<PROJECT
-<Project Sdk="Microsoft.NET.Sdk">
-    <PropertyGroup>
-        <OutputType>Exe</OutputType>
-        <TargetFramework>net11.0</TargetFramework>
-        <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
-    </PropertyGroup>
-    <ItemGroup>
-        <Compile Include="$here/VixenCascade.cs" />
-        <Compile Include="$here/VixenTree.cs" />
-        <ProjectReference Include="$vixen/$ui" />
-    </ItemGroup>
-</Project>
-PROJECT
+write_project "$driver/VixenCascade.csproj" "$vixen/$ui" "$here/VixenCascade.cs" "$here/VixenTree.cs"
 dotnet build "$driver/VixenCascade.csproj" -c Release -nologo -v quiet -o "$driver/bin" >&2
 summary=$(dotnet "$driver/bin/VixenCascade.dll" "$new/sheets" "$new" "$@")
 finish

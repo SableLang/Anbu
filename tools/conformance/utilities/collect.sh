@@ -95,20 +95,7 @@ git -C "$vixen" grep -h -o 'VixenStyleSafelist Include="[^"]*"' HEAD -- 'Editor/
 # The driver: a console program over Vixen's generator, built from source.
 driver=$hold/driver
 mkdir "$driver"
-cat > "$driver/VixenUtilities.csproj" <<PROJECT
-<Project Sdk="Microsoft.NET.Sdk">
-    <PropertyGroup>
-        <OutputType>Exe</OutputType>
-        <TargetFramework>net11.0</TargetFramework>
-        <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
-    </PropertyGroup>
-    <ItemGroup>
-        <Compile Include="$here/VixenUtilities.cs" />
-        <ProjectReference Include="$vixen/$utilities" />
-    </ItemGroup>
-</Project>
-PROJECT
+write_project "$driver/VixenUtilities.csproj" "$vixen/$utilities" "$here/VixenUtilities.cs"
 dotnet build "$driver/VixenUtilities.csproj" -c Release -nologo -v quiet -o "$driver/bin" >&2
 dotnet "$driver/bin/VixenUtilities.dll" "$new/THEME.acss" "$hold/files.list" \
     "$new/SAFELIST" "$new"

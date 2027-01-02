@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree
 from unittest import mock
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +22,9 @@ DOTNET = """\
 #!/bin/sh
 case $1 in
     --list-sdks) echo "11.0.100 [/made/up]" ;;
-    build) exit "${DOTNET_FAILS:-0}" ;;
+    build)
+        [ -z "${DOTNET_KEEPS:-}" ] || cp "$2" "$DOTNET_KEEPS"
+        exit "${DOTNET_FAILS:-0}" ;;
     *VixenCascade.dll)
         out=$3
         shift 3
@@ -215,6 +218,18 @@ class CollectTest(unittest.TestCase):
                 flat = under.replace("/", "%")
                 self.assertIn(f"{flat}%with space{read}", found)
                 self.assertIn(f"{flat}%Größe{read}", found)
+
+    def test_the_project_of_a_checkout_with_an_ampersand_is_xml(self):
+        for kind, reference in (("styling", "Vixen.Ui.csproj"), ("utilities", "Vixen.Ui.Styling.Utilities.csproj")):
+            with self.subTest(kind):
+                vixen = self.checkout(kind).rename(self.root / f"R&D <{kind}> 5%")
+                kept = self.root / f"{kind}.csproj"
+                self.collected(kind, vixen, self.root / f"out-{kind}", DOTNET_KEEPS=str(kept))
+                project = xml.etree.ElementTree.parse(kept)
+                found = [one.get("Include") for one in project.iter("ProjectReference")]
+                self.assertEqual(len(found), 1)
+                self.assertTrue(found[0].startswith(str(vixen).replace("%", "%25") + "/") and found[0].endswith("/" + reference), found)
+                self.assertTrue(all(pathlib.Path(one.get("Include")).is_file() for one in project.iter("Compile")))
 
     def test_a_name_no_list_can_hold_is_refused(self):
         done = self.collect("markup", self.checkout("markup", {"d/a\tb.vxml": ""}), self.root / "out")

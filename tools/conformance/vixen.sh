@@ -6,6 +6,8 @@
 #   read_options "$@"   --out, --vixen and --help
 #   require_checkout    that 'vixen' is one, a git worktree of it as well
 #   require_dotnet      for a script that builds Vixen
+#   write_project FILE REFERENCE SOURCE...
+#                       the project of a program over one of Vixen's
 #   collect_into FILE   a new folder beside 'out' to write into, as 'new', and
 #                       one for its own lists, as 'hold'. FILE is one that
 #                       only this script writes: a folder that is there
@@ -57,6 +59,34 @@ require_dotnet() {
     command -v dotnet > /dev/null || say_no "dotnet is not installed: Vixen is built with the .NET 11 SDK"
     dotnet --list-sdks | grep -Eq '^(1[1-9]|[2-9][0-9])\.' ||
         say_no "this dotnet has no .NET 11 SDK, which Vixen is built with"
+}
+
+# A path as an attribute of a project holds it: XML, in which MSBuild reads a
+# '%', a '$', an '@' and a ';' of its own.
+in_project() {
+    printf '%s' "$1" | sed 's/%/%25/g; s/;/%3B/g; s/\$/%24/g; s/@/%40/g; s/&/\&amp;/g; s/</\&lt;/g; s/"/\&quot;/g'
+}
+
+write_project() {
+    written=$1
+    reference=$2
+    shift 2
+    {
+        echo '<Project Sdk="Microsoft.NET.Sdk">'
+        echo '    <PropertyGroup>'
+        echo '        <OutputType>Exe</OutputType>'
+        echo '        <TargetFramework>net11.0</TargetFramework>'
+        echo '        <ImplicitUsings>enable</ImplicitUsings>'
+        echo '        <Nullable>enable</Nullable>'
+        echo '    </PropertyGroup>'
+        echo '    <ItemGroup>'
+        for source in "$@"; do
+            printf '        <Compile Include="%s" />\n' "$(in_project "$source")"
+        done
+        printf '        <ProjectReference Include="%s" />\n' "$(in_project "$reference")"
+        echo '    </ItemGroup>'
+        echo '</Project>'
+    } > "$written"
 }
 
 # The files HEAD holds, a line each, in 'hold/tracked'. git writes a name with
