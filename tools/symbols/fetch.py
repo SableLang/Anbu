@@ -29,14 +29,15 @@ Python 3's standard library only.
 """
 
 import argparse
-import hashlib
 import io
 import json
 import pathlib
 import re
 import sys
 import tarfile
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / "conformance"))
+import download  # noqa: E402 (tools/conformance/download.py)
 
 URL = "https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz"
 SHA256 = "de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef"
@@ -80,17 +81,17 @@ def digest(archive: bytes) -> dict[str, bytes]:
     }
 
 
-def pinned(given: pathlib.Path | None, url: str, sha256: str, what: str) -> bytes:
-    if given:
-        data = given.read_bytes()
-    else:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-
-    if hashlib.sha256(data).hexdigest() != sha256:
-        sys.exit(f"{what} is not the one pinned here")
-
-    return data
+def pinned(given: pathlib.Path | None, url: str, sha256: str) -> bytes:
+    """A file already downloaded, or a download, of this SHA-256."""
+    accept = download.sha256(sha256)
+    if given is None:
+        return download.pinned(url, accept)
+    try:
+        return accept(given.read_bytes())
+    except OSError as error:
+        sys.exit(f"{given}: {error.strerror}")
+    except download.Refused as why:
+        sys.exit(f"{given}: it is not what is pinned: {why}")
 
 
 def main() -> None:
@@ -100,15 +101,15 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="write nothing; fail when the files differ")
     options = parser.parse_args()
 
-    files = digest(pinned(options.archive, URL, SHA256, "the release"))
-    files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256, "the license")
+    files = digest(pinned(options.archive, URL, SHA256))
+    files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256)
     for name, data in files.items():
         path = OUT / name
         if options.check:
             if not path.is_file() or path.read_bytes() != data:
                 sys.exit(f"{path}: not what the release gives")
         else:
-            path.write_bytes(data)
+            download.replace(path, data)
         lines = data.count(b"\n")
         print(f"{name}: {len(data):,} bytes, {lines:,} lines")
 
