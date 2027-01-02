@@ -558,7 +558,7 @@ sealed record Position(int Step, int Offset, bool FromEnd, bool OfType, bool Neg
                 yield return inner[0] with { Negated = true };
             }
         }
-        foreach (var position in Read(compound)) {
+        foreach (var position in TreeBuilder.Parts(compound).SelectMany(Read)) {
             yield return position;
         }
     }

@@ -45,6 +45,7 @@ e:nth-last-child(-n + 2) { a: b }
 .na:not(:has(.nb)) { a: b }
 .wa:where(:not(:first-child)) { a: b }
 .wb:where(:has(> .wc)) { a: b }
+.ia:is(:nth-child(3)) { a: b }
 @scope (.card) { .title { a: b } }
 @keyframes k { from { a: b } }
 """
@@ -91,6 +92,7 @@ class Tree(unittest.TestCase):
         self.assertEqual(self.places(classes="b"), [(4, 4)])
         self.assertEqual(self.places(tag="c"), [(2, 2)])
         self.assertEqual(self.places(tag="e"), [(1, 1)])
+        self.assertEqual(self.places(classes="ia"), [(3, 3)])
 
     def test_an_escape_a_string_and_a_list_are_read_whole(self):
         self.assertEqual(len(self.places(classes="10")), 1)
