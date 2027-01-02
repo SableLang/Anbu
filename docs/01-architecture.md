@@ -515,7 +515,7 @@ import `Anbu.Charts.Geo`.
   | css-contain | 3 | WD | container queries, `@container` |
   | css-conditional | 4 | CRD | `@supports`; Level 5 (WD) tracked |
   | mediaqueries | 4 | CRD | range syntax; Level 5 (WD) tracked |
-  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()` `abs()`, `round()`, `mod()`, `rem()` (of a percentage and a length too, in sizes, positions and translations), `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()` (not of a percentage and a length together), `log()`, `exp()`; Level 5 (WD) tracked |
+  | css-values | 4 | WD | `calc()`, `min()`, `max()`, `clamp()`, `abs()`, `round()`, `mod()`, `rem()` (of a percentage and a length too, in sizes, positions and translations), `sign()`, `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`, `pow()`, `sqrt()`, `hypot()` (not of a percentage and a length together), `log()`, `exp()`; Level 5 (WD) tracked |
   | css-color | 4 | CRD | `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`; Level 5 (WD) for `color-mix()` and `light-dark()`; relative colors are not read yet |
   | css-color-adjust | 1 | CR | `color-scheme` |
   | css-properties-values-api | 1 | WD | `@property` |
