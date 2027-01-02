@@ -154,7 +154,7 @@ heading is translated.
 
 | Markup | Tag | Properties |
 |---|---|---|
-| `<CodeDiffEditor>` | `code-diff-editor` | `sideBySide`, `hideUnchangedRegions`, `ignoreTrimWhitespace`, `showsReverts`, `contextLines`, `originalSource`, `modifiedSource`, `wordWrap`, `delay`, `budget`, `frameBudget`, `offFrameLines` |
+| `<CodeDiffEditor>` | `code-diff-editor` | `sideBySide`, `hideUnchangedRegions`, `ignoreTrimWhitespace`, `showsReverts`, `contextLines`, `originalSource`, `modifiedSource`, `wordWrap`, `tokenizer`, `language`, `delay`, `budget`, `frameBudget`, `offFrameLines` |
 | `<CodeEditor>` | `code-editor` | `tabSize`, `autoIndent`, `autoFold`, `isReadOnly`, `source`, `buffer`, `tokenizer`, `language`, `accessibilitySupport`, `wordWrap`, `wordWrapColumn`, `wrappingIndent`, `dragAndDrop`, `bracketPairColors`, `insertSpaces`, `renderControlCharacters`, `tabMovesFocus`, `minimap`, `quickSuggestions`, `minimapSide`, `minimapScale`, `minimapCharacters`, `bracketPairGuides`, `smoothScrolling`, `cursorAnimation`, `lineNumbersMinChars`, `rulers`, `renderWhitespace`, `indentGuides`, `stickyScroll`, `stickyScrollLines`, `cursorStyle`, `cursorWidth`, `cursorBlinking`, `lineNumbers`, `glyphMargin`, `keepsPlaceholders`, `fitsRows`, `glyphHint`, `placeholder`, `completionReplaces`, `caretBlink` |
 | `<CodeMergeEditor>` | `code-merge-editor` | `showsBase`, `resultBetween` |
 | `<CommandPalette>` | `command-palette` |  |
@@ -167,7 +167,7 @@ heading is translated.
 | `<ProblemsView>` | `problems-view` |  |
 | `<PropertyGrid>` | `property-grid` |  |
 | `<RichTextEditor>` | `rich-text-editor` | `isReadOnly`, `caretBlink`, `buffer` |
-| `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
+| `<TerminalView>` | `terminal-view` | `keptChords`, `altSendsEscape`, `linkSchemes`, `wordCharacters`, `cursorBlink`, `synchronizedOutputLimit`, `columns`, `rows` |
 | `<TreeView>` | `tree-view` | `allowsMultiple`, `allowsDrag`, `allowsRename`, `renameOnActivate`, `typeAhead` |
 
 <!-- end: advanced controls -->
