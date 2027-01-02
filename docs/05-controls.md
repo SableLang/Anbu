@@ -134,7 +134,7 @@ heading is translated.
 | `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<TabItem>` | `tab` | `label`, `icon` |
-| `<Tabs>` | `tabs` | `selectedIndex` |
+| `<Tabs>` | `tabs` | `selectedIndex`, `stripPlacement` |
 | `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value` |
 | `<TextBlock>` | `text` |  |
 | `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value` |
