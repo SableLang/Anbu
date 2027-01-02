@@ -1,0 +1,612 @@
+module Anbu.Layout
+
+// The baselines of a box of any kind: its first and its last, what it gives the
+// box it is in, and how far a line of such boxes reaches about them.
+struct BoxBaselines {
+    let pass: FlexPass
+    let tree: LayoutTree
+
+    @inline(always)
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        tree = pass.tree
+    }
+
+    // Where a node's baseline is, as a distance from its top edge: what
+    // its callback says, else its first item's, else its bottom edge
+    // (CSS Box Alignment 3 § 9.3's synthesis rule).
+    fn calculateBaseline(_ index: Int) -> F32 => baselineOf(index, last: false)
+
+    // Where a node's LAST baseline is, which `last baseline` aligns it by:
+    // the same rules read from the other end (CSS Flexbox 1 § 8.5, CSS
+    // Grid 2 § 11.6: "with first and last, and start and end, inverted").
+    // A synthesized baseline is the bottom edge for both.
+    fn calculateLastBaseline(_ index: Int) -> F32 => baselineOf(index, last: true)
+
+    // The baseline an item of a baseline-sharing group of its container is
+    // aligned by: the first in the group of the first, the last in that of
+    // the last (`last`), and the other way about for one whose block axis
+    // is the other way round, which `resolveChildAlignment` puts in the
+    // other group (CSS Box Alignment 3 § 9.2).
+    @inline(always)
+    fn groupBaseline(_ child: Int, _ last: Bool) -> F32 =>
+        last != tree.opposesFrame(child) ? calculateLastBaseline(child) : calculateBaseline(child)
+
+    // Inlined into the two above, so that each is the code for its own
+    // baseline and the first pays nothing for the last; it recurses
+    // through them rather than through itself.
+    @inline(always)
+    fn baselineOf(_ index: Int, last: Bool) -> F32 {
+        // Layout containment leaves a box with no baseline at all, its
+        // contents' or its own callback's (CSS Containment 2 § 3.2), so the
+        // one it is aligned by is § 9.3's synthesis from its border box.
+        // `contain_layout_flex_baseline` is the case: a 20-point item
+        // whose 10-point child would have lent it 10 aligns by 20.
+        if tree.containment(of: index).suppressesBaseline {
+            return synthesizedBaseline(index)
+        }
+
+        if isLaidOutAsNothing(index) {
+            return synthesizedBaseline(index)
+        }
+
+        if tree.frame.isVertical && !tree.sharesBaselineKind(index, baselineContext(index)) {
+            return synthesizedBaseline(index)
+        }
+
+        if !tree.writingModes.isEmpty && tree.writingModes[index] != tree.frame {
+            return baselineAcross(index, last)
+        }
+
+        if tree.flags[index].contains(.HasBaselineFunction) {
+            return tree.baseline(
+                index,
+                tree.results[index].measuredDimensions[Dimension.Width.slot],
+                tree.results[index].measuredDimensions[Dimension.Height.slot],
+                last: last
+            )
+        }
+
+        // A block container's baseline is its own bottom margin edge and
+        // NOT its first child's. CSS 2.1 § 10.8.1 puts a block-level
+        // box's baseline on its last LINE box, and a block container with
+        // no inline content in it has none — so CSS Box Alignment 3 § 9.3
+        // synthesizes one from the border box, which is the bottom edge.
+        // The rule just below, "borrow the first item's", is a FLEX
+        // container's; applying it to a block box puts a 20-point card
+        // with a 10-point child ten points too low, which is
+        // `block_align_baseline_child` exactly. A block container that
+        // laid its own children out on line boxes answers with the last
+        // line's baseline instead (#32), which `flowContentBaseline` reads.
+        if tree.styles[index].display.isFlow {
+            let inherited = baselineToGive(index, last: last)
+            return inherited.isNaN ? synthesizedBaseline(index) : inherited
+        }
+
+        // A BOX THAT CLIPS DOES NOT LEND A BASELINE FROM INSIDE IT,
+        // whatever lays its children out. CSS 2.1 § 10.8.1 puts the
+        // baseline of a box whose `overflow` is not `visible` on its own
+        // bottom edge, because the content that would have given it one
+        // can be scrolled out of sight — which is the clamp the flow
+        // branch above has always applied, and which a flex or grid
+        // container that clips was not. The sibling aligned against such
+        // a box lands as far down as the hidden content is tall:
+        // `flex_container_baseline_column_scroll_container_clamped` is a
+        // 30-point box inside a 10-point clipped grid, and the 10-point
+        // sibling beside it was 20 points low.
+        //
+        // A clamp rather than a replacement, as the flow branch does it:
+        // a clipped box whose content gives it a baseline ABOVE its own
+        // bottom edge keeps that one, since nothing was scrolled away.
+        let clipsItsContent = pass.overflowOn(index, .Width).isScrollContainer || pass.overflowOn(index, .Height).isScrollContainer
+        let ownBottomEdge = tree.results[index].measuredDimensions[Dimension.Height.slot]
+        let style = tree.styles[index]
+        let childCount = tree.layoutChildCount(index)
+
+        // A grid's is the item its pass marked (CSS Grid 2 § 11.6,
+        // `GridPass.placeGridItemBoxes`), not the flex walk's below.
+        if style.display.isGrid {
+            let mark: I32 = last ? 2 : 1
+            for at in 0..<childCount {
+                let child = tree.layoutChildAt(index, at)
+                if (tree.results[child].lineIndex & mark) == 0
+                    || tree.styles[child].display == .None
+                    || tree.styles[child].positionType == .Absolute {
+                    continue
+                }
+
+                rememberLayout(child)
+                // `GridPass.placeGridItemBoxes` says where it lends its other one.
+                let lendsLast = last != ((tree.results[child].lineIndex & (mark << 2)) != 0)
+                let borrowed = (lendsLast ? calculateLastBaseline(child) : calculateBaseline(child))
+                    + unoffsetTop(child)
+                return clipsItsContent ? LayoutMath.smaller(borrowed, ownBottomEdge) : borrowed
+            }
+
+            return synthesizedBaseline(index)
+        }
+
+        // § 8.3: a flex container's baseline is its first item's, "taking
+        // the flex-direction's reversal into account" — so it is the item
+        // at the VISUAL start of the first line, which under a reversed
+        // main axis is the last item written and under `wrap-reverse` is
+        // on the last line.
+        // The DECLARATION's reversal, not the mirroring a right-to-left
+        // writing direction does to a plain `row`: under `direction: rtl`
+        // the first item is still the first item, which is what Yoga's
+        // `align_baseline_child_multiline#rtl` turns on.
+        //
+        // The last baseline is the same walk from the other end: the last
+        // line, from its visual end, and the item that takes part in
+        // `last baseline` alignment rather than in `baseline`.
+        //
+        // Where none on the line takes part in the one, one that does in the
+        // other lends the baseline it is aligned by there (§ 8.5), as in
+        // Chrome: an item with `last baseline` its last to the container's
+        // first. Only where none takes part in either is it the item at the
+        // start, and its own first.
+        let fromTheEnd = style.flexDirection.isReversed != last
+        let line = style.flexWrap.isReverse != last ? lastLineIndex(index) : 0
+        let sharedAlignment = last ? .LastBaseline : Align.Baseline
+        var baselineChild = -1
+        var shares = Align.Auto
+        for step in 0..<childCount {
+            let at = fromTheEnd ? childCount - 1 - step : step
+            let child = tree.layoutChildAt(index, at)
+            if tree.styles[child].display == .None || tree.styles[child].positionType == .Absolute {
+                continue
+            }
+
+            if (tree.results[child].lineIndex as Int) != line {
+                continue
+            }
+
+            let alignment = pass.resolveChildAlignment(index, child)
+            // Whether an item has an `auto` margin above or below it. Such an item
+            // does not take part in baseline alignment, so it does not lend its
+            // container a baseline either: CSS Flexbox 1 § 8.1 and CSS Grid 2
+            // § 11.2 give the free space to the auto margin and the alignment does
+            // nothing.
+            // `grid_baseline_child_auto_margin_container_baseline` is a grid whose
+            // second item is `align-self: baseline` with `margin-top: auto`, and
+            // Chrome takes the grid's baseline from its first item, 20 points
+            // down, where this walk took the second's, 40.
+            if alignment.isBaseline && !StyleResolution.hasAutoMargin(tree.styles[child], .Column, .Ltr) {
+                if alignment == sharedAlignment {
+                    baselineChild = child
+                    shares = alignment
+                    break
+                }
+
+                if shares == .Auto {
+                    baselineChild = child
+                    shares = alignment
+                }
+            } else if baselineChild < 0 {
+                baselineChild = child
+            }
+        }
+
+        if baselineChild < 0 {
+            return synthesizedBaseline(index)
+        }
+
+        rememberLayout(baselineChild)
+        let lent = shares != .Auto
+            ? groupBaseline(baselineChild, shares == .LastBaseline)
+            : last ? calculateLastBaseline(baselineChild) : calculateBaseline(baselineChild)
+        let borrowed = lent + unoffsetTop(baselineChild)
+        return clipsItsContent ? LayoutMath.smaller(borrowed, ownBottomEdge) : borrowed
+    }
+
+    // A box that lends its container a baseline is as it was laid out, which
+    // a question asked of it since, as of its container's least height, has
+    // written its answer over where the container was not laid out again.
+    // Not where the container is being measured, or has never been laid
+    // out: what is known of the box then is its measurement.
+    @inline(always)
+    fn rememberLayout(_ child: Int) {
+        if tree.measuresBaseline || tree.results[child].dimensions[Dimension.Height.slot].isNaN {
+            return
+        }
+
+        // So are its lines (#2262).
+        if tree.hasInlineLevel {
+            tree.replayLineBaselines(child, LayoutLimits.maximumCachedMeasurements)
+        }
+
+        // The two are in the same terms where nothing about is vertical.
+        if tree.writingModes.isEmpty
+            || (!tree.frame.isVertical && !tree.writingModeAt(tree.layoutParent(child)).isVertical) {
+            tree.results[child].measuredDimensions = tree.results[child].dimensions
+        }
+    }
+
+    // The baseline a box with none of its own is given, from its top edge:
+    // its border box's bottom one, the line-under edge the letters of a
+    // horizontal line stand on (CSS Box Alignment 3 § 9.1).
+    fn synthesizedBaseline(_ index: Int) -> F32 {
+        let height = tree.results[index].measuredDimensions[Dimension.Height.slot]
+        return tree.frame.isVertical ? verticalSynthesizedBaseline(index, height) : height
+    }
+
+    // What a box in a vertical flow is aligned in by its baseline, or -1.
+    @inline(never)
+    fn baselineContext(_ index: Int) -> Int {
+        let parent = tree.layoutParent(index)
+        return parent >= 0 && tree.hasSubgrids
+            ? tree.sizingGrid(parent, !tree.writingModeAt(parent).isVertical)
+            : parent
+    }
+
+    // The same from the block-start edge of a box `size` across in a
+    // vertical flow, by the dominant baseline of what it is aligned in: a
+    // line's, a flex container's, or that of the grid whose track it is in,
+    // through any subgrid between. The central one is the middle (CSS
+    // Writing Modes 4 § 4.2), and the alphabetic one, under
+    // `text-orientation: sideways`, the line-under edge, the left in either
+    // mode: the block end of `vertical-rl`, the block start of `vertical-lr`.
+    // In `sideways-lr` it is the right, the block end.
+    @inline(never)
+    fn verticalSynthesizedBaseline(_ index: Int, _ size: F32) -> F32 {
+        let context = baselineContext(index)
+        if context < 0 || tree.alignsCentrally(context) {
+            return size / 2
+        }
+
+        return tree.frame == .VerticalLr ? 0 : size
+    }
+
+    // The baseline, on the block axis of the flow it is laid out in, of a
+    // box in another writing mode. One whose lines run across that
+    // axis has none there (§ 9.1 synthesizes it); one whose block axis
+    // runs the other way, `vertical-lr` in `vertical-rl`, has its own
+    // measured from the far edge.
+    @inline(never)
+    fn baselineAcross(_ index: Int, _ last: Bool, onLine: Bool = false) -> F32 {
+        let own = tree.writingModes[index]
+        if own.isVertical != tree.frame.isVertical {
+            return synthesizedBaseline(index)
+        }
+
+        let outer = tree.frame
+        tree.frame = own
+        var baseline = F32.nan
+        if onLine && tree.styles[index].display.isFlow && !tree.flags[index].contains(.HasBaselineFunction) {
+            baseline = baselineToGive(index, last: last, onLine: true)
+            baseline = baseline.isNaN ? synthesizedBaseline(index) : baseline
+        } else {
+            baseline = last ? calculateLastBaseline(index) : calculateBaseline(index)
+        }
+
+        tree.frame = outer
+        // `sideways-lr` and `vertical-lr` both stack from the left.
+        return (own == .VerticalRl) == (outer == .VerticalRl)
+            ? baseline
+            : tree.results[index].measuredDimensions[Dimension.Height.slot] - baseline
+    }
+
+    // The baseline a box's own lines give it on its own block axis, from
+    // its block-start edge, where it is orthogonal to the flow it is laid
+    // out in, whose mode is `parent`, or NaN where it has none there:
+    // what the INLINE axis of that flow aligns it by (§ 9.1). `last` for
+    // its last.
+    @inline(never)
+    fn blockBaseline(_ index: Int, _ parent: WritingMode, last: Bool) -> F32 {
+        if tree.layoutChildCount(index) == 0 && !tree.flags[index].contains(.HasBaselineFunction) {
+            return .nan
+        }
+
+        let outer = tree.frame
+        let own = tree.writingModeAt(index)
+        let size = tree.results[index].measuredDimensions
+        tree.frame = own
+        if own.isVertical != parent.isVertical {
+            tree.results[index].measuredDimensions = [size[1], size[0]]
+        }
+
+        let baseline = baselineToGive(index, last: last)
+        tree.results[index].measuredDimensions = size
+        tree.frame = outer
+        return baseline
+    }
+
+    // Whether an item's `self-start` edge is its container's start edge on
+    // one axis of the container, whose direction is `direction`, where the
+    // two are in other writing modes: its inline axis may be the
+    // container's block axis, and its block axis run the other way.
+    @inline(never)
+    fn startsAtStart(_ child: Int, _ inline: Bool, _ direction: WritingDirection) -> Bool {
+        let mode = tree.writingModeAt(child)
+        let onItsInline = inline == (mode.isVertical == tree.frame.isVertical)
+        let own = tree.styles[child].writingDirection.resolved(against: direction)
+        let low = onItsInline ? (own == .Ltr) != (mode == .SidewaysLr) : mode != .VerticalRl
+        return low == (inline ? (direction == .Ltr) != (tree.frame == .SidewaysLr) : tree.frame != .VerticalRl)
+    }
+
+    // Whether the first baseline an item has on an axis of the grid that
+    // aligns it, whose mode is `context`, is told from that axis's low edge,
+    // its left or its top, so that its `baseline` group is there.
+    //
+    // Down the page it is always the top, or the bottom where the lines of
+    // the box being laid out run up. Across it, an item written
+    // vertically has its block start's side, `vertical-lr` the left and
+    // `vertical-rl` the right, so one against the others is in the group of
+    // their last (§ 9.2). One written horizontally has its lines along the
+    // axis, and is taken to be written across it (§ 9.1): as the grid is,
+    // where that is vertical, else as `vertical-lr`, or `vertical-rl` under
+    // `rtl`. `direction` is its container's.
+    fn baselineIsLow(_ child: Int, _ context: WritingMode, across: Bool, _ direction: WritingDirection) -> Bool {
+        if !across {
+            return true
+        }
+
+        let mode = tree.writingModeAt(child)
+        if mode.isVertical || context.isVertical {
+            return (mode.isVertical ? mode : context) != .VerticalRl
+        }
+
+        return tree.styles[child].writingDirection.resolved(against: direction) == .Ltr
+    }
+
+    // Where a child's top edge would be without its relative offset: the
+    // position a baseline is borrowed through.
+    //
+    // CSS Position 3 § 2.2 makes relative positioning an offset applied
+    // when the box is painted, "as if" the box had not moved for
+    // everything else, and a baseline its container borrows from it is
+    // part of everything else. Every pass writes the offset into the
+    // position it records, so it is taken back out here, for a child that
+    // has one. `block_container_baseline_ignores_relative_offset` and its
+    // grid twin put a 7-point `top` on the box the baseline comes from,
+    // and the sibling aligned against it was 7 points low.
+    //
+    // What is taken out is what the pass put in (`LayoutResult.offsetDown`),
+    // whatever a percentage was resolved against, if it was at all.
+    @inline(always)
+    fn unoffsetTop(_ child: Int) -> F32 =>
+        tree.results[child].position[Edge.Top.slot] - tree.results[child].offsetDown
+
+    // The first baseline a block container's own content gives it, or the
+    // last with `last`, or NaN where nothing in it has one — in which case
+    // the caller synthesizes from this box's border box instead. The last one
+    // `onLine` is `baselineOnLine`'s: a block after its last line is asked
+    // again, as the baseline kept of that line may be of such a block's end.
+    fn flowContentBaseline(_ index: Int, last: Bool, onLine: Bool = false) -> F32 {
+        // A container whose first content is a line box has that line's
+        // baseline, which only the inline pass could see (#32); its last,
+        // its last line's.
+        let line = last ? tree.lastLineBaseline(index) : tree.firstLineBaseline(index)
+        if !line.isNaN && !(onLine && endsUnlined(index)) {
+            return line
+        }
+
+        let childCount = tree.layoutChildCount(index)
+        for i in 0..<childCount {
+            let at = last ? childCount - 1 - i : i
+            let child = tree.layoutChildAt(index, at)
+            if !pass.isInFlow(child) || tree.hangs(index, at) {
+                // A marker beside a block's line takes that line's baseline
+                // and has none to give (`BlockPass.hangMarker`).
+                continue
+            }
+
+            if onLine && tree.styles[child].display.isInlineLevel && !line.isNaN {
+                break
+            }
+
+            rememberLayout(child)
+            let own = baselineToGive(child, last: last, onLine: onLine)
+            if !own.isNaN {
+                return own + unoffsetTop(child)
+            }
+        }
+
+        return line
+    }
+
+    // Whether after the last line of a block container there is a block that
+    // has boxes in it and no line, in it or down through the last blocks. Such
+    // a one is laid out by now, where it was only asked for its size
+    // (`BlockPass.lastBaseline`), and so has its place.
+    fn endsUnlined(_ index: Int) -> Bool {
+        var at = tree.layoutChildCount(index)
+        while at > 0 {
+            at -= 1
+            let child = tree.layoutChildAt(index, at)
+            if !pass.isInFlow(child) || tree.styles[child].float != .None || tree.hangs(index, at) {
+                continue
+            }
+
+            if tree.styles[child].display.isInlineLevel {
+                return false
+            }
+
+            if !tree.lastLineBaseline(child).isNaN {
+                return endsUnlined(child)
+            }
+
+            if tree.layoutChildCount(child) > 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The baseline an atomic box on a line is hung from, or NaN where nothing
+    // in it has one: of a flex or a grid container its first, and of a block
+    // container the one of its last line or block (CSS 2.1 § 10.8.1).
+    //
+    // That block's own LAST baseline would be the one CSS Box Alignment 3
+    // § 9.1 names, which of a flex container is its last item's. Chrome takes
+    // the first of a flex or a grid container there too, as it does of an
+    // `inline-flex`, and the last only down through block containers, and so
+    // does this: a block round a flex container does not move it on the line.
+    // A table in one has none for the line, which CSS 2.1 § 10.8.1 hangs from
+    // a line box, and the block before it is asked.
+    fn baselineOnLine(_ index: Int) -> F32 =>
+        baselineToGive(index, last: tree.styles[index].display.isFlow, onLine: true)
+
+    // Whether a box with boxes in it was refused for its depth
+    // (`refuseDepth`), and so has no baseline of theirs. The walk down for
+    // one stops here, at the level the pass did, rather than at the bottom
+    // of the machine's stack (#195).
+    fn isLaidOutAsNothing(_ index: Int) -> Bool =>
+        tree.results[index].implGeneration == 0 && tree.links[index].childCount > 0
+
+    // What a node hands its block container for a baseline, or NaN where
+    // it has none to hand over.
+    //
+    // A box with nothing in it has no line box and nothing to borrow
+    // from, so it has no baseline — and that is NOT the same answer as
+    // "its bottom edge". § 9.3's synthesis is the CONTAINER's to do, and
+    // a 20-point card whose only child is a 10-point empty flex container
+    // has a baseline of 20 and not of 10, which is
+    // `block_align_baseline_child`.
+    fn baselineToGive(_ index: Int, last ofEnd: Bool, onLine fromLine: Bool = false) -> F32 {
+        let display = tree.styles[index].display
+        let last = ofEnd && !(fromLine && (display.isFlex || display.isGrid))
+        let onLine = fromLine && last
+        // No baseline to hand over from a box with layout containment
+        // (CSS Containment 2 § 3.2); its block container synthesizes one if nothing else
+        // gives it one.
+        if tree.containment(of: index).suppressesBaseline || (onLine && display == .Table) {
+            return .nan
+        }
+
+        let says = tree.flags[index].contains(.HasBaselineFunction)
+        if !says && (tree.layoutChildCount(index) == 0 || isLaidOutAsNothing(index)) {
+            return .nan
+        }
+
+        if !tree.writingModes.isEmpty && tree.writingModes[index] != tree.frame {
+            return tree.writingModes[index].isVertical != tree.frame.isVertical ? .nan : baselineAcross(index, last, onLine: onLine)
+        }
+
+        if tree.frame.isVertical && !tree.sharesBaselineKind(index, baselineContext(index)) {
+            return .nan
+        }
+
+        if says {
+            return last ? calculateLastBaseline(index) : calculateBaseline(index)
+        }
+
+        if !display.isFlow {
+            return last ? calculateLastBaseline(index) : calculateBaseline(index)
+        }
+
+        let inherited = flowContentBaseline(index, last: last, onLine: onLine)
+        if inherited.isNaN {
+            return .nan
+        }
+
+        // A baseline does not travel out of a scroll container: CSS 2.1
+        // § 10.8.1 puts the baseline of a box whose `overflow` is not
+        // `visible` (or, since, `clip`) on its own bottom edge, and the clamp is what that
+        // comes to for a baseline the content put lower down.
+        // `blockflex_baseline_overflow_hidden_clamp` is a 40-point line
+        // inside a 30-point clipped box, and Chrome answers 30.
+        return !pass.overflowOn(index, .Width).isScrollContainer && !pass.overflowOn(index, .Height).isScrollContainer
+            ? inherited
+            : LayoutMath.smaller(inherited, tree.results[index].measuredDimensions[Dimension.Height.slot])
+    }
+
+    // Which line a wrapping container's items ended up on last, which
+    // under `wrap-reverse` is the line at the top.
+    fn lastLineIndex(_ index: Int) -> Int {
+        var last = 0
+        let childCount = tree.layoutChildCount(index)
+        for i in 0..<childCount {
+            let child = tree.layoutChildAt(index, i)
+            if pass.isInFlow(child) {
+                last = last.max(other: tree.results[child].lineIndex as Int)
+            }
+        }
+
+        return last
+    }
+
+    // Whether this container aligns anything on a baseline, which is only
+    // ever a row's question.
+    fn isBaselineLayout(_ index: Int) -> Bool {
+        if !tree.styles[index].flexDirection.isHorizontal {
+            return false
+        }
+
+        if tree.styles[index].alignItems.isBaseline {
+            return true
+        }
+
+        let childCount = tree.layoutChildCount(index)
+        for i in 0..<childCount {
+            let child = tree.layoutChildAt(index, i)
+            tree.baselineStepCount &+= 1
+            if tree.styles[child].positionType != .Absolute && tree.styles[child].alignSelf.isBaseline {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // `baseline` on a COLUMN container has no baseline to align on, so it
+    // degrades to `flex-start`, as a group: its left edges are lined up, as
+    // in Chrome, and where the lines start at the right the group is as wide
+    // as its widest item, which is what shifts the narrower ones across.
+    fn isDegradedBaseline(_ index: Int, _ child: Int) -> Bool {
+        if tree.styles[index].flexDirection.isHorizontal {
+            return false
+        }
+
+        let align = tree.styles[child].alignSelf == .Auto
+            ? tree.styles[index].alignItems
+            : tree.styles[child].alignSelf
+        return align == .Baseline
+    }
+
+    // Whether a column's lines start at its right side: under `Rtl`, or
+    // `wrap-reverse`, and not both.
+    @inline(always)
+    fn startsAtTheRight(_ index: Int) -> Bool =>
+        (tree.results[index].direction == .Rtl) != tree.styles[index].flexWrap.isReverse
+
+    fn degradedBaselineShift(
+        _ index: Int,
+        _ child: Int,
+        _ crossAxis: FlexDirection,
+        _ groupExtent: F32,
+        _ availableInnerWidth: F32
+    ) -> F32 {
+        if !startsAtTheRight(index) || !isDegradedBaseline(index, child) {
+            return 0
+        }
+
+        return LayoutMath.larger(0, groupExtent - pass.dimensionWithMargin(child, crossAxis, availableInnerWidth))
+    }
+
+    fn baselineGroupExtent(
+        _ index: Int,
+        _ startChild: Int,
+        _ endChild: Int,
+        _ crossAxis: FlexDirection,
+        _ availableInnerWidth: F32
+    ) -> F32 {
+        if tree.styles[index].flexDirection.isHorizontal || !startsAtTheRight(index) {
+            return 0
+        }
+
+        var extent: F32 = 0
+        let childCount = tree.layoutChildCount(index)
+        var i = startChild
+        while i < endChild && i < childCount {
+            let child = tree.layoutChildAt(index, i)
+            i += 1
+            if pass.isInFlow(child) && isDegradedBaseline(index, child) {
+                extent = LayoutMath.larger(extent, pass.dimensionWithMargin(child, crossAxis, availableInnerWidth))
+            }
+        }
+
+        return extent
+    }
+}

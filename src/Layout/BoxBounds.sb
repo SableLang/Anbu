@@ -1,0 +1,641 @@
+module Anbu.Layout
+
+// What a box's size is held to: its minimum and its maximum, its aspect ratio,
+// and what is automatic of the two.
+struct BoxBounds {
+    let pass: FlexPass
+    let tree: LayoutTree
+
+    @inline(always)
+    init(_ pass: FlexPass) {
+        self.pass = pass
+        tree = pass.tree
+    }
+
+    // The height a width becomes across the ratio. Under `content-box`
+    // the ratio relates the CONTENT boxes, so the insets come off and go
+    // back on.
+    fn heightAcrossRatio(_ index: Int, _ direction: WritingDirection, _ borderBoxWidth: F32, _ innerWidth: F32)
+        -> F32 {
+        let style = tree.styles[index]
+        let ratio = style.aspectRatio
+        if style.boxSizing.includesPaddingAndBorder {
+            return borderBoxWidth / ratio
+        }
+
+        let acrossInset = StyleResolution.contentInsetForAxis(style, .Row, direction, innerWidth)
+        let downInset = StyleResolution.contentInsetForAxis(style, .Column, direction, innerWidth)
+        return LayoutMath.larger(0, borderBoxWidth - acrossInset) / ratio + downInset
+    }
+
+    // The width a height becomes across the ratio.
+    fn widthAcrossRatio(_ index: Int, _ direction: WritingDirection, _ borderBoxHeight: F32, _ innerWidth: F32)
+        -> F32 {
+        let style = tree.styles[index]
+        let ratio = style.aspectRatio
+        if style.boxSizing.includesPaddingAndBorder {
+            return borderBoxHeight * ratio
+        }
+
+        let acrossInset = StyleResolution.contentInsetForAxis(style, .Row, direction, innerWidth)
+        let downInset = StyleResolution.contentInsetForAxis(style, .Column, direction, innerWidth)
+        return LayoutMath.larger(0, borderBoxHeight - downInset) * ratio + acrossInset
+    }
+
+    // The node's own clamps, with each axis's clamps transferred across
+    // the ratio onto the other axis as well (CSS Sizing 4 § 5.1): a
+    // `max-height` is a `max-width` too, once a ratio relates them. A
+    // minimum that comes across is no more than the maximum stated there.
+    fn resolveAspectBounds(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> (minWidth: F32, minHeight: F32, maxWidth: F32, maxHeight: F32) {
+        let style = tree.styles[index]
+        var minWidth = StyleResolution.resolvedMinDimension(style, .Width, ownerWidth, ownerWidth, direction)
+        var minHeight = StyleResolution.resolvedMinDimension(style, .Height, ownerHeight, ownerWidth, direction)
+        var maxWidth = StyleResolution.resolvedMaxDimension(style, .Width, ownerWidth, ownerWidth, direction)
+        var maxHeight = StyleResolution.resolvedMaxDimension(style, .Height, ownerHeight, ownerWidth, direction)
+        if tree.hasSizingKeywords {
+            minWidth = keywordBound(index, .Width, style.minimumSize(.Width), minWidth, ownerWidth, ownerWidth, direction)
+            maxWidth = keywordBound(index, .Width, style.maximumSize(.Width), maxWidth, ownerWidth, ownerWidth, direction)
+            minHeight = keywordBound(index, .Height, style.minimumSize(.Height), minHeight, ownerHeight, ownerWidth, direction)
+            maxHeight = keywordBound(index, .Height, style.maximumSize(.Height), maxHeight, ownerHeight, ownerWidth, direction)
+        }
+
+        let ratio = style.aspectRatio
+        if ratio.isNaN || ratio <= 0 {
+            return (minWidth: minWidth, minHeight: minHeight, maxWidth: maxWidth, maxHeight: maxHeight)
+        }
+
+        let widthFromMinHeight = acrossRatio(index, direction, minHeight, ownerWidth, true)
+        let heightFromMinWidth = acrossRatio(index, direction, minWidth, ownerWidth, false)
+        let widthFromMaxHeight = acrossRatio(index, direction, maxHeight, ownerWidth, true)
+        let heightFromMaxWidth = acrossRatio(index, direction, maxWidth, ownerWidth, false)
+        return (
+            minWidth: BoxBounds.mergeBound(minWidth, BoxBounds.capped(widthFromMinHeight, maxWidth), true),
+            minHeight: BoxBounds.mergeBound(minHeight, BoxBounds.capped(heightFromMinWidth, maxHeight), true),
+            maxWidth: BoxBounds.mergeBound(maxWidth, widthFromMaxHeight, false),
+            maxHeight: BoxBounds.mergeBound(maxHeight, heightFromMaxWidth, false)
+        )
+    }
+
+    fn acrossRatio(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ ownerWidth: F32,
+        _ toWidth: Bool
+    ) -> F32 {
+        if value.isNaN || value < 0 {
+            return .nan
+        }
+
+        return toWidth
+            ? widthAcrossRatio(index, direction, value, ownerWidth)
+            : heightAcrossRatio(index, direction, value, ownerWidth)
+    }
+
+    static fn capped(_ transferred: F32, _ maximum: F32) -> F32 =>
+        !transferred.isNaN && maximum >= 0 && transferred > maximum ? maximum : transferred
+
+    static fn mergeBound(_ own: F32, _ transferred: F32, _ isMinimum: Bool) -> F32 {
+        if own.isNaN || own < 0 {
+            return transferred
+        }
+
+        if transferred.isNaN {
+            return own
+        }
+
+        return isMinimum ? LayoutMath.larger(own, transferred) : LayoutMath.smaller(own, transferred)
+    }
+
+    // A length clamped by the node's own minimum and maximum on an axis,
+    // the ratio's transferred bounds included where it is a flex item.
+    @inline(always)
+    fn boundAxisWithinMinAndMax(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        axisSizeIsImposed: Bool = false
+    ) -> F32 {
+        // Most boxes state neither bound and no ratio, and this is asked
+        // of every box several times a pass: that much is read in place,
+        // inline, and the rest is out of line, so that the code inlined at
+        // every caller is small. As one function out of line, the call
+        // made for every question costs `layout-deep-tree` 2.7% more
+        // instructions on Sable 0.25.0 (#109, #171).
+        let dimension = FlexAxis.dimensionOf(axis)
+        let minimum = tree.styles[index].minimumSizes[dimension.slot]
+        let maximum = tree.styles[index].maximumSizes[dimension.slot]
+        let aspectRatio = tree.styles[index].aspectRatio
+        if (aspectRatio.isNaN || aspectRatio <= 0)
+            && !minimum.isResolvable
+            && !maximum.isResolvable
+            && !minimum.isSizingKeyword
+            && !maximum.isSizingKeyword {
+            return value
+        }
+
+        return boundAxisWithinResolvedMinAndMax(
+            index,
+            direction,
+            axis,
+            value,
+            axisSize,
+            widthSize,
+            axisSizeIsImposed
+        )
+    }
+
+    @inline(never)
+    fn boundAxisWithinResolvedMinAndMax(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        _ axisSizeIsImposed: Bool
+    ) -> F32 {
+        let style = tree.styles[index]
+        let dimension = FlexAxis.dimensionOf(axis)
+        let isRow = axis.isHorizontal
+        var minimum = F32.nan
+        var maximum = F32.nan
+        if style.aspectRatio.isNaN || style.aspectRatio <= 0 || axisSizeIsImposed || !pass.isFlexItem(index) {
+            (minimum, maximum) = statedBounds(index, dimension, axisSize, widthSize, direction)
+        } else {
+            let bounds = resolveAspectBounds(index, direction, widthSize, isRow ? .nan : axisSize)
+            minimum = isRow ? bounds.minWidth : bounds.minHeight
+            maximum = isRow ? bounds.maxWidth : bounds.maxHeight
+        }
+
+        return LayoutMath.clamped(value, minimum: minimum, maximum: maximum)
+    }
+
+    // The minimum and the maximum a box states on an axis, as border boxes
+    // and keywords included, or NaN for the one it does not: what its size,
+    // the room in it and the line in that room are all held to. In the middle
+    // of the box's own layout (`isUnderWay`) a bound of its content's height
+    // is left out: that is measured by laying it out, which writes over what
+    // its items answered, and a line sized for its content is that already.
+    fn statedBounds(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ reference: F32,
+        _ widthSize: F32,
+        _ direction: WritingDirection,
+        isUnderWay: Bool = false
+    ) -> (minimum: F32, maximum: F32) {
+        let style = tree.styles[index]
+        var minimum = StyleResolution.resolvedMinDimension(style, dimension, reference, widthSize, direction)
+        var maximum = StyleResolution.resolvedMaxDimension(style, dimension, reference, widthSize, direction)
+        if isUnderWay && dimension == .Height && tree.hasSizingKeywords {
+            if style.minimumSize(.Height).isStretch {
+                minimum = keywordBound(index, .Height, .stretch, minimum, reference, widthSize, direction)
+            }
+
+            if style.maximumSize(.Height).isStretch {
+                maximum = keywordBound(index, .Height, .stretch, maximum, reference, widthSize, direction)
+            }
+        } else if tree.hasSizingKeywords {
+            minimum = keywordBound(index, dimension, style.minimumSize(dimension), minimum, reference, widthSize, direction)
+            // A minimum height that is the content's holds against a
+            // length: one it is told to have is held to both already
+            // (`ContentSizing.boundedHeight`), and any other is that of
+            // the content.
+            maximum = dimension == .Height && minimum.isNaN && !(style.aspectRatio > 0) && style.minimumSize(.Height).isContentKeyword
+                ? .nan
+                : keywordBound(index, dimension, style.maximumSize(dimension), maximum, reference, widthSize, direction)
+        }
+
+        return (minimum: minimum, maximum: maximum)
+    }
+
+    // A minimum or a maximum that is a sizing keyword, as the border box
+    // it bounds the size to; any other bound as it was resolved.
+    //
+    // `stretch` (CSS Box Sizing 3 § 4.2) is the size whose margin box
+    // fills `reference`, the containing block — for an absolute box, the
+    // part of it the insets leave (CSS Position 3 § 4.1), as its preferred
+    // `stretch` is. Where `reference` is indefinite it is NaN, which is
+    // § 4.2's "otherwise": a minimum behaves as `0` and a maximum as
+    // `none` (#87).
+    //
+    // A content keyword bounds a width (#97), and a height to that of the
+    // content, which is the automatic size there (CSS Sizing 3 § 3.1). That
+    // is of the width the box has, so it is answered here for a column's
+    // item alone, whose width is known first; any other box is held to it
+    // where it is laid out (`ContentSizing.boundedHeight`), and until then
+    // the bound stays as resolved.
+    //
+    // Out of line, and handed the index rather than the style, for the
+    // reason `stretchedSize` is (#83).
+    @inline(never)
+    fn keywordBound(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ bound: StyleLength,
+        _ resolved: F32,
+        _ reference: F32,
+        _ widthSize: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        if bound.isStretch {
+            let style = tree.styles[index]
+            let axis = dimension == .Width ? .Row : FlexDirection.Column
+            let room = style.positionType == .Absolute
+                ? StyleResolution.insetModifiedSize(style, axis, direction, reference)
+                : reference
+            return StyleResolution.withBoxSizing(
+                style,
+                StyleResolution.stretchFit(style, dimension, room, widthSize, countsStart: true, countsEnd: true),
+                dimension,
+                widthSize,
+                direction
+            )
+        }
+
+        if !bound.isContentKeyword {
+            return resolved
+        }
+
+        if dimension == .Height {
+            if tree.isOrthogonal(index) && !(tree.styles[index].aspectRatio > 0) {
+                // The length of its lines, which is known without its width.
+                return ContentSizing(pass).lineLength(index, bound, reference, widthSize, reference, direction)
+            }
+
+            return heightBoundOfItem(index, resolved, widthSize, direction)
+        }
+
+        return StyleResolution.withBoxSizing(
+            tree.styles[index],
+            ContentSizing(pass).size(index, .Width, bound, reference, widthSize, .nan, direction),
+            .Width,
+            widthSize,
+            direction
+        )
+    }
+
+    // Whether a box is an item of a column written as it is, which bounds its
+    // height as its main size.
+    fn isBoundedByColumn(_ index: Int) -> Bool {
+        let parent = tree.layoutParent(index)
+        return parent >= 0
+            && index != tree.passRoot
+            && tree.styles[parent].display.isFlex
+            && !tree.styles[parent].flexDirection.isHorizontal
+            && pass.isInFlow(index)
+            && (tree.writingModes.isEmpty || !tree.differsFromParent(index))
+    }
+
+    fn heightBoundOfItem(
+        _ index: Int,
+        _ resolved: F32,
+        _ widthSize: F32,
+        _ direction: WritingDirection
+    ) -> F32 {
+        if tree.probedNode == index || !isBoundedByColumn(index) || !ContentSizing(pass).boundsHeight(index) {
+            return resolved
+        }
+
+        return ContentSizing(pass).itemHeight(index, widthSize, direction)
+    }
+
+    // A node's own stated size on an axis, clamped, or NaN where it has
+    // none.
+    fn resolvedBoundedDimension(
+        _ index: Int,
+        _ dimension: Dimension,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ ownerHeight: F32
+    ) -> F32 {
+        let axis = dimension == .Width ? .Row : FlexDirection.Column
+        let reference = dimension == .Width ? ownerWidth : ownerHeight
+        let stated = pass.resolvedDimension(index, dimension, reference, ownerWidth, direction)
+        return stated.isNaN ? .nan : boundAxis(index, axis, direction, stated, reference, ownerWidth)
+    }
+
+    // `boundAxisWithinMinAndMax`, with the node's own padding and border
+    // as a floor: a box is never smaller than what it carries.
+    fn boundAxis(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        axisSizeIsImposed: Bool = false
+    ) -> F32 {
+        return LayoutMath.larger(
+            boundAxisWithinMinAndMax(
+                index,
+                direction,
+                axis,
+                value,
+                axisSize,
+                widthSize,
+                axisSizeIsImposed: axisSizeIsImposed
+            ),
+            StyleResolution.paddingAndBorderForAxis(tree.styles[index], axis, direction, widthSize)
+        )
+    }
+
+    // Writes what a node measured as on an axis, clamped and unclamped.
+    // The unclamped number is what § 9.2's flex base size is built from.
+    //
+    // Only `layoutImpl`'s own paths call this, for the node being laid
+    // out, under its owner width and its resolved direction: so the floor
+    // both answers share, its padding and border on the axis, is the one
+    // `layoutImpl` wrote into the node's result before any path could get
+    // here, and is read back rather than resolved again (#109).
+    fn setMeasuredDimension(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32,
+        _ axisSizeIsImposed: Bool = false
+    ) {
+        let dimension = FlexAxis.dimensionOf(axis).slot
+        // `boundAxis`, with the floor read once for both answers.
+        let first = axis.isHorizontal ? Edge.Left.slot : Edge.Top.slot
+        let last = axis.isHorizontal ? Edge.Right.slot : Edge.Bottom.slot
+        let paddingAndBorder = tree.results[index].padding[first] + tree.results[index].padding[last]
+            + tree.results[index].border[first] + tree.results[index].border[last]
+        tree.results[index].measuredDimensions[dimension] = LayoutMath.larger(
+            boundAxisWithinMinAndMax(
+                index,
+                direction,
+                axis,
+                value,
+                axisSize,
+                widthSize,
+                axisSizeIsImposed: axisSizeIsImposed
+            ),
+            paddingAndBorder
+        )
+        tree.results[index].unclampedMeasuredDimensions[dimension] = LayoutMath.larger(value, paddingAndBorder)
+    }
+
+    // The two answers written straight, for a caller that has bounded
+    // the value itself: block layout clamps its own axes on the way out.
+    fn writeMeasuredDimension(_ index: Int, _ dimension: Dimension, _ bounded: F32, _ unbounded: F32) {
+        tree.results[index].measuredDimensions[dimension.slot] = bounded
+        tree.results[index].unclampedMeasuredDimensions[dimension.slot] = unbounded
+    }
+
+    // § 9.2 step 3: the flex base size clamped by the used minimum and
+    // maximum, where `min-width: auto` is § 4.5's automatic minimum.
+    fn hypotheticalMainSize(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ flexBasis: F32,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) -> F32 => withAutoMin(
+        index,
+        boundedMainSize(index, direction, mainAxis, flexBasis, mainAxisOwnerSize, ownerWidth)
+    )
+
+    @inline(always)
+    fn withAutoMin(_ index: Int, _ bounded: F32) -> F32 {
+        let autoMin = tree.results[index].computedAutoMinMainSize
+        return !autoMin.isNaN && bounded < autoMin ? autoMin : bounded
+    }
+
+    // An item's flex base size within the minimum and the maximum it states
+    // on the main axis. One its ratio carries over from the other axis is
+    // for a size worked out from its content, which its base was held to
+    // (`holdToRatio`): it does not stop the item from flexing (CSS Sizing 4
+    // § 5.1).
+    @inline(always)
+    fn boundedMainSize(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ flexBasis: F32,
+        _ mainAxisOwnerSize: F32,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let bounded = boundAxisWithinMinAndMax(
+            index,
+            direction,
+            mainAxis,
+            flexBasis,
+            mainAxisOwnerSize,
+            ownerWidth,
+            axisSizeIsImposed: true
+        )
+        return bounded < flexBasis
+            ? heldOpen(index, direction, mainAxis, bounded, flexBasis, ownerWidth)
+            : bounded
+    }
+
+    // Its base is no less than its padding and border, and a maximum that
+    // is does not make it so (CSS Sizing 3 § 3.3). A table's is no less than
+    // its columns and rows need, which no maximum makes smaller either (CSS
+    // Tables 3 § 4.1).
+    @inline(never)
+    fn heldOpen(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ bounded: F32,
+        _ flexBasis: F32,
+        _ ownerWidth: F32
+    ) -> F32 {
+        let least = tree.results[index].computedAutoMinMainSize
+        if tree.styles[index].display == .Table && !least.isNaN {
+            return LayoutMath.larger(bounded, LayoutMath.smaller(least, flexBasis))
+        }
+
+        return LayoutMath.larger(
+            bounded,
+            StyleResolution.paddingAndBorderForAxis(tree.styles[index], mainAxis, direction, ownerWidth)
+        )
+    }
+
+    fn boundAxisWithAutoMin(
+        _ index: Int,
+        _ axis: FlexDirection,
+        _ direction: WritingDirection,
+        _ value: F32,
+        _ axisSize: F32,
+        _ widthSize: F32
+    ) -> F32 => withAutoMin(
+        index,
+        boundAxis(index, axis, direction, value, axisSize, widthSize, axisSizeIsImposed: true)
+    )
+
+    // A maximum put on the OFFER rather than on the answer, which is what
+    // makes an item measure its content against the room it may really
+    // have. A max-content request becomes a fit-content one at the
+    // maximum, since there is now a bound to fit into.
+    @inline(always)
+    fn constrainMaxSizeForMode(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ mode: inout SizingMode,
+        _ size: inout F32
+    ) {
+        // Read in place, inline, as `boundAxisWithinMinAndMax` does: most
+        // boxes state no maximum (#109).
+        let bound = tree.styles[index].maximumSizes[FlexAxis.dimensionOf(axis).slot]
+        if bound.isResolvable || bound.isSizingKeyword {
+            constrainToMaximum(index, direction, axis, ownerAxisSize, ownerWidth, &mode, &size)
+        }
+    }
+
+    @inline(never)
+    fn constrainToMaximum(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ mode: inout SizingMode,
+        _ size: inout F32
+    ) {
+        let style = tree.styles[index]
+        var maximum = StyleResolution.resolvedMaxDimension(
+            style,
+            FlexAxis.dimensionOf(axis),
+            ownerAxisSize,
+            ownerWidth,
+            direction
+        )
+        if maximum.isNaN && tree.hasSizingKeywords {
+            let dimension = FlexAxis.dimensionOf(axis)
+            maximum = keywordBound(index, dimension, style.maximumSize(dimension), maximum, ownerAxisSize, ownerWidth, direction)
+        }
+
+        if maximum.isNaN {
+            return
+        }
+
+        maximum += StyleResolution.marginForAxis(style, axis, ownerWidth)
+        if mode == .StretchFit || mode == .FitContent {
+            size = size < maximum ? size : maximum
+        } else if mode == .MaxContent {
+            mode = .FitContent
+            size = maximum
+        }
+    }
+
+    // And the minimum, on the offer for the same reason, read in place
+    // the same way.
+    @inline(always)
+    fn constrainMinSizeForMode(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ mode: SizingMode,
+        _ size: inout F32
+    ) {
+        if (mode != .StretchFit && mode != .FitContent) || size.isNaN {
+            return
+        }
+
+        let bound = tree.styles[index].minimumSizes[FlexAxis.dimensionOf(axis).slot]
+        if bound.isResolvable || bound.isSizingKeyword {
+            constrainToMinimum(index, direction, axis, ownerAxisSize, ownerWidth, &size)
+        }
+    }
+
+    // Both sizes an item is offered, no smaller than its minimums. Most
+    // items state none, so both are tested at once, in place.
+    @inline(always)
+    fn raiseToMinimums(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ mainOwnerSize: F32,
+        _ crossOwnerSize: F32,
+        _ ownerWidth: F32,
+        _ mainMode: SizingMode,
+        _ crossMode: SizingMode,
+        _ mainSize: inout F32,
+        _ crossSize: inout F32
+    ) {
+        if tree.styles[index].minimumSizes[0].isDefined || tree.styles[index].minimumSizes[1].isDefined {
+            raiseBoth(
+                index,
+                direction,
+                mainAxis,
+                crossAxis,
+                mainOwnerSize,
+                crossOwnerSize,
+                ownerWidth,
+                mainMode,
+                crossMode,
+                &mainSize,
+                &crossSize
+            )
+        }
+    }
+
+    @inline(never)
+    fn raiseBoth(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ mainAxis: FlexDirection,
+        _ crossAxis: FlexDirection,
+        _ mainOwnerSize: F32,
+        _ crossOwnerSize: F32,
+        _ ownerWidth: F32,
+        _ mainMode: SizingMode,
+        _ crossMode: SizingMode,
+        _ mainSize: inout F32,
+        _ crossSize: inout F32
+    ) {
+        constrainMinSizeForMode(index, direction, mainAxis, mainOwnerSize, ownerWidth, mainMode, &mainSize)
+        constrainMinSizeForMode(index, direction, crossAxis, crossOwnerSize, ownerWidth, crossMode, &crossSize)
+    }
+
+    @inline(never)
+    fn constrainToMinimum(
+        _ index: Int,
+        _ direction: WritingDirection,
+        _ axis: FlexDirection,
+        _ ownerAxisSize: F32,
+        _ ownerWidth: F32,
+        _ size: inout F32
+    ) {
+        let style = tree.styles[index]
+        var minimum = StyleResolution.resolvedMinDimension(
+            style,
+            FlexAxis.dimensionOf(axis),
+            ownerAxisSize,
+            ownerWidth,
+            direction
+        )
+        if minimum.isNaN && tree.hasSizingKeywords {
+            let dimension = FlexAxis.dimensionOf(axis)
+            minimum = keywordBound(index, dimension, style.minimumSize(dimension), minimum, ownerAxisSize, ownerWidth, direction)
+        }
+
+        if minimum.isNaN {
+            return
+        }
+
+        minimum += StyleResolution.marginForAxis(style, axis, ownerWidth)
+        size = size > minimum ? size : minimum
+    }
+}

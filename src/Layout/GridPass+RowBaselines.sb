@@ -1,0 +1,453 @@
+module Anbu.Layout
+
+// The baseline shims of a grid's rows (CSS Grid 2 § 12.5, step 1).
+extension GridPass {
+    // How far each baseline-aligned item drops to meet its row's baseline.
+    //
+    // A baseline-sharing group is a row, and the shim is a CONTRIBUTION
+    // rather than an offset. § 12.5 step 1 folds the distance from an
+    // item's own baseline to its group's into the size it contributes to
+    // its track, so a 20-point item whose baseline is 10 points down,
+    // sharing a row with a 50-point item whose baseline is at its bottom
+    // edge, asks its row for 40 + 20 rather than for 20. Sizing the rows
+    // first and shifting the items afterwards gets the second number
+    // right and the first one wrong, which is a row too short by exactly
+    // the shim.
+    //
+    // The probe lays the item out for real, and it has to: an item's
+    // baseline is either its own bottom edge or a descendant's, and the
+    // descent reads the descendant's position, which a measurement pass
+    // never writes. So this is the one place in grid sizing that asks for
+    // a real layout. It costs a layout of each baseline-aligned item,
+    // which is why the whole pass is skipped unless one exists.
+    //
+    // An item that spans several rows is in the group of its first row for
+    // `baseline` and in that of its last for `last baseline` (CSS Box
+    // Alignment 3 § 9.2: "within its start-most/end-most shared alignment
+    // context").
+    //
+    // One whose height is a fraction of rows that are sized by their items
+    // takes no part: its baseline would depend on the rows and they on it
+    // (CSS Grid 2 § 11.6). It is at its fallback, as one with an `auto`
+    // margin is.
+    //
+    // The items of a subgrid that shares this grid's rows join its groups
+    // (CSS Grid 2 § 9): they are the plan's stand-ins, each with § 9's
+    // extra margin above it, and the shims they get are written for the
+    // subgrid to place them by. A subgrid itself is stretched on the rows
+    // it subgrids and joins none. `rows` is the grid's rows, unsized.
+    fn resolveBaselineShims(
+        _ index: Int,
+        _ itemsAt: Int,
+        _ itemCount: Int,
+        _ plan: GridSubgridPlan,
+        _ rows: GridAxis,
+        _ direction: WritingDirection,
+        _ ownerWidth: F32,
+        _ performLayout: Bool,
+        _ currentDepth: Int
+    ) {
+        var participants = 0
+        let mark = scratch.mark()
+        var sharersAt = -1
+        for at in 0..<itemCount {
+            let itemAt = itemsAt + at
+            scratch.items[itemAt].baselineShim = 0
+            scratch.items[itemAt].ownBaseline = .nan
+            let child = scratch.items[itemAt].node
+            if !gridItemAlign(index, child).isBaseline {
+                continue
+            }
+
+            let last = gridItemAlign(index, child) == .LastBaseline
+            if sharersAt < 0 && !tree.hasSubgrids {
+                sharersAt = countBaselineSharers(index, itemsAt, itemCount)
+            }
+
+            let row = last ? scratch.items[itemAt].rowEnd - 1 : scratch.items[itemAt].rowStart
+            if tree.layoutChildCount(child) > 0
+                && !tree.hasSubgrids
+                && scratch.spans[sharersAt + row] == 1
+                && !StyleResolution.hasAutoMargin(tree.styles[child], .Column, .Ltr)
+                && blocksRunAsHere(child)
+                && !(LayoutTree.writesPercentageHeight(tree.styles[child]) && fixedBlockSize(rows, scratch.items[itemAt]).isNaN) {
+                // Wherever its baseline is, it is its group's, and it is
+                // not laid out to find it.
+                scratch.items[itemAt].ownBaseline = 0
+                scratch.items[itemAt].baselineRow = last ? -1 - row : row
+                participants += 1
+                continue
+            }
+
+            let areaHeight = tree.hasSubgrids && (tree.subgridAxesAt(index) & 2) != 0
+                ? adoptedBlockSize(index, scratch.items[itemAt])
+                : fixedBlockSize(rows, scratch.items[itemAt])
+            if measureOwnBaseline(itemAt, child, last, tree.frame, 0, 0, direction, ownerWidth, areaHeight, performLayout, currentDepth) {
+                participants += 1
+            }
+        }
+
+        scratch.restore(mark)
+        if plan.virtualCount > 0 {
+            participants += standInBaselines(plan, rows, ownerWidth, currentDepth)
+        }
+
+        if participants > 0 {
+            shareRowBaselines(itemsAt, itemCount, plan)
+        }
+
+        if tree.hasSubgrids {
+            shareSubgridBaselines(index, itemsAt, itemCount, plan)
+        }
+    }
+
+    // The block size of an item's area where every row it spans is fixed,
+    // before the rows are sized, and NaN where one is of its items.
+    fn fixedBlockSize(_ rows: GridAxis, _ item: GridItem) -> F32 {
+        for at in item.rowStart..<item.rowEnd {
+            if scratch.tracks[rows.trackAt(at)].size.min.isIntrinsic(against: rows.availableSpace) {
+                return .nan
+            }
+        }
+
+        return fixedMaximumAcross(rows, item)
+    }
+
+    // The same in a subgrid whose rows are its parent's: what the parent
+    // wrote of them.
+    @inline(never)
+    private fn adoptedBlockSize(_ index: Int, _ item: GridItem) -> F32 {
+        return tree.subgridFrames.isEmpty ? .nan : tree.subgridFrames[index].rowTracks.size(from: item.rowStart, to: item.rowEnd)
+    }
+
+    // How many items of a grid with no subgrids about are aligned by their
+    // baseline in each of its rows, a number a row in the scratch: one that
+    // is alone there shares its baseline with nothing. One that spans
+    // several counts in its first and its last, whichever its group is in.
+    @inline(never)
+    private fn countBaselineSharers(_ index: Int, _ itemsAt: Int, _ itemCount: Int) -> Int {
+        var rows = 0
+        for at in itemsAt..<itemsAt + itemCount {
+            rows = rows.max(other: scratch.items[at].rowEnd)
+        }
+
+        let counts = scratch.allocateSpans(rows)
+        for at in itemsAt..<itemsAt + itemCount {
+            if gridItemAlign(index, scratch.items[at].node).isBaseline {
+                scratch.spans[counts + scratch.items[at].rowStart] += 1
+                if scratch.items[at].rowSpan > 1 {
+                    scratch.spans[counts + scratch.items[at].rowEnd - 1] += 1
+                }
+            }
+        }
+
+        return counts
+    }
+
+    // The baselines of the plan's stand-ins for a subgrid's items on the
+    // rows it shares, each below § 9's extra margin above it: how many
+    // take part. A subgrid places its items itself, and not where its
+    // answer is kept, so that the layouts of the boxes around one that is
+    // laid out here are never kept (`measureOwnBaseline`).
+    @inline(never)
+    private fn standInBaselines(
+        _ plan: GridSubgridPlan,
+        _ rows: GridAxis,
+        _ ownerWidth: F32,
+        _ currentDepth: Int
+    ) -> Int {
+        var participants = 0
+        for at in 0..<plan.virtualCount {
+            let itemAt = plan.virtualAt + at
+            scratch.items[itemAt].baselineShim = 0
+            scratch.items[itemAt].ownBaseline = .nan
+            let record = scratch.subgridItems[GridSubgridItem.recordOf(scratch.items[itemAt].node)]
+            if record.kind != GridSubgridItem.virtual || (record.axes & 2) == 0 {
+                continue
+            }
+
+            let child = record.node
+            let owner = tree.layoutParent(child)
+            let areaHeight = fixedBlockSize(rows, scratch.items[itemAt]) - record.rowExtra
+            if plan.crossesModes && scratch.subgridEntries[record.entry].mode != tree.frame {
+                if GridOrthogonalSubgrids(GridSubgrids(self))
+                    .measureRowBaseline(itemAt, record, ownerWidth, areaHeight, currentDepth) {
+                    participants += 1
+                }
+
+                continue
+            }
+
+            if !gridItemAlign(owner, child).isBaseline {
+                continue
+            }
+
+            let lead = record.rowLeadExtra
+            if measureOwnBaseline(
+                itemAt,
+                child,
+                gridItemAlign(owner, child) == .LastBaseline,
+                tree.frame,
+                lead,
+                record.rowExtra - lead,
+                scratch.subgridEntries[record.entry].direction,
+                ownerWidth,
+                areaHeight,
+                false,
+                currentDepth
+            ) {
+                participants += 1
+            }
+        }
+
+        return participants
+    }
+
+    // Whether the blocks of a grid's item run the way the grid's do, where
+    // the grid is vertical: the item's first baseline is told from the same
+    // edge of its row, and is one this frame finds in it.
+    @inline(always)
+    private fn blocksRunAsHere(_ child: Int) -> Bool =>
+        tree.writingModes.isEmpty || !tree.frame.isVertical || tree.writingModeAt(child) == tree.frame
+
+    // Lays a baseline-aligned item out and records where its baseline is
+    // from its outer start edge (`ownBaseline`), `lead` below it, or for
+    // `last baseline` (`last`) from its outer end edge, `trail` above it,
+    // and its group (`baselineRow`); false where it takes part in none
+    // after all. `areaHeight` is its area's height where its rows are
+    // fixed, and NaN where they are sized by their items. `placedAfter`
+    // says that the grid places it again once its rows are sized.
+    @inline(never)
+    fn measureOwnBaseline(
+        _ itemAt: Int,
+        _ child: Int,
+        _ last: Bool,
+        _ context: WritingMode,
+        _ lead: F32,
+        _ trail: F32,
+        _ direction: WritingDirection,
+        _ gridOwnerWidth: F32,
+        _ areaHeight: F32,
+        _ placedAfter: Bool,
+        _ currentDepth: Int
+    ) -> Bool {
+        // A subgrid is stretched on the rows it subgrids (§ 9).
+        if tree.hasSubgrids && (tree.subgridAxesInParent(child) & 2) != 0 {
+            return false
+        }
+
+        // An item with an `auto` margin on the block axis takes no
+        // shim: CSS Grid 2 § 11.2 gives the margin the free
+        // space, so there is nothing left for a baseline to place.
+        // Shimming it anyway sizes the row by its baseline and THEN
+        // lets the margin push it down, which is a row too tall by
+        // the shim (`grid_align_items_baseline_child_auto_margin`: 50
+        // where Chrome says 30, and the item at 50 where it says 5).
+        // Nor does such an item lend its CONTAINER a baseline
+        // (`FlexPass`).
+        if StyleResolution.hasAutoMargin(tree.styles[child], .Column, direction) {
+            return false
+        }
+
+        let childStyle = tree.styles[child]
+        if areaHeight.isNaN && LayoutTree.writesPercentageHeight(childStyle) {
+            return false
+        }
+
+        // Its containing block is its area, as where it is placed.
+        let areaWidth = scratch.items[itemAt].resolvedInlineSize
+        let ownerWidth = areaWidth.isNaN ? gridOwnerWidth : areaWidth
+        let marginColumn = StyleResolution.marginForAxis(childStyle, .Column, ownerWidth)
+        // The stated height is resolved here for the reason the
+        // measurement path resolves it: a childless box answers a
+        // max-content block request with its padding and border and
+        // nothing else, so an empty `height: 20px` item measures zero
+        // tall — and a synthesized baseline IS the bottom edge, so
+        // every plain item in the group would report a baseline of
+        // zero and the shims would come out inverted.
+        var statedHeight = pass.resolvedDimension(child, .Height, areaHeight, ownerWidth, direction)
+        if !statedHeight.isNaN {
+            statedHeight = BoxBounds(pass).boundAxisWithinMinAndMax(
+                child,
+                direction,
+                .Column,
+                statedHeight,
+                areaHeight,
+                ownerWidth
+            )
+        }
+
+        // It is laid out as it is placed: at its own width, its content's
+        // where it is not stretched, or its area's, and at the height its
+        // ratio gives it across that.
+        let placed = placedInline(child, direction, areaWidth, areaHeight, currentDepth)
+        let inlineSize = placed.size
+        let inlineMode = placed.mode
+        if statedHeight.isNaN && childStyle.aspectRatio > 0 && !inlineSize.isNaN {
+            let bounds = BoxBounds(pass).resolveAspectBounds(child, direction, ownerWidth, areaHeight)
+            let border = inlineSize - LayoutMath.orZero(StyleResolution.marginForAxis(childStyle, .Row, ownerWidth))
+            statedHeight = ratioBlockSize(
+                child,
+                direction,
+                border,
+                bounds.minHeight,
+                bounds.maxHeight,
+                ownerWidth,
+                currentDepth
+            )
+        }
+
+        let blockSize = statedHeight.isNaN ? .nan : statedHeight + marginColumn
+        let blockMode = statedHeight.isNaN ? SizingMode.MaxContent : .StretchFit
+        // A subgrid's answer is of more than this, and one in another
+        // writing mode has its baseline on the other axis.
+        let keeps = (tree.writingModes.isEmpty || (context == tree.frame && tree.writingModeAt(child) == context))
+            && tree.layoutChildCount(child) > 0
+            && !(tree.hasSubgrids && tree.subgridAxesInParent(child) != 0)
+        let question = ItemBaseline(tree.styles[child], inlineSize, inlineMode, blockSize, ownerWidth, areaHeight)
+        let known = keeps ? tree.itemBaseline(child, question) : none
+        if known == none {
+            let laidOut = pass.layoutInternal(
+                child,
+                inlineSize,
+                blockSize,
+                direction,
+                inlineMode,
+                blockMode,
+                ownerWidth,
+                areaHeight,
+                // Nothing is in a leaf to be put anywhere, and laid out it
+                // would keep this size where its grid is not laid out again.
+                tree.layoutChildCount(child) > 0,
+                currentDepth
+            )
+            // A grid that is only measured does not place the item again,
+            // and its last layout may have put what is in it elsewhere. Nor
+            // does a subgrid whose answer is kept.
+            if laidOut && !placedAfter {
+                tree.forgetLayoutsAround(child)
+            }
+        }
+
+        // The baseline of the item's OUTER box, because the shim
+        // shifts the outer box and the row is sized in outer sizes.
+        let marginTop = StyleResolution.inlineStartMargin(childStyle, .Column, direction, ownerWidth)
+        // A box that clips has the baseline of its content too, held
+        // within its border edges: CSS Box Alignment 3 § 9.1 takes a
+        // scroll container's as at its initial scroll position, "clamped
+        // to its border edge". Only an `inline-block` has its margin edge
+        // instead (CSS 2.1 § 10.8.1).
+        //
+        // A `last baseline` item measures UP from its outer end edge
+        // instead, since its group meets at the row's end.
+        let clips = pass.overflowOn(child, .Width).isScrollContainer || pass.overflowOn(child, .Height).isScrollContainer
+        let height = known?.height ?? tree.results[child].measuredDimensions[Dimension.Height.slot]
+        // One whose block axis runs the other way is in the group at the
+        // other end (§ 9.2).
+        var atEnd = last
+        if !tree.writingModes.isEmpty && tree.frame.isVertical && known == none {
+            atEnd = last == (BoxBaselines(pass).baselineIsLow(child, context, across: true, direction) == (tree.frame != .VerticalRl))
+        }
+
+        var own = known?.baseline ?? (last ? BoxBaselines(pass).calculateLastBaseline(child) : BoxBaselines(pass).calculateBaseline(child))
+        if clips && known == none {
+            own = LayoutMath.clamped(own, minimum: 0, maximum: LayoutMath.larger(0, height))
+        }
+
+        if keeps && known == none {
+            var answer = question
+            answer.height = height
+            answer.baseline = own
+            tree.keepItemBaseline(child, answer)
+        }
+
+        if atEnd {
+            let marginBottom = StyleResolution.inlineEndMargin(childStyle, .Column, direction, ownerWidth)
+            scratch.items[itemAt].ownBaseline = height - own + LayoutMath.orZero(marginBottom) + trail
+            scratch.items[itemAt].baselineRow = -scratch.items[itemAt].rowEnd
+        } else {
+            scratch.items[itemAt].ownBaseline = LayoutMath.orZero(marginTop) + own + lead
+            scratch.items[itemAt].baselineRow = scratch.items[itemAt].rowStart
+        }
+
+        return true
+    }
+
+    // Each group's deepest baseline is the one the others drop to (or,
+    // for `last baseline`, rise to). A row holds two groups, one of each,
+    // which share nothing (§ 9.2); a subgrid's items stand in the plan.
+    // One walk finds the deepest of each group, as its place in the
+    // scratch and one, and a second reads it, however many rows there are.
+    @inline(never)
+    private fn shareRowBaselines(_ itemsAt: Int, _ itemCount: Int, _ plan: GridSubgridPlan) {
+        let total = itemCount + plan.virtualCount
+        var rows = 0
+        for at in 0..<total {
+            let itemAt = at < itemCount ? itemsAt + at : plan.virtualAt + at - itemCount
+            if !scratch.items[itemAt].ownBaseline.isNaN {
+                let row = scratch.items[itemAt].baselineRow
+                rows = rows.max(other: row < 0 ? -row : row + 1)
+            }
+        }
+
+        let mark = scratch.mark()
+        let deepest = scratch.allocateSpans(2 * rows)
+        for sharing in [false, true] {
+            for at in 0..<total {
+                let itemAt = at < itemCount ? itemsAt + at : plan.virtualAt + at - itemCount
+                let own = scratch.items[itemAt].ownBaseline
+                if own.isNaN {
+                    continue
+                }
+
+                let row = scratch.items[itemAt].baselineRow
+                let group = deepest + (row < 0 ? 2 * (-1 - row) + 1 : 2 * row)
+                let known = scratch.spans[group] - 1
+                if sharing {
+                    scratch.items[itemAt].baselineShim = scratch.items[known].ownBaseline - own
+                } else if known < 0 || scratch.items[known].ownBaseline < own {
+                    scratch.spans[group] = itemAt + 1
+                }
+            }
+        }
+
+        scratch.steps += 2 * total
+        scratch.restore(mark)
+    }
+
+    // A subgrid's items are in its parent's groups on the rows it
+    // subgrids, and take the shims the parent wrote for them; the
+    // parent's stand-ins for a subgrid's items write theirs.
+    @inline(never)
+    private fn shareSubgridBaselines(_ index: Int, _ itemsAt: Int, _ itemCount: Int, _ plan: GridSubgridPlan) {
+        if plan.virtualCount > 0 {
+            GridSubgrids(self).writeBaselineShims(plan)
+        }
+
+        if tree.subgridFrames.isEmpty || (tree.subgridAxesAt(index) & 2) == 0 {
+            return
+        }
+
+        // Rows that are columns of the grid that sizes them are in its
+        // columns' groups, which move its items once they are placed
+        // (`GridColumnBaselines`).
+        if !tree.writingModes.isEmpty && GridColumnBaselines(GridSubgrids(self)).sizedAsColumns(index, false) {
+            for item in 0..<itemCount {
+                scratch.items[itemsAt + item].baselineShim = 0
+            }
+
+            return
+        }
+
+        let shims = tree.subgridFrames[index].baselineShims
+        var at = 0
+        while at < itemCount && at < shims.count {
+            let itemAt = itemsAt + at
+            if !scratch.items[itemAt].ownBaseline.isNaN {
+                scratch.items[itemAt].baselineShim = LayoutMath.orZero(shims[at])
+            }
+
+            at += 1
+        }
+    }
+}

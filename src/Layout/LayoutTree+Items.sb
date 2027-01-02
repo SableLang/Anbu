@@ -1,0 +1,549 @@
+module Anbu.Layout
+
+import Sable.Collections
+
+// The children a pass sees: in their `order`, those of a `contents` box in its
+// place, and a table's parts in the anonymous boxes made for them.
+extension LayoutTree {
+    // Whether any live node generates no box of its own.
+    var hasDisplayContents: Bool => displayContentsCount > 0
+
+    // How many children take part in a node's layout. The two bodies are
+    // split so that the one every tree uses is small enough to inline:
+    // this pair is read once per child per visit, which is the hottest
+    // thing in the module.
+    fn layoutChildCount(_ index: Int) -> Int =>
+        regroupingCount == 0 ? links[index].childCount : flattenedChildCount(index)
+
+    // The node at a place in that walk: `childAt`, since the block it
+    // reads is the flattened one where there is one.
+    fn layoutChildAt(_ index: Int, _ at: Int) -> Int => childAt(index, at)
+
+    // A container's items, where some `contents` box or anonymous one in the
+    // tree makes its list one that may differ from its children: the block's count
+    // where it has a block, and its own children where it has none.
+    private fn flattenedChildCount(_ index: Int) -> Int =>
+        hasOrderedBlock(index) ? orderedChildren[index].count : links[index].childCount
+
+    // The node whose layout this one takes part in: its parent, or the
+    // nearest ancestor that generates a box where the ones between do
+    // not, or the anonymous box it is wrapped in. The root of the pass has
+    // one whatever it says: `contents` on it is `block` (CSS Display 3 § 2.8).
+    fn layoutParent(_ index: Int) -> Int {
+        if !anonymousHolders.isEmpty && anonymousHolders[index] >= 0 {
+            return anonymousHolders[index]
+        }
+
+        var parent = links[index].parent
+        while parent >= 0 && styles[parent].display == .Contents && parent != passRoot {
+            parent = links[parent].parent
+        }
+
+        return parent
+    }
+
+    // Says that a box the passes do not come to as they do to others was
+    // marked dirty, and has to be settled before the next: a `contents` one,
+    // which none visits (`takeContents`), or a table or a row with anonymous
+    // boxes among its items, which no marking reaches
+    // (`settleAnonymousBoxes`).
+    @inline(never)
+    fn queueSettling(_ index: Int) {
+        if styles[index].display == .Contents {
+            dirtyContents.insert(index)
+        } else {
+            dirtyHolders.insert(index)
+        }
+    }
+
+    // How many nodes were looked at before a pass, since the tree was made,
+    // to find what the floats in it reach, to settle the `contents` boxes and
+    // the anonymous ones of tables, and to forget what boxes answered beside
+    // floats. What a test bounds that work by: a change is not to look at
+    // what it does not reach.
+    package var settleSteps: Int => settleStepCount + floatMarks.steps
+
+    // The dirty `contents` boxes that are shown in a pass over `top`, each
+    // once: one that is hidden, or is not under it, is left for a pass it is
+    // shown in.
+    fn takeContents(_ top: Int) -> Int[] {
+        var taken: Int[] = []
+        if dirtyContents.isEmpty {
+            return taken
+        }
+
+        var left: Set<Int> = Set()
+        // Whether the nodes come to on the way up are shown in this pass, so
+        // that a chain of them is gone up once.
+        var shown: [Int: Bool] = [:]
+        shown[top] = true
+        for index in dirtyContents {
+            settleStepCount += 1
+            if !flags[index].contains([.Live, .IsSettledApart]) || styles[index].display != .Contents {
+                continue
+            }
+
+            var at = index == top ? -1 : links[index].parent
+            var path: Int[] = []
+            while at >= 0 && shown[at] == none && styles[at].display != .None {
+                settleStepCount += 1
+                path.append(at)
+                at = links[at].parent
+            }
+
+            let isShown = at >= 0 && (shown[at] ?? false)
+            for node in path {
+                shown[node] = isShown
+            }
+
+            if isShown {
+                taken.append(index)
+            } else {
+                left.insert(index)
+            }
+        }
+
+        dirtyContents = left
+        return taken
+    }
+
+    // Whether a node, put in or taken out, changes its container's list
+    // of items: one in a non-zero ordinal group, or a `contents` box that
+    // puts its own children there.
+    fn reorders(_ index: Int) -> Bool => styles[index].order != 0 || styles[index].display == .Contents
+
+    // Says that the list of items of the container a node's parent's
+    // children are laid out in is out of date.
+    //
+    // `order` is a property an ITEM carries and its CONTAINER reads, so
+    // what a change to it invalidates is the parent — or, where the parent
+    // is a `contents` box, the nearest ancestor that is not, whose list
+    // its children are items of (#325). A container has a block wherever
+    // one of its items has an `order`, though it be the only one, and with
+    // no block and none coming in there is nothing to sort: a tree that
+    // never sets the property never enters the queue. Setting one back to
+    // zero still does (`forced`), because the parent has a block to give
+    // back and a stale copy to stop reading.
+    fn invalidateChildOrder(_ parent: Int, _ forced: Bool) {
+        if parent < 0
+            || (!forced
+                && !hasOrderedBlock(parent)
+                && styles[parent].display != .Contents
+                && !LayoutTree.holdsTableParts(styles[parent].display)) {
+            return
+        }
+
+        var container = parent
+        while container >= 0 && styles[container].display == .Contents {
+            container = links[container].parent
+        }
+
+        if container >= 0 {
+            queueChildOrder(container)
+        }
+    }
+
+    fn queueChildOrder(_ index: Int) {
+        // Given back here rather than left to the flush: a sorted list is
+        // only ever read between a flush and the next mutation, so the
+        // walk never has the chance to read one that is out of date.
+        releaseOrderedBlock(index)
+        if flags[index].contains(.ChildOrderStale) {
+            return
+        }
+
+        flags[index] = flags[index] | .ChildOrderStale
+        reorderQueue.append(index)
+    }
+
+    private fn hasOrderedBlock(_ index: Int) -> Bool =>
+        !orderedChildren.isEmpty && orderedChildren[index].offset >= 0
+
+    // Works out every stale order-modified list, before the pass descends.
+    //
+    // Here rather than lazily on the first read, and that is a rule
+    // rather than a preference: the pass holds a container's child list
+    // open across the recursive call that lays each child out, so sorting
+    // under that walk would change the list it is halfway through.
+    //
+    // A root that says `contents` is a box all the same, and has its list
+    // built each time: nothing queues it, as nothing else lays its children
+    // out.
+    fn flushChildOrder() {
+        if styles[passRoot].display == .Contents {
+            queueChildOrder(passRoot)
+        }
+
+        if reorderQueue.isEmpty {
+            return
+        }
+
+        for i in 0..<reorderQueue.count {
+            let index = reorderQueue[i]
+            // The slot may have been freed, or freed and handed to a new
+            // node, since it was queued. `createNode` clears the flag it
+            // would otherwise inherit, so both are caught here.
+            if flags[index].contains(.Live) && flags[index].contains(.ChildOrderStale) {
+                rebuildChildOrder(index)
+            }
+        }
+
+        reorderQueue.removeAll(keepingCapacity: true)
+    }
+
+    // Builds one container's list of items: its children, each
+    // `contents` box among them replaced by its own children, in
+    // order-modified document order over those items (§ 5.4). A
+    // `contents` box's own `order` is not read, as it is not an item, and
+    // nor is that of a block's children, a table's rows or a row's cells:
+    // § 5.4 is of flex and grid items, and `order` has no effect elsewhere.
+    private fn rebuildChildOrder(_ index: Int) {
+        flags[index] = flags[index] & ~LayoutNodeState.ChildOrderStale
+        if styles[index].display == .Contents && index != passRoot {
+            // Its children are its container's items, in that list.
+            releaseOrderedBlock(index)
+            return
+        }
+
+        // The items in document order, into each `contents` box as it is
+        // met, the boxes open and where it is in each on `walkStack`.
+        orderScratch.removeAll(keepingCapacity: true)
+        var flattened = false
+        var ordered = false
+        let sorts = LayoutTree.ordersItems(styles[index].display)
+        let base = walkStack.count
+        var node = index
+        var i = 0
+        while true {
+            if i < links[node].childCount {
+                let child = documentChildAt(node, i)
+                i += 1
+                listSteps += 1
+                if styles[child].display == .Contents {
+                    flattened = true
+                    walkStack.append(LayoutTree.resume(node, i))
+                    node = child
+                    i = 0
+                } else {
+                    ordered = ordered || (sorts && styles[child].order != 0)
+                    orderScratch.append(child)
+                }
+            } else if walkStack.count > base {
+                let resume = walkStack.removeLast()
+                node = LayoutTree.resumeNode(resume)
+                i = LayoutTree.resumeChild(resume)
+            } else {
+                break
+            }
+        }
+
+        if LayoutTree.holdsTableParts(styles[index].display) && wrapRuns(index) {
+            flattened = true
+        }
+
+        let count = orderScratch.count
+        if !flattened && !ordered {
+            // Every item defaulted and none is inside a `contents` box, so
+            // the list IS the document's and the block would be a copy of
+            // one that already exists. Giving it back is what makes
+            // `order: 0` on the last styled item cost nothing afterwards.
+            releaseOrderedBlock(index)
+            return
+        }
+
+        // Sorted in the scratch and copied in, rather than sorted in
+        // place: the arena holds every child list in one buffer, and the
+        // library's `sort` is the STABLE one, which is what keeps two
+        // items of the same ordinal group in the document order § 5.4
+        // asks for. An unstable sort would leave them in whichever
+        // arrangement the partitioning happened to reach — the classic
+        // bug in this property, and one that hides until a list is long
+        // enough to take the quicksort path.
+        if ordered && count > 1 {
+            orderScratch.sort(by: { left, right in self.styles[left].order < self.styles[right].order })
+        }
+
+        keepItems(index, orderScratch, 0, count)
+    }
+
+    // Makes some of these a container's items, those from one place to
+    // before another.
+    private fn keepItems(_ index: Int, _ items: Int[], _ from: Int, _ to: Int) {
+        // At least one entry, so that a container whose only children are
+        // empty `contents` boxes still has a block saying it has no items.
+        let count = to - from
+        ensureOrderedCapacity(index, count.max(other: 1))
+        let offset = orderedChildren[index].offset
+        for j in 0..<count {
+            children.set(offset, j, items[from + j])
+        }
+
+        orderedChildren[index].count = count
+        layoutChildOffsets[index] = offset
+    }
+
+    // Wraps the runs among the items of a table or a row in `orderScratch`.
+    // Whether there were any.
+    private fn wrapRuns(_ index: Int) -> Bool {
+        let items = orderScratch
+        let part = styles[index].display == .Table ? Display.TableRow : .TableCell
+        var wrapped = false
+        orderScratch.removeAll(keepingCapacity: true)
+        var at = 0
+        while at < items.count {
+            if !joinsRun(items[at], part) {
+                orderScratch.append(items[at])
+                at += 1
+                continue
+            }
+
+            // To the last of them: a box out of flow, or one that is not
+            // shown, is in a run where it is between two of it.
+            var end = at + 1
+            var holdsCell = styles[items[at]].display == .TableCell
+            var next = end
+            while next < items.count && (isAside(items[next]) || styles[items[next]].display != part) {
+                if joinsRun(items[next], part) {
+                    end = next + 1
+                    holdsCell = holdsCell || styles[items[next]].display == .TableCell
+                }
+
+                next += 1
+            }
+
+            wrapped = true
+            orderScratch.append(makeAnonymousBox(index, holdsCell ? .TableRow : .TableCell, items, at, end))
+            at = end
+        }
+
+        if !wrapped {
+            return false
+        }
+
+        // The rows made here have runs of their own.
+        let own = orderScratch
+        for item in own where styles[item].display == .TableRow && isAnonymous(item) {
+            orderScratch.removeAll(keepingCapacity: true)
+            for i in 0..<orderedChildren[item].count {
+                orderScratch.append(childAt(item, i))
+            }
+
+            if wrapRuns(item) {
+                keepItems(item, orderScratch, 0, orderScratch.count)
+            }
+        }
+
+        orderScratch.removeAll(keepingCapacity: true)
+        orderScratch.append(contentsOf: own)
+        return true
+    }
+
+    private fn isAside(_ index: Int) -> Bool =>
+        styles[index].positionType == .Absolute || styles[index].display == .None
+
+    private fn joinsRun(_ index: Int, _ part: Display) -> Bool => !isAside(index) && styles[index].display != part
+
+    private fn makeAnonymousBox(_ container: Int, _ display: Display, _ items: Int[], _ from: Int, _ to: Int) -> Int {
+        let index = createNode().index
+        styles[index].display = display
+        styles[index].positionType = .Static
+        // Its items are in no child list, and it is not to be taken for a box
+        // with nothing in it, which is as wide whatever it is offered.
+        results[index].sizesForContentAlone = false
+        count(styles[index], 1)
+        regroupingCount += 1
+        links[index].parent = container
+        anonymousBoxes.insert(index)
+        flags[container] = flags[container] | .IsSettledApart
+        dirtyHolders.insert(container)
+        if anonymousHolders.count < capacity {
+            anonymousHolders.append(repeating: -1, count: capacity - anonymousHolders.count)
+        }
+
+        for i in from..<to {
+            anonymousHolders[items[i]] = index
+            if floatCount > 0 {
+                floatMarks.note(items[i])
+            }
+        }
+
+        keepItems(index, items, from, to)
+        settleAnonymousBox(index, container)
+        return index
+    }
+
+    fn isAnonymous(_ index: Int) -> Bool => anonymousBoxes.contains(index)
+
+    // Lets go of the anonymous boxes among a container's items, with its list
+    // of them, and of its own items where it is one.
+    private fn releaseAnonymousBoxes(_ container: Int) {
+        let isOne = isAnonymous(container)
+        if styles[container].display != .Contents {
+            flags[container] = flags[container] & ~LayoutNodeState.IsSettledApart
+        }
+
+        if floatCount > 0 {
+            floatMarks.noteLoss(container)
+        }
+
+        // The list itself and not `childAt`, which reads the document's by
+        // now where a child was put in, taken out or moved.
+        let offset = orderedChildren[container].offset
+        for i in 0..<orderedChildren[container].count {
+            // One that was destroyed may be another node by now.
+            let item = children.at(offset, i)
+            if isOne && anonymousHolders[item] == container {
+                anonymousHolders[item] = -1
+                if floatCount > 0 {
+                    floatMarks.note(item)
+                }
+            }
+
+            if isAnonymous(item) && links[item].parent == container {
+                destroy(item)
+                anonymousBoxes.remove(item)
+                regroupingCount -= 1
+            }
+        }
+    }
+
+    // Before a pass: what an anonymous box inherits (§ 17.2.1), and its
+    // container's mark, in each container that was marked dirty: marking goes
+    // up by the document, past them. Nothing else changes either.
+    //
+    // A container that is still dirty after this pass, as it was not laid
+    // out in it, is not marked again by a change in it, so it is looked at
+    // before the next one too.
+    @inline(never)
+    fn settleAnonymousBoxes() {
+        dropCleanHolders()
+        for container in dirtyHolders {
+            settleItems(container)
+        }
+    }
+
+    // Leaves only the containers that are dirty still. After a pass too, so
+    // that the next does not go over what this one made or laid out.
+    @inline(never)
+    fn dropCleanHolders() {
+        var left: Set<Int> = Set()
+        for index in dirtyHolders {
+            settleStepCount += 1
+            // The table or the row, round the row that may be made in it.
+            var container = index
+            while isAnonymous(container) {
+                container = links[container].parent
+            }
+
+            if container >= 0 && flags[container].contains([.Live, .Dirty]) && flags[index].contains([.Live, .IsSettledApart]) {
+                left.insert(container)
+            }
+        }
+
+        dirtyHolders = left
+    }
+
+    var hasDirtyHolders: Bool => !dirtyHolders.isEmpty
+
+    // Settles the anonymous boxes among a dirty container's items, and those
+    // in a row made in it.
+    private fn settleItems(_ container: Int) {
+        if !hasOrderedBlock(container) {
+            return
+        }
+
+        for i in 0..<orderedChildren[container].count {
+            settleStepCount += 1
+            let index = childAt(container, i)
+            if !isAnonymous(index) || links[index].parent != container {
+                continue
+            }
+
+            settleAnonymousBox(index, container)
+            flags[index] = flags[index] | .Dirty
+            results[index].computedFlexBasis = .nan
+            results[index].clearMinContentSizes()
+            if styles[index].display == .TableRow {
+                settleItems(index)
+            }
+        }
+    }
+
+    private fn settleAnonymousBox(_ index: Int, _ container: Int) {
+        styles[index].textAlign = styles[container].textAlign
+        if !struts.isEmpty {
+            struts[index] = struts[container]
+        }
+
+        if !writingModes.isEmpty {
+            // Counted, as it is taken off the count when the box goes.
+            let mode = writingModes[container]
+            if floatCount > 0 && writingModes[index] != mode {
+                floatMarks.note(index)
+            }
+
+            if mode.isVertical {
+                verticalCount += writingModes[index].isVertical ? 0 : 1
+                writingModes[index] = mode
+            } else if writingModes[index].isVertical {
+                forgetWritingMode(index)
+            }
+        }
+
+        vertical?.inherit(index, from: container)
+        if !lineBoxStyles.isEmpty {
+            lineBoxStyles[index].inherit(lineBoxStyles[container])
+        }
+
+        flags[index] = flags[index] | (flags[container] & (.MayHoldAbsolute | .MayHoldVertical))
+    }
+
+    var hasAnonymousBoxes: Bool => !anonymousBoxes.isEmpty
+
+    // How far from the box its document parent is in, or is, an item of an
+    // anonymous box has its place counted from: where the box is, and the one
+    // that is in. Of the root of a pass, which is placed by itself, nothing.
+    @inline(never)
+    fn anonymousOffset(_ index: Int) -> (left: F32, top: F32) {
+        var left: F32 = 0
+        var top: F32 = 0
+        var holder = index == passRoot ? -1 : anonymousHolders[index]
+        while holder >= 0 {
+            left += results[holder].position[Edge.Left.slot]
+            top += results[holder].position[Edge.Top.slot]
+            let around = links[holder].parent
+            holder = isAnonymous(around) ? around : -1
+        }
+
+        return (left: left, top: top)
+    }
+
+    private fn ensureOrderedCapacity(_ index: Int, _ count: Int) {
+        if orderedChildren.isEmpty {
+            orderedChildren.append(repeating: OrderedChildren(), count: capacity)
+        }
+
+        while orderedChildren[index].capacity < count {
+            // A live count of zero: nothing in the old block is worth
+            // copying, since every id is about to be written over from
+            // the document one.
+            let grown = children.grow(orderedChildren[index].offset, 0, orderedChildren[index].capacity)
+            orderedChildren[index].offset = grown.offset
+            orderedChildren[index].capacity = grown.capacity
+        }
+    }
+
+    fn releaseOrderedBlock(_ index: Int) {
+        if orderedChildren.isEmpty {
+            return
+        }
+
+        if !anonymousBoxes.isEmpty && orderedChildren[index].offset >= 0 {
+            releaseAnonymousBoxes(index)
+        }
+
+        children.free(orderedChildren[index].offset, orderedChildren[index].capacity)
+        orderedChildren[index] = OrderedChildren()
+        layoutChildOffsets[index] = links[index].childOffset
+    }
+}
