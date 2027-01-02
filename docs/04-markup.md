@@ -267,6 +267,8 @@ component hands on an event of one inside it, with no function between:
 
 `bind:property` sets the property from a value and writes the value back when
 the control changes it. `change:property` calls a function with the new value.
+On a component's tag both take its parameters as well: a `change:` is called with
+what the component itself writes to the parameter, not with what the tag gives it.
 
 ```xml
 <search>
