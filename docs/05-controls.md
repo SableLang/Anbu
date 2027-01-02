@@ -161,7 +161,7 @@ heading is translated.
 | `<DataGrid>` | `data-grid` | `itemCount`, `allowsMultiple`, `frozenColumns` |
 | `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isFilling`, `isSortable`, `isResizable`, `isHidden` |
 | `<DockPanel>` | `dock-panel` | `title`, `isClosable`, `icon` |
-| `<DockingHost>` | `docking-host` |  |
+| `<DockingHost>` | `docking-host` | `keepsPlaces` |
 | `<KeyBindingsView>` | `keybindings-view` |  |
 | `<MarkdownView>` | `markdown-view` | `markdown` |
 | `<ProblemsView>` | `problems-view` |  |
