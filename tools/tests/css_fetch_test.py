@@ -237,6 +237,16 @@ class CssFetchTest(unittest.TestCase):
         self.assertNotEqual(self.fetch().returncode, 0)
         self.assertEqual({file.name: file.read_bytes() for file in self.out.iterdir()}, before)
 
+    def test_a_clone_that_could_not_be_made_is_not_left(self):
+        tools = self.root / "bin"
+        tools.mkdir()
+        (tools / "git").write_text("#!/bin/sh\necho no developer tools >&2\nexit 1\n")
+        (tools / "git").chmod(0o755)
+        done = self.fetch(PATH=f"{tools}:{self.environment['PATH']}")
+        self.assertEqual(done.returncode, 1)
+        self.assertFalse((self.out / "wpt").exists())
+        self.fetched()
+
     def test_help_says_what_becomes_of_the_clone(self):
         done = self.fetched("--help")
         self.assertIn("--keep", done.stdout)

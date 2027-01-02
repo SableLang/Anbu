@@ -109,6 +109,8 @@ export ANBU_CLONE
 # The clone's own '.git' says that it was made here, and whether it is to be
 # kept: 'kept' or 'temporary'. Nothing without that file is touched.
 marker=$clone/.git/made-by-anbu-fetch
+# Whether this run made the folder, for the time before the marker is there.
+made=0
 new=
 
 cleanup() {
@@ -116,6 +118,9 @@ cleanup() {
     trap - EXIT HUP INT TERM
     if [ -n "$new" ]; then
         rm -rf "$new"
+    fi
+    if [ "$made" -eq 1 ] && [ ! -f "$marker" ]; then
+        rm -rf "$clone"
     fi
     # The cases are extracted; the clone is 300 MB of HTML nobody reads again.
     if [ -f "$marker" ] && [ "$(cat "$marker")" = temporary ]; then
@@ -139,6 +144,7 @@ if [ -f "$marker" ]; then
 else
     echo "fetch.sh: cloning web-platform-tests (blobless, sparse) into $clone"
     mkdir "$clone"
+    made=1
     git init --quiet "$clone"
     echo temporary > "$marker"
     git -C "$clone" remote add origin https://github.com/web-platform-tests/wpt.git
