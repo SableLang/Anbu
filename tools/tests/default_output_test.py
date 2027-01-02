@@ -3,6 +3,7 @@ the script's own, whatever folder it is run from."""
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,21 @@ class DefaultOutput(unittest.TestCase):
                 )
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertIn(f"default: {place}", done.stdout)
+
+    def test_the_help_says_what_each_does_and_its_defaults(self):
+        for script in sorted(SCRIPTS.glob("*/*.py")):
+            with self.subTest(script.relative_to(SCRIPTS).as_posix()):
+                done = subprocess.run(
+                    [sys.executable, "-I", "-X", "utf8", str(script), "--help"],
+                    cwd=self.elsewhere, env={**os.environ, "COLUMNS": "1000"}, capture_output=True, text=True, encoding="utf-8",
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                description = done.stdout.split("\n\n")[1]
+                self.assertRegex(description, r"^[A-Z].*[.)]$")
+                for option, said in re.findall(r"^  (--\S+)((?:.*)(?:\n {3,}.*)*)", done.stdout, re.M):
+                    self.assertRegex(said, r"(?:  |\n)\s*\S", f"{option} says what it is")
+                    if option == "--out":
+                        self.assertIn("default", said)
 
     @unittest.skipIf(os.name == "nt", "the scripts are shell scripts, run on Linux and macOS")
     @unittest.skipIf(shutil.which("git") is None, "git is not installed")

@@ -75,7 +75,7 @@ def record(folder, drawn):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     browser.add_argument(parser)
     parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "golden", "chrome"), help="the folder to write (default: %(default)s)")
     parser.add_argument("names", nargs="*", metavar="NAME", help="the pictures to draw (default: all): " + ", ".join(scene[0] for scene in SCENES))

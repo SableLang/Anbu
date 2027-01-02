@@ -89,9 +89,9 @@ def assemble(tables):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--cache", default=os.path.join(ROOT, "tools", "conformance", "data", "fonts"))
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts", "SableTestVert.otf"))
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--cache", default=os.path.join(ROOT, "tools", "conformance", "data", "fonts"), help="the folder the original is kept in (default: %(default)s)")
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts", "SableTestVert.otf"), help="the file to write (default: %(default)s)")
     args = parser.parse_args()
 
     if shutil.which("hb-subset") is None:

@@ -672,7 +672,7 @@ def digest(files):
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT, help="the folder to write (default: %(default)s)")
     args = parser.parse_args(argv)
     out = args.out.resolve()
     fonts = out / "fonts"

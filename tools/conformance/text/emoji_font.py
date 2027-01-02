@@ -306,8 +306,8 @@ def symbols():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Make the test fonts of emoji.")
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts"))
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts"), help="the folder to write (default: %(default)s)")
     out = parser.parse_args().out
     for name, data in (("AnbuTestEmoji.ttf", emoji()), ("AnbuTestSymbols.ttf", symbols())):
         download.replace(os.path.join(out, name), data)

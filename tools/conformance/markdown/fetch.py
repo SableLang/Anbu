@@ -94,8 +94,8 @@ def run():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT, help="the folder to write (default: %(default)s)")
     parser.add_argument("--run", action="store_true", help="run MarkdownConformanceTests afterwards and list what fails")
     arguments = parser.parse_args()
     if arguments.run and arguments.out.resolve() != DEFAULT_OUT:
