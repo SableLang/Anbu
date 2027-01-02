@@ -19,7 +19,7 @@
 | `tools/conformance/` | the scripts that fetch and run the conformance suites |
 | `tools/bench/` | the benchmarks workflow's report |
 | `tools/terminal/` | the script that records the terminal's test sessions |
-| `tools/symbols/` | the script that writes the icons of `Anbu.Symbols` |
+| `tools/symbols/` | the script that writes the icons of `Anbu.Symbols`; `--check` downloads the release and compares |
 | `tools/check-*.py` | what CI asks of the tree itself: a file for each type, and its tests and example (`check-type-files.py`), a reach for each golden (`check-golden-reaches.py`) |
 | `tools/spelling/` | US spelling: `us.py` lists and respells what is not (see [Spelling](#spelling)); its tests are run with `python3 -I tools/spelling/us_tests.py` |
 | `tools/tests/` | the tests of the other scripts: `python3 -I -m unittest discover -s tools/tests -p '*_test.py'` |

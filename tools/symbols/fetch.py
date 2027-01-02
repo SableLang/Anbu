@@ -29,6 +29,7 @@ Python 3's standard library only.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import pathlib
@@ -43,6 +44,13 @@ URL = "https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz"
 SHA256 = "de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef"
 LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0.txt"
 LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+# What it writes: the tests hold the committed files to these, as nobody edits
+# them. They change with the release.
+WRITTEN = {
+    "MaterialDesignIcons.tsv": "c68cb4dbdad09502c71b41cc6bc939a7db7b0b44445dffd5679fc3d1491772b3",
+    "MaterialDesignIcons.LICENSE": "3bae6305bcaa6d10219b999f65c342034c2d40b1c0e8567fa08605e73ccba829",
+    "Apache-2.0.LICENSE": LICENSE_SHA256,
+}
 OUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "Symbols"
 
 # Every file of the release is this and nothing else; one that is not stops
@@ -112,6 +120,8 @@ def main() -> None:
             download.replace(path, data)
         lines = data.count(b"\n")
         print(f"{name}: {len(data):,} bytes, {lines:,} lines")
+        if (made := hashlib.sha256(data).hexdigest()) != WRITTEN[name]:
+            print(f"{name}: its SHA-256 is {made}: WRITTEN in this script has another", file=sys.stderr)
 
 
 if __name__ == "__main__":

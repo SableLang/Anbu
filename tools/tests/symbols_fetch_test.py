@@ -56,7 +56,7 @@ class SymbolsFetch(unittest.TestCase):
     def run_it(self, *arguments):
         """What it ends with, none where it ran to its end."""
         given = ["fetch.py", "--archive", str(self.archive), "--license", str(self.license), *arguments]
-        with mock.patch("sys.argv", given), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("sys.argv", given), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             try:
                 fetch.main()
             except SystemExit as end:
@@ -69,6 +69,28 @@ class SymbolsFetch(unittest.TestCase):
         self.archive.unlink()
         self.assertRegex(self.run_it(), r"a\.tgz: No such file or directory$")
         self.assertEqual(list(self.out.iterdir()), [])
+
+    # ---- What is written ---------------------------------------------------
+
+    def test_the_committed_files_are_as_they_were_written(self):
+        for name, pin in {**fetch.WRITTEN, "Apache-2.0.LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"}.items():
+            with self.subTest(name):
+                data = (ROOT / "src" / "Symbols" / name).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), pin, "tools/symbols/fetch.py writes it, and nobody edits it")
+
+    def test_icons_are_sorted_with_their_words_once_and_none_deprecated(self):
+        made = fetch.digest(release(icon("b", ["Bee", "bee "], ["Insect"]), icon("a"), icon("old", deprecated=True), b="M1,1Z"))
+        self.assertEqual(made, {"MaterialDesignIcons.tsv": b"a\t\tM0,0Z\nb\tbee,insect\tM1,1Z\n", "MaterialDesignIcons.LICENSE": b"one\ntwo\n"})
+
+    def test_what_it_cannot_write_stops_it(self):
+        for given, said in [
+            (release(icon("a", ["x,y"])), "a: an alias or tag with a separator in it"),
+            (release(icon("a"), a='M0,0Z" /><path d="M1,1Z'), "a: not one path on a 24-square grid"),
+            (release(icon("A b")), "A b: not one path on a 24-square grid"),
+        ]:
+            with self.subTest(said), self.assertRaises(SystemExit) as end:
+                fetch.digest(given)
+            self.assertEqual(str(end.exception), said)
 
 
 if __name__ == "__main__":
