@@ -156,7 +156,7 @@ heading is translated.
 |---|---|---|
 | `<CodeDiffEditor>` | `code-diff-editor` | `sideBySide`, `hideUnchangedRegions`, `ignoreTrimWhitespace`, `showsReverts`, `contextLines`, `originalSource`, `modifiedSource`, `wordWrap`, `tokenizer`, `language`, `delay`, `budget`, `frameBudget`, `offFrameLines` |
 | `<CodeEditor>` | `code-editor` | `tabSize`, `autoIndent`, `autoFold`, `isReadOnly`, `source`, `buffer`, `tokenizer`, `language`, `accessibilitySupport`, `wordWrap`, `wordWrapColumn`, `wrappingIndent`, `dragAndDrop`, `bracketPairColors`, `insertSpaces`, `renderControlCharacters`, `tabMovesFocus`, `minimap`, `quickSuggestions`, `minimapSide`, `minimapScale`, `minimapCharacters`, `bracketPairGuides`, `smoothScrolling`, `cursorAnimation`, `lineNumbersMinChars`, `rulers`, `renderWhitespace`, `indentGuides`, `stickyScroll`, `stickyScrollLines`, `cursorStyle`, `cursorWidth`, `cursorBlinking`, `lineNumbers`, `glyphMargin`, `keepsPlaceholders`, `fitsRows`, `glyphHint`, `placeholder`, `completionReplaces`, `caretBlink` |
-| `<CodeMergeEditor>` | `code-merge-editor` | `showsBase`, `resultBetween` |
+| `<CodeMergeEditor>` | `code-merge-editor` | `showsBase`, `resultBetween`, `wordWrap`, `sources` |
 | `<CommandPalette>` | `command-palette` |  |
 | `<DataGrid>` | `data-grid` | `itemCount`, `allowsMultiple`, `frozenColumns` |
 | `<DataGridColumn>` | `data-grid-column` | `header`, `width`, `minimumWidth`, `isFilling`, `isSortable`, `isResizable`, `isHidden` |
