@@ -138,11 +138,31 @@ the files, an enum with `@markupCode` has them compiled, and
 has the syntax and the three lines, and
 [`examples/markup-code`](examples/markup-code) is a whole program.
 
+### In code
+
+A small view needs no file of its own. The functions of `Anbu.Views` make an
+element each, in the closure they are called in, and follow the signals they
+are given:
+
+```sable ignore
+let count = Signal(0)
+let view = mount(in: document.root) {
+    text("\(count.value) pressed")
+    button("Add", .Primary) { count.value += 1 }
+}
+```
+
+[Views in code](docs/09-views.md) has the rest, and
+[`examples/views`](examples/views) is a whole program.
+
 ## The pages
 
+- [Guidelines for applications](docs/10-guidelines.md): how to use the toolkit
+  well: which way to write a view, state, looks, tests
 - [Stylesheets](docs/03-styles.md): what is read, and what differs from a
   browser
 - [Markup](docs/04-markup.md): each construct with an example
+- [Views in code](docs/09-views.md): the functions, and when to use markup
 - [The controls](docs/05-controls.md): their tags and properties
 - [Charts](docs/06-charts.md): the kinds of series
 - [Utility classes](docs/08-utilities.md): `p-4`, `hover:bg-blue-500`, `@theme`
@@ -173,6 +193,7 @@ imports one (the compiler reports S3239 if one does).
 | `Anbu.Markup` | core | Anbu's element tree as a target of markup: the element-type registry, components, and the source generator that compiles a document's `@code` with the program | |
 | `Anbu.Draw` | core | the draw list, and a software back end over `Sable.Drawing` | new in this port |
 | `Anbu.Controls` | core | buttons, text boxes, selects, menus, dialogs, scroll views, virtualized rows and tiles | `Vixen.Ui.Controls` (49.9k) |
+| `Anbu.Views` | core | views written in code: a function for each element, conditions and lists that follow signals, binding both ways, utility classes | new in this port, after SwiftUI's way of writing a view |
 | `Anbu.Controls.Advanced` | extension | data grid, property grid, docking, tree, code editor, diff and merge editors, rich text editor, Markdown view, key bindings' view, problems view, command palette, terminal | `Vixen.Ui.Controls.Advanced` (35.1k) |
 | `Anbu.Symbols` | extension | a library of about 7,200 icons by name, with search: Material Design Icons, by Pictogrammers ([license](src/Symbols/MaterialDesignIcons.LICENSE), the [Apache License 2.0](src/Symbols/Apache-2.0.LICENSE) but for icons under licenses of their own, which it does not name; `SymbolLibrary.license` is both, for an application to show) | new in this port, after SF Symbols |
 | `Anbu.Terminal` | extension | a terminal's screen with no element: the VT/xterm parser, the cells, the scrollback, the bytes keys and the mouse make | new in this port |
