@@ -104,7 +104,7 @@ heading is translated.
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
-| `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
+| `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
 | `<OptionGroup>` | `option-group` | `label` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
@@ -118,9 +118,9 @@ heading is translated.
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
 | `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop`, `axes` |
-| `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
+| `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
 | `<Section>` | `section` | `title` |
-| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `isRevealed` |
+| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `isRevealed` |
 | `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<SegmentedControl>` | `segmented-control` | `value`, `isRequired`, `isReadOnly` |
 | `<Select>` | `select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `value` |
@@ -130,13 +130,13 @@ heading is translated.
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
 | `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
 | `<StatusBar>` | `status-bar` | `message` |
-| `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
+| `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<TabItem>` | `tab` | `label`, `icon` |
 | `<Tabs>` | `tabs` | `selectedIndex` |
-| `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
+| `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
 | `<TextBlock>` | `text` |  |
-| `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
+| `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
 | `<Toast>` | `toast` | `message`, `duration`, `action`, `icon` |
 | `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
