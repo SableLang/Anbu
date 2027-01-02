@@ -58,7 +58,7 @@ EXCEPTIONS = [
 
     # Names from outside.
     ("*", r"(?i)\b(?:dark|darkslate|dim|light|lightslate|slate)grey\b", "CSS's and SVG's colors"),
-    ("generators/AcssPropertyTable.sb", r"\bgrey\b", "CSS's color, in the table of them"),
+    ("generators/AcssPropertyTable.sb tools/conformance/layout/fetch.py", r"\bgrey\b", "CSS's color, in the table of them"),
     ("*", r"\b(?:aria-)?labelledby\b", "ARIA's attribute, by which the accessible tree is written too"),
     (".github/*", r"\bcancelled\(\)", "GitHub Actions' function"),
     ("src/Markup/ElementTypes.sb", r"\bContextualises\b", "a name of Vixen's"),

@@ -523,6 +523,13 @@ def yoga_parse_test(body):
         if not line or line.startswith("//") or YOGA_IGNORED_RE.match(line):
             continue
 
+        # Every layout has the one tree that is read here, so what is done to
+        # it after the first would be in that one too.
+        if current is not None:
+            for changes in (YOGA_NEW_RE, YOGA_INSERT_RE, YOGA_CONTEXT_RE, YOGA_MEASURE_RE, YOGA_STYLE_RE):
+                if changes.match(line):
+                    raise Unparsed("the tree is changed after a layout: %r" % line[:72])
+
         match = YOGA_NEW_RE.match(line)
         if match:
             name = match.group(1)
@@ -865,6 +872,8 @@ def xml_unescape(text):
 
     if "&" not in text:
         return text
+    if "&" in TAFFY_ENTITY_RE.sub("", text):
+        raise Unparsed("an '&' that starts no entity")
     return TAFFY_ENTITY_RE.sub(one, text)
 
 
@@ -930,6 +939,24 @@ def taffy_dimension(text):
 
 def taffy_child_elements(element, name=None):
     return [c for c in element.children if name is None or c.name == name]
+
+
+# What an expected <node> says that a layout box does not hold.
+TAFFY_EXPECTED_IGNORED = {"scroll_width", "scroll_height", "resolved-rows", "resolved-columns"}
+
+
+def taffy_only(element, known, holds=()):
+    """Refuses an element that says more than is read of it: an attribute, a
+    child of another name where `holds` has any, or text."""
+    unknown = sorted(set(element.attrs) - set(known))
+    if unknown:
+        raise Unparsed("unknown attributes of <%s>: %s" % (element.name, ", ".join(unknown)))
+    if holds:
+        for child in element.children:
+            if child.name not in holds:
+                raise Unparsed("a <%s> in <%s>" % (child.name, element.name))
+    if element.text.strip():
+        raise Unparsed("text in <%s>" % element.name)
 
 
 def taffy_viewport_axis(text):
@@ -1096,6 +1123,7 @@ def taffy_node_json(element, parent_direction, features):
 def taffy_expected_json(element, node_json):
     if element.name != "node":
         raise Unparsed("unknown expectation element <%s>" % element.name)
+    taffy_only(element, {"x", "y", "width", "height"} | TAFFY_EXPECTED_IGNORED)
     try:
         out = {
             "left": float(element.attrs["x"]),
@@ -1143,6 +1171,12 @@ def convert_taffy_case(path, source):
     expectations = taffy_child_elements(root, "expectations")
     if len(viewports) != 1 or len(inputs) != 1 or len(expectations) != 1:
         raise Unparsed("expected one each of <viewport>, <input>, <expectations>")
+    taffy_only(root, ("name", "use-rounding"), ("viewport", "input", "expectations"))
+    taffy_only(viewports[0], ("width", "height"))
+    if viewports[0].children:
+        raise Unparsed("an element in <viewport>")
+    taffy_only(inputs[0], ())
+    taffy_only(expectations[0], ())
 
     viewport = {
         "width": taffy_viewport_axis(viewports[0].attrs.get("width", "max-content")),
@@ -1410,7 +1444,28 @@ WPT_BORDER_STYLES = {
     "groove", "ridge", "inset", "outset",
 }
 
-WPT_COLOR_RE = re.compile(r"^(?:#[0-9A-Fa-f]+|[A-Za-z]+|(?:rgb|hsl)a?\([^()]*\))$")
+WPT_COLOR_RE = re.compile(r"^(?:#[0-9A-Fa-f]+|(?:rgb|hsl)a?\([^()]*\))$")
+# The names of CSS Color 4 § 6.1, and the two keywords beside them.
+WPT_COLOR_NAMES = set("""
+    aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue
+    blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk
+    crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki
+    darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen
+    darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue
+    dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite
+    gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki
+    lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan
+    lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen
+    lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen
+    magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen
+    mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream
+    mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid
+    palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum
+    powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown
+    seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen
+    steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow
+    yellowgreen transparent currentcolor
+""".split())
 
 # One compound selector: a type, then ids, classes and `:nth-child(<n>)`.
 WPT_SELECTOR_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*|\*)?((?:[.#][A-Za-z_][\w-]*|:nth-child\(\d+\))*)$")
@@ -1473,6 +1528,13 @@ class WptDocument(html.parser.HTMLParser):
         self.links = []
         self.in_style = False
         self.in_script = False
+        self.in_title = False
+
+    def handle_startendtag(self, tag, attrs):
+        # HTML passes over the '/': the element is open until it is closed.
+        if tag in ("style", "script", "title"):
+            raise Unparsed("a <%s/>" % tag)
+        self.handle_starttag(tag, attrs)
 
     def handle_starttag(self, tag, attrs):
         attrs = {k: (v if v is not None else "") for k, v in attrs}
@@ -1493,6 +1555,11 @@ class WptDocument(html.parser.HTMLParser):
             if "stylesheet" in attrs.get("rel", "").split():
                 self.links.append(attrs.get("href", ""))
             return
+        if tag == "body" and self.body is not None:
+            # One that content opened already, which stays as it is but for
+            # the attributes it lacks.
+            self.body.attrs = {**attrs, **self.body.attrs}
+            return
         if tag == "body":
             self.body = WptElement("body", attrs, self.html)
             self.stack = [self.body]
@@ -1502,6 +1569,7 @@ class WptDocument(html.parser.HTMLParser):
                 self.html.attrs = attrs
                 return
             if tag in ("head", "meta", "title"):
+                self.in_title = tag == "title"
                 return
             # Content before an explicit <body>: HTML opens the body for it.
             self.body = WptElement("body", {}, self.html)
@@ -1519,6 +1587,8 @@ class WptDocument(html.parser.HTMLParser):
         if tag == "script":
             self.in_script = False
             return
+        if tag == "title":
+            self.in_title = False
         if tag in ("body", "html"):
             return
         # Close the innermost open element of this name (HTML's p and li
@@ -1533,7 +1603,15 @@ class WptDocument(html.parser.HTMLParser):
             self.sheets[-1] += data
         elif self.in_script:
             self.scripts[-1] += data
-        elif self.stack:
+        elif self.in_title:
+            return
+        elif not self.stack:
+            if data.strip():
+                # It opens the body, as a box before one does.
+                self.body = WptElement("body", {}, self.html)
+                self.body.text = data
+                self.stack = [self.body]
+        else:
             parent = self.stack[-1]
             parent.text += data
             if parent.children:
@@ -1799,7 +1877,7 @@ def wpt_border(value):
             style = token
         elif token in WPT_BORDER_WIDTHS or re.match(r"[-+.\d]", token):
             width = token
-        elif not WPT_COLOR_RE.match(token):
+        elif token.lower() not in WPT_COLOR_NAMES and not WPT_COLOR_RE.match(token):
             raise Unparsed("border: %s" % value)
     return width, style
 
@@ -1904,9 +1982,15 @@ def wpt_style(declared, direction="ltr", mode="horizontal-tb", display="block"):
             if '"' in value or "'" in value:
                 raise Unparsed("grid-template: %s" % value)
             rows, slash, columns = wpt_grid_string(value).partition("/")
-            style["gridTemplateRows"] = rows.strip()
             if slash:
+                style["gridTemplateRows"] = rows.strip()
                 style["gridTemplateColumns"] = columns.strip()
+            elif rows.strip().lower() == "none":
+                # Neither, whatever was declared before it.
+                style.pop("gridTemplateRows", None)
+                style.pop("gridTemplateColumns", None)
+            else:
+                raise Unparsed("grid-template: %s" % value)
         elif name in ("grid-column", "grid-row"):
             key = "gridColumn" if name == "grid-column" else "gridRow"
             start, slash, end = value.partition("/")
@@ -2028,6 +2112,11 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
     wpt_features(style, features)
 
     expected = {}
+
+    def expect(side, number):
+        if expected.setdefault(side, number) != number:
+            raise Unparsed("two assertions put its %s edge at %g and at %g" % (side, expected[side], number))
+
     for attribute, value in element.attrs.items():
         if not attribute.startswith("data-") or attribute in ("data-description",):
             continue
@@ -2056,7 +2145,7 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
                 continue
             else:
                 raise Unparsed("%s is measured from a box that is not its parent" % attribute)
-            expected[side] = number
+            expect(side, number)
         elif attribute == "data-expected-width":
             expected["width"] = number
         elif attribute == "data-expected-height":
@@ -2079,7 +2168,7 @@ def wpt_node(element, rules, parent, features, offset_base=None, font=WPT_DEFAUL
             if padding["unit"] != UNIT_POINT:
                 raise Unparsed("a used margin inside a percentage padding")
             # `right` is from the parent's right border edge to the box's.
-            expected[side] = parent_border[side] + padding["value"] + number
+            expect(side, parent_border[side] + padding["value"] + number)
 
     node = {"style": style}
     if measure is not None:
