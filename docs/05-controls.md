@@ -120,10 +120,10 @@ heading is translated.
 | `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop`, `axes` |
 | `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
 | `<Section>` | `section` | `title` |
-| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value` |
+| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `value`, `isRevealed` |
 | `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<SegmentedControl>` | `segmented-control` | `value`, `isRequired`, `isReadOnly` |
-| `<Select>` | `select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `value`, `placeholder` |
+| `<Select>` | `select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `value` |
 | `<Separator>` | `separator` | `orientation` |
 | `<Skeleton>` | `skeleton` |  |
 | `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `orientation`, `value`, `isIndeterminate`, `isRequired`, `isReadOnly` |
