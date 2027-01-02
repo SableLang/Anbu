@@ -29,11 +29,12 @@ and every control these too:
 | `on:` | Raised when |
 |---|---|
 | `click`, `dblclick` | a control is activated by a press or a key, or an element is tapped |
-| `openchanged` | an overlay or an expander opens or closes |
+| `openchanged` | an overlay or an expander opens or closes, or the first pane of a split view goes or comes back |
 | `closing` | Escape, a press outside or a dialog's close button is about to close an overlay, which a handler may refuse |
 | `toastclosed` | a toast goes away |
 | `submit` | a form is submitted, or Enter is pressed in a field |
 | `submitrefused` | a form is not submitted, because of fields that are not valid |
+| `fieldselectionchanged` | the caret of a text field, or the other end of its selection, is somewhere else |
 | `selectionchanged` | the selection of a multi-select, a tree or a grid changes |
 | `scrolled` | a scroll view moves |
 | `navigate` | a step of a breadcrumb is clicked |
@@ -89,7 +90,7 @@ heading is translated.
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `title`, `isExpanded` |
 | `<Form>` | `form` |  |
-| `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `orientation`, `value`, `warning`, `critical`, `direction`, `sweep` |
+| `<Gauge>` | `gauge` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `warning`, `critical`, `direction`, `sweep` |
 | `<GroupBox>` | `group-box` | `title` |
 | `<Icon>` | `icon` | `label`, `fillRule`, `viewBox`, `name`, `source`, `mirrors`, `art` |
 | `<IconButton>` | `icon-button` | `label`, `icon` |
@@ -98,45 +99,45 @@ heading is translated.
 | `<KeyValueRow>` | `key-value-row` | `label`, `value`, `isHeading` |
 | `<KeyboardShortcut>` | `kbd` | `chord` |
 | `<LabeledContent>` | `labeled-content` | `label`, `description` |
-| `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `orientation`, `value`, `warning`, `critical`, `direction`, `segments` |
+| `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `warning`, `critical`, `direction`, `segments` |
 | `<Link>` | `link` | `label`, `icon`, `href` |
 | `<Menu>` | `menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
-| `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
+| `<NumericInput>` | `numeric-input` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Option>` | `option` | `label`, `icon`, `value`, `isSelectedByDefault` |
 | `<OptionGroup>` | `option-group` | `label` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
 | `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
-| `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `orientation`, `value`, `isIndeterminate` |
+| `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
 | `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `radius`, `deadZone` |
 | `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
-| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `low`, `high`, `isRequired`, `isReadOnly` |
+| `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `low`, `high`, `isRequired`, `isReadOnly` |
 | `<ScrollBar>` | `scrollbar` | `orientation`, `value`, `viewportSize`, `contentSize` |
 | `<ScrollView>` | `scroll-view` | `scrollTop`, `scrollLeft`, `isTabStop`, `axes` |
-| `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
+| `<SearchBox>` | `search-box` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value` |
 | `<Section>` | `section` | `title` |
-| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `isRevealed` |
+| `<SecureTextBox>` | `secure-textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value`, `isRevealed` |
 | `<Segment>` | `segment` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<SegmentedControl>` | `segmented-control` | `value`, `isRequired`, `isReadOnly` |
 | `<Select>` | `select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `value` |
 | `<Separator>` | `separator` | `orientation` |
 | `<Skeleton>` | `skeleton` |  |
-| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `orientation`, `value`, `isIndeterminate`, `isRequired`, `isReadOnly` |
+| `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `isIndeterminate`, `isRequired`, `isReadOnly` |
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
 | `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
 | `<StatusBar>` | `status-bar` | `message` |
-| `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
+| `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<TabItem>` | `tab` | `label`, `icon` |
 | `<Tabs>` | `tabs` | `selectedIndex` |
-| `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
+| `<TextArea>` | `textarea` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value` |
 | `<TextBlock>` | `text` |  |
-| `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `caretBlink`, `inputPurpose`, `value` |
+| `<TextBox>` | `textbox` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value` |
 | `<Toast>` | `toast` | `message`, `duration`, `action`, `icon` |
 | `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
