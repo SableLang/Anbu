@@ -2147,10 +2147,12 @@ def convert_wpt_case(path, source):
             margins[name[7:]] = wpt_body_margin(value)
         elif name in ("padding",) and all(wpt_length(t, name)["value"] == 0 for t in value.split()):
             continue
+        elif name == "direction" and value.strip().lower() in ("ltr", "rtl"):
+            continue
         elif name not in WPT_PAINT_ONLY:
             raise Unparsed("the body's '%s'" % name)
 
-    direction = declared.get("direction", "ltr")
+    direction = declared.get("direction", "ltr").strip().lower()
     features = {"block"}
     root_style = dict(WPT_DEFAULTS)
     root_style["width"] = point(WPT_VIEWPORT_WIDTH - margins["left"] - margins["right"])

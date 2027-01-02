@@ -155,6 +155,14 @@ class Pages(unittest.TestCase):
         self.assertEqual(self.first(BOX, "html > body > div { width: 50px }")["style"]["width"], fetch.point(50))
         self.assertEqual(self.first(BOX, "body:nth-child(2) > div { width: 50px }")["style"]["width"], fetch.point(50))
 
+    def test_the_direction_of_the_body_is_the_page_s(self):
+        for written, direction in (("rtl", "rtl"), ("LTR", "ltr")):
+            case = page(BOX, "body { direction: %s }" % written)
+            self.assertEqual(case["direction"], direction, case.get("note"))
+            self.assertNotIn("note", case)
+        self.assertEqual(page(BOX)["direction"], "ltr")
+        self.refused(page(BOX, "body { direction: inherit }"), "the body's 'direction'")
+
     def test_a_type_selector_ignores_case(self):
         self.assertEqual(self.first(BOX, "DIV { width: 50px }")["style"]["width"], fetch.point(50))
 
