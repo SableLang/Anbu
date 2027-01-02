@@ -1,0 +1,347 @@
+module Anbu.Markup.Core
+
+import Anbu.Reactive
+import Sable.Collections
+import Sable.Syntax
+import Sable.Text
+
+// Walks a parsed document once, resolving what each name means.
+struct MarkupBinder<Target: MarkupTarget> {
+    let tree: SyntaxTree
+    let types: Target
+    var diagnostics: Diagnostic[] = []
+    var component: String = ""
+    var tag: String = ""
+    var parameters: MarkupParameter[] = []
+    var events: MarkupDeclaredEvent[] = []
+    var injections: MarkupParameter[] = []
+    var styleSheets: String[] = []
+    var styleSpans: TextSpan[] = []
+    var globalStyleSpans: TextSpan[] = []
+    var globalStyleSheets: String[] = []
+    var exposesParts: Bool = false
+    var templateSlots: MarkupTemplateSlot[] = []
+    var loops: Int = 0
+
+    // The types that came with the document, by name (`ownTypes`).
+    var own: [String: MarkupParameterType] = [:]
+
+    // Where in 'parameters', 'events' or 'injections' each name of theirs
+    // is, and which it is in: by what is said of a second one of it.
+    var members: [String: (descriptor: DiagnosticDescriptor, at: Int)] = [:]
+
+    // Where each slot's name is in 'templateSlots'.
+    var slotPlaces: [String: Int] = [:]
+
+    // How many names it looked up among those declared before, or put aside
+    // for the other branch of a directive.
+    var nameSteps: Int = 0
+
+    // The names the 'ref's so far give elements that may be there together:
+    // an '@if''s 'else' and an '@switch''s sections begin from those before
+    // it. In the order they were added too, so that a branch's own are put
+    // aside without those before it being copied.
+    var refs: Set<String> = Set()
+    var refOrder: String[] = []
+
+    // How many elements the content being bound is inside: a '<template>'
+    // is written directly inside one, or at the top.
+    var inside: Int = 0
+
+    // How many '@if', '@for' and '@switch' it is inside of the element: a
+    // '<template>' in one is at no top.
+    var directives: Int = 0
+
+    // The '@code' bodies, in order, and where the first block is: looked
+    // up once every body is known, in the code compiled with the program.
+    var bodies: String[] = []
+    var codeSpan: TextSpan? = none
+    var compiled: MarkupCompiledCode? = none
+
+    // The document's expressions, each found in its compiled code once
+    // that is found; none where the program registered no compiled code.
+    // The names the markup around the expression being bound lets it read
+    // (`MarkupCompiledExpression.context(_:)`); whether an attribute's
+    // expressions are values, compiled, rather than the paths 'on:',
+    // 'bind:', 'change:' and 'ref' name; and the '@switch' whose pattern
+    // is being bound.
+    let table: MarkupExpressionTable = MarkupExpressionTable()
+    var contexts: String[] = []
+    var context: String = ""
+    var compiles: Bool = true
+
+    // The attribute being bound, where it names a handler or a signal.
+    var naming: String = ""
+
+    init(tree: SyntaxTree, types: Target) {
+        self.tree = tree
+        self.types = types
+        for diagnostic in tree.diagnostics {
+            diagnostics.append(diagnostic)
+        }
+    }
+
+    // Whether a '<style>' is written '<style global>': not scoped to the
+    // component whose document it is in (#447).
+    static fn isGlobal(_ style: StyleBlockSyntax) -> Bool {
+        for item in style.startTag.items {
+            if let attribute = item.asAttribute {
+                if attribute.name.text == "global" {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    mutating fn bind() -> MarkupDocument<Target> {
+        var nodes: MarkupNode<Target>[] = []
+        if let document = DocumentSyntax.cast(tree.root) {
+            own = ownTypes(document)
+            for directive in document.directives {
+                if let named = directive.asComponentDirective {
+                    component = named.name.text
+                } else if let tagged = directive.asTagDirective {
+                    tag = tagged.name.text
+                } else if let declared = directive.asParamDirective {
+                    parameter(declared)
+                } else if let declared = directive.asEventDirective {
+                    event(declared)
+                } else if let declared = directive.asInjectDirective {
+                    inject(declared)
+                }
+            }
+
+            nodes = content(document.content)
+        }
+
+        if !bodies.isEmpty {
+            compiled = types.registry.compiled(bodies, path: tree.path)
+            if compiled == none {
+                let named = tree.path.isEmpty ? "the document" : "'\(tree.path)'"
+                report(AxmlDiagnostics.codeNotCompiled, codeSpan!, [named])
+            }
+        }
+
+        resolveExpressions()
+
+        return MarkupDocument(self, nodes: nodes)
+    }
+
+    mutating fn report(_ descriptor: DiagnosticDescriptor, _ span: TextSpan, _ arguments: String[:] = []) {
+        diagnostics.append(Diagnostic(descriptor, tree.location(of: span), arguments))
+    }
+
+    // Adds text or an expression written among children to the nodes,
+    // joined to the text or interpolation before it, so that a run of text
+    // and expressions written one after another is one node and builds one
+    // text element: `<label>Size @x</label>` is the one paragraph `Size 12`,
+    // as a browser lays out a run of text, not two boxes side by side that
+    // each trim their own edge (#247). A run that holds an expression is an
+    // interpolation whose `run` holds its parts in order. The node before is
+    // grown in place, so a run costs one node and its parts.
+    static fn join(_ part: MarkupPart, _ span: TextSpan, to nodes: inout MarkupNode<Target>[]) {
+        if let last = nodes.last {
+            if last.kind == .Text || last.kind == .Interpolation {
+                last.span = TextSpan(start: last.span.start, length: span.start + span.length - last.span.start)
+                if last.kind == .Text && part.expression == none {
+                    last.text += part.text
+                    return
+                }
+
+                if last.run == none {
+                    var run = MarkupValue()
+                    run.parts.append(MarkupPart(text: last.text, expression: last.expression))
+                    last.run = run
+                    last.kind = .Interpolation
+                    last.text = ""
+                    last.expression = none
+                }
+
+                // In place: a copy of the run would copy its parts for each
+                // one added.
+                last.run!.parts.append(part)
+                last.run!.span = last.span
+                return
+            }
+        }
+
+        if let expression = part.expression {
+            let node = MarkupNode<Target>(.Interpolation, span)
+            node.expression = expression
+            nodes.append(node)
+        } else {
+            let node = MarkupNode<Target>(.Text, span)
+            node.text = part.text
+            nodes.append(node)
+        }
+    }
+
+    mutating fn content(_ list: SyntaxList<ContentSyntax>, inElement: Bool = false) -> MarkupNode<Target>[] {
+        var nodes: MarkupNode<Target>[] = []
+        for item in list {
+            if let element = item.asElement {
+                if let node = self.element(element, placed: inElement || (inside == 0 && directives == 0)) {
+                    if !inElement && !node.slot.isEmpty {
+                        // Its parent is asked for a slot by what is written
+                        // directly in it alone.
+                        report(AxmlDiagnostics.misplacedSlot, node.wired().slotSpan, [node.slot])
+                    }
+
+                    nodes.append(node)
+                }
+            } else if let text = item.asText {
+                MarkupBinder.join(MarkupPart(text: MarkupBinder.literal(text), expression: none), text.node.span, to: &nodes)
+            } else if let interpolation = item.asInterpolation {
+                if let expression = self.expression(interpolation.expression) {
+                    MarkupBinder.join(MarkupPart(text: "", expression: expression), interpolation.node.span, to: &nodes)
+                }
+            } else if let branch = item.asIf {
+                if let node = self.branch(branch) {
+                    nodes.append(node)
+                }
+            } else if let loop = item.asFor {
+                if let node = self.loop(loop) {
+                    nodes.append(node)
+                }
+            } else if let choice = item.asSwitch {
+                if let node = self.choice(choice) {
+                    nodes.append(node)
+                }
+            } else if let rows = item.asRows {
+                if !inElement {
+                    report(AxmlDiagnostics.rowsNotInElement, rows.keyword.span)
+                } else if let node = self.rows(rows) {
+                    nodes.append(node)
+                }
+            } else if let block = item.asCodeBlock {
+                code(block)
+            } else if let style = item.asStyleBlock {
+                if let body = style.body {
+                    if MarkupBinder.isGlobal(style) {
+                        globalStyleSheets.append(body.text)
+                        globalStyleSpans.append(body.span)
+                    } else {
+                        styleSheets.append(body.text)
+                        styleSpans.append(body.span)
+                    }
+                }
+            }
+            // What the parser skipped has its diagnostic already.
+        }
+
+        return nodes
+    }
+
+    // An '@code' block: its body kept, to be looked up with the others. An
+    // empty body is no code, as Anbu's generator reads it; one never closed
+    // has its diagnostic already.
+    mutating fn code(_ block: CodeBlockSyntax) {
+        guard let body = block.body else {
+            return
+        }
+
+        if body.text.isEmpty || block.closeBrace.isMissing {
+            return
+        }
+
+        if codeSpan == none {
+            codeSpan = block.keyword.span
+        }
+
+        bodies.append(body.text)
+    }
+
+    // An '@…' of the document. Where the attribute takes a path, the path
+    // — with no names where it is not one, which the caller says. Anywhere
+    // else,
+    // an expression compiled with the program, found in the document's
+    // code by `key` — its text, unless another is given — and the names
+    // around it, once the code is found (`resolveExpressions`).
+    mutating fn expression(_ token: SyntaxToken, key: String = "") -> MarkupInterpolation? {
+        if token.isMissing {
+            // The parser said what is missing.
+            return none
+        }
+
+        let written = token.text.trimmed()
+        if !compiles {
+            var path = MarkupInterpolation.path(written, token.span) ?? MarkupInterpolation(written: written, span: token.span)
+            if !naming.isEmpty {
+                name(&path)
+            }
+
+            return path
+        }
+
+        var expression = MarkupInterpolation(written: "", span: token.span)
+        expression.table = table
+        expression.index = table.add(key.isEmpty ? written : key, in: context, token.span, written: written)
+        return expression
+    }
+
+    // Whether a name is a '@param' or an '@inject' of a type of the
+    // program's, which no name around hides.
+    fn isTyped(_ name: String) -> Bool {
+        if isHidden(name) {
+            return false
+        }
+
+        guard let parameter = self.parameter(named: name, injected: true) else {
+            return false
+        }
+
+        return MarkupBinder<Target>.isTyped(parameter)
+    }
+
+    static fn isTyped(_ parameter: MarkupParameter) -> Bool {
+        let type = parameter.typeName
+        return parameter.valueType != none && !type.contains("MarkupScope") && !type.contains("any Any")
+    }
+
+    // Finds the document's expressions in its compiled code: the code
+    // found for its path or its '@code', else what was compiled for its
+    // expressions. Where none was, the document was not compiled (M323,
+    // said once); where one was and an expression is not in it, the
+    // expression was written since the program was built (M346).
+    mutating fn resolveExpressions() {
+        if table.isEmpty {
+            return
+        }
+
+        if compiled == none && bodies.isEmpty {
+            compiled = types.registry.compiled([], path: tree.path)
+            if compiled == none {
+                compiled = types.registry.compiled(expressions: table)
+            }
+        }
+
+        if let code = compiled {
+            // Found by the expressions, they are resolved in it already.
+            if table.code !== code {
+                _ = table.resolve(in: code)
+            }
+        }
+
+        // Said once where there is no code: of the first that needs it.
+        var said = compiled == none && !bodies.isEmpty
+        for at in 0..<table.entries.count {
+            if !table.isCompiled(at) {
+                let entry = table.entries[at]
+                if !entry.needed {
+                    // A path into the scope, where it is one.
+                    if entry.pathless {
+                        report(AxmlDiagnostics.notAPath, entry.span, [entry.written, entry.attribute])
+                    }
+                } else if compiled != none {
+                    report(AxmlDiagnostics.expressionNotCompiled, entry.span, [entry.written])
+                } else if !said {
+                    said = true
+                    let named = tree.path.isEmpty ? "the document" : "'\(tree.path)'"
+                    report(AxmlDiagnostics.codeNotCompiled, entry.span, [named])
+                }
+            }
+        }
+    }
+}
