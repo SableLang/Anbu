@@ -18,7 +18,7 @@ A test runner reads `index.json` once, filters on `features` while listing the
 tests, and then reads only the cases it will run -- rather than parsing the
 whole combined document once per test process.
 
-Run it from anywhere; paths are resolved against this script, not the cwd:
+Run it from anywhere: without --out it writes to tools/conformance/data/layout.
 
     python3 -I tools/conformance/layout/fetch.py
     python3 -I tools/conformance/layout/fetch.py --out /some/dir
@@ -2405,9 +2405,7 @@ def main(argv=None):
             "of floats and subgrids."
         ),
         epilog=(
-            "A relative --out is resolved against tools/conformance/, so the "
-            "default lands in tools/conformance/data/layout, which .gitignore "
-            "leaves out. Each suite is written twice: <out>/<suite>.json holds "
+            "The default of --out is in a folder .gitignore leaves out. Each suite is written twice: <out>/<suite>.json holds "
             "every case in one document, to read by hand, while "
             "<out>/<suite>/index.json plus <out>/<suite>/cases/<i>.json is the "
             "machine entry point, so a runner reads only the cases it runs. "
@@ -2419,12 +2417,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--out",
-        default=os.path.join("data", "layout"),
+        default=os.path.join(BASE_DIR, "data", "layout"),
         metavar="DIR",
-        help=(
-            "where the JSON goes; a relative path is resolved against "
-            "tools/conformance/ (default: data/layout)"
-        ),
+        help="where the JSON goes (default: %(default)s)",
     )
     parser.add_argument(
         "--suite",
@@ -2439,10 +2434,7 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    out_dir = args.out
-    if not os.path.isabs(out_dir):
-        out_dir = os.path.join(BASE_DIR, out_dir)
-    out_dir = os.path.normpath(out_dir)
+    out_dir = os.path.abspath(args.out)
     cache_dir = os.path.normpath(os.path.join(out_dir, "cache"))
 
     total = 0

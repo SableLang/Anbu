@@ -26,6 +26,7 @@ class DefaultOutput(unittest.TestCase):
 
     def test_the_python_scripts_say_a_whole_path(self):
         for script, place in {
+            "layout/fetch.py": SCRIPTS / "data" / "layout",
             "scales/fetch.py": SCRIPTS / "data" / "scales",
             "tailwind/fetch.py": SCRIPTS / "data" / "tailwind",
             "styling/properties.py": ROOT / "tests" / "Styling" / "CssProperties.txt",
