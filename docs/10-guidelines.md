@@ -96,6 +96,10 @@ another thread.
 - **Start from the theme:** `ControlTheme.install(in: document)`, or
   `document.theme = ControlTheme.dark`. Without one the controls have no colors
   of their own.
+- **Keep a sheet in an `.acss` file** beside the view and embed it, rather than
+  write it in a string: `static let sheet: String = #embed("sign-in.acss")`,
+  then `document.load(SignIn.sheet)`. Editors, `anbu check` and `anbu fmt` read
+  the file, and the program still carries it.
 - **Give the document fonts.** With none every text measures as empty. See
   [Fonts](../README.md#fonts).
 - **Remember that an element is a flex row** unless a sheet says otherwise:
