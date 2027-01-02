@@ -61,8 +61,8 @@ def fetch(out):
         section = str(example["section"]).replace("\t", " ").replace("\n", " ")
         lines.append(f"{number}\t{section}\t{escaped(example['markdown'])}\t{escaped(example['html'])}\n")
 
-    (out / "cases.tsv").write_text("".join(lines), encoding="utf-8", newline="\n")
-    (out / "REVISION").write_text(f"CommonMark {VERSION} {URL} {SHA256}\n", encoding="utf-8", newline="\n")
+    (out / "cases.tsv").write_bytes("".join(lines).encode("utf-8"))
+    (out / "REVISION").write_bytes(f"CommonMark {VERSION} {URL} {SHA256}\n".encode("utf-8"))
     print(f"CommonMark {VERSION}: {len(lines)} examples, sha256 {SHA256}, to {out}")
 
 

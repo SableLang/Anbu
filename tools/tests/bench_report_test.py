@@ -22,6 +22,7 @@ def result_line(name):
 KNOWN = '[[known-failure]]\nbench = "K.k"\nreason = "r"\nissue = "#1"\n'
 
 
+@unittest.skipIf(sys.version_info < (3, 11), "the script needs the TOML of Python 3.11")
 class BenchReportTest(unittest.TestCase):
     def report(self, results, log=(), status=0, baseline=None, targets="", more=()):
         """The report's exit status and text. Results are benchmarks, or the

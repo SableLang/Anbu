@@ -1,5 +1,7 @@
 """The scripts of the repository are written for Python 3.9, which Apple's
-command line tools give, whatever runs this test."""
+command line tools give, whatever runs this test: this is their syntax. What
+of its library they need is seen in CI, whose macOS job runs the other tests
+with it too. tools/bench/report.py alone asks for a newer one, and says so."""
 
 import ast
 import io

@@ -140,8 +140,8 @@ def white_space(sources, out):
         rows += cases
         not_read += others
         files.append(f"{name}\t{len(cases)}\t{others}\n")
-    (out / "white-space.tsv").write_text("".join(rows), encoding="utf-8", newline="\n")
-    (out / "white-space-files.tsv").write_text("".join(files), encoding="utf-8", newline="\n")
+    (out / "white-space.tsv").write_bytes("".join(rows).encode("utf-8"))
+    (out / "white-space-files.tsv").write_bytes("".join(files).encode("utf-8"))
     return len(rows), len(files), not_read
 
 

@@ -28,6 +28,8 @@ the files are not what it would write.
 Python 3's standard library only.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io

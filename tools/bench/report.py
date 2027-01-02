@@ -38,7 +38,8 @@ A known failure that fails is reported as such, and does not fail the run,
 nor does a target it has and was not measured for;
 one that did not fail is reported too, though some fail only now and then.
 
-Standard library only: Anbu depends on nothing but the Sable toolchain.
+Standard library only, of Python 3.11 or later: Anbu depends on nothing but
+the Sable toolchain.
 """
 
 import argparse
@@ -46,7 +47,11 @@ import json
 import pathlib
 import re
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ImportError:
+    sys.exit("report.py needs Python 3.11 or later, whose library reads TOML")
 
 # The counts compared, as the table heads them, and how each is read from a
 # benchmark's JSON.
