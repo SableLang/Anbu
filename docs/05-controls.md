@@ -81,12 +81,12 @@ heading is translated.
 | `<ColorInput>` | `color-input` | `isOpen`, `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
 | `<ColorPicker>` | `color-picker` | `value`, `showsOpacity`, `isRequired`, `isReadOnly` |
 | `<ComboBox>` | `combo-box` | `isOpen`, `placeholder`, `items`, `value`, `isRequired`, `isReadOnly` |
-| `<ContextMenu>` | `context-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
+| `<ContextMenu>` | `context-menu` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<DatePicker>` | `date-picker` | `isOpen`, `placeholder`, `isRequired`, `isReadOnly`, `value`, `minimum`, `maximum`, `today`, `firstWeekday`, `locale`, `dateLength`, `isEditable`, `isClearable` |
 | `<DiagnosticsOverlay>` | `diagnostics-overlay` | `showsRegions` |
 | `<DiagnosticsPanel>` | `diagnostics-panel` |  |
-| `<Dialog>` | `dialog` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `title` |
-| `<Drawer>` | `drawer` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `side`, `label` |
+| `<Dialog>` | `dialog` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `title` |
+| `<Drawer>` | `drawer` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `side`, `label` |
 | `<EmptyState>` | `empty-state` | `title`, `description` |
 | `<Expander>` | `expander` | `title`, `isExpanded` |
 | `<Form>` | `form` |  |
@@ -101,7 +101,7 @@ heading is translated.
 | `<LabeledContent>` | `labeled-content` | `label`, `description` |
 | `<LevelIndicator>` | `level-indicator` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `warning`, `critical`, `direction`, `segments` |
 | `<Link>` | `link` | `label`, `icon`, `href` |
-| `<Menu>` | `menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
+| `<Menu>` | `menu` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label` |
 | `<MenuBar>` | `menu-bar` |  |
 | `<MenuItem>` | `menu-item` | `label`, `icon`, `chord`, `toggle`, `isChecked` |
 | `<MultiSelect>` | `multi-select` | `isOpen`, `items`, `isRequired`, `isReadOnly`, `placeholder`, `values` |
@@ -110,10 +110,10 @@ heading is translated.
 | `<OptionGroup>` | `option-group` | `label` |
 | `<Pagination>` | `pagination` | `pageCount`, `currentPage`, `window` |
 | `<Panel>` | `panel` |  |
-| `<Popover>` | `popover` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
+| `<Popover>` | `popover` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen` |
 | `<ProgressBar>` | `progress-bar` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `isIndeterminate` |
 | `<RadialItem>` | `radial-item` | `label`, `icon` |
-| `<RadialMenu>` | `radial-menu` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `radius`, `deadZone` |
+| `<RadialMenu>` | `radial-menu` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `radius`, `deadZone` |
 | `<RadioButton>` | `radio` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly`, `value` |
 | `<RadioGroup>` | `radio-group` | `value`, `isRequired`, `isReadOnly` |
 | `<RangeSlider>` | `range-slider` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `low`, `high`, `isRequired`, `isReadOnly` |
@@ -142,7 +142,7 @@ heading is translated.
 | `<ToastHost>` | `toast-host` | `maximum` |
 | `<ToggleButton>` | `toggle-button` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
 | `<Toolbar>` | `toolbar` | `orientation` |
-| `<Tooltip>` | `tooltip` | `placement`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
+| `<Tooltip>` | `tooltip` | `placement`, `alignment`, `gap`, `closesOnPressOutside`, `closesOnEscape`, `isOpen`, `label`, `delay` |
 | `<VirtualizingGrid>` | `virtualizing-grid` | `itemCount`, `stretchesTiles` |
 | `<VirtualizingPanel>` | `virtualizing-panel` | `itemCount`, `contentWidth`, `listRole` |
 
