@@ -42,6 +42,9 @@ e:nth-last-child(-n + 2) { a: b }
 :is(.m .n, .o) { a: b }
 .p { &:hover { a: b } color: red }
 .ha:has(.hb:hover) { a: b }
+.na:not(:has(.nb)) { a: b }
+.wa:where(:not(:first-child)) { a: b }
+.wb:where(:has(> .wc)) { a: b }
 @scope (.card) { .title { a: b } }
 @keyframes k { from { a: b } }
 """
@@ -97,6 +100,13 @@ class Tree(unittest.TestCase):
 
     def test_a_state_inside_has_is_built_both_ways(self):
         self.assertEqual([one["state"] for one in self.elements if one["classes"] == "hb"], [1, 0])
+
+    def test_a_function_is_looked_for_where_it_is_of_the_element(self):
+        self.assertEqual(self.places(classes="nb"), [])
+        at = next(index for index, one in enumerate(self.elements) if one["classes"] == "na")
+        self.assertNotIn(at, [one["parent"] for one in self.elements])
+        self.assertEqual(self.places(classes="wa"), [(2, 2)])
+        self.assertEqual([self.elements[one["parent"]]["classes"] for one in self.elements if one["classes"] == "wc"], ["wb"])
 
     def test_a_rule_that_is_not_read_is_given(self):
         self.assertEqual(self.unread, [".p { &:hover", "@scope (.card) { .title"])

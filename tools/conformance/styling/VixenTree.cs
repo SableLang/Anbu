@@ -327,7 +327,7 @@ sealed class TreeBuilder {
     // state.
     bool Has(string compound, int element, bool withStates) {
         var stated = false;
-        foreach (var argument in Functional(compound, "has")) {
+        foreach (var argument in Parts(compound).SelectMany(part => Functional(part, "has"))) {
             var relative = Sheet.SplitTopLevel(argument, ',')[0].Trim();
             if (relative.StartsWith('>')) {
                 stated |= Chain(relative[1..].Trim(), element, withStates);
@@ -427,9 +427,7 @@ sealed class TreeBuilder {
                     at = close + 1;
                 }
                 if (argument is not null && name is "is" or "where") {
-                    // The first alternative that is of this element alone.
-                    var alone = Sheet.SplitTopLevel(argument, ',').Select(one => one.Trim()).FirstOrDefault(one => Steps(one).Count == 1);
-                    if (alone is not null) {
+                    if (Alternative(argument) is { } alone) {
                         Merge(node, alone, withStates, ref stated);
                     }
                 } else if (argument is null && States.TryGetValue(name, out var bits)) {
@@ -469,14 +467,41 @@ sealed class TreeBuilder {
         }
     }
 
+    // What of an `:is()` or a `:where()` is built: the first alternative that
+    // is of this element alone.
+    static string? Alternative(string argument) =>
+        Sheet.SplitTopLevel(argument, ',').Select(one => one.Trim()).FirstOrDefault(one => Steps(one).Count == 1);
+
+    // A compound, and each alternative that is built of its `:is()`s and
+    // `:where()`s, which are of the same element.
+    public static IEnumerable<string> Parts(string compound) {
+        yield return compound;
+        foreach (var argument in Functional(compound, "is").Concat(Functional(compound, "where"))) {
+            if (Alternative(argument) is { } alone) {
+                foreach (var part in Parts(alone)) {
+                    yield return part;
+                }
+            }
+        }
+    }
+
+    // The arguments of each such function of the compound itself: not of one
+    // in a string, or in another's brackets.
     public static IEnumerable<string> Functional(string compound, string function) {
         var marker = ":" + function + "(";
-        var at = 0;
-        while ((at = compound.IndexOf(marker, at, StringComparison.OrdinalIgnoreCase)) >= 0) {
-            var open = at + marker.Length - 1;
-            var close = Close(compound, open, '(', ')');
-            yield return compound[(open + 1)..close];
-            at = close + 1;
+        for (var at = 0; at < compound.Length; at++) {
+            var c = compound[at];
+            if (c == '\\') {
+                at++;
+            } else if (c is '"' or '\'') {
+                at = Sheet.SkipString(compound, at);
+            } else if (c is '(' or '[') {
+                at = Close(compound, at, c, c == '(' ? ')' : ']');
+            } else if (string.Compare(compound, at, marker, 0, marker.Length, StringComparison.OrdinalIgnoreCase) == 0) {
+                var open = at + marker.Length - 1;
+                at = Close(compound, open, '(', ')');
+                yield return compound[(open + 1)..at];
+            }
         }
     }
 
@@ -527,7 +552,7 @@ sealed record Position(int Step, int Offset, bool FromEnd, bool OfType, bool Neg
     // Those of a compound, and of its `:not()`s of one structural
     // pseudo-class. `:nth-child(2 of .a)` is not read.
     public static IEnumerable<Position> Of(string compound) {
-        foreach (var argument in TreeBuilder.Functional(compound, "not")) {
+        foreach (var argument in TreeBuilder.Parts(compound).SelectMany(part => TreeBuilder.Functional(part, "not"))) {
             var inner = Read(argument.Trim()).ToArray();
             if (inner.Length == 1 && argument.Trim().StartsWith(':')) {
                 yield return inner[0] with { Negated = true };
