@@ -56,7 +56,14 @@ import termios
 import time
 
 COLUMNS, ROWS = 60, 16
+# How long a program is quiet, in seconds, once it has done what was asked,
+# and once it has started.
 QUIET = 0.5
+STARTED = 1.0
+# How long it may write without being so.
+MOST = 15.0
+# And how long tmux may take to make a screen.
+SCREEN_MADE = 60
 # The longest path a socket may have: 104 bytes on macOS and 108 on Linux,
 # with the zero that ends it.
 SOCKET_PATH = 103
@@ -176,12 +183,19 @@ SESSIONS = {
     ]),
 }
 
+# What a session runs beside its own program.
+ALSO = {"tmux": ["zsh", "less"]}
+
 # What each program is asked for its version, whose first line is kept.
 VERSION_OPTIONS = {"tmux": "-V"}
 
 
 class Ended(Exception):
     """A program that ended before all was typed at it."""
+
+
+class Restless(Exception):
+    """A program that went on writing."""
 
 
 def temporary():
@@ -231,12 +245,13 @@ def furnish(home):
     return work
 
 
-def drain(fd, written, quiet=QUIET, most=15.0):
+def drain(fd, written, quiet=None):
     # What the program writes until it has been quiet for a while; whether
-    # it is still there.
+    # it is still there. `Restless` where it is never quiet.
+    quiet = QUIET if quiet is None else quiet
     began = time.monotonic()
     last = began
-    while time.monotonic() - began < most:
+    while time.monotonic() - began < MOST:
         ready, _, _ = select.select([fd], [], [], 0.05)
         if ready:
             try:
@@ -249,7 +264,25 @@ def drain(fd, written, quiet=QUIET, most=15.0):
             last = time.monotonic()
         elif time.monotonic() - last > quiet:
             return True
-    return True
+    raise Restless
+
+
+def orphan(command, env, folder):
+    # Starts a program whose parent is gone, so that a tree of processes does
+    # not show who runs this; its number.
+    line = shlex.join(command) + " >/dev/null 2>&1 & echo $!"
+    return int(subprocess.run(["/bin/sh", "-c", line], env=env, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True).stdout)
+
+
+def reap(child, most=2.0):
+    # Waits for a program that was hung up, and kills one that does not go.
+    until = time.monotonic() + most
+    while os.waitpid(child, os.WNOHANG) == (0, 0):
+        if time.monotonic() > until:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            return
+        time.sleep(0.02)
 
 
 def record(name):
@@ -262,49 +295,61 @@ def record(name):
     written = bytearray()
     marks = []
     env = environment(home)
+    asked = "it started"
     try:
         work = furnish(home)
         if name == "htop":
-            sleeping = subprocess.Popen(["/bin/sleep", "600"], env=env, cwd=work)
-            command = [part.replace("{sleep}", str(sleeping.pid)) for part in command]
+            sleeping = orphan(["/bin/sleep", "600"], env, work)
+            command = [part.replace("{sleep}", str(sleeping)) for part in command]
         child, fd = pty.fork()
         if child == 0:
             # Whatever fails here, the child never runs the parent's code.
             try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
                 os.chdir(work)
                 os.execvpe(command[0], command, env)
             except OSError as error:
                 os.write(2, f"{command[0]}: {error.strerror}".encode("utf-8"))
             finally:
                 os._exit(127)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
-        if not drain(fd, written, quiet=1.0):
+        there = drain(fd, written, quiet=STARTED)
+        if not there:
             raise Ended(f"{command[0]} ended at once, having written:\n{written.decode('utf-8', errors='replace')}")
         for index, step in enumerate(steps):
             if isinstance(step, tuple):
                 marks.append((len(written), step[1]))
                 continue
             left = steps[index + 1:]
+            asked = f"step {index + 1} of {len(steps)}, {step!r}"
             try:
                 os.write(fd, step.encode("utf-8"))
             except OSError:
                 left = steps[index:]
-            if not drain(fd, written) and left:
+            there = drain(fd, written)
+            if not there and left:
                 raise Ended(f"{command[0]} ended after {index + 1} of {len(steps)} steps; what was left: "
                             + ", ".join(f"the mark '{step[1]}'" if isinstance(step, tuple) else repr(step) for step in left))
+        # One that is slow to go is given a while more.
+        if there and drain(fd, written, quiet=QUIET * 5):
+            last = next((repr(step) for step in reversed(steps) if not isinstance(step, tuple)), "no step")
+            raise Ended(f"{command[0]} is still there after its last step, {last}, having written at the end:\n"
+                        + written[-400:].decode("utf-8", errors="replace"))
         marks.append((len(written), "after it ended"))
+    except Restless:
+        raise Ended(f"{command[0]} was still writing {MOST:g} s after {asked}") from None
     finally:
         if child:
             try:
                 os.kill(child, signal.SIGHUP)
             except ProcessLookupError:
                 pass
-            os.waitpid(child, 0)
+            # Output nobody reads holds a program that is ending on macOS.
+            os.close(fd)
+            reap(child)
         if name == "tmux":
             subprocess.run(["tmux", "-L", "anbu-record", "kill-server"], env=env, stderr=subprocess.DEVNULL)
         if sleeping:
-            sleeping.kill()
-            sleeping.wait()
+            os.kill(sleeping, signal.SIGKILL)
         shutil.rmtree(home, ignore_errors=True)
     return bytes(written), marks
 
@@ -332,7 +377,12 @@ def screens(path, marks):
             subprocess.run([*tmux, "set", "-g", "status", "off"], env=env, check=True)
             subprocess.run([*tmux, "resize-window", "-x", str(COLUMNS), "-y", str(ROWS)], env=env, check=True)
             open(go, "w").close()
+            until = time.monotonic() + SCREEN_MADE
             while not os.path.exists(ready):
+                if subprocess.run([*tmux, "has-session"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                    sys.exit(f"tmux ended before it had made the screen '{what}'")
+                if time.monotonic() > until:
+                    sys.exit(f"tmux has not made the screen '{what}' in {SCREEN_MADE} s")
                 time.sleep(0.05)
             time.sleep(0.3)
             text = subprocess.run([*tmux, "capture-pane", "-p"], env=env, check=True, capture_output=True).stdout.decode()
@@ -361,6 +411,17 @@ def marks_in(path):
     return marks
 
 
+def check_recording(path):
+    # Ends the script where there are no screens to make again of a recording.
+    for ending in (".vt", ".screens"):
+        if not os.path.isfile(path + ending):
+            sys.exit(f"{path}{ending} is not there: --screens makes the screens again of a recording there is")
+    size = os.path.getsize(path + ".vt")
+    for at, what in marks_in(path + ".screens"):
+        if at > size:
+            sys.exit(f"{path}.vt has {size} bytes, and the mark '{what}' is at {at}: the recording is not the one its screens are of")
+
+
 def versions_in(folder):
     # What VERSIONS says of each file, by its name.
     path = os.path.join(folder, "VERSIONS")
@@ -382,18 +443,23 @@ def put(folder, files):
 
 def main():
     reader = argparse.ArgumentParser(description="Record sessions of real programs for TerminalScreen's tests.")
-    reader.add_argument("names", nargs="*", metavar="program", help="which to record: " + ", ".join(SESSIONS))
-    reader.add_argument("--out", default=os.path.join(ROOT, "tests", "Terminal", "recordings"))
+    reader.add_argument("names", nargs="*", metavar="program", help="which to record: " + ", ".join(SESSIONS) + " (default: all)")
+    reader.add_argument("--out", default=os.path.join(ROOT, "tests", "Terminal", "recordings"),
+                        help="the folder to write, over the recordings there (default: %(default)s)")
     reader.add_argument("--screens", action="store_true", help="only the screens again, of the recordings there are")
     asked = reader.parse_args()
     names = asked.names or list(SESSIONS)
     for name in names:
         if name not in SESSIONS:
-            sys.exit(f"no session of '{name}'")
-    for program in ["tmux"] + ([] if asked.screens else [SESSIONS[name][0][0] for name in names]):
+            reader.error(f"no session of '{name}': there are {', '.join(SESSIONS)}")
+    for program in ["tmux"] + ([] if asked.screens else [program for name in names for program in (SESSIONS[name][0][0], *ALSO.get(name, []))]):
         found(program)
     folder = os.path.abspath(asked.out)
-    os.makedirs(folder, exist_ok=True)
+    if asked.screens:
+        for name in names:
+            check_recording(os.path.join(folder, name))
+    else:
+        os.makedirs(folder, exist_ok=True)
     oracle = version("tmux")
     for name in names:
         path = os.path.join(folder, name)

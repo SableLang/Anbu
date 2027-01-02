@@ -57,6 +57,15 @@ public abstract class ReactiveNode {
     /// How far into `producers` the run in progress has got.
     var nextProducer = 0
 
+    /// Which run of the graph's this node is in, or was last
+    /// (`ReactiveGraph.runs`).
+    var run = 0
+
+    /// The run that read this node last, and the revision it saw: a read
+    /// that finds both as they are is recorded already.
+    var readIn = -1
+    var readAt: Revision = .initial
+
     /// The graph this node belongs to.
     public let graph: ReactiveGraph
 
@@ -79,7 +88,9 @@ public abstract class ReactiveNode {
         self.graph = graph
     }
 
-    /// How many producers this node read on its last completed run.
+    /// How many producers this node read on its last completed run. One read
+    /// again is counted once, unless it was written, or another consumer read
+    /// it, in between.
     ///
     /// Zero on a node that tracks what it reads is a node nothing can ever
     /// wake, and that is a silent failure rather than an idle one: a
@@ -174,26 +185,26 @@ public abstract class ReactiveNode {
         }
     }
 
+    /// Whether this node's revision is known to be up to date. A live node is
+    /// told when something changes, so a clean one is genuinely clean; any
+    /// other is, where nothing anywhere has been written since it was last
+    /// verified.
+    var isSettled: Bool => !isDirty && (isLive || verifiedAt == graph.epoch)
+
     /// Brings this node's revision up to date, recomputing only if it must.
     fn updateValueRevision() {
-        if isLive && !isDirty {
-            // A live node is told when something changes, so a clean one is
-            // genuinely clean.
+        if isSettled {
             return
         }
 
-        if !isDirty && verifiedAt == graph.epoch {
-            // Nothing anywhere has been written since this was last verified.
-            return
+        settle(recomputing: mustRecompute || pollProducersForChange())
+    }
+
+    fn settle(recomputing: Bool) {
+        if recomputing {
+            recomputeValue()
         }
 
-        if !mustRecompute && !pollProducersForChange() {
-            isDirty = false
-            verifiedAt = graph.epoch
-            return
-        }
-
-        recomputeValue()
         isDirty = false
         verifiedAt = graph.epoch
     }
@@ -202,7 +213,13 @@ public abstract class ReactiveNode {
     open fn recomputeValue() { }
 
     /// Called when a dependency may have changed: the push half of the model.
+    /// Not called on a node that passes invalidation on.
     open fn onDependencyMayHaveChanged() { }
+
+    /// Whether what may have changed a dependency of this node is told to its
+    /// own consumers, with nothing evaluated. True for what is derived: whether
+    /// it changed is decided when somebody reads it, which may be never.
+    open var passesInvalidationOn: Bool => false
 
     /// Tells every live consumer that this node's value moved.
     ///
@@ -219,16 +236,36 @@ public abstract class ReactiveNode {
         // Marking a consumer unhooks none: it passes the mark on, or queues.
         // The count is read each turn all the same, so that an override that
         // did would leave no slot walked that is gone.
+        let base = graph.walk.count
+        var node = self
         var index = 0
-        while index < liveConsumers.count {
-            if let consumer = liveConsumers[index].node {
-                if !consumer.isDirty {
-                    consumer.isDirty = true
+        while true {
+            while index < node.liveConsumers.count {
+                let found = node.liveConsumers[index].node
+                index += 1
+                guard let consumer = found else {
+                    continue
+                }
+
+                if consumer.isDirty {
+                    continue
+                }
+
+                consumer.isDirty = true
+                if consumer.passesInvalidationOn {
+                    graph.walk.append((node, index))
+                    node = consumer
+                    index = 0
+                } else {
                     consumer.onDependencyMayHaveChanged()
                 }
             }
 
-            index += 1
+            if graph.walk.count == base {
+                return
+            }
+
+            (node, index) = graph.walk.removeLast()
         }
     }
 
@@ -236,6 +273,8 @@ public abstract class ReactiveNode {
     /// giving back the consumer that was active before.
     fn beforeComputation() -> ReactiveNode? {
         nextProducer = 0
+        graph.runs += 1
+        run = graph.runs
         let previous = graph.activeConsumer
         graph.activeConsumer = self
         return previous
@@ -285,29 +324,58 @@ public abstract class ReactiveNode {
     }
 
     /// Whether any dependency's revision has moved since this node last read
-    /// it.
+    /// it. A producer that may itself be stale is settled first, and what that
+    /// reads before it: by a list of where each was left, not a call for each,
+    /// so that no chain is too long.
     fn pollProducersForChange() -> Bool {
-        // A `while`: a producer that settles may run code that changes these.
+        let base = graph.walk.count
+        var node = self
         var index = 0
-        while index < producers.count {
-            if let producer = producers[index].node {
-                let seen = producers[index].seen
-                if seen != producer.revision {
-                    return true
+        while true {
+            var hasMoved = false
+            var stale: ReactiveNode? = none
+            // A `while`: a producer that settles may run code that changes these.
+            while index < node.producers.count {
+                if let producer = node.producers[index].node {
+                    let seen = node.producers[index].seen
+                    if seen == producer.revision && !producer.isSettled {
+                        if !producer.mustRecompute && !producer.producers.isEmpty {
+                            stale = producer
+                            break
+                        }
+
+                        producer.settle(recomputing: producer.mustRecompute)
+                    }
+
+                    if seen != producer.revision {
+                        hasMoved = true
+                        break
+                    }
                 }
 
-                // The producer may itself be a stale computed. Ask it to
-                // settle, then look again.
-                producer.updateValueRevision()
-                if seen != producer.revision {
-                    return true
-                }
+                index += 1
             }
 
-            index += 1
-        }
+            if let next = stale {
+                graph.walk.append((node, index))
+                node = next
+                index = 0
+                continue
+            }
 
-        return false
+            if graph.walk.count == base {
+                return hasMoved
+            }
+
+            let settled = node
+            settled.settle(recomputing: hasMoved)
+            (node, index) = graph.walk.removeLast()
+            // One that moved is found so at its slot, and else the next is
+            // looked at.
+            if index < node.producers.count && node.producers[index].seen == settled.revision {
+                index += 1
+            }
+        }
     }
 
     /// Records an edge from this consumer to `producer`.
@@ -317,7 +385,16 @@ public abstract class ReactiveNode {
     /// signals therefore costs no bookkeeping at all in the common case
     /// where the shape did not change, and the general case degrades to
     /// replacing one slot.
+    ///
+    /// A producer this run has read already, and that has not moved since, is
+    /// not recorded again: a loop over the rows of one collection is one edge.
     fn recordDependency(_ producer: ReactiveNode) {
+        if producer.readIn == run && producer.readAt == producer.revision {
+            return
+        }
+
+        producer.readIn = run
+        producer.readAt = producer.revision
         let index = nextProducer
         nextProducer += 1
         let live = isLive
@@ -356,24 +433,65 @@ public abstract class ReactiveNode {
     /// live. Gives back the index of the edge, for the consumer to record as
     /// its twin.
     fn addLiveConsumer(_ consumer: ReactiveNode, twin: Int) -> Int {
-        if liveConsumers.isEmpty && tracksDependencies {
+        let place = liveConsumers.count
+        if hookLiveConsumer(consumer, twin: twin) {
             // This node was being polled and is now being watched, so it has
             // to start watching in turn — otherwise a write three levels down
             // would never reach the effect at the top.
-            for index in 0..<producers.count {
-                if let node = producers[index].node {
-                    let own = node.addLiveConsumer(self, twin: index)
-                    producers[index].twin = own
+            let base = graph.walk.count
+            graph.walk.append((self, 0))
+            while graph.walk.count > base {
+                let (node, _) = graph.walk.removeLast()
+                for index in 0..<node.producers.count {
+                    if let producer = node.producers[index].node {
+                        node.producers[index].twin = producer.liveConsumers.count
+                        if producer.hookLiveConsumer(node, twin: index) {
+                            graph.walk.append((producer, 0))
+                        }
+                    }
                 }
             }
         }
 
+        return place
+    }
+
+    // Adds a live-consumer edge; true where this node has to start watching
+    // what it reads.
+    fn hookLiveConsumer(_ consumer: ReactiveNode, twin: Int) -> Bool {
+        let isFirst = liveConsumers.isEmpty
         liveConsumers.append(Edge { node: consumer, seen: .initial, twin: twin })
-        return liveConsumers.count - 1
+        return isFirst && tracksDependencies && !producers.isEmpty
     }
 
     /// Removes the live-consumer edge at `index`, in constant time.
     fn removeLiveConsumer(at index: Int) {
+        if !unhookLiveConsumer(at: index) {
+            return
+        }
+
+        // Nothing is watching any more, so stop watching. This is what
+        // keeps a discarded computed from being retained by the signals
+        // it read.
+        let base = graph.walk.count
+        graph.walk.append((self, 0))
+        while graph.walk.count > base {
+            let (node, _) = graph.walk.removeLast()
+            for own in 0..<node.producers.count {
+                if let producer = node.producers[own].node {
+                    let isIdle = producer.unhookLiveConsumer(at: node.producers[own].twin)
+                    node.producers[own].twin = 0
+                    if isIdle {
+                        graph.walk.append((producer, 0))
+                    }
+                }
+            }
+        }
+    }
+
+    // Removes a live-consumer edge; true where this node has to stop watching
+    // what it reads.
+    fn unhookLiveConsumer(at index: Int) -> Bool {
         let last = liveConsumers.count - 1
         if index < last {
             let moved = liveConsumers[last]
@@ -388,18 +506,7 @@ public abstract class ReactiveNode {
         }
 
         liveConsumers.removeLast()
-
-        if liveConsumers.isEmpty && tracksDependencies {
-            // Nothing is watching any more, so stop watching. This is what
-            // keeps a discarded computed from being retained by the signals
-            // it read.
-            for own in 0..<producers.count {
-                if let node = producers[own].node {
-                    node.removeLiveConsumer(at: producers[own].twin)
-                    producers[own].twin = 0
-                }
-            }
-        }
+        return liveConsumers.isEmpty && tracksDependencies && !producers.isEmpty
     }
 
     fn truncateProducers(to count: Int) {

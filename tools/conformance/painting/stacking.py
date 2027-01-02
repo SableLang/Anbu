@@ -147,10 +147,10 @@ def letters(rows, each, left, top):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     browser.add_argument(parser)
-    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "PaintOrderCases.tsv"))
-    parser.add_argument("--count", type=int, default=60)
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "PaintOrderCases.tsv"), help="the file to write (default: %(default)s)")
+    parser.add_argument("--count", type=int, default=60, help="how many pages to make (default: %(default)s)")
     args = parser.parse_args()
 
     chrome = browser.find_chrome(args.chrome)

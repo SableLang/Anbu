@@ -64,8 +64,15 @@ keep=0
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --out) out=${2?--out needs a directory}; shift 2 ;;
-        --revision) revision=${2?--revision needs a commit}; shift 2 ;;
+        --out | --revision)
+            if [ -z "${2:-}" ]; then
+                if [ "$1" = --out ]; then what="a directory"; else what="a commit"; fi
+                echo "fetch.sh: $1 needs $what" >&2
+                exit 2
+            fi
+            if [ "$1" = --out ]; then out=$2; else revision=$2; fi
+            shift 2
+            ;;
         --keep) keep=1; shift ;;
         -h|--help) sed -n '2,/^set -eu$/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "fetch.sh: '$1' is not an option; --help says what is" >&2; exit 2 ;;
@@ -102,6 +109,8 @@ export ANBU_CLONE
 # The clone's own '.git' says that it was made here, and whether it is to be
 # kept: 'kept' or 'temporary'. Nothing without that file is touched.
 marker=$clone/.git/made-by-anbu-fetch
+# Whether this run made the folder, for the time before the marker is there.
+made=0
 new=
 
 cleanup() {
@@ -109,6 +118,9 @@ cleanup() {
     trap - EXIT HUP INT TERM
     if [ -n "$new" ]; then
         rm -rf "$new"
+    fi
+    if [ "$made" -eq 1 ] && [ ! -f "$marker" ]; then
+        rm -rf "$clone"
     fi
     # The cases are extracted; the clone is 300 MB of HTML nobody reads again.
     if [ -f "$marker" ] && [ "$(cat "$marker")" = temporary ]; then
@@ -132,6 +144,7 @@ if [ -f "$marker" ]; then
 else
     echo "fetch.sh: cloning web-platform-tests (blobless, sparse) into $clone"
     mkdir "$clone"
+    made=1
     git init --quiet "$clone"
     echo temporary > "$marker"
     git -C "$clone" remote add origin https://github.com/web-platform-tests/wpt.git
@@ -157,26 +170,37 @@ new=$(mktemp -d "$out/.new-XXXXXX")
 
 # What the programs below share. Each reads JavaScript a line at a time.
 #
-#   uncommented(s)  the line without the '//' comment that ends it. One in a
-#                   string is none, as in "http://…".
+#   uncommented(s)  the line without its comments: '//', '/* */' and
+#                   '<!-- -->', the last two over several lines. One in a
+#                   string is none, as in "http://…". It is asked for each
+#                   line of a file, once, as it keeps where it is in one.
 #   place(file)     the file's path in the clone: what is before it is taken
 #                   off as text, whatever characters it has.
 #   ends(s)         whether what follows a literal ends the argument: a ','
 #                   or a ')'. After anything else, as the '+' of
 #                   ":is(" + x + ")", the literal is not all of the case.
 shared='
-    function uncommented(s,   i, c, n, quote) {
-        if (index(s, "//") == 0) return s
+    function uncommented(s,   i, c, n, quote, out) {
+        if (FNR == 1) inside = ""
+        if (inside == "" && !index(s, "//") && !index(s, "/*") && !index(s, "<!--")) return s
+        out = ""
         quote = ""
         n = length(s)
         for (i = 1; i <= n; i++) {
+            if (inside != "") {
+                if (substr(s, i, length(inside)) == inside) { i += length(inside) - 1; inside = ""; out = out " " }
+                continue
+            }
             c = substr(s, i, 1)
-            if (c == "\\") { i++; continue }
-            if (quote != "") { if (c == quote) quote = ""; continue }
-            if (c == "\"" || c == "\047" || c == "`") { quote = c; continue }
-            if (c == "/" && substr(s, i + 1, 1) == "/") return substr(s, 1, i - 1)
+            if (c == "\\") { out = out c substr(s, i + 1, 1); i++; continue }
+            if (quote != "") { if (c == quote) quote = "" }
+            else if (c == "\"" || c == "\047" || c == "`") quote = c
+            else if (substr(s, i, 2) == "//") return out
+            else if (substr(s, i, 2) == "/*") { inside = "*/"; i++; continue }
+            else if (substr(s, i, 4) == "<!--") { inside = "-->"; i += 3; continue }
+            out = out c
         }
-        return s
+        return out
     }
     function place(file) {
         prefix = ENVIRON["ANBU_CLONE"] "/"
@@ -197,7 +221,7 @@ find "$clone/css" \( -name '*.html' -o -name '*.js' \) \
 # A case whose literal this cannot read exactly — a template literal, a
 # variable, a '\u', '\x' or '\0' escape, one joined to something else — is
 # counted and left out rather than guessed at, and the count is printed. A
-# call in a '//' comment is no case. Nothing is run: awk reads.
+# call in a comment is no case. Nothing is run: awk reads.
 extract() {
     tr '\n' '\0' < "$new/.files" | xargs -0 awk -v want="$1" -v second="${2:-0}" "$shared"'
         function unescape(s,   out, i, c, n) {
@@ -410,11 +434,12 @@ containers() {
         }
         {
             source = place(FILENAME)
-            if (!match($0, "^[ \t]*test_(cq_condition_(known|unknown|invalid)|cq_rule_(valid|invalid)|container_name_(valid|invalid))[ \t]*\\(")) next
-            head = substr($0, RSTART, RLENGTH)
+            line = uncommented($0)
+            if (!match(line, "^[ \t]*test_(cq_condition_(known|unknown|invalid)|cq_rule_(valid|invalid)|container_name_(valid|invalid))[ \t]*\\(")) next
+            head = substr(line, RSTART, RLENGTH)
             sub(/^[ \t]*test_/, "", head)
             sub(/[ \t]*\($/, "", head)
-            rest = substr($0, RSTART + RLENGTH)
+            rest = substr(line, RSTART + RLENGTH)
             quote = substr(rest, 1, 1)
             if (quote != "\"" && quote != "'"'"'") { skipped++; next }
             body = substr(rest, 2)
@@ -448,9 +473,10 @@ scopes() {
     awk "$shared"'
         {
             source = place(FILENAME)
-            if (!match($0, "^[ \t]*test_(valid|invalid)\\(")) next
-            validity = (index($0, "test_valid") > 0) ? "valid" : "invalid"
-            rest = substr($0, RSTART + RLENGTH)
+            line = uncommented($0)
+            if (!match(line, "^[ \t]*test_(valid|invalid)\\(")) next
+            validity = (index(line, "test_valid") > 0) ? "valid" : "invalid"
+            rest = substr(line, RSTART + RLENGTH)
             quote = substr(rest, 1, 1)
             if (quote != "'"'"'" && quote != "\"") { skipped++; next }
             body = substr(rest, 2)
@@ -567,9 +593,10 @@ properties() {
         }
         {
             source = place(FILENAME)
-            if (!match($0, /^[ \t]*assert_(valid|invalid)\(/)) next
-            validity = (index($0, "assert_valid") > 0) ? "valid" : "invalid"
-            syntax = literal(substr($0, RSTART + RLENGTH))
+            line = uncommented($0)
+            if (!match(line, /^[ \t]*assert_(valid|invalid)\(/)) next
+            validity = (index(line, "assert_valid") > 0) ? "valid" : "invalid"
+            syntax = literal(substr(line, RSTART + RLENGTH))
             if (syntax == "\001" || !ends(rest)) { skipped++; next }
             after = rest
             sub(/^[ \t]*,/, "", after)

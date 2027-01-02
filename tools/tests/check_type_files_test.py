@@ -76,6 +76,17 @@ struct Other {
             ("src/M/Home.sb:5", "C", "src/M/Other.sb:4"),
         )
 
+    def test_a_use_through_a_list_or_another_name_of_the_module_is_one(self):
+        home = {"src/M/Home.sb": "module M\nstruct Home { }\npackage struct Row { }\n"}
+        for text, line in [
+            ("import M.{ Row }\n\nlet x = Row()\n", 3), ("import M.{\n    Home,\n    Row as Line\n}\nlet x = Line()\n", 5),
+            ("import M.{ * }\nlet x = Row()\n", 4), ("import M as N\nlet x = N.Row()\n", 4), ("import M.{ Home }\nlet x = M.Row()\n", 4),
+            ("public import M\nlet x = Row()\n", 4),
+        ]:
+            self.assert_used({**home, "cli/a.sb": "module Main\n\n" + text}, ("src/M/Home.sb:3", "Row", f"cli/a.sb:{line}"))
+        for text in ["import M.{ Home }\nstruct Row { }\n", "import M as N\nlet x = Row()\n", "import M as N\nlet x = O.Row()\n"]:
+            self.assert_passes({**home, "cli/a.sb": "module Main\n\n" + text})
+
     # ---- Trees with none ---------------------------------------------------
 
     def test_the_same_name_for_something_else_is_no_use(self):
@@ -160,6 +171,15 @@ let commented = Commented()
         files = {"src/Row.sb": f"module M\n\n{self.EXAMPLE}public protocol Row {{ }}\n", "src/B.sb": "module M\npackage struct B { }\n", "src/C.sb": "module M\npublic alias C = Int\n"}
         self.assert_passes(files)
         self.assert_lacks({"src/Row.sb": "module M\npublic protocol Row { }\n"}, "src/Row.sb:2: 'Row' has no ```sable example in its doc comment")
+
+    # ---- Its arguments ---------------------------------------------------------
+
+    def test_help_says_what_it_does_and_what_it_does_not_know_is_refused(self):
+        for arguments, status in [(["--help"], 0), (["--unknown"], 2), ([".", "other"], 2)]:
+            done = subprocess.run([sys.executable, "-I", str(SCRIPT), *arguments], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, status)
+            self.assertIn("usage:", done.stdout + done.stderr)
+            self.assertEqual("Fails when a" in done.stdout, status == 0)
 
     # ---- A root that is none -----------------------------------------------
 

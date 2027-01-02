@@ -291,7 +291,7 @@ sealed class TreeBuilder {
         foreach (var (node, compound) in made) {
             var place = Append(node);
             if (compound is not null) {
-                Has(compound, place, withStates);
+                stated |= Has(compound, place, withStates);
                 last = place;
             }
         }
@@ -323,19 +323,22 @@ sealed class TreeBuilder {
         return Nodes.Count - 1;
     }
 
-    // `:has(rel)` built beneath the element it is on.
-    void Has(string compound, int element, bool withStates) {
-        foreach (var argument in Functional(compound, "has")) {
+    // `:has(rel)` built beneath the element it is on; whether it carried a
+    // state.
+    bool Has(string compound, int element, bool withStates) {
+        var stated = false;
+        foreach (var argument in Parts(compound).SelectMany(part => Functional(part, "has"))) {
             var relative = Sheet.SplitTopLevel(argument, ',')[0].Trim();
             if (relative.StartsWith('>')) {
-                Chain(relative[1..].Trim(), element, withStates);
+                stated |= Chain(relative[1..].Trim(), element, withStates);
             } else if (relative.StartsWith('+') || relative.StartsWith('~')) {
-                Chain(relative[1..].Trim(), Nodes[element].Parent, withStates);
+                stated |= Chain(relative[1..].Trim(), Nodes[element].Parent, withStates);
             } else {
                 var holder = Append(new Node { Parent = element });
-                Chain(relative, holder, withStates);
+                stated |= Chain(relative, holder, withStates);
             }
         }
+        return stated;
     }
 
     public static List<(char Combinator, string Compound)> Steps(string selector) {
@@ -424,9 +427,7 @@ sealed class TreeBuilder {
                     at = close + 1;
                 }
                 if (argument is not null && name is "is" or "where") {
-                    // The first alternative that is of this element alone.
-                    var alone = Sheet.SplitTopLevel(argument, ',').Select(one => one.Trim()).FirstOrDefault(one => Steps(one).Count == 1);
-                    if (alone is not null) {
+                    if (Alternative(argument) is { } alone) {
                         Merge(node, alone, withStates, ref stated);
                     }
                 } else if (argument is null && States.TryGetValue(name, out var bits)) {
@@ -442,38 +443,111 @@ sealed class TreeBuilder {
     }
 
     static void Attribute(Node node, string text) {
-        var operators = new[] { "~=", "|=", "^=", "$=", "*=", "=" };
-        foreach (var op in operators) {
-            var index = text.IndexOf(op, StringComparison.Ordinal);
-            if (index < 0) {
-                continue;
+        text = text.Trim();
+        var at = 0;
+        var name = Identifier(text, ref at);
+        if (at == 0 && text.StartsWith("*|", StringComparison.Ordinal)) {
+            name = "*";
+            at = 1;
+        }
+        if (at + 1 < text.Length && text[at] == '|' && text[at + 1] != '=') {
+            // Of a namespace.
+            at++;
+            name += "|" + Identifier(text, ref at);
+        }
+        SkipSpace(text, ref at);
+        if (at < text.Length && text[at] is '~' or '|' or '^' or '$' or '*') {
+            at++;
+        }
+        if (at >= text.Length || text[at] != '=') {
+            if (!node.Attributes.Exists(pair => pair.Item1 == name)) {
+                node.Attributes.Add((name, ""));
             }
-            var name = text[..index].Trim();
-            var value = text[(index + op.Length)..].Trim();
-            if (value.EndsWith(" i") || value.EndsWith(" s")) {
-                value = value[..^2].Trim();
-            }
-            if (value.Length >= 2 && (value[0] is '"' or '\'') && value[^1] == value[0]) {
-                value = value[1..^1];
-            }
-            node.Attributes.RemoveAll(pair => pair.Item1 == name);
-            node.Attributes.Add((name, value));
             return;
         }
-        var bare = text.Trim();
-        if (!node.Attributes.Exists(pair => pair.Item1 == bare)) {
-            node.Attributes.Add((bare, ""));
+        at++;
+        SkipSpace(text, ref at);
+        // A flag after the value changes nothing of it.
+        string value;
+        if (at < text.Length && text[at] is '"' or '\'') {
+            value = Unescaped(text[(at + 1)..Math.Min(Sheet.SkipString(text, at), text.Length)]);
+        } else {
+            value = Identifier(text, ref at);
+        }
+        node.Attributes.RemoveAll(pair => pair.Item1 == name);
+        node.Attributes.Add((name, value));
+    }
+
+    static void SkipSpace(string text, ref int at) {
+        while (at < text.Length && char.IsWhiteSpace(text[at])) {
+            at++;
         }
     }
 
+    // What is between a string's quotes, its escapes read.
+    static string Unescaped(string text) {
+        var builder = new StringBuilder();
+        for (var at = 0; at < text.Length;) {
+            if (text[at] != '\\') {
+                builder.Append(text[at++]);
+            } else if (at + 1 >= text.Length || text[at + 1] == '\n') {
+                // A line break the string goes on over.
+                at += 2;
+            } else {
+                Escape(text, ref at, builder);
+            }
+        }
+        return builder.ToString();
+    }
+
+    // The character an escape stands for, read past it.
+    static void Escape(string text, ref int at, StringBuilder builder) {
+        var end = Sheet.EscapeEnd(text, at);
+        var digits = text[(at + 1)..end].TrimEnd();
+        if (digits.Length > 0 && digits.All(char.IsAsciiHexDigit)) {
+            var code = Convert.ToInt32(digits, 16);
+            builder.Append(Rune.IsValid(code) && code != 0 ? new Rune(code).ToString() : "\ufffd");
+        } else {
+            builder.Append(text, at + 1, end - at - 1);
+        }
+        at = end;
+    }
+
+    // What of an `:is()` or a `:where()` is built: the first alternative that
+    // is of this element alone.
+    static string? Alternative(string argument) =>
+        Sheet.SplitTopLevel(argument, ',').Select(one => one.Trim()).FirstOrDefault(one => Steps(one).Count == 1);
+
+    // A compound, and each alternative that is built of its `:is()`s and
+    // `:where()`s, which are of the same element.
+    public static IEnumerable<string> Parts(string compound) {
+        yield return compound;
+        foreach (var argument in Functional(compound, "is").Concat(Functional(compound, "where"))) {
+            if (Alternative(argument) is { } alone) {
+                foreach (var part in Parts(alone)) {
+                    yield return part;
+                }
+            }
+        }
+    }
+
+    // The arguments of each such function of the compound itself: not of one
+    // in a string, or in another's brackets.
     public static IEnumerable<string> Functional(string compound, string function) {
         var marker = ":" + function + "(";
-        var at = 0;
-        while ((at = compound.IndexOf(marker, at, StringComparison.OrdinalIgnoreCase)) >= 0) {
-            var open = at + marker.Length - 1;
-            var close = Close(compound, open, '(', ')');
-            yield return compound[(open + 1)..close];
-            at = close + 1;
+        for (var at = 0; at < compound.Length; at++) {
+            var c = compound[at];
+            if (c == '\\') {
+                at++;
+            } else if (c is '"' or '\'') {
+                at = Sheet.SkipString(compound, at);
+            } else if (c is '(' or '[') {
+                at = Close(compound, at, c, c == '(' ? ')' : ']');
+            } else if (string.Compare(compound, at, marker, 0, marker.Length, StringComparison.OrdinalIgnoreCase) == 0) {
+                var open = at + marker.Length - 1;
+                at = Close(compound, open, '(', ')');
+                yield return compound[(open + 1)..at];
+            }
         }
     }
 
@@ -498,15 +572,7 @@ sealed class TreeBuilder {
         while (at < text.Length) {
             var c = text[at];
             if (c == '\\' && at + 1 < text.Length) {
-                var end = Sheet.EscapeEnd(text, at);
-                var digits = text[(at + 1)..end].TrimEnd();
-                if (digits.Length > 0 && digits.All(char.IsAsciiHexDigit)) {
-                    var code = Convert.ToInt32(digits, 16);
-                    builder.Append(Rune.IsValid(code) && code != 0 ? new Rune(code).ToString() : "\ufffd");
-                } else {
-                    builder.Append(text, at + 1, end - at - 1);
-                }
-                at = end;
+                Escape(text, ref at, builder);
             } else if (char.IsLetterOrDigit(c) || c is '-' or '_' || c > 127) {
                 builder.Append(c);
                 at++;
@@ -524,13 +590,13 @@ sealed record Position(int Step, int Offset, bool FromEnd, bool OfType, bool Neg
     // Those of a compound, and of its `:not()`s of one structural
     // pseudo-class. `:nth-child(2 of .a)` is not read.
     public static IEnumerable<Position> Of(string compound) {
-        foreach (var argument in TreeBuilder.Functional(compound, "not")) {
+        foreach (var argument in TreeBuilder.Parts(compound).SelectMany(part => TreeBuilder.Functional(part, "not"))) {
             var inner = Read(argument.Trim()).ToArray();
             if (inner.Length == 1 && argument.Trim().StartsWith(':')) {
                 yield return inner[0] with { Negated = true };
             }
         }
-        foreach (var position in Read(compound)) {
+        foreach (var position in TreeBuilder.Parts(compound).SelectMany(Read)) {
             yield return position;
         }
     }

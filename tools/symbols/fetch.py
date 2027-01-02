@@ -28,6 +28,8 @@ the files are not what it would write.
 Python 3's standard library only.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
@@ -36,12 +38,21 @@ import pathlib
 import re
 import sys
 import tarfile
-import urllib.request
+
+sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / "conformance"))
+import download  # noqa: E402 (tools/conformance/download.py)
 
 URL = "https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz"
 SHA256 = "de92e5dc9ce46c392ab5c53aa7190b19f82b40cb48872a083f788c7e13e91fef"
 LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0.txt"
 LICENSE_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+# What it writes: the tests hold the committed files to these, as nobody edits
+# them. They change with the release.
+WRITTEN = {
+    "MaterialDesignIcons.tsv": "c68cb4dbdad09502c71b41cc6bc939a7db7b0b44445dffd5679fc3d1491772b3",
+    "MaterialDesignIcons.LICENSE": "3bae6305bcaa6d10219b999f65c342034c2d40b1c0e8567fa08605e73ccba829",
+    "Apache-2.0.LICENSE": LICENSE_SHA256,
+}
 OUT = pathlib.Path(__file__).resolve().parents[2] / "src" / "Symbols"
 
 # Every file of the release is this and nothing else; one that is not stops
@@ -80,17 +91,17 @@ def digest(archive: bytes) -> dict[str, bytes]:
     }
 
 
-def pinned(given: pathlib.Path | None, url: str, sha256: str, what: str) -> bytes:
-    if given:
-        data = given.read_bytes()
-    else:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            data = response.read()
-
-    if hashlib.sha256(data).hexdigest() != sha256:
-        sys.exit(f"{what} is not the one pinned here")
-
-    return data
+def pinned(given: pathlib.Path | None, url: str, sha256: str) -> bytes:
+    """A file already downloaded, or a download, of this SHA-256."""
+    accept = download.sha256(sha256)
+    if given is None:
+        return download.pinned(url, accept)
+    try:
+        return accept(given.read_bytes())
+    except OSError as error:
+        sys.exit(f"{given}: {error.strerror}")
+    except download.Refused as why:
+        sys.exit(f"{given}: it is not what is pinned: {why}")
 
 
 def main() -> None:
@@ -100,17 +111,24 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="write nothing; fail when the files differ")
     options = parser.parse_args()
 
-    files = digest(pinned(options.archive, URL, SHA256, "the release"))
-    files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256, "the license")
+    files = digest(pinned(options.archive, URL, SHA256))
+    files["Apache-2.0.LICENSE"] = pinned(options.license, LICENSE_URL, LICENSE_SHA256)
+    wrong = []
     for name, data in files.items():
         path = OUT / name
         if options.check:
-            if not path.is_file() or path.read_bytes() != data:
-                sys.exit(f"{path}: not what the release gives")
+            if not path.is_file():
+                wrong.append(f"{path}: it is missing")
+            elif path.read_bytes() != data:
+                wrong.append(f"{path}: it is not what this script writes")
         else:
-            path.write_bytes(data)
+            download.replace(path, data)
         lines = data.count(b"\n")
         print(f"{name}: {len(data):,} bytes, {lines:,} lines")
+        if (made := hashlib.sha256(data).hexdigest()) != WRITTEN[name]:
+            print(f"{name}: its SHA-256 is {made}: WRITTEN in this script has another", file=sys.stderr)
+    if wrong:
+        sys.exit("\n".join([*wrong, "run this without --check to write them"]))
 
 
 if __name__ == "__main__":

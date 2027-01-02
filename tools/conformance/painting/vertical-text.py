@@ -34,9 +34,9 @@ WIDTH = 120
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     browser.add_argument(parser)
-    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Text", "VerticalInkChromeCases.tsv"))
+    parser.add_argument("--out", default=os.path.join(browser.ROOT, "tests", "Text", "VerticalInkChromeCases.tsv"), help="the file to write (default: %(default)s)")
     args = parser.parse_args()
 
     chrome = browser.find_chrome(args.chrome)

@@ -87,32 +87,18 @@ while IFS= read -r project; do
 done < "$hold/projects"
 
 copy "$theme" "$new/THEME.acss"
-safelist=$(git -C "$vixen" grep -h -o 'VixenStyleSafelist Include="[^"]*"' HEAD -- 'Editor/*.targets' |
-    sed 's/.*Include="\([^"]*\)"/\1/' | LC_ALL=C sort -u)
-# One 'Include' may hold several, and each is a line of its own.
-# shellcheck disable=SC2086
-printf '%s\n' $safelist > "$new/SAFELIST"
+# One 'Include' may hold several, with a ';' between them, and is XML.
+git -C "$vixen" grep -h -o 'VixenStyleSafelist Include="[^"]*"' HEAD -- 'Editor/*.targets' |
+    sed 's/.*Include="\([^"]*\)"/\1/; s/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&apos;/'"'"'/g; s/&amp;/\&/g' |
+    tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' | LC_ALL=C sort -u > "$new/SAFELIST"
 
 # The driver: a console program over Vixen's generator, built from source.
 driver=$hold/driver
 mkdir "$driver"
-cat > "$driver/VixenUtilities.csproj" <<PROJECT
-<Project Sdk="Microsoft.NET.Sdk">
-    <PropertyGroup>
-        <OutputType>Exe</OutputType>
-        <TargetFramework>net11.0</TargetFramework>
-        <ImplicitUsings>enable</ImplicitUsings>
-        <Nullable>enable</Nullable>
-    </PropertyGroup>
-    <ItemGroup>
-        <Compile Include="$here/VixenUtilities.cs" />
-        <ProjectReference Include="$vixen/$utilities" />
-    </ItemGroup>
-</Project>
-PROJECT
+write_project "$driver/VixenUtilities.csproj" "$vixen/$utilities" "$here/VixenUtilities.cs"
 dotnet build "$driver/VixenUtilities.csproj" -c Release -nologo -v quiet -o "$driver/bin" >&2
 dotnet "$driver/bin/VixenUtilities.dll" "$new/THEME.acss" "$hold/files.list" \
-    "$(printf '%s' "$safelist" | tr '\n' ',')" "$new"
+    "$new/SAFELIST" "$new"
 built_revision > "$new/REVISION"
 finish
 

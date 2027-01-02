@@ -32,7 +32,7 @@ import chrome as browser  # noqa: E402
 PAGES = {"measure": ("InlineChromeCases.tsv", 2), "vertical": ("VerticalChromeCases.tsv", 1)}
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     browser.add_argument(parser)
     parser.add_argument("--page", choices=sorted(PAGES), default="measure", help="the page of fixtures beside this script")
     parser.add_argument("--out", help="the file to write, by default the page's own under tests/")

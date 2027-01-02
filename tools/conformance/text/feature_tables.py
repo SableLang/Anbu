@@ -23,6 +23,7 @@ again after changing it, and paste it into both.
 Python 3's standard library alone.
 """
 
+import argparse
 import struct
 
 ONE, SEVEN, ZERO, LETTER_O = 18, 24, 17, 48
@@ -84,5 +85,6 @@ def gpos():
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__.split("\n\n")[0]).parse_args()
     print("GSUB", gsub().hex())
     print("GPOS", gpos().hex())

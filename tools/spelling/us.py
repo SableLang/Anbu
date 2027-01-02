@@ -10,7 +10,8 @@ and exits 1 if there is one. --write respells the files where they are, and
 renames those whose names have one ('git mv', where git tracks them). --names
 lists the renames alone, the old path and the new one with a tab between.
 Without paths, every file git tracks or does not ignore; a path is a file or
-a folder, of the working directory's repository or of any other one.
+a folder, of the working directory's repository or of any other one, but all
+of them of the same.
 
 It comes from Sable's repository (Rikarin/Sable, tools/spelling/us.py), whose
 changes are to be carried over: Anbu's own are EXCEPTIONS and the words that
@@ -32,7 +33,7 @@ Right in both, so in no list here:
 - 'analyses', the plural of 'analysis' (PHRASES has the verb).
 - 'cancellation' and 'cancellable', which keep two l's beside 'canceled'.
 - afterwards, backwards, forwards and towards, which US writers use as well
-  as the forms without the s; 'dialogue'; a 'disc' that is round or optical.
+  as the forms without the s; 'burnt' before a noun (burnt sienna); 'dialogue'; a 'disc' that is round or optical.
 """
 
 import argparse
@@ -57,7 +58,7 @@ EXCEPTIONS = [
 
     # Names from outside.
     ("*", r"(?i)\b(?:dark|darkslate|dim|light|lightslate|slate)grey\b", "CSS's and SVG's colors"),
-    ("generators/AcssPropertyTable.sb", r"\bgrey\b", "CSS's color, in the table of them"),
+    ("generators/AcssPropertyTable.sb tools/conformance/layout/fetch.py", r"\bgrey\b", "CSS's color, in the table of them"),
     ("*", r"\b(?:aria-)?labelledby\b", "ARIA's attribute, by which the accessible tree is written too"),
     (".github/*", r"\bcancelled\(\)", "GitHub Actions' function"),
     ("src/Markup/ElementTypes.sb", r"\bContextualises\b", "a name of Vixen's"),
@@ -147,6 +148,9 @@ INSIDE = {
     "judgement": "judgment",
     "acknowledgement": "acknowledgment",
     "licence": "license",
+    "manoeuvred": "maneuvered",
+    "manoeuvrer": "maneuverer",
+    "manoeuvre": "maneuver",
     "manoeuvr": "maneuver",
     "marvellous": "marvelous",
     "mould": "mold",
@@ -165,7 +169,6 @@ WHOLE = {
     "amongst": "among",
     "anticlockwise": "counterclockwise",
     "appal": "appall",
-    "burnt": "burned",
     "calibre": "caliber",
     "cosy": "cozy",
     "distil": "distill", "distils": "distills",
@@ -209,9 +212,12 @@ for prefix in ["", "centi", "deci", "kilo", "micro", "milli", "nano"]:
     WHOLE[prefix + "metres"] = prefix + "meters"
 
 # What takes the words round it to tell.
+# Between two of them: blanks, or the end of a line and the marks of a comment.
+GAP = r"(?:[ \t]+|[ \t]*\r?\n[ \t]*(?:(?://[/!]?|\*|#+)[ \t]*)?)"
 PHRASES = [
-    (re.compile(r"\b((?:compiler|it|pass|server|that|which) analy)s(es (?:a|all|an|each|every|its|the|what)\b)"), r"\1z\2"),
-    (re.compile(r"\b([Pp])er cent\b"), r"\1ercent"),
+    (re.compile(r"\b((?:[Cc]ompiler|[Ii]t|[Pp]arser|[Pp]ass|[Ss]erver|[Tt]hat|[Ww]hich)" + GAP + r"analy)s(es" + GAP
+                + r"(?:a|all|an|each|every|its|the|these|this|what|your)\b)"), r"\1z\2"),
+    (re.compile(r"\b([Pp])er [Cc]ent\b"), r"\1ercent"),
 ]
 
 for word in OUR:
@@ -220,8 +226,8 @@ for word in DOUBLED:
     for ending in ["led", "ling", "ler"]:
         INSIDE[word + ending] = word + ending[1:]
 
-ISE_IN = re.compile(r"(" + "|".join(sorted(ISE, key=len, reverse=True)) + r")is(?=e|ing|able|abilit|ation)")
-YSE_IN = re.compile(r"(" + "|".join(YSE) + r")ys(?=e(?!s)|ing|able)")
+ISE_IN = re.compile(r"(" + "|".join(sorted(ISE, key=len, reverse=True)) + r")is(?=e|ing|abl|abilit|ation)")
+YSE_IN = re.compile(r"(" + "|".join(YSE) + r")ys(?=e(?!s)|ing|abl|abilit)")
 INSIDE_IN = re.compile("|".join(sorted(INSIDE, key=len, reverse=True)))
 
 # ---- Respelling ------------------------------------------------------------
@@ -274,14 +280,11 @@ def changes(text, spans):
     # Nearly every file has none: ask its distinct words first.
     if any(respelled_word(w) or respelled_word(w[1:]) for w in set(WORD.findall(text))):
         for m in WORD.finditer(text):
-            made = respelled_word(m[0])
+            # An escape's letter is no part of its word: "\ncancelled".
+            letter = 1 if m.start() > 0 and text[m.start() - 1] == "\\" and m[0][0] in "nrt" else 0
+            made = respelled_word(m[0][letter:])
             if made is not None:
-                found.append((m.start(), m.end(), made))
-            elif m.start() > 0 and text[m.start() - 1] == "\\" and m[0][0] in "nrt":
-                # An escape's letter: "\ncancelled".
-                made = respelled_word(m[0][1:])
-                if made is not None:
-                    found.append((m.start() + 1, m.end(), made))
+                found.append((m.start() + letter, m.end(), made))
 
     for pattern, new in PHRASES:
         found += [(m.start(), m.end(), m.expand(new)) for m in pattern.finditer(text)]
@@ -333,18 +336,49 @@ def git(*arguments, where="."):
     return done.stdout.decode("utf-8", "surrogateescape")
 
 
+def refuse(message):
+    """Ends the program for a mistake in its arguments, as argparse does."""
+    print(f"us.py: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+@functools.lru_cache(maxsize=None)
+def top_of(folder):
+    done = subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    return done.stdout.decode("utf-8", "surrogateescape").rstrip("\n") if done.returncode == 0 else None
+
+
+def repository(path):
+    """The top folder of the repository a path is in, or none."""
+    path = resolved(path)
+    return top_of(path if os.path.isdir(path) else os.path.dirname(path))
+
+
+def resolved(path):
+    """A path with the links in its folders followed, and its own where it is
+    a folder's: as git gives the repository's."""
+    path = os.path.abspath(path)
+    if os.path.isdir(path):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
 def listed(paths):
     """The files git tracks or does not ignore, of these paths or all."""
-    names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
-    return sorted({n for n in names if n and os.path.isfile(n) and not os.path.islink(n)})
+    names = git("--literal-pathspecs", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name", "--", *paths).split("\0")
+    return sorted({n for n in names if n and (os.path.isfile(n) or os.path.islink(n))})
+
+
+def refuse_clashes(pairs):
+    """Ends the program where two files would have one name."""
+    taken = {}
+    for old, new in pairs:
+        if new in taken or os.path.lexists(new) and new.lower() != old.lower():
+            raise SystemExit(f"us.py: {old} would become {new}, which there is already")
+        taken[new] = old
 
 
 def rename(pairs):
-    taken = {}
-    for old, new in pairs:
-        if new in taken or os.path.exists(new) and new.lower() != old.lower():
-            raise SystemExit(f"us.py: {old} would become {new}, which there is already")
-        taken[new] = old
     tracked = set(git("ls-files", "-z").split("\0"))
     for old, new in pairs:
         os.makedirs(os.path.dirname(new) or ".", exist_ok=True)
@@ -352,6 +386,12 @@ def rename(pairs):
             git("mv", "--", old, new)
         else:
             os.rename(old, new)
+        if os.path.dirname(old):
+            # And each above it, up to one that holds something.
+            try:
+                os.removedirs(os.path.dirname(old))
+            except OSError:
+                pass
 
 
 def visit(path, write):
@@ -389,12 +429,25 @@ def main():
     parser.add_argument("paths", nargs="*")
     arguments = parser.parse_args()
 
+    for path in arguments.paths:
+        if not os.path.lexists(path):
+            refuse(f"there is no file or folder {path}")
+
     # From here on, paths are the repository's.
-    first = os.path.abspath(arguments.paths[0]) if arguments.paths else os.getcwd()
-    top = git("rev-parse", "--show-toplevel", where=first if os.path.isdir(first) else os.path.dirname(first)).strip()
-    paths = [os.path.relpath(os.path.abspath(p), top).replace(os.sep, "/") for p in arguments.paths]
+    top = None
+    for path in arguments.paths or ["."]:
+        own = repository(path)
+        if own is None:
+            refuse(f"{path} is in no repository")
+        if top is not None and own != top:
+            refuse(f"{path} is of another repository than {arguments.paths[0]}")
+        top = own
+    paths = [os.path.relpath(resolved(p), top).replace(os.sep, "/") for p in arguments.paths]
     os.chdir(top)
     files = listed(paths)
+    for given, path in zip(arguments.paths, paths):
+        if path != "." and not any(f == path or f.startswith(path + "/") for f in files):
+            print(f"us.py: {given} has no file that git tracks or does not ignore", file=sys.stderr)
     names = [(f, respelled_name(f)) for f in files]
     names = [(old, new) for old, new in names if old != new]
     if arguments.names:
@@ -402,7 +455,10 @@ def main():
             print(f"{old}\t{new}")
         return 0
 
-    visited = visit_all(files, arguments.write)
+    if arguments.write:
+        refuse_clashes(names)
+    # A link's text is that of what it goes to.
+    visited = visit_all([f for f in files if not os.path.islink(f)], arguments.write)
     lines = [line for _, lines in visited for line in lines]
     for line in lines:
         print(line)

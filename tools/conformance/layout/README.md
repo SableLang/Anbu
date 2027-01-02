@@ -124,9 +124,8 @@ python3 -I tools/conformance/layout/fetch.py --no-cache        # replace the cac
 Python 3 standard library only — no packages, nothing to install. Run it with
 `-I` so the interpreter cannot pick up modules from the working directory.
 
-`--out DIR` defaults to `data/layout`. A **relative** `--out` is resolved against
-`tools/conformance/`, not against the working directory, so the default lands in
-`tools/conformance/data/layout`, which `.gitignore` leaves out. The tarballs are
+`--out DIR` defaults to `tools/conformance/data/layout`, which `.gitignore` leaves
+out; a relative one is taken from the working directory. The tarballs are
 cached under `<out>/cache`, keyed by revision, so a re-run is offline-fast.
 Each file, downloaded or cached, is held to a SHA-256 in `fetch.py`: GitHub
 makes a tarball again as it likes, so it is that of the files in it. A cached

@@ -217,9 +217,9 @@ def digest(name, text, cases, skipped):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     root = pathlib.Path(__file__).resolve().parents[3]
-    parser.add_argument("--out", default=str(root / "tools/conformance/data/scales"), help="default: %(default)s")
+    parser.add_argument("--out", default=str(root / "tools/conformance/data/scales"), help="the folder to write (default: %(default)s)")
     out = pathlib.Path(parser.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
     cases = []

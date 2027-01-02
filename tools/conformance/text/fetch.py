@@ -140,14 +140,14 @@ def white_space(sources, out):
         rows += cases
         not_read += others
         files.append(f"{name}\t{len(cases)}\t{others}\n")
-    (out / "white-space.tsv").write_text("".join(rows), encoding="utf-8", newline="\n")
-    (out / "white-space-files.tsv").write_text("".join(files), encoding="utf-8", newline="\n")
+    (out / "white-space.tsv").write_bytes("".join(rows).encode("utf-8"))
+    (out / "white-space-files.tsv").write_bytes("".join(files).encode("utf-8"))
     return len(rows), len(files), not_read
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT, help="the folder to write (default: %(default)s)")
     args = parser.parse_args(argv)
     out = args.out.resolve()
     # Everything is had before anything is written, so that what is there is
@@ -158,8 +158,8 @@ def main(argv):
     cases = sum(1 for line in data.decode("utf-8").splitlines() if line.split("#", 1)[0].strip())
     print(f"LineBreakTest.txt of Unicode {VERSION} ({SHA256[:12]}): {cases} cases, written to {out}")
     pairs, files, not_read = white_space(sources, out)
-    (out / "REVISION").write_text(
-        f"unicode {VERSION} LineBreakTest.txt {SHA256}\nweb-platform-tests {WPT_REVISION} {WPT_DIRECTORY}\n", encoding="utf-8", newline="\n"
+    (out / "REVISION").write_bytes(
+        f"unicode {VERSION} LineBreakTest.txt {SHA256}\nweb-platform-tests {WPT_REVISION} {WPT_DIRECTORY}\n".encode("utf-8")
     )
     print(f"{WPT_DIRECTORY} at {WPT_REVISION[:12]}: {files} files, {pairs} width cases, {not_read} assertions not read, written to {out}")
     return 0

@@ -45,9 +45,9 @@ def names_of(index):
 
 
 def main(argv=None):
-    arguments = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    arguments = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     root = pathlib.Path(__file__).resolve().parents[3]
-    arguments.add_argument("--out", default=str(root / "tests/Styling/CssProperties.txt"), help="default: %(default)s")
+    arguments.add_argument("--out", default=str(root / "tests/Styling/CssProperties.txt"), help="the file to write (default: %(default)s)")
     options = arguments.parse_args(argv)
     data = download.fetch(SOURCE)
     try:

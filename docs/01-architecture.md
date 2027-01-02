@@ -41,7 +41,8 @@ thresholds are the application's (`GestureSettings`). A control that raises a
 other (`ControlTypes`). Text dragged from one element to another
 (`Document.startDrag`) has the pointer until it is let go: what it is over
 hears `DragOverEvent` and then `DropEvent`, as for a drag from outside the
-window. A trackpad's pinch, which its platform says as a whole, is a host's
+window. As it leaves the window, the window host is asked to go on with it
+(`WindowHost.startDrag`), so that another program can take its text and files. A trackpad's pinch, which its platform says as a whole, is a host's
 `TransformEvent` to dispatch; two fingers on a screen are the recognizer's.
 
 `Anbu.Reactive` sits under all of it: an element reads state through it, and a
@@ -164,10 +165,17 @@ import `Anbu.Charts.Geo`.
   property, and a `bind:` of what is none is M324; a child placed in a slot
   its parent has not is M403; an element that what it is in knows by its
   `id` (`IdentifiedElement`: a `DockingHost`'s `DockPanel`) is M348 with
-  none, and M349 with that of another beside it. An attribute with
-  a small letter that names no property is one a selector matches, and no
-  mistake; but on an element that is not shown and only tells what it is in
-  of itself (`DescribingElement`: a chart's `Series`) it is M303, a warning.
+  none, and M349 with that of another beside it. A component's tag without a
+  parameter it needs is M334. A `ref` that is no name is M309, and one of a
+  name that another beside it has M351, a warning; a `slot` that is an
+  expression is M316, and one on what is not directly in an element M350; a
+  `bind:` to a literal is M325, and what a `<template>` does not take M337.
+  An attribute with a small letter that names no property is one a selector
+  matches, and no mistake; but on an element that is not shown and only tells
+  what it is in of itself (`DescribingElement`: a chart's `Series`) it is
+  M303, a warning, which the program says as it binds and the build does not.
+  Nor does the build say that an `on:` names no event (M335 on a component's
+  tag), as the program may register events of its own.
   An `@…` an attribute is given whole is checked by the compiler against what it sets
   (`MarkupCheck`, in an `if false` that costs nothing): a property (M402)
   and a component's parameter (M415) take a value of their type, a
@@ -295,7 +303,8 @@ import `Anbu.Charts.Geo`.
   `Toolbar`, `DockingHost`) take no template: markup writes their items with a keyed
   `@for`, which is a template per item already. Each instance is a build of its own, ending
   with what made it, its components' code with it. A template nothing
-  takes is M338, a `let:` its context does not give M340, and one whose
+  takes is M338, a second one for a slot M355, a `let:` its context does
+  not give M340, and one whose
   name no expression can read M352; at the top of a
   document, a template is the build's, by name, for a program to give a
   control.

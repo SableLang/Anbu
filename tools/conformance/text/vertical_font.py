@@ -18,6 +18,7 @@ not committed) and refused unless its SHA-256 is SHA256. It is data, never run.
 import argparse
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -88,17 +89,20 @@ def assemble(tables):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--cache", default=os.path.join(ROOT, "tools", "conformance", "data", "fonts"))
-    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts", "SableTestVert.otf"))
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--cache", default=os.path.join(ROOT, "tools", "conformance", "data", "fonts"), help="the folder the original is kept in (default: %(default)s)")
+    parser.add_argument("--out", default=os.path.join(ROOT, "tests", "fonts", "SableTestVert.otf"), help="the file to write (default: %(default)s)")
     args = parser.parse_args()
 
+    if shutil.which("hb-subset") is None:
+        sys.exit("hb-subset is not installed: it is HarfBuzz's, and this font is cut with it")
     source = fetch(args.cache)
     made = os.path.join(args.cache, "SableTestVert.subset.otf")
-    subprocess.run(
+    done = subprocess.run(
         ["hb-subset", source, "--unicodes=" + ",".join("%X" % ord(c) for c in TEXT), "--layout-features=vert",
-         "--no-hinting", "--desubroutinize", "--name-IDs=", "--drop-tables+=BASE,DSIG,GDEF,GPOS", "-o", made],
-        check=True)
+         "--no-hinting", "--desubroutinize", "--name-IDs=", "--drop-tables+=BASE,DSIG,GDEF,GPOS", "-o", made])
+    if done.returncode != 0:
+        sys.exit("hb-subset ended with %d" % done.returncode)
     with open(made, "rb") as file:
         tables = tables_of(file.read())
     tables[b"name"] = name_table()
@@ -108,9 +112,9 @@ def main():
     assert len(reserved) == len(own)
     tables[b"CFF "] = tables[b"CFF "].replace(reserved, own).replace(b"Source Han Sans JP", b"Sable Test Vert JP")
     whole = assemble(tables)
-    with open(args.out, "wb") as file:
-        file.write(whole)
-    print("%s: %d bytes, SHA-256 %s" % (args.out, len(whole), hashlib.sha256(whole).hexdigest()))
+    download.replace(args.out, whole)
+    version = subprocess.run(["hb-subset", "--version"], stdout=subprocess.PIPE).stdout.decode("utf-8", "replace").partition("\n")[0].strip()
+    print("%s: %d bytes, SHA-256 %s, by %s" % (args.out, len(whole), hashlib.sha256(whole).hexdigest(), version or "an hb-subset that does not say its version"))
 
 
 if __name__ == "__main__":

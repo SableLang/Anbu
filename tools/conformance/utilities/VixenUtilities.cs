@@ -10,7 +10,7 @@
 //               exactly as Vixen.StyleGen applies a VixenStyleTokens item
 //   files.list  the files to scan, one path a line, as Vixen.StyleGen scans
 //               them: a .vcss with ScanStyleSheet, anything else with Scan
-//   safelist    the VixenStyleSafelist items, comma-separated
+//   safelist    the VixenStyleSafelist items, one a line
 //   out-dir     where CANDIDATES and RULES are written
 //
 // CANDIDATES is every candidate Vixen's scanner found, one a line, in
@@ -55,9 +55,7 @@ foreach (var path in File.ReadAllLines(args[1])) {
         CandidateScanner.Scan(text, candidates);
     }
 }
-foreach (var safe in args[2].Split(',', StringSplitOptions.RemoveEmptyEntries)) {
-    candidates.Add(safe);
-}
+candidates.UnionWith(File.ReadAllLines(args[2]).Where(static safe => safe.Length > 0));
 
 var ordered = candidates.Order(StringComparer.Ordinal).ToList();
 File.WriteAllLines(Path.Combine(args[3], "CANDIDATES"), ordered.Select(Escape));

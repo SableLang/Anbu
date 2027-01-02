@@ -103,6 +103,8 @@ class Written(unittest.TestCase):
         fonts.mkdir()
         (fonts / "in-house_fonts_a.ttf").write_bytes(b"cut short")
         (fonts / "of-another-release.ttf").write_bytes(b"old")
+        (self.out / "REVISION").write_text("harfbuzz 1.0 0\n")
+        (self.out / "cases.tsv").write_text("")
         data = font("glyf")
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
@@ -116,6 +118,17 @@ class Written(unittest.TestCase):
             fetch.main(["--out", str(self.out)])
         self.assertEqual({path.name: path.read_bytes() for path in fonts.iterdir()}, {"in-house_fonts_a.ttf": data})
         self.assertEqual((self.out / "skipped.tsv").read_text(), "")
+
+    def test_a_folder_of_fonts_it_did_not_make_is_left(self):
+        fonts = self.out / "fonts"
+        fonts.mkdir()
+        (fonts / "Mine.ttf").write_bytes(b"mine")
+        (self.out / "REVISION").write_text("of something else\n")
+        with mock.patch.object(fetch.download, "read", side_effect=AssertionError("it was fetched")), self.assertRaises(SystemExit) as end:
+            fetch.main(["--out", str(self.out)])
+        self.assertIn("did not make", str(end.exception))
+        self.assertEqual((fonts / "Mine.ttf").read_bytes(), b"mine")
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()), ["REVISION", "fonts"])
 
     def test_two_fonts_never_share_a_file(self):
         made = fetch.Fonts()

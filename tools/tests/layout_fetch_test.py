@@ -81,6 +81,17 @@ class Yoga(unittest.TestCase):
         self.assertEqual(style["flexGrow"], 2.0)
 
 
+    def test_a_tree_that_is_changed_after_its_layout_is_refused(self):
+        again = (
+            "  YGNodeCalculateLayout(root, YGUndefined, YGUndefined, YGDirectionRTL);\n"
+            "%s  ASSERT_FLOAT_EQ(0, YGNodeLayoutGetLeft(root));\n"
+        )
+        for line, refused in (("", False), ("  YGNodeStyleSetWidth(root, 50);\n", True), ("  YGNodeRef other = YGNodeNewWithConfig(config);\n", True)):
+            with self.subTest(line):
+                case = yoga("TEST(YogaTest, one) {", more=again % line)[0]
+                self.assertEqual("changed after a layout" in case.get("note", ""), refused, case.get("note"))
+
+
 def taffy(markup, viewport="", expected='<node x="0" y="0" width="1" height="1"/>', path="tests/xml/grid/a.xml"):
     text = '<test name="t"><viewport %s/><input>%s</input><expectations>%s</expectations></test>' % (viewport, markup, expected)
     return fetch.convert_taffy({path: text.encode()})[0][0]
@@ -110,6 +121,22 @@ class Taffy(unittest.TestCase):
     def test_a_min_content_viewport_is_refused(self):
         self.assertIn("viewport", taffy("<div/>", viewport='width="min-content"')["note"])
         self.assertIsNone(taffy("<div/>", viewport='width="max-content"')["viewport"]["width"])
+
+    def test_what_nothing_reads_is_refused(self):
+        self.assertIn("heigth", taffy("<div/>", viewport='heigth="100px"')["note"])
+        node = '<node x="0" y="0" width="1" height="1" %s>%s</node>'
+        self.assertIn("depth", taffy("<div/>", expected=node % ('depth="1"', ""))["note"])
+        self.assertIn("text in <node>", taffy("<div/>", expected=node % ("", "a"))["note"])
+        every = " ".join('%s="1"' % name for name in sorted(fetch.TAFFY_EXPECTED_IGNORED))
+        self.assertNotIn("note", taffy("<div/>", expected=node % (every, "")))
+        self.assertIn("text in <input>", taffy("a<div/>")["note"])
+        self.assertIn("starts no entity", taffy("<div>a &nope b</div>")["note"])
+        self.assertIn("starts no entity", taffy("<div>a & b</div>")["note"])
+        text = '<test name="t" %s><viewport/><input><div/></input>%s<expectations><node x="0" y="0" width="1" height="1"/></expectations></test>'
+        for attribute, more, why in (('use-rounding="true"', "", None), ('speed="1"', "", "speed"), ("", "<notes/>", "<notes>"), ("", "a", "text in <test>")):
+            case = fetch.convert_taffy({"tests/xml/grid/a.xml": (text % (attribute, more)).encode()})[0][0]
+            self.assertEqual(case.get("note") is None, why is None, case.get("note"))
+            self.assertIn(why or "", case.get("note", ""))
 
     def test_normal_stays_normal(self):
         style = taffy('<div align-self="normal" justify-self="normal" justify-items="normal"/>')["root"]["style"]
@@ -154,6 +181,14 @@ class Pages(unittest.TestCase):
         self.first(BOX, "html, body { margin: 0; padding: 0; background: green }")
         self.assertEqual(self.first(BOX, "html > body > div { width: 50px }")["style"]["width"], fetch.point(50))
         self.assertEqual(self.first(BOX, "body:nth-child(2) > div { width: 50px }")["style"]["width"], fetch.point(50))
+
+    def test_the_direction_of_the_body_is_the_page_s(self):
+        for written, direction in (("rtl", "rtl"), ("LTR", "ltr")):
+            case = page(BOX, "body { direction: %s }" % written)
+            self.assertEqual(case["direction"], direction, case.get("note"))
+            self.assertNotIn("note", case)
+        self.assertEqual(page(BOX)["direction"], "ltr")
+        self.refused(page(BOX, "body { direction: inherit }"), "the body's 'direction'")
 
     def test_a_type_selector_ignores_case(self):
         self.assertEqual(self.first(BOX, "DIV { width: 50px }")["style"]["width"], fetch.point(50))
@@ -224,6 +259,31 @@ class Pages(unittest.TestCase):
         ):
             self.refused(page(refused), "a <")
         self.refused(page("<p>One.</p>" + BOX, "p { float: left }"), "a <p> element")
+
+    def test_what_a_browser_reads_otherwise_is_refused_or_read_so(self):
+        box = '<div data-expected-width="5"></div>'
+        outer = '<div style="border: 5px solid"><div style="border: %s" data-expected-width="5"></div></div>'
+        for border in ("inherit", "5px solid foo"):
+            self.refused(page(outer % border), "border: " + border)
+        self.assertNotIn("note", page(outer % "5px solid RebeccaPurple"))
+        # A '/' that closes nothing, and text and a box before the body.
+        nested = page('<div style="width:50px"/>' + box + "</div>")
+        self.assertEqual([len(one.get("children", [])) for one in (nested["root"], nested["root"]["children"][0])], [1, 1])
+        for before, why in (("Hello", "text in the body"), ('<div style="height:9px"></div>', None)):
+            source = "<!DOCTYPE html><title>a b</title>%s<body>%s</body>" % (before, box)
+            case = fetch.convert_wpt({"css/a.html": source.encode()})[0][0]
+            self.assertEqual(case.get("note"), why)
+            self.assertEqual(len(case["root"].get("children", [])), 0 if why else 2)
+
+    def test_a_grid_template_of_one_value_is_none(self):
+        box = '<div style="display: grid; grid-template-columns: 10px; grid-template: %s" data-expected-width="5"></div>'
+        self.assertNotIn("gridTemplateColumns", self.first(box % "none")["style"])
+        self.refused(page(box % "20px"), "grid-template: 20px")
+
+    def test_two_assertions_of_one_edge_agree(self):
+        box = '<div style="position: relative"><div style="width: 5px" data-offset-x="%d" data-expected-margin-left="3"></div></div>'
+        self.assertNotIn("note", page(box % 3))
+        self.refused(page(box % 99), "left edge")
 
     def test_a_table_is_read(self):
         case = page('<div style="display: table; max-width: 50%" data-expected-width="50"></div>')
@@ -333,6 +393,24 @@ class Suites(unittest.TestCase):
         cases, _ = fetch.convert_taffy(files)
         problems = fetch.suite_problems({"cases": 3, "unparsed": 0}, cases)
         self.assertEqual(problems, ["2 cases named x#grid: tests/xml/grid/a/x.xml, tests/xml/grid/b/x.xml"])
+
+    def test_a_run_that_is_stopped_leaves_no_index(self):
+        spec = {"source": "s", "revision": "r"}
+        cases = [{"name": "case%d" % k, "features": []} for k in range(4)]
+        with tempfile.TemporaryDirectory() as place:
+            index = fetch.write_split("yoga", spec, cases, place)[0]
+            self.assertTrue(os.path.isfile(index))
+            written, write_json = [], fetch.write_json
+
+            def stopped(path, document):
+                written.append(path)
+                if len(written) == 3:
+                    raise KeyboardInterrupt
+                write_json(path, document)
+
+            with mock.patch.object(fetch, "write_json", stopped), self.assertRaises(KeyboardInterrupt):
+                fetch.write_split("yoga", spec, cases, place)
+            self.assertFalse(os.path.exists(index))
 
     def test_what_is_written_is_json(self):
         with tempfile.TemporaryDirectory() as place, self.assertRaises(ValueError):
