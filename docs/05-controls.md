@@ -129,7 +129,7 @@ heading is translated.
 | `<Skeleton>` | `skeleton` |  |
 | `<Slider>` | `slider` | `minimum`, `maximum`, `step`, `orientation`, `smallChange`, `largeChange`, `value`, `isIndeterminate`, `isRequired`, `isReadOnly` |
 | `<Spinner>` | `spinner` | `phase`, `sweep`, `thickness` |
-| `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isCollapsible` |
+| `<SplitView>` | `split-view` | `orientation`, `ratio`, `minimumRatio`, `firstMinimum`, `secondMinimum`, `isFirstCollapsed`, `isSecondCollapsed`, `collapsible` |
 | `<StatusBar>` | `status-bar` | `message` |
 | `<Stepper>` | `stepper` | `placeholder`, `isReadOnly`, `isRequired`, `maxLength`, `selectsAllOnFocus`, `caretBlink`, `inputPurpose`, `value`, `minimum`, `maximum`, `step`, `relativeStep`, `decimals`, `isIndeterminate`, `locale` |
 | `<Switch>` | `switch` | `label`, `icon`, `isChecked`, `isCheckedByDefault`, `isRequired`, `isReadOnly` |
